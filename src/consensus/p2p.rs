@@ -4319,7 +4319,9 @@ mod wave2_p0_regression_tests {
                     last_commit_signers: canonical_signers,
                 };
                 node.apply_block_payload(p2, true).await.unwrap();
-                (state, node, state.module_state_hash().await.unwrap())
+                let state_for_hash = Arc::clone(&state);
+                let final_hash = state_for_hash.module_state_hash().await.unwrap();
+                (state, node, final_hash)
             }
         };
 
