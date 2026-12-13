@@ -121,6 +121,7 @@ out/
 .*.swp
 .*.swo
 !.env.example
+!.env.mainnet.example
 
 # Wallet keyfiles (encrypted or not, never commit)
 nusa-wallet-key.json

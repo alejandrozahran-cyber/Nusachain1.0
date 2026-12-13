@@ -6,7 +6,12 @@ import { fileURLToPath } from "node:url";
 
 import * as cliLib from "../wallet-app/lib.mjs";
 import * as webCryptoMod from "./crypto.js";
-import { isMainnetNetwork, sanitizeSafeOrigin } from "./app.js";
+import {
+  DEFAULT_RPC_URL,
+  DEFAULT_UBI_URL,
+  isMainnetNetwork,
+  sanitizeSafeOrigin,
+} from "./app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -166,6 +171,9 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
     assert.equal(sanitizeSafeOrigin("/rpc/../secret"), null);
     assert.equal(sanitizeSafeOrigin("javascript:alert(1)"), null);
 
+    assert.equal(DEFAULT_RPC_URL, "https://rpc.zahran.live");
+    assert.equal(DEFAULT_UBI_URL, "https://rpc.zahran.live");
+
     assert.equal(isMainnetNetwork(1313376900), true);
     assert.equal(isMainnetNetwork(20260106, "testnet"), false);
 
@@ -181,7 +189,8 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
     assert.ok(html.includes("nusa-mainnet-1"));
     assert.ok(html.includes('id="claimFaucetBtn" disabled'));
     assert.ok(html.includes("img-src 'self' data:"));
-    assert.ok(html.includes('id="ubiUrlInput" value="http://127.0.0.1:8545"'), "UBI URL must default to unified Rust L1 node");
+    assert.ok(html.includes('id="rpcUrlInput" value="https://rpc.zahran.live"'), "RPC URL must default to Mainnet zahran.live");
+    assert.ok(html.includes('id="ubiUrlInput" value="https://rpc.zahran.live"'), "UBI URL must default to unified Rust L1 node");
     assert.ok(!/style="/.test(html), "HTML must not contain inline style attributes");
     assert.ok(!/<script(?![^>]*src=)/.test(html), "HTML must not contain inline scripts");
   });

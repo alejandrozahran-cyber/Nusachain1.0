@@ -1,0 +1,50 @@
+# ==============================================================================
+# Nusa Chain Mainnet (nusa-mainnet-1) — Caddy Reverse Proxy (Ubuntu 24.04)
+# Exposes automatic Let's Encrypt HTTPS for rpc.zahran.live -> 127.0.0.1:8545.
+#
+# Required environment variable for Caddy systemd service:
+#   RPC_API_KEY=<exact same RPC_API_KEY from /opt/nusachain/.env>
+# See deploy/vps/README.md for exact setup instructions.
+# ==============================================================================
+
+rpc.zahran.live {
+	encode gzip zstd
+
+	# Security hardening headers (CORS headers are emitted exclusively by nusa-node
+	# based on RPC_CORS_ORIGINS so they are never duplicated here).
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# Block operator/admin/recovery routes from public internet exposure.
+	# Access these only via SSH tunnel or localhost 127.0.0.1:8545 on the VPS.
+	@admin_blocked {
+		path /state/snapshot/import* /dex/pool/bootstrap* /stablecoin/pause* /stablecoin/unpause* /stablecoin/rebalance* /validator/unsuspend* /bridge/mint* /bridge/unlock* /oracle/price* /ubi/verify* /gamefi/rewards/fund* /gamefi/tournament/complete*
+	}
+	handle @admin_blocked {
+		respond "Forbidden: admin endpoint is loopback-only" 403
+	}
+
+	# Forward public RPC / Web Wallet / UBI requests to nusa-node loopback port.
+	# Strip any client-spoofed internal/api-key headers and inject server-side RPC_API_KEY.
+	reverse_proxy 127.0.0.1:8545 {
+		header_up -x-nusa-internal
+		header_up -x-api-key
+		header_up x-api-key {$RPC_API_KEY}
+	}
+}
+
+# Optional: uncomment if hosting NUSA SCAN Explorer on explorer.zahran.live
+# explorer.zahran.live {
+# 	encode gzip zstd
+# 	header {
+# 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+# 		X-Content-Type-Options "nosniff"
+# 		Referrer-Policy "no-referrer"
+# 		-Server
+# 	}
+# 	reverse_proxy 127.0.0.1:8090
+# }

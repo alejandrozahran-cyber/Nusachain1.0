@@ -19,8 +19,8 @@ const $ = (id) => document.getElementById(id);
 
 const SETTINGS_STORAGE_KEY = "nusa_web_wallet_settings_v1";
 const NONCE_STORAGE_KEY = "nusa_web_wallet_nonce_v1";
-const DEFAULT_RPC_URL = "http://127.0.0.1:8545";
-const DEFAULT_UBI_URL = DEFAULT_RPC_URL;
+export const DEFAULT_RPC_URL = "https://rpc.zahran.live";
+export const DEFAULT_UBI_URL = DEFAULT_RPC_URL;
 export const MAINNET_NETWORK_ID = "nusa-mainnet-1";
 export const MAINNET_CHAIN_ID = DEFAULT_CHAIN_ID;
 
