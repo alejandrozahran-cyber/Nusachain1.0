@@ -4180,6 +4180,12 @@ impl RpcServer {
                                     }
                                 }
                             }
+                            let mut parts = parts;
+                            if !parts.headers.contains_key("content-length") {
+                                if let Ok(v) = warp::http::HeaderValue::from_str(&body_bytes.len().to_string()) {
+                                    parts.headers.insert("content-length", v);
+                                }
+                            }
                             let req = warp::http::Request::from_parts(parts, Full::new(body_bytes));
                             let response = match warp_svc.call(req).await {
                                 Ok(resp) => {
@@ -4224,6 +4230,7 @@ impl RpcServer {
                 );
                 conn_builder
                     .http1()
+                    .timer(hyper_util::rt::TokioTimer::new())
                     .header_read_timeout(std::time::Duration::from_secs(header_read_timeout_secs));
                 if let Err(e) = conn_builder.serve_connection(io, svc).await {
                     eprintln!("⚠️ RPC connection error: {}", e);
