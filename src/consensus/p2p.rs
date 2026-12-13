@@ -4269,7 +4269,8 @@ mod wave2_p0_regression_tests {
                 node.apply_block_payload(p1, true).await.unwrap();
 
                 // Both nodes share identical canonical sorted last_commit_signers for h2
-                let canonical_signers = vec![vals[0].clone(), vals[1].clone(), vals[2].clone()];
+                let mut canonical_signers = vec![vals[0].clone(), vals[1].clone(), vals[2].clone()];
+                canonical_signers.sort();
                 let signers_set: HashSet<String> = canonical_signers.iter().cloned().collect();
                 let mut b2 = Block::new(2, b1.hash.clone(), vals[1].clone());
                 b2.timestamp = 1_700_000_002;
