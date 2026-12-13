@@ -1,0 +1,37 @@
+# Parallel Execution Configuration for NUSA Blockchain
+# Block-STM and Parallel Execution Settings
+
+[execution]
+# Execution mode: auto, blockstm, parallel, batch, sequential
+mode = "auto"
+
+# Auto mode thresholds
+blockstm_threshold = 200  # Use BlockSTM when tx count >= 200
+parallel_threshold = 50   # Use parallel when tx count >= 50
+batch_threshold = 10      # Use batch when tx count >= 10
+
+[blockstm]
+# BlockSTM specific settings
+enable = true
+conflict_detection = true
+max_retries = 3
+prefetch_accounts = true
+
+[parallel]
+# Parallel execution settings
+enable = true
+thread_count = "auto"  # auto, or specific number like 8
+chunk_size = 100
+
+[benchmark]
+# Benchmark settings
+enable = true
+log_to_file = true
+output_dir = "./benchmark_results"
+compare_modes = ["sequential", "batch", "parallel", "blockstm"]
+
+[logging]
+# Log execution statistics
+log_execution_time = true
+log_throughput = true
+log_conflict_rate = true

@@ -1,0 +1,297 @@
+# Docker Compose Quick Start
+
+Compose runs the Rust node, PostgreSQL, the Go RPC-proxy explorer, and
+Grafana. The retired `l1-core` and `l3-ai` services are not included.
+
+Set a strong, non-empty `RPC_API_KEY` in `.env` before starting; Compose
+fails closed when it is missing. For example, copy `.env.example`, replace
+the placeholder secrets, then run:
+
+```bash
+docker compose up -d --build
+```
+
+| Service | Port | Description |
+|---------|------|-------------|
+| Rust node RPC | 8545 | JSON-RPC and chain HTTP endpoints |
+| PostgreSQL | 5432 | Node state database |
+| Go explorer | 8090 | Static explorer page and RPC-proxy API |
+| Grafana | 3001 | Monitoring dashboard |
+
+Check the node and explorer:
+
+```bash
+curl http://localhost:8545/health
+curl http://localhost:8090/health
+```
+
+Open the explorer at <http://localhost:8090>. The explorer sends the
+required node API key internally; do not expose the node or database ports
+to untrusted networks.
+
+---
+
+## 📊 View Logs
+
+### All services
+```bash
+docker-compose logs -f
+```
+
+### Specific service
+```bash
+docker-compose logs -f explorer-backend
+docker-compose logs -f nusa-node
+docker-compose logs -f postgres
+```
+
+---
+
+## 🔄 Common Commands
+
+### Start services
+```bash
+docker-compose up -d
+```
+
+### Stop services
+```bash
+docker-compose down
+```
+
+### Stop and remove volumes (⚠️ WARNING: deletes all data!)
+```bash
+docker-compose down -v
+```
+
+### Restart single service
+```bash
+docker-compose restart explorer-backend
+docker-compose restart nusa-node
+```
+
+### Rebuild after code changes
+```bash
+docker-compose build
+docker-compose up -d
+```
+
+### View running containers
+```bash
+docker-compose ps
+```
+
+### Check resource usage
+```bash
+docker stats
+```
+
+---
+
+## 🛠️ Troubleshooting
+
+### Service won't start
+```bash
+# Check logs
+docker-compose logs explorer-backend
+
+# Check if ports are available
+lsof -i :8080
+lsof -i :8545
+
+# Restart service
+docker-compose restart explorer-backend
+```
+
+### Database connection failed
+```bash
+# Check postgres status
+docker-compose ps postgres
+
+# View postgres logs
+docker-compose logs postgres
+
+# Restart postgres
+docker-compose restart postgres
+```
+
+### Out of disk space
+```bash
+# Clean up old images
+docker system prune -a
+
+# Remove unused volumes
+docker volume prune
+```
+
+### Port already in use
+```bash
+# Find process using port 8080
+lsof -ti:8080 | xargs kill -9
+
+# Or change port in docker-compose.yml
+# Change "8080:8080" to "8090:8080"
+```
+
+---
+
+## 🔒 Production Deployment
+
+### 1. Update passwords in docker-compose.yml
+```yaml
+environment:
+  POSTGRES_PASSWORD: your_secure_password_here
+```
+
+### 2. Use environment file
+```bash
+# Create .env file
+cp .env.example .env
+
+# Edit .env with your secrets
+nano .env
+
+# Start with env file
+docker-compose --env-file .env up -d
+```
+
+### 3. Enable SSL/TLS
+Add nginx reverse proxy for HTTPS
+
+### 4. Set resource limits
+```yaml
+services:
+  nusa-node:
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+```
+
+---
+
+## 📈 Monitoring
+
+### Grafana Dashboard
+1. Open http://localhost:3001
+2. Login: `admin` / `admin`
+3. Navigate to **NUSA Chain Dashboard**
+
+**Metrics available:**
+- TPS (Transactions Per Second)
+- Block production rate
+- Active validators
+- UBI distribution stats
+- Memory/CPU usage
+
+### Health Checks
+```bash
+# All services health
+for service in ubi-server node; do
+  echo "=== nusa-$service ==="
+  curl -s http://localhost:808${service#*-}/health | jq
+done
+```
+
+---
+
+## 🚀 Next Steps
+
+1. **Test Registration:**
+   - Use Postman/Insomnia to test `/ubi/register` endpoint
+   - Requires WorldID proof (get from https://worldcoin.org)
+
+2. **Deploy Smart Contract:**
+   ```bash
+   # Use Web3.js client
+   cd web3-client
+   node deploy-contract.js
+   ```
+
+3. **Build Frontend:**
+   ```bash
+   # Create Next.js app
+   npx create-next-app@latest nusa-frontend
+   # Connect to http://localhost:8080
+   ```
+
+4. **Run Tests:**
+   ```bash
+   # Go tests
+   cd explorer-backend && go test ./...
+   
+   # Rust tests
+   cargo test
+   ```
+
+---
+
+## 💡 Tips
+
+### Speed up builds
+```bash
+# Use BuildKit (faster!)
+DOCKER_BUILDKIT=1 docker-compose build
+```
+
+### Development mode (hot reload)
+```bash
+# Mount source code as volume
+docker-compose -f docker-compose.dev.yml up
+```
+
+### Access container shell
+```bash
+# Explorer container
+docker exec -it nusa-explorer sh
+
+# Blockchain container
+docker exec -it nusa-node sh
+
+# Postgres container
+docker exec -it nusa-postgres psql -U nusa -d nusa_chain
+```
+
+---
+
+## ❓ FAQ
+
+**Q: How long does first start take?**  
+A: 2-5 minutes (downloading images + building from source)
+
+**Q: How much disk space needed?**  
+A: ~5GB for images + 1-2GB for data
+
+**Q: Can I run on Raspberry Pi?**  
+A: Yes, but use ARM images and expect slower performance
+
+**Q: Production VPS recommendations?**  
+A: 
+- **Testing:** Hetzner CX21 (2 CPU, 4GB RAM) - €5.83/month
+- **Small scale (1K users):** DigitalOcean $24/month (4GB RAM)
+- **Medium scale (10K users):** Hetzner CX31 (2 CPU, 8GB RAM) - €11.66/month
+
+**Q: How to backup data?**  
+A:
+```bash
+# Backup postgres volume
+docker run --rm -v nusa_postgres_data:/data -v $(pwd):/backup \
+  alpine tar czf /backup/postgres-backup.tar.gz /data
+
+# Backup blockchain data
+docker run --rm -v nusa_chain_data:/data -v $(pwd):/backup \
+  alpine tar czf /backup/chain-backup.tar.gz /data
+```
+
+---
+
+## 📞 Need Help?
+
+- **GitHub Issues:** https://github.com/alejandrozahran-cyber/zahran-2-chain/issues
+- **Documentation:** [DEPLOYMENT.md](DEPLOYMENT.md)
+- **UBI Guide:** [docs/UBI.md](docs/UBI.md)
+
+---
+
+**Made with ❤️ for easy blockchain deployment!**

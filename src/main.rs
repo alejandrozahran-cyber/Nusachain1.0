@@ -1,0 +1,240 @@
+#![recursion_limit = "256"]
+
+mod rpc;
+mod core;
+mod consensus;
+mod vm;
+mod crypto;
+
+
+use std::sync::Arc;
+use core::{WorldState, Mempool};
+use consensus::{BlockProducer, ConsensusConfig, Miner, P2pNode};
+use dotenvy::dotenv;
+
+fn main() {
+    // Phase 4: the warp route tree + module-log admission layer is
+    // deep enough to overflow the default 2MB tokio worker stack;
+    // run with 16MB worker stacks.
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(async_main());
+}
+
+async fn async_main() {
+    // ✅ LOAD .env PERTAMA
+    dotenv().ok();
+
+    println!("╔═══════════════════════════════════════════════════════════╗");
+    println!("║                                                           ║");
+    println!("║       🌌 NUSA CHAIN - PRODUCTION BLOCKCHAIN 🌌             ║");
+    println!("║                                                           ║");
+    println!("╚═══════════════════════════════════════════════════════════╝");
+    println!();
+
+    // inisialisasi world state
+    let state = Arc::new(WorldState::new().await);
+
+
+    // Genesis allocations for real (bech32) accounts, configured via env:
+    //   GENESIS_ALLOCATIONS="nusa1...=1000000000000000,nusa1...=500000000000000"
+    // Amounts are in base units (1 NUSA = 1_000_000_000_000 units).
+    // Applied with ON CONFLICT DO NOTHING, so restarts never re-mint or
+    // reset an existing balance. For local dev without a genesis account,
+    // use the dev faucet instead (FAUCET_ENABLED=true, nusa_faucet RPC).
+    // (The old hardcoded 0x... genesis accounts could never be used via
+    // RPC, which requires bech32 nusa1... addresses.)
+    match std::env::var("GENESIS_ALLOCATIONS") {
+        Ok(spec) if !spec.trim().is_empty() => {
+            println!("🔐 Applying genesis allocations...");
+            for entry in spec.split(',') {
+                let entry = entry.trim();
+                if entry.is_empty() { continue; }
+                match entry.split_once('=') {
+                    Some((addr, amount)) => {
+                        let addr = addr.trim();
+                        match (core::NusaTxV1::address_to_bytes(addr), amount.trim().parse::<u128>()) {
+                            (Ok(_), Ok(amount)) => {
+                                state.create_account(addr.to_string(), amount).await;
+                                println!("   🌱 {} += {} units (genesis)", addr, amount);
+                            }
+                            _ => eprintln!("   ⚠️ Skipping invalid genesis allocation: {}", entry),
+                        }
+                    }
+                    None => eprintln!("   ⚠️ Skipping invalid genesis allocation: {}", entry),
+                }
+            }
+        }
+        _ => println!("🔐 No GENESIS_ALLOCATIONS set (use FAUCET_ENABLED=true + nusa_faucet for local dev funds)"),
+    }
+
+    if let Some(tip) = state.latest_block().await {
+        println!("⛓️  Chain tip: block #{} {}", tip.height, tip.hash);
+    }
+
+    // 💼 Initialize Development Fund (5% of max supply = 950K NUSA)
+    println!("💼 Creating Development Fund account...");
+    
+    // Development Fund account (950K NUSA = 5% of 19M max supply)
+    // Used for: development, marketing, partnerships, exchange listings
+    state
+        .create_account(
+            "system:dev-fund".to_string(),
+            950_000_000_000_000_000, // 950K NUSA (5% of max supply)
+        )
+        .await;
+    
+    println!("✅ Development Fund created");
+    println!("   💰 Dev Fund: 950,000 NUSA (5% of max supply)");
+    println!("   📝 Allocation: Development, marketing, partnerships");
+
+    // 🌍 Initialize Sustainable UBI Pool (no pre-allocation, funded by mining tax)
+    println!("🌍 Creating Sustainable UBI Pool account...");
+    
+    // UBI Pool account (starts at 0, funded by 2% mining tax + 30% tx fees)
+    state
+        .create_account(
+            "system:ubi-pool".to_string(),
+            0, // No pre-allocation! Funded sustainably
+        )
+        .await;
+    
+    println!("✅ Sustainable UBI Pool created");
+    println!("   🌱 Funding: 2% of mining rewards + 30% of transaction fees");
+    println!("   👤 Distribution: 5 NUSA/verified person/day");
+    println!("   ♻️  Model: Self-sustaining, no pre-mine needed");
+
+    let mempool = Arc::new(Mempool::new(10_000));
+    println!("✅ Mempool initialized (max: 10,000 txs)");
+
+    println!("✅ WASM VM ready");
+    println!("✅ AES-256 encryption ready");
+    println!("✅ Smart Contract Engine ready");
+    println!("✅ Governance System ready");
+    println!("✅ Upgrade Manager ready");
+    println!("✅ Token Standards (ERC-20/721) ready");
+
+    // 🌍 UBI System Integration
+    println!("🌍 UBI System: http://0.0.0.0:8080 (separate Go service)");
+    println!("   Register: POST /ubi/register");
+    println!("   Claim: POST /ubi/claim");
+    println!("   Profile: GET /ubi/profile");
+
+    // ⛏️ Check if mining mode is enabled
+    let consensus_config = ConsensusConfig::from_env();
+    let consensus_mode = consensus_config.enabled();
+    if consensus_mode {
+        println!("🌐 Consensus mode: {} validators, this node validator={:?}",
+            consensus_config.validators.len(), consensus_config.my_address());
+        println!("🗳️ Phase 5: epoch_blocks={} min_validator_stake={} post-state-hash voting ON{}",
+            consensus_config.epoch_blocks,
+            consensus_config.min_validator_stake,
+            if consensus_config.tamper_post_state_hash {
+                " ⚠️ NUSA_TAMPER_POST_STATE_HASH test hook ON"
+            } else { "" });
+    }
+    let mining_mode = !consensus_mode && std::env::var("MINING_MODE")
+        .unwrap_or_else(|_| "false".to_string())
+        .to_lowercase() == "true";
+
+    if mining_mode {
+        println!();
+        println!("⛏️  MINING MODE ENABLED!");
+        
+        let miner_address = std::env::var("MINER_ADDRESS")
+            .unwrap_or_else(|_| {
+                println!("⚠️  MINER_ADDRESS not set, using default");
+                "0xMinerDefault".to_string()
+            });
+        
+        println!("💰 Mining rewards will be sent to: {}", miner_address);
+        
+        let miner = Arc::new(Miner::new(
+            miner_address,
+            mempool.clone(),
+            state.clone(),
+        ));
+        
+        // Start mining in background
+        let miner_clone = miner.clone();
+        tokio::spawn(async move {
+            miner_clone.start_mining().await;
+        });
+        
+        println!("⚡ Miner started successfully!");
+    } else {
+        println!();
+        println!("🏭 Validator mode (non-mining)");
+        println!("   To enable mining: MINING_MODE=true");
+    }
+
+    // In mining mode the miner is the single block producer; the validator
+    // producer stays disabled so heights never race.
+    let producer = Arc::new(BlockProducer::new(
+        mempool.clone(),
+        state.clone(),
+        "0xValidator".to_string(),
+        500,
+        !mining_mode && !consensus_mode,
+    ));
+
+    println!("⚡ Block producer starting (0.5s block time)...");
+
+    let producer_clone = producer.clone();
+    tokio::spawn(async move {
+        producer_clone.start().await;
+    });
+
+    let server = rpc::server::RpcServer::new_with_state(
+        state.clone(),
+        mempool.clone(),
+        producer.clone(),
+    );
+
+    if let Err(e) = server.init_module_states_at_boot().await {
+        eprintln!("❌ Failed to initialize module states at boot: {}", e);
+        std::process::exit(1);
+    }
+
+    // Phase 5/6: in-memory module-state restore hook for speculative
+    // execution / atomic-apply rollback. Restores directly from the
+    // pre-execution snapshots without writing to the DB.
+    let restore_hook: core::module_log::ModuleRestoreHook = {
+        let server = server.clone();
+        Arc::new(move |snapshots| {
+            let server = server.clone();
+            Box::pin(async move {
+                server.restore_module_states_from_snapshots(snapshots).await
+            })
+        })
+    };
+    producer.set_module_state_restore_hook(restore_hook.clone());
+
+    if consensus_mode {
+        let p2p = Arc::new(P2pNode::new(
+            consensus_config,
+            state.clone(),
+            mempool.clone(),
+        ));
+        server.set_p2p(p2p.clone()).await;
+        p2p.set_module_state_restore_hook(restore_hook);
+        p2p.start().await;
+    }
+
+    match server.load_wasm_from_db().await {
+        Ok(count) => println!("✅ Loaded {} WASM contract(s) from DB", count),
+        Err(err) => eprintln!("⚠️  Failed to load WASM contracts: {}", err),
+    }
+
+    println!("🚀 NUSA Chain RPC Server starting...");
+    println!("📡 JSON-RPC: http://127.0.0.1:8545 (default; RPC_BIND/RPC_PORT to override)");
+    println!("🏥 Health: http://127.0.0.1:8545/health");
+    println!("📊 Metrics: http://0.0.0.0:8545/metrics");
+    println!("✅ NUSA Node Ready - Production Mode!");
+    println!();
+
+    server.run().await;
+}

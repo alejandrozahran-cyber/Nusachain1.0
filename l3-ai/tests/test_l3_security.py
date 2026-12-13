@@ -1,0 +1,397 @@
+"""Regression tests for Layer-3 AI security hardening (C2-3, C5-1..C5-3, H5-1..H5-4)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+_ROOT = Path(__file__).resolve().parents[1]
+_SRC = _ROOT / "src"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+
+import auditor  # noqa: E402
+import nusa_client  # noqa: E402
+import security  # noqa: E402
+import trading_bot  # noqa: E402
+
+
+async def _run_asgi(app, method: str, path: str, headers=None, chunks=None):
+    sent = []
+    hdr_list = [
+        (k.lower().encode("latin-1"), v.encode("latin-1"))
+        for k, v in (headers or {}).items()
+    ]
+    body_chunks = list(chunks if chunks is not None else [b"{}"])
+
+    async def receive():
+        if body_chunks:
+            chunk = body_chunks.pop(0)
+            return {
+                "type": "http.request",
+                "body": chunk,
+                "more_body": bool(body_chunks),
+            }
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(msg):
+        sent.append(msg)
+
+    await app(
+        {"type": "http", "method": method, "path": path, "headers": hdr_list},
+        receive,
+        send,
+    )
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return start["status"], body
+
+
+class L3SecurityTests(unittest.TestCase):
+    def test_pure_blake3_fallback_matches_official_empty_vector(self):
+        self.assertEqual(
+            nusa_client._blake3_digest(b"").hex(),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+        )
+
+    def test_c2_3_canonical_request_payload_binds_chain_id(self):
+        kp = nusa_client.NusaKeypair.from_hex("0x" + "01" * 32)
+        body = b'{"amount":5}'
+        body_hash = hashlib.sha256(body).hexdigest()
+        payload_1 = nusa_client.canonical_request_payload(
+            "post", "/token/transfer", body, 9, 1700000000, chain_id=1313376900
+        )
+        expected = (
+            f"nusa-signed-request:v2\n1313376900\nPOST\n/token/transfer\n{body_hash}\n9\n1700000000"
+        ).encode("utf-8")
+        self.assertEqual(payload_1, expected)
+
+        hdrs_1 = kp.sign_http_headers(
+            "POST", "/token/transfer", body, 9, 1700000000, chain_id=1313376900
+        )
+        hdrs_2 = kp.sign_http_headers(
+            "POST", "/token/transfer", body, 9, 1700000000, chain_id=1313376901
+        )
+        self.assertEqual(hdrs_1["x-nusa-chain-id"], "1313376900")
+        self.assertEqual(hdrs_2["x-nusa-chain-id"], "1313376901")
+        self.assertNotEqual(hdrs_1["x-nusa-signature"], hdrs_2["x-nusa-signature"])
+
+    def test_h5_1_path_segment_sanitization(self):
+        self.assertEqual(
+            security.sanitize_path_segment("rollup-main_1.0", "rollup_id"),
+            "rollup-main_1.0",
+        )
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../admin",
+            "pool/../../x",
+            "pool?foo=bar",
+            "pool#frag",
+            "pool name",
+            "a" * 65,
+        ]:
+            with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
+                security.sanitize_path_segment(bad, "id")
+
+        client = nusa_client.NusaClient(
+            keypair=nusa_client.NusaKeypair.from_hex("01" * 32), dry_run=True
+        )
+        with self.assertRaises(ValueError):
+            client.get_dex_pool("../oracle/price")
+        with self.assertRaises(ValueError):
+            client.get_rollup("r1?evil=1")
+
+    def test_h5_2_fail_closed_without_key_when_live_and_atomic_nonce(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                nusa_client.NusaClient(dry_run=False)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            nonce_path = os.path.join(tmpdir, "nonce.txt")
+            c1 = nusa_client.NusaClient(
+                keypair=nusa_client.NusaKeypair.from_hex("02" * 32),
+                dry_run=True,
+                nonce_file=nonce_path,
+            )
+            n1 = c1.next_nonce()
+            n2 = c1.next_nonce()
+            self.assertEqual(n2, n1 + 1)
+
+            # Restart with fresh client using same nonce file: strictly monotonic.
+            c2 = nusa_client.NusaClient(
+                keypair=nusa_client.NusaKeypair.from_hex("02" * 32),
+                dry_run=True,
+                nonce_file=nonce_path,
+            )
+            n3 = c2.next_nonce()
+            self.assertGreater(n3, n2)
+
+    def test_c5_1_and_c5_3_auth_middleware_and_body_size_limit(self):
+        async def ok_app(_scope, receive, send):
+            while True:
+                msg = await receive()
+                if not msg.get("more_body", False):
+                    break
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b'{"ok":true}'})
+
+        wrapped = security.MaxBodySizeMiddleware(
+            security.ApiKeyAuthMiddleware(ok_app, api_key="top-secret-key"),
+            max_bytes=256 * 1024,
+        )
+
+        # Unauthenticated /health allowed.
+        status, _ = asyncio.run(_run_asgi(wrapped, "GET", "/health"))
+        self.assertEqual(status, 200)
+
+        # Missing or wrong key -> 401.
+        status, _ = asyncio.run(_run_asgi(wrapped, "POST", "/trade"))
+        self.assertEqual(status, 401)
+        status, _ = asyncio.run(
+            _run_asgi(wrapped, "POST", "/trade", headers={"authorization": "Bearer wrong"})
+        )
+        self.assertEqual(status, 401)
+
+        # Empty expected key fails closed even when client sends a key.
+        closed = security.ApiKeyAuthMiddleware(ok_app, api_key="")
+        status, _ = asyncio.run(
+            _run_asgi(closed, "POST", "/trade", headers={"x-api-key": "anything"})
+        )
+        self.assertEqual(status, 401)
+
+        # Valid Bearer or X-API-Key passes.
+        status, _ = asyncio.run(
+            _run_asgi(
+                wrapped,
+                "POST",
+                "/trade",
+                headers={"authorization": "Bearer top-secret-key"},
+            )
+        )
+        self.assertEqual(status, 200)
+        status, _ = asyncio.run(
+            _run_asgi(wrapped, "POST", "/trade", headers={"x-api-key": "top-secret-key"})
+        )
+        self.assertEqual(status, 200)
+
+        # Oversized Content-Length -> 413 before auth/body handlers.
+        status, _ = asyncio.run(
+            _run_asgi(
+                wrapped,
+                "POST",
+                "/trade",
+                headers={
+                    "authorization": "Bearer top-secret-key",
+                    "content-length": str(256 * 1024 + 1),
+                },
+            )
+        )
+        self.assertEqual(status, 413)
+
+        # Streaming oversized body without Content-Length -> 413.
+        status, _ = asyncio.run(
+            _run_asgi(
+                wrapped,
+                "POST",
+                "/trade",
+                headers={"authorization": "Bearer top-secret-key"},
+                chunks=[b"a" * (150 * 1024), b"b" * (120 * 1024)],
+            )
+        )
+        self.assertEqual(status, 413)
+
+    def test_c5_1_monotonic_dry_run_and_recipient_allowlist(self):
+        kp_allowed = nusa_client.NusaKeypair.from_hex("03" * 32)
+        kp_evil = nusa_client.NusaKeypair.from_hex("04" * 32)
+        client = nusa_client.NusaClient(
+            keypair=nusa_client.NusaKeypair.from_hex("05" * 32),
+            dry_run=True,
+            allowed_recipients=frozenset({kp_allowed.address}),
+        )
+
+        # HTTP dry_run=False CANNOT turn off client.dry_run=True.
+        res = client.post_signed("/dex/swap", {"ok": True}, dry_run=False)
+        self.assertTrue(res["dry_run"])
+
+        # Allowlisted recipient succeeds in dry_run.
+        tx_ok = client.send_native_tx(kp_allowed.address, 100, sequence=0, dry_run=False)
+        self.assertTrue(tx_ok["dry_run"])
+
+        # Non-allowlisted recipient rejected.
+        with self.assertRaises(PermissionError):
+            client.send_native_tx(kp_evil.address, 100, sequence=0, dry_run=True)
+
+        bot = trading_bot.AITradingBot(client)
+        rec = bot.execute_trade(
+            mode="rollup",
+            rollup_id="r1",
+            amount_in=10,
+            to_address=kp_allowed.address,
+            dry_run=False,
+        )
+        self.assertTrue(rec["dry_run"])
+        with self.assertRaises(PermissionError):
+            bot.execute_trade(
+                mode="rollup",
+                rollup_id="r1",
+                amount_in=10,
+                to_address=kp_evil.address,
+            )
+
+    def test_c5_2_risk_limits_slippage_and_oracle_circuit_breaker(self):
+        client = nusa_client.NusaClient(
+            keypair=nusa_client.NusaKeypair.from_hex("06" * 32), dry_run=True
+        )
+        client.get_dex_pool = lambda _pid: {"reserve_a": 1_000, "reserve_b": 2_000}
+        client.get_oracle_price = lambda _asset="NUSA": {"price_usd": 2.0}
+        client.get_dex_quote = lambda _pid, _tok, amt: {"amount_out": amt * 2}
+
+        # Invalid risk_level rejected.
+        with self.assertRaises(ValueError):
+            trading_bot.AITradingBot(client, risk_level="yolo")
+
+        bot = trading_bot.AITradingBot(
+            client,
+            max_trade_amount=1_000,
+            max_daily_volume=700,
+            risk_level="medium",  # effective max tx = 500
+            max_slippage_bps=100,
+            max_oracle_deviation_bps=500,
+        )
+        self.assertEqual(bot.effective_max_trade_amount(), 500)
+
+        # Exceeding risk-adjusted per-tx cap rejected (501 > 500).
+        with self.assertRaises(ValueError):
+            bot.execute_trade(mode="dex", pool_id="pool1", amount_in=501)
+
+        # Valid 400 succeeds, then another 400 exceeds MAX_DAILY_VOLUME (800 > 700).
+        r1 = bot.execute_trade(mode="dex", pool_id="pool1", amount_in=400)
+        self.assertEqual(r1["min_amount_out"], str((800 * 9900) // 10000))
+        with self.assertRaises(ValueError):
+            bot.execute_trade(mode="dex", pool_id="pool1", amount_in=400)
+
+        # Zero quoted_out or min_amount_out <= 1 rejected.
+        client.get_dex_quote = lambda _pid, _tok, _amt: {"amount_out": 0}
+        with self.assertRaises(ValueError):
+            bot.execute_trade(mode="dex", pool_id="pool1", amount_in=10)
+        client.get_dex_quote = lambda _pid, _tok, _amt: {"amount_out": 1}
+        with self.assertRaises(ValueError):
+            bot.execute_trade(mode="dex", pool_id="pool1", amount_in=10)
+        with self.assertRaises(ValueError):
+            bot.execute_trade(mode="dex", pool_id="pool1", amount_in=10, min_amount_out=1)
+
+        # Oracle circuit breaker trips when AMM spot diverges > 5%.
+        client.get_dex_quote = lambda _pid, _tok, amt: {"amount_out": amt * 2}
+        client.get_oracle_price = lambda _asset="NUSA": {"price_usd": 3.0}  # 33% diff
+        with self.assertRaises(RuntimeError):
+            bot.execute_trade(mode="dex", pool_id="pool1", amount_in=10)
+
+        # Missing oracle fails closed.
+        client.get_oracle_price = lambda _asset="NUSA": {}
+        with self.assertRaises(RuntimeError):
+            bot.execute_trade(mode="dex", pool_id="pool1", amount_in=10)
+
+    def test_c5_3_strict_models_reject_int_data_and_bounded_deques(self):
+        # Integer in `data` rejected by both TradeRequest and AuditRequest!
+        with self.assertRaises(Exception):
+            security.TradeRequest.model_validate(
+                {"mode": "rollup", "rollup_id": "r1", "amount_in": 10, "data": 12345}
+            )
+        with self.assertRaises(Exception):
+            security.AuditRequest.model_validate(
+                {"contract_code": "contract X {}", "address": "nusa1a", "data": 12345}
+            )
+        # Non-hex or oversized hex rejected.
+        with self.assertRaises(Exception):
+            security.TradeRequest.model_validate(
+                {"mode": "rollup", "rollup_id": "r1", "amount_in": 10, "data": "0xzzzz"}
+            )
+        # Extra unexpected field rejected.
+        with self.assertRaises(Exception):
+            security.AuditRequest.model_validate(
+                {"contract_code": "", "extra_field": "bad"}
+            )
+        ok_trade = security.TradeRequest.model_validate(
+            {"mode": "rollup", "rollup_id": "r1", "amount_in": 10, "data": "0xdeadbeef"}
+        )
+        self.assertEqual(security.validate_hex_data(ok_trade.data), b"\xde\xad\xbe\xef")
+
+        # Bounded deque(maxlen=1000) for price_history, trade_history, challenged_batches.
+        client = nusa_client.NusaClient(
+            keypair=nusa_client.NusaKeypair.from_hex("07" * 32), dry_run=True
+        )
+        bot = trading_bot.AITradingBot(client)
+        self.assertEqual(bot.price_history.maxlen, 1000)
+        self.assertEqual(bot.trade_history.maxlen, 1000)
+
+        dog = auditor.RollupWatchdogAuditor(client)
+        self.assertEqual(dog.challenged_batches.maxlen, 1000)
+        for i in range(1200):
+            dog._mark_challenged(("r1", i))
+        self.assertEqual(len(dog.challenged_batches), 1000)
+        self.assertEqual(len(dog._challenged_index), 1000)
+        self.assertFalse(dog._is_challenged(("r1", 0)))
+        self.assertTrue(dog._is_challenged(("r1", 1199)))
+
+    def test_h5_4_auditor_flags_overdraft_anomaly_and_only_records_successful_live_challenge(self):
+        client = nusa_client.NusaClient(
+            keypair=nusa_client.NusaKeypair.from_hex("08" * 32),
+            dry_run=False,
+        )
+        rollup = {
+            "rollup_id": "opt1",
+            "rollup_type": "Optimistic",
+            "active": True,
+            "batches": [
+                {
+                    "batch_id": 1,
+                    "prev_state_root": "genesis_root",
+                    "state_root": "a" * 64,
+                    "tx_count": 1,
+                    "pre_batch_state": {"balances": {"nusa1alice": 10}, "storage": {}},
+                }
+            ],
+            "transactions": [
+                {
+                    "batch_id": 1,
+                    "tx_hash": "0xtx1",
+                    "from": "nusa1alice",
+                    "to": "nusa1bob",
+                    "value": 999,  # overdraft > balance 10!
+                    "data": [],
+                }
+            ],
+        }
+        client.list_rollups = lambda: [rollup]
+        dog = auditor.RollupWatchdogAuditor(client)
+
+        # Failed fraud proof submission (success=False) must NOT poison challenged_batches.
+        client.submit_fraud_proof = lambda **_kw: {"dry_run": False, "success": False}
+        res_fail = dog.scan_and_challenge()
+        self.assertEqual(len(res_fail["anomalies"]), 1)
+        self.assertIn("insufficient_balance_in_batch_tx", res_fail["anomalies"][0]["reasons"][0])
+        self.assertFalse(dog._is_challenged(("opt1", 1)))
+
+        # Dry run must NOT record challenged_batches either.
+        client.submit_fraud_proof = lambda **_kw: {"dry_run": True, "success": True}
+        res_dry = dog.scan_and_challenge(dry_run=True)
+        self.assertTrue(res_dry["dry_run"])
+        self.assertFalse(dog._is_challenged(("opt1", 1)))
+
+        # Live success=True records challenged_batches.
+        client.submit_fraud_proof = lambda **_kw: {"dry_run": False, "success": True}
+        res_ok = dog.scan_and_challenge()
+        self.assertEqual(len(res_ok["challenges"]), 1)
+        self.assertTrue(dog._is_challenged(("opt1", 1)))
+
+
+if __name__ == "__main__":
+    unittest.main()

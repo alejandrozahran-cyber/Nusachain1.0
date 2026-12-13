@@ -1,0 +1,609 @@
+#!/usr/bin/env node
+// Nusa Chain CLI wallet (phase 4, keyfile encryption phase 5,
+// BIP39 mnemonic phase 6).
+// Zero dependencies, Node >= 18.
+//
+// The private key is generated/imported and used ONLY locally to sign.
+// It is never sent to the node: the node receives signed raw txs and
+// signed-request headers (pubkey + signature) only.
+//
+// Keyfiles are encrypted by default (v2: scrypt + AES-256-GCM, see
+// lib.mjs). The password comes from env NUSA_WALLET_PASSWORD or an
+// interactive no-echo prompt; it is never logged or written anywhere.
+// Read-only commands (address/balance/faucet/token-balance) use the
+// plaintext address/pubkey metadata and need no password; signing
+// commands (send/token-*/module) decrypt in memory.
+//
+// Amounts are raw integer units (the chain's smallest unit), exactly as
+// the RPC reports them. No decimal conversion is applied.
+//
+// Usage: node nusa-wallet.mjs <command> [options]   (see --help)
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+import { spawnSync } from "node:child_process";
+import {
+  generateKeypair, keypairFromSeed, addressToBytes, addressFromHybridPubkeys,
+  buildSignedTx, buildHybridSignedTx,
+  signedModuleHeaders, DEFAULT_CHAIN_ID,
+  encryptKeyfile, plaintextKeyfile, isEncryptedKeyfile,
+  keypairFromKeyfile, decryptKeyfile, keyfileIdentity,
+  generateMnemonic, keypairFromMnemonic, normalizeMnemonic,
+  nusaDerivationPath,
+} from "./lib.mjs";
+
+const RPC_URL = (process.env.NUSA_RPC_URL || "http://127.0.0.1:8545").replace(/\/$/, "");
+const CHAIN_ID = Number(process.env.NUSA_CHAIN_ID || DEFAULT_CHAIN_ID);
+const DEFAULT_KEYFILE = process.env.NUSA_KEYFILE || "nusa-wallet-key.json";
+let RPC_API_KEY = process.env.RPC_API_KEY || "";
+
+function fail(msg) { console.error(`error: ${msg}`); process.exit(1); }
+
+// Minimal --flag value / --flag=value / --flag parser.
+function parseArgs(argv) {
+  const positional = [], opts = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq > 0) opts[a.slice(2, eq)] = a.slice(eq + 1);
+      else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) opts[a.slice(2)] = argv[++i];
+      else opts[a.slice(2)] = true;
+    } else positional.push(a);
+  }
+  return { positional, opts };
+}
+
+// ------------------------------------------------------------- password
+// No-echo prompt on the TTY (raw mode, stdlib only). Prompt goes to
+// stderr so stdout stays machine-readable JSON.
+function promptPassword(label) {
+  return new Promise((resolve, reject) => {
+    const input = process.stdin;
+    // Raw mode (echo off) BEFORE printing the prompt, so there is no
+    // window where typed password characters can be echoed.
+    input.setRawMode(true);
+    input.resume();
+    process.stderr.write(label);
+    input.setEncoding("utf8");
+    let value = "";
+    const cleanup = () => {
+      input.setRawMode(false);
+      input.pause();
+      input.removeListener("data", onData);
+      process.stderr.write("\n");
+    };
+    const onData = (chunk) => {
+      for (const ch of chunk) {
+        if (ch === "\r" || ch === "\n") { cleanup(); resolve(value); return; }
+        if (ch === "\u0003") { // Ctrl-C
+          cleanup();
+          reject(new Error("interrupted"));
+          return;
+        }
+        if (ch === "\u007f" || ch === "\b") value = value.slice(0, -1);
+        else if (ch >= " ") value += ch;
+      }
+    };
+    input.on("data", onData);
+  });
+}
+
+let cachedPassword = null;
+// Password from NUSA_WALLET_PASSWORD (automation; note env vars are
+// visible to other processes of the same user — prefer the prompt
+// interactively) or a no-echo prompt. confirm=true asks twice, for
+// newly set passwords (create/import/migrate).
+async function getPassword({ confirm = false, label = "Keyfile password: " } = {}) {
+  const fromEnv = process.env.NUSA_WALLET_PASSWORD;
+  if (fromEnv) {
+    if (confirm && fromEnv.length < 8) {
+      console.error("warning: password is shorter than 8 characters — a longer passphrase is strongly recommended");
+    }
+    return fromEnv;
+  }
+  if (cachedPassword !== null && !confirm) return cachedPassword;
+  if (!process.stdin.isTTY) {
+    fail("a keyfile password is required but stdin is not a terminal — " +
+      "set NUSA_WALLET_PASSWORD or run interactively");
+  }
+  const password = await promptPassword(label);
+  if (!password) fail("password must not be empty");
+  if (confirm) {
+    if (password.length < 8) {
+      console.error("warning: password is shorter than 8 characters — a longer passphrase is strongly recommended");
+    }
+    const again = await promptPassword("Repeat password: ");
+    if (again !== password) fail("passwords do not match — nothing was written");
+  }
+  cachedPassword = password;
+  return password;
+}
+
+// ------------------------------------------------------------- keyfiles
+function readKeyfileData(file) {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); }
+  catch { fail(`cannot read keyfile ${file} — run "create" first or pass --keyfile`); }
+}
+
+// Write via a temp file in the same directory + rename, mode 0600, so
+// a crash never leaves a half-written keyfile in place.
+function writeKeyfileAtomic(file, data, { force = false } = {}) {
+  if (fs.existsSync(file) && !force) {
+    fail(`keyfile already exists: ${file} (use --force to overwrite — the old key would be lost)`);
+  }
+  const tmp = `${file}.tmp-${process.pid}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+    fail(`cannot write keyfile ${file}: ${e.message}`);
+  }
+}
+
+async function saveKeyfile(file, kp, opts) {
+  if (fs.existsSync(file) && opts.force !== true) {
+    fail(`keyfile already exists: ${file} (use --force to overwrite — the old key would be lost)`);
+  }
+  if (opts.plaintext === true) {
+    console.error("WARNING: --plaintext writes the private key UNENCRYPTED. " +
+      "Anyone who reads this file controls the funds. Local dev only; " +
+      "run \"migrate\" to encrypt it later.");
+    writeKeyfileAtomic(file, plaintextKeyfile(kp), { force: opts.force === true });
+    return { encrypted: false };
+  }
+  const password = await getPassword({ confirm: true, label: "New keyfile password: " });
+  writeKeyfileAtomic(file, encryptKeyfile(kp, password), { force: opts.force === true });
+  return { encrypted: true };
+}
+
+function keypairFromInlineKey(opts) {
+  const hex = String(opts.key).replace(/^0x/, "");
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) fail("--key must be 32 bytes hex");
+  return keypairFromSeed(Buffer.from(hex, "hex"));
+}
+
+// Full keypair for signing commands; decrypts v2 keyfiles in memory.
+async function loadKeypair(opts) {
+  if (opts.key) return keypairFromInlineKey(opts);
+  const file = opts.keyfile || DEFAULT_KEYFILE;
+  const data = readKeyfileData(file);
+  try {
+    const password = isEncryptedKeyfile(data) ? await getPassword() : undefined;
+    return keypairFromKeyfile(data, password);
+  } catch (e) { fail(e.message); }
+}
+
+// Address/pubkey only, no decryption (read-only commands).
+function loadIdentity(opts) {
+  if (opts.key) {
+    const kp = keypairFromInlineKey(opts);
+    return { address: kp.address,
+             publicKeyHex: "0x" + kp.publicKeyBytes.toString("hex"),
+             encrypted: false };
+  }
+  const file = opts.keyfile || DEFAULT_KEYFILE;
+  try { return keyfileIdentity(readKeyfileData(file)); }
+  catch (e) { fail(e.message); }
+}
+
+async function rpc(method, params) {
+  let res;
+  try {
+    const headers = { "content-type": "application/json" };
+    if (RPC_API_KEY) headers["x-api-key"] = RPC_API_KEY;
+    res = await fetch(RPC_URL + "/", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", method, params, id: 1 }),
+    });
+  } catch (e) { fail(`cannot reach node RPC at ${RPC_URL} (${e.cause?.code || e.message})`); }
+  const body = await res.json().catch(() => null);
+  if (!body) fail(`node RPC returned non-JSON (HTTP ${res.status})`);
+  if (body.error) fail(`${method}: ${body.error.message || JSON.stringify(body.error)}`);
+  return body.result;
+}
+
+function optionalPqSigner(opts) {
+  const pqPubHex = opts["pq-pubkey"] || process.env.NUSA_PQ_PUBKEY;
+  const pqSignCmd = opts["pq-sign-cmd"] || process.env.NUSA_PQ_SIGN_CMD;
+  if (!pqPubHex && !pqSignCmd) return null;
+  if (!pqPubHex || !pqSignCmd) {
+    fail("both --pq-pubkey (or NUSA_PQ_PUBKEY) and --pq-sign-cmd (or NUSA_PQ_SIGN_CMD) are required for hybrid PQ mode");
+  }
+  const cleanHex = String(pqPubHex).trim().replace(/^0x/i, "");
+  if (!/^[0-9a-fA-F]+$/.test(cleanHex) || cleanHex.length % 2 !== 0) {
+    fail("invalid PQ public key hex");
+  }
+  const publicKeyBytes = Buffer.from(cleanHex, "hex");
+  const sign = (msgBuf) => {
+    const res = spawnSync(pqSignCmd, {
+      shell: true,
+      input: msgBuf.toString("hex") + "\n",
+      encoding: "utf8",
+    });
+    if (res.status !== 0) {
+      fail(`PQ signer command failed: ${res.stderr || res.error?.message || res.status}`);
+    }
+    const sigHex = String(res.stdout || "").trim().replace(/^0x/i, "");
+    if (!/^[0-9a-fA-F]+$/.test(sigHex) || sigHex.length % 2 !== 0) {
+      fail("PQ signer command returned invalid hex signature");
+    }
+    return Buffer.from(sigHex, "hex");
+  };
+  return { publicKeyBytes, sign };
+}
+
+function effectiveSignerAddress(kp, opts) {
+  const pqPubHex = opts["pq-pubkey"] || process.env.NUSA_PQ_PUBKEY;
+  if (!pqPubHex) return kp.address;
+  const cleanHex = String(pqPubHex).trim().replace(/^0x/i, "");
+  if (!/^[0-9a-fA-F]+$/.test(cleanHex) || cleanHex.length % 2 !== 0) {
+    fail("invalid PQ public key hex");
+  }
+  return addressFromHybridPubkeys(kp.publicKeyBytes, Buffer.from(cleanHex, "hex"));
+}
+
+async function signedModulePost(kp, pathName, bodyObj, opts) {
+  const body = JSON.stringify(bodyObj);
+  const nonce = opts.nonce !== undefined ? BigInt(opts.nonce)
+    : BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
+  const timestamp = Math.floor(Date.now() / 1000);
+  const pq = optionalPqSigner(opts);
+  const headerOpts = pq
+    ? { chainId: CHAIN_ID, pqPubkey: pq.publicKeyBytes, pqSign: pq.sign }
+    : { chainId: CHAIN_ID };
+  const headers = signedModuleHeaders(kp, pathName, body, nonce.toString(), timestamp, headerOpts);
+  if (RPC_API_KEY) headers["x-api-key"] = RPC_API_KEY;
+  let res;
+  try {
+    res = await fetch(RPC_URL + pathName, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body,
+    });
+  } catch (e) { fail(`cannot reach node at ${RPC_URL} (${e.cause?.code || e.message})`); }
+  const text = await res.text();
+  let parsed; try { parsed = JSON.parse(text); } catch { parsed = text; }
+  console.log(JSON.stringify({ http_status: res.status, response: parsed }, null, 2));
+  if (res.status !== 200) process.exit(1);
+  return parsed;
+}
+
+function print(obj) { console.log(JSON.stringify(obj, null, 2)); }
+function amountArg(value, label) {
+  if (value === undefined || value === true) fail(`--${label} is required (raw integer units)`);
+  try { const v = BigInt(value); if (v < 0n) throw 0; return v; }
+  catch { fail(`--${label} must be a non-negative integer (raw units), got: ${value}`); }
+}
+
+// ------------------------------------------------------------- mnemonic
+function accountArg(opts) {
+  if (opts.account === undefined) return 0;
+  const account = Number(opts.account);
+  if (!Number.isInteger(account) || account < 0 || account >= 2 ** 31) {
+    fail("--account must be an integer in [0, 2^31)");
+  }
+  return account;
+}
+
+// Optional BIP39 passphrase ("25th word") from env only — never a CLI
+// flag, so it cannot land in shell history via this wallet's usage.
+// It is NOT the keyfile password; see README. Warn when set, because
+// recovery without the exact passphrase derives a different address.
+function mnemonicPassphrase() {
+  const passphrase = process.env.NUSA_MNEMONIC_PASSPHRASE || "";
+  if (passphrase) {
+    console.error("warning: NUSA_MNEMONIC_PASSPHRASE is set — this BIP39 passphrase " +
+      "is required (with the mnemonic) to recover this exact address. " +
+      "It is separate from the keyfile password; the mnemonic checksum cannot detect a wrong passphrase.");
+  }
+  return passphrase;
+}
+
+// Mnemonic display goes to stderr, numbered, never into the stdout
+// JSON — so piping/logging stdout cannot capture the secret.
+function displayMnemonic(mnemonic) {
+  const words = mnemonic.split(" ");
+  console.error("");
+  console.error(`=== BACK UP THIS ${words.length}-WORD RECOVERY MNEMONIC ===`);
+  words.forEach((word, i) => {
+    console.error(`  ${String(i + 1).padStart(2)}. ${word}`);
+  });
+  console.error("Write it down offline (paper/metal), in order. Anyone with " +
+    "these words controls the funds — never photograph, email, or paste " +
+    "them into a website/chat. It is shown once and is NOT stored in " +
+    "the keyfile. Losing both the mnemonic and the keyfile+password " +
+    "means losing the funds; there is no recovery service.");
+  console.error("==================================================");
+  console.error("");
+}
+
+async function promptMnemonic() {
+  if (!process.stdin.isTTY) {
+    fail("a mnemonic is required but stdin is not a terminal — " +
+      "set NUSA_MNEMONIC or run interactively (prefer the prompt: " +
+      "--mnemonic and env vars can leak via shell history / process lists)");
+  }
+  const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return await new Promise((resolve) => {
+      rl.question("Enter BIP39 mnemonic (words separated by spaces): ", resolve);
+    });
+  } finally { rl.close(); }
+}
+
+const HELP = `Nusa Chain CLI wallet — private key stays local, only signatures are sent.
+Node RPC: ${RPC_URL} (env NUSA_RPC_URL), chain_id ${CHAIN_ID} (env NUSA_CHAIN_ID)
+Amounts are raw integer units, as reported by the RPC.
+Keyfiles are encrypted by default (scrypt + AES-256-GCM). Password:
+env NUSA_WALLET_PASSWORD, or a no-echo prompt. Signing commands decrypt
+in memory; address/balance/faucet/token-balance need no password.
+
+Commands:
+  create [--words 12|24] [--account N] [--out FILE] [--force] [--plaintext]
+                                         generate a BIP39 mnemonic (default 24 words, shown once
+                                         on stderr — back it up offline), derive the key
+                                         (m/44'/1313376900'/account'/0'), save encrypted keyfile
+                                         (default ${DEFAULT_KEYFILE}); mnemonic is not stored
+  create --no-mnemonic [--out FILE] ...  legacy random-seed wallet, no mnemonic backup
+  import-mnemonic [--account N] [--out FILE] [--force] [--plaintext]
+                                         recover from a BIP39 mnemonic (checksum validated).
+                                         Prompted interactively, or env NUSA_MNEMONIC, or
+                                         --mnemonic "..." (leaks via shell history — avoid).
+                                         Optional BIP39 passphrase: env NUSA_MNEMONIC_PASSPHRASE
+                                         (not the keyfile password; wrong passphrase = other address)
+  import --key HEX [--out FILE] [--force] [--plaintext]
+                                         import an existing 32-byte Ed25519 seed (hex)
+  migrate [--keyfile FILE] [--out FILE] [--force]
+                                         convert a plaintext v1 keyfile to encrypted v2 (in place by default)
+  address [--keyfile FILE|--key HEX]     show address + public key (no network, no password)
+  balance [--address ADDR|--keyfile F]   show balance + sequence
+  faucet [--amount N] [--keyfile F]      dev faucet claim (node needs FAUCET_ENABLED=true)
+  send --to ADDR --amount N [--fee N] [--memo TEXT] [--wait] [--keyfile F]
+                                         sign + broadcast a native transfer
+  token-create --name X --symbol Y --supply N [--type ERC20] [--keyfile F]
+  token-transfer --token ADDR --to ADDR --amount N [--keyfile F]
+  token-balance --token ADDR [--address ADDR|--keyfile F]
+  module --path /token/transfer --body '{"from":...}' [--keyfile F]
+                                         generic signed module POST (phase 3 envelope)
+  tx --hash 0x...                        look up a transaction
+  latest                                 latest block from the node
+`;
+
+async function main() {
+  const [command, ...rest] = process.argv.slice(2);
+  const { opts } = parseArgs(rest);
+  if (!command || command === "--help" || command === "-h" || command === "help") {
+    console.log(HELP); return;
+  }
+
+  switch (command) {
+    case "create": {
+      const file = opts.out || DEFAULT_KEYFILE;
+      // Fail before generating/displaying a mnemonic if the keyfile
+      // cannot be written — a shown-but-unsaved phrase invites backing
+      // up a wallet that was never created.
+      if (fs.existsSync(file) && opts.force !== true) {
+        fail(`keyfile already exists: ${file} (use --force to overwrite — the old key would be lost)`);
+      }
+      if (opts["no-mnemonic"] === true) {
+        const kp = generateKeypair();
+        const { encrypted } = await saveKeyfile(file, kp, opts);
+        print({ address: kp.address, public_key: "0x" + kp.publicKeyBytes.toString("hex"),
+                keyfile: path.resolve(file), encrypted, mnemonic: null,
+                note: encrypted
+                  ? "random-seed wallet, NO mnemonic backup: private key saved ONLY in the encrypted keyfile (mode 0600). Back up file + password separately; no password recovery."
+                  : "random-seed wallet, NO mnemonic backup: private key saved ONLY in the keyfile (mode 0600, PLAINTEXT). Back it up; never commit/share it." });
+        break;
+      }
+      const words = opts.words === undefined ? 24 : Number(opts.words);
+      if (words !== 12 && words !== 24) fail("--words must be 12 or 24");
+      const account = accountArg(opts);
+      const mnemonic = generateMnemonic(words);
+      const kp = keypairFromMnemonic(mnemonic,
+        { passphrase: mnemonicPassphrase(), account });
+      const { encrypted } = await saveKeyfile(file, kp, opts);
+      displayMnemonic(mnemonic);
+      print({ address: kp.address, public_key: "0x" + kp.publicKeyBytes.toString("hex"),
+              keyfile: path.resolve(file), encrypted,
+              mnemonic_words: words, account,
+              derivation_path: nusaDerivationPath(account),
+              note: "mnemonic shown once on stderr and NOT stored in the keyfile. " +
+                (encrypted
+                  ? "Recover with mnemonic (+passphrase if set) or keyfile + password."
+                  : "Keyfile is PLAINTEXT — anyone reading it controls the funds; mnemonic also recovers the wallet.") });
+      break;
+    }
+    case "import-mnemonic": {
+      const file = opts.out || DEFAULT_KEYFILE;
+      if (fs.existsSync(file) && opts.force !== true) {
+        fail(`keyfile already exists: ${file} (use --force to overwrite — the old key would be lost)`);
+      }
+      let mnemonic = opts.mnemonic || process.env.NUSA_MNEMONIC;
+      if (opts.mnemonic) {
+        console.error("warning: --mnemonic can leak via shell history / process lists — " +
+          "prefer the interactive prompt. Clear your shell history if this phrase holds funds.");
+      }
+      if (!mnemonic) mnemonic = await promptMnemonic();
+      const account = accountArg(opts);
+      let kp;
+      try {
+        // Validates wordlist + checksum before any password prompt or
+        // file write; a typo'd phrase never creates a keyfile.
+        kp = keypairFromMnemonic(mnemonic,
+          { passphrase: mnemonicPassphrase(), account });
+      } catch (e) { fail(e.message); }
+      const { encrypted } = await saveKeyfile(file, kp, opts);
+      print({ address: kp.address, public_key: "0x" + kp.publicKeyBytes.toString("hex"),
+              keyfile: path.resolve(file), encrypted,
+              mnemonic_words: normalizeMnemonic(mnemonic).length, account,
+              derivation_path: nusaDerivationPath(account),
+              note: "mnemonic was not stored in the keyfile and is not echoed back. " +
+                "Keep your offline backup; recovery needs the same mnemonic" +
+                (process.env.NUSA_MNEMONIC_PASSPHRASE ? ", passphrase" : "") +
+                " and account index." });
+      break;
+    }
+    case "import": {
+      if (!opts.key) fail("import needs --key <32-byte hex seed>");
+      const kp = keypairFromInlineKey(opts);
+      const file = opts.out || DEFAULT_KEYFILE;
+      const { encrypted } = await saveKeyfile(file, kp, opts);
+      print({ address: kp.address, public_key: "0x" + kp.publicKeyBytes.toString("hex"),
+              keyfile: path.resolve(file), encrypted });
+      break;
+    }
+    case "migrate": {
+      const file = opts.keyfile || DEFAULT_KEYFILE;
+      const out = opts.out || file;
+      const data = readKeyfileData(file);
+      if (isEncryptedKeyfile(data)) {
+        print({ address: data.address, keyfile: path.resolve(file),
+                encrypted: true, note: "already an encrypted v2 keyfile — nothing to do" });
+        break;
+      }
+      let kp;
+      try { kp = keypairFromKeyfile(data); } catch (e) { fail(e.message); }
+      if (out !== file && fs.existsSync(out) && opts.force !== true) {
+        fail(`output already exists: ${out} (use --force to overwrite)`);
+      }
+      const password = await getPassword({ confirm: true, label: "New keyfile password: " });
+      const encrypted = encryptKeyfile(kp, password);
+      // Verify before overwriting anything: the encrypted file must
+      // decrypt back to the exact same key/address.
+      const check = decryptKeyfile(encrypted, password);
+      if (check.address !== kp.address || !check.seed.equals(kp.seed)) {
+        fail("migration verification failed — original keyfile left untouched");
+      }
+      writeKeyfileAtomic(out, encrypted, { force: true });
+      print({ address: kp.address, keyfile: path.resolve(out), encrypted: true,
+              migrated_from: path.resolve(file),
+              note: "address unchanged. Any other plaintext copies/backups of the old keyfile are still unencrypted — delete them securely." });
+      break;
+    }
+    case "address": {
+      const id = loadIdentity(opts);
+      const pqPubHex = opts["pq-pubkey"] || process.env.NUSA_PQ_PUBKEY;
+      if (pqPubHex) {
+        const edBytes = Buffer.from(id.publicKeyHex.replace(/^0x/i, ""), "hex");
+        const pqBytes = Buffer.from(String(pqPubHex).trim().replace(/^0x/i, ""), "hex");
+        print({
+          address: addressFromHybridPubkeys(edBytes, pqBytes),
+          ed25519_address: id.address,
+          public_key: id.publicKeyHex,
+          pq_public_key: "0x" + pqBytes.toString("hex"),
+          encrypted: id.encrypted,
+          mode: "hybrid-pq-v2",
+        });
+      } else {
+        print({ address: id.address, public_key: id.publicKeyHex, encrypted: id.encrypted });
+      }
+      break;
+    }
+    case "balance": {
+      const address = opts.address || loadIdentity(opts).address;
+      addressToBytes(address); // validate locally before asking the node
+      const [balance, sequence] = await Promise.all([
+        rpc("nusa_getBalance", [address]), rpc("nusa_getSequence", [address])]);
+      print({ address, balance, sequence });
+      break;
+    }
+    case "faucet": {
+      const { address } = loadIdentity(opts);
+      const params = opts.amount !== undefined
+        ? [address, amountArg(opts.amount, "amount").toString()] : [address];
+      print(await rpc("nusa_faucet", params));
+      break;
+    }
+    case "send": {
+      const kp = await loadKeypair(opts);
+      if (!opts.to) fail("send needs --to <nusa1...>");
+      addressToBytes(opts.to);
+      const amount = amountArg(opts.amount, "amount");
+      const fee = opts.fee !== undefined ? amountArg(opts.fee, "fee") : 1000n;
+      const pq = optionalPqSigner(opts);
+      const senderAddr = pq
+        ? addressFromHybridPubkeys(kp.publicKeyBytes, pq.publicKeyBytes)
+        : kp.address;
+      const sequence = opts.sequence !== undefined ? Number(opts.sequence)
+        : Number(await rpc("nusa_getSequence", [senderAddr]));
+      const txParams = {
+        to: opts.to, amount, fee, sequence,
+        memo: opts.memo ? Buffer.from(String(opts.memo), "utf8") : Buffer.alloc(0),
+        chainId: CHAIN_ID,
+      };
+      const tx = pq ? buildHybridSignedTx(kp, pq, txParams) : buildSignedTx(kp, txParams);
+      const result = await rpc("nusa_sendRawTx", [tx.raw]);
+      print({ tx_hash: result, from: tx.from, to: tx.to, amount: tx.amount,
+              fee: tx.fee, sequence: tx.sequence, chain_id: tx.chainId });
+      if (opts.wait) {
+        for (let i = 0; i < 60; i++) {
+          const row = await rpc("nusa_getTx", [result]);
+          if (row) { print({ confirmed: row }); return; }
+          await new Promise((r) => setTimeout(r, 500));
+        }
+        fail(`tx ${result} not in a block after 30s (check node / block production)`);
+      }
+      break;
+    }
+    case "token-create": {
+      const kp = await loadKeypair(opts);
+      if (!opts.name || !opts.symbol || opts.supply === undefined) {
+        fail("token-create needs --name, --symbol and --supply");
+      }
+      // creator is required so the initial supply lands on an address that
+      // can actually sign (phase 3); actor check binds signer == creator.
+      await signedModulePost(kp, "/token/create", {
+        creator: effectiveSignerAddress(kp, opts), name: String(opts.name), symbol: String(opts.symbol),
+        total_supply: Number(amountArg(opts.supply, "supply")),
+        token_type: String(opts.type || "ERC20"),
+      }, opts);
+      break;
+    }
+    case "token-transfer": {
+      const kp = await loadKeypair(opts);
+      if (!opts.token || !opts.to) fail("token-transfer needs --token <token_address> and --to <nusa1...>");
+      await signedModulePost(kp, "/token/transfer", {
+        token_address: String(opts.token), from: effectiveSignerAddress(kp, opts), to: String(opts.to),
+        amount: Number(amountArg(opts.amount, "amount")),
+      }, opts);
+      break;
+    }
+    case "token-balance": {
+      if (!opts.token) fail("token-balance needs --token <token_address>");
+      const address = opts.address || loadIdentity(opts).address;
+      const res = await fetch(`${RPC_URL}/token/balance/${encodeURIComponent(opts.token)}/${address}`);
+      const text = await res.text();
+      let parsed; try { parsed = JSON.parse(text); } catch { parsed = text; }
+      print({ http_status: res.status, token: opts.token, address, response: parsed });
+      if (res.status !== 200) process.exit(1);
+      break;
+    }
+    case "module": {
+      const kp = await loadKeypair(opts);
+      if (!opts.path || !opts.body) fail("module needs --path /... and --body '<json>'");
+      let bodyObj;
+      try { bodyObj = JSON.parse(opts.body); } catch { fail("--body is not valid JSON"); }
+      await signedModulePost(kp, String(opts.path), bodyObj, opts);
+      break;
+    }
+    case "tx": {
+      if (!opts.hash) fail("tx needs --hash 0x...");
+      print(await rpc("nusa_getTx", [String(opts.hash)]));
+      break;
+    }
+    case "latest": {
+      print(await rpc("nusa_getLatestBlock", []));
+      break;
+    }
+    default:
+      console.error(`unknown command: ${command}\n`);
+      console.log(HELP);
+      process.exit(1);
+  }
+}
+
+main().catch((e) => fail(e.message || String(e)));

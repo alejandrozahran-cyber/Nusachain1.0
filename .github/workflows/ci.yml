@@ -1,0 +1,55 @@
+name: Nusa Chain CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  rust-l1:
+    name: Rust L1 (cargo test --locked)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  go-explorer:
+    name: Go Explorer Backend (go test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: explorer-backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.21"
+      - run: go test -v ./...
+
+  node-suites:
+    name: JS Syntax & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Syntax check all JS/MJS modules
+        run: |
+          node --check web-wallet/crypto.js
+          node --check web-wallet/app.js
+          node --check wallet-app/lib.mjs
+          node --check wallet-app/nusa-wallet.mjs
+          node --check bridge-relayer/relayer.mjs
+          node --check explorer-frontend/app.js
+      - name: Run unit test suites
+        run: |
+          node explorer-frontend/test.mjs
+          node web-wallet/test.mjs
+          node wallet-app/test.mjs
+          node bridge-relayer/test.mjs

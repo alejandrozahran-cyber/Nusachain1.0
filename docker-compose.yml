@@ -1,0 +1,150 @@
+services:
+  nusa-node:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: nusa-node
+    environment:
+      # Secrets come from .env (copy .env.example); never hardcode them here.
+      DATABASE_URL: "postgres://${POSTGRES_USER:-nusa}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required - copy .env.example to .env and set a strong password}@postgres:5432/${POSTGRES_DB:-nusa_chain}"
+      TRUSTED_RPC: "${TRUSTED_RPC:-false}"
+      FAUCET_ENABLED: "${FAUCET_ENABLED:-false}"
+      NUSA_NETWORK: "${NUSA_NETWORK:-mainnet}"
+      NUSA_REQUIRE_PQ: "${NUSA_REQUIRE_PQ:-true}"
+      # Inside the container the RPC must bind 0.0.0.0 for the published
+      # port to work. A non-empty API key is required.
+      RPC_BIND: "${RPC_BIND:-0.0.0.0}"
+      RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY is required; set a strong value in .env}"
+      RPC_CORS_ORIGINS: "${RPC_CORS_ORIGINS:-}"
+      MIN_VALIDATOR_STAKE: "${MIN_VALIDATOR_STAKE:-1000000000000000}"
+      GOVERNANCE_MIN_PROPOSER_BALANCE: "${GOVERNANCE_MIN_PROPOSER_BALANCE:-1000000000000}"
+      GOVERNANCE_QUORUM: "${GOVERNANCE_QUORUM:-1}"
+      # Disable the optional callback to the removed legacy Go service.
+      GO_EVENT_URL: "off"
+      NUSA_CHAIN_ID: "${NUSA_CHAIN_ID:-1313376900}"
+    ports:
+      - "127.0.0.1:8545:8545"
+      - "30303:30303"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    pids_limit: 512
+    volumes:
+      - ./data:/var/lib/nusa
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8545/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - nusa-network
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: nusa-postgres
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-nusa}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required - copy .env.example to .env and set a strong password}"
+      POSTGRES_DB: "${POSTGRES_DB:-nusa_chain}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nusa} -d ${POSTGRES_DB:-nusa_chain}"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    mem_limit: 1g
+    pids_limit: 256
+    restart: unless-stopped
+    networks:
+      - nusa-network
+
+  explorer-backend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.explorer
+    container_name: nusa-explorer
+    environment:
+      EXPLORER_RPC_URL: http://nusa-node:8545
+      EXPLORER_LISTEN: "0.0.0.0:8090"
+      EXPLORER_CORS_ORIGINS: "${EXPLORER_CORS_ORIGINS:-}"
+      RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY is required; set a strong value in .env}"
+    ports:
+      - "127.0.0.1:8090:8090"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8090/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+    depends_on:
+      - nusa-node
+    networks:
+      - nusa-network
+
+  nusa-l3-ai:
+    build:
+      context: ./l3-ai
+      dockerfile: Dockerfile
+    container_name: nusa-l3-ai
+    environment:
+      NUSA_L1_RPC: "http://nusa-node:8545"
+      RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY must be set}"
+      L3_API_KEY: "${L3_API_KEY:?L3_API_KEY must be set}"
+      ALLOWED_RECIPIENTS: "${ALLOWED_RECIPIENTS:-}"
+      MAX_TRADE_AMOUNT: "${MAX_TRADE_AMOUNT:-1000000}"
+      MAX_DAILY_VOLUME: "${MAX_DAILY_VOLUME:-10000000}"
+      NUSA_CHAIN_ID: "${NUSA_CHAIN_ID:-1313376900}"
+      CHAIN_ID: "${CHAIN_ID:-1313376900}"
+      DRY_RUN: "${DRY_RUN:-true}"
+      NUSA_AI_PORT: "8000"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    depends_on:
+      - nusa-node
+    networks:
+      - nusa-network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: nusa-grafana
+    ports:
+      - "127.0.0.1:3001:3000"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    environment:
+      - "GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}"
+      - "GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD is required - copy .env.example to .env and set a strong password}"
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning
+      - grafana_data:/var/lib/grafana
+    restart: unless-stopped
+    networks:
+      - nusa-network
+
+networks:
+  nusa-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  grafana_data:

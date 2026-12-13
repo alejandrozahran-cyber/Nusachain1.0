@@ -1,0 +1,17 @@
+{
+  "bin": {
+    "nusa-wallet": "./nusa-wallet.mjs"
+  },
+  "description": "Nusa Chain CLI wallet (phase 6: BIP39 mnemonic + encrypted keyfiles). Zero dependencies; Node >= 18 built-ins only. Private key stays local.",
+  "engines": {
+    "node": ">=18"
+  },
+  "name": "nusa-wallet-cli",
+  "private": true,
+  "scripts": {
+    "test": "node test.mjs",
+    "wallet": "node nusa-wallet.mjs"
+  },
+  "type": "module",
+  "version": "0.4.0"
+}

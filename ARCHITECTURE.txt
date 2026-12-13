@@ -1,0 +1,174 @@
+.
+├── data
+├── docker
+│   ├── explorer
+│   ├── grafana
+│   │   ├── dashboards
+│   │   ├── datasources
+│   │   └── provisioning
+│   ├── nginx
+│   │   └── nginx.conf
+│   ├── node
+│   ├── postgres
+│   │   └── init.sql
+│   ├── prometheus
+│   │   └── prometheus.
+│   ├── Dockerfile
+│   ├── Dockerfile.
+│   ├── Dockerfile.l3
+│   └── start.sh
+├── docs
+│   ├── API.
+│   ├── WHITEPAPER.md
+│   ├── governance.md
+│   ├── smart-contracts.
+│   └── token-standards.md
+├── explorer-backend
+│   ├── indexer.go
+│   └── package.json
+├── explorer-frontend
+│   └── index.html
+├── github
+│   └── ISSUE_TEMPLATE
+├── kms
+│   └── wallet.go
+├── l1-core
+│   ├── cmd
+│   │   └── nusa
+│   ├── pkg
+│   │   ├── adoption
+│   │   ├── blockchain
+│   │   ├── compliance
+│   │   ├── consensus
+│   │   ├── crypto
+│   │   ├── dao
+│   │   ├── gas
+│   │   ├── ipx
+│   │   ├── lightclient
+│   │   ├── mempool
+│   │   ├── mev
+│   │   ├── modular
+│   │   ├── network
+│   │   ├── oracle
+│   │   ├── rpc
+│   │   ├── state
+│   │   ├── storage
+│   │   ├── tokenomics
+│   │   ├── ubi
+│   │   └── validators
+│   ├── go.mod
+│   └── go.sum
+├── l2-vm
+│   ├── src
+│   │   ├── bridge.rs
+│   │   ├── dex.rs
+│   │   ├── gamefi.
+│   │   ├── lending.rs
+│   │   ├── lib.rs
+│   │   ├── multi_vm.rs
+│   │   ├── nft_marketplace.rs
+│   │   ├── parallel_execution.rs
+│   │   ├── privacy.rs
+│   │   ├── private_contracts.rs
+│   │   ├── rollups.rs
+│   │   ├── rs
+│   │   ├── stablecoin.rs
+│   │   └── zkvm.rs
+│   └── Cargo.toml
+├── l3-ai
+│   ├── src
+│   │   ├── api.
+│   │   ├── auditor.py
+│   │   ├── block_explorer.py
+│   │   └── trading_bot.py
+│   └── requirements.txt
+├── monitoring
+│   ├── economics.py
+│   ├── enterprise_security.go
+│   ├── metrics.go
+│   └── security.go
+├── src
+│   ├── consensus
+│   │   ├── mod.rs
+│   │   └── producer.rs
+│   ├── core
+│   │   ├── benchmark.rs
+│   │   ├── block.rs
+│   │   ├── contract.rs
+│   │   ├── executor.rs
+│   │   ├── governance.rs
+│   │   ├── mempool.rs
+│   │   ├── mod.rs
+│   │   ├── state.rs
+│   │   ├── state.rs.backup-before-txhash
+│   │   ├── token.rs
+│   │   ├── transaction.rs
+│   │   └── upgrade.rs
+│   ├── crypto
+│   │   ├── aes.rs
+│   │   └── mod.rs
+│   ├── rpc
+│   │   ├── mod.rs
+│   │   ├── server.rs
+│   │   ├── server.rs.before-get-fix
+│   │   ├── server.rs.broken
+│   │   ├── server.rs.working
+│   │   └── server_patch.rs
+│   ├── vm
+│   │   ├── mod.rs
+│   │   └── wasm.rs
+│   ├── main.
+│   ├── main.rs
+│   ├── main.rs.backup
+│   ├── main.rs.backup-1765142191
+│   └── state.rs
+├── wallet-app
+│   └── wallet.dart
+├── web3-client
+│   ├── buat-wallet.js
+│   ├── cek-semua-accounts.js
+│   ├── chain-info.js
+│   ├── check-balance.
+│   ├── check-balance.js
+│   ├── deploy-contract.js
+│   ├── kirim-token-working.js
+│   ├── kirim-token.js
+│   ├── nusa-web3.js
+│   ├── package-lock.json
+│   ├── package.json
+│   ├── send-tokens.js
+│   ├── test-connection.
+│   ├── test-connection.js
+│   ├── test-nusa-web3.js
+│   ├── test-wallet-baru.js
+│   └── test-wallet-dengan-nusa.js
+├── ARCHITECTURE.txt
+├── CHANGELOG.md
+├── CODE_OF_CONDUCT.md
+├── CONTRIBUTING.md
+├── Cargo.lock
+├── Cargo.toml
+├── Dockerfile
+├── LICENSE
+├── README.md
+├── SECURITY.md
+├── TEST_RESULTS_100_PERCENT.txt
+├── TEST_RESULTS_FINAL.md
+├── TEST_RESULTS_RUST.md
+├── add-wallet-and-rebuild.sh
+├── check-all-features-detailed.sh
+├── docker-compose.yml
+├── docker-compose.yml.backup
+├── setup-docker.sh
+├── setup-grafana-dashboard.sh
+├── setup.sh
+├── sh
+├── test-all-features.sh
+├── test-block-time.sh
+└── test-token-transfer.sh
+
+55 directories, 113 files
+=== LINES OF CODE ===
+Rust: 25960 lines
+Go: 7883 lines
+Python: 736 lines

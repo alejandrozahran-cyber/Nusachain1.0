@@ -1,0 +1,942 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/mempool"
+	_ "github.com/lib/pq"
+)
+
+const (
+	version     = "1.0.0"
+	defaultPort = "8081"
+	defaultRustRPC = "http://127.0.0.1:8545"
+	banner      = `
+╔═══════════════════════════════════════════╗
+║                                           ║
+║           🔥 NUSA CHAIN 🔥                ║
+║   Dual-Core Consensus Controller (Go)     ║
+║                                           ║
+║          Version: %s                  ║
+║                                           ║
+╚═══════════════════════════════════════════╝
+`
+)
+
+var pqSchemes = []string{
+	"Dilithium2", "Dilithium3", "Dilithium5",
+	"Dilithium2-AES", "Dilithium3-AES", "Dilithium5-AES",
+	"SPHINCS+-SHA2-128f-simple", "SPHINCS+-SHA2-128s-simple",
+	"SPHINCS+-SHA2-192f-simple", "SPHINCS+-SHA2-192s-simple",
+	"SPHINCS+-SHA2-256f-simple", "SPHINCS+-SHA2-256s-simple",
+}
+
+type BlockProducedEvent struct {
+	Height     uint64 `json:"height"`
+	Hash       string `json:"hash"`
+	PrevHash   string `json:"prev_hash"`
+	Timestamp  int64  `json:"ts"`
+	TxCount    uint32 `json:"tx_count"`
+	Successful int    `json:"successful"`
+	Failed     int    `json:"failed"`
+}
+
+type TxAppliedEvent struct {
+	Hash     string `json:"hash"`
+	Height   uint64 `json:"height"`
+	From     string `json:"from"`
+	To       string `json:"to"`
+	Amount   string `json:"amount"`
+	Fee      string `json:"fee"`
+	Sequence uint64 `json:"sequence"`
+	Status   string `json:"status"`
+	TS       int64  `json:"ts"`
+}
+
+type EventStore struct {
+	mu        sync.RWMutex
+	LastBlock *BlockProducedEvent
+	LastTx    *TxAppliedEvent
+	TxTotal   uint64
+	logFile   *os.File
+	logPath   string
+	db        *sql.DB
+	rustRPC   string
+	mempool   *mempool.Mempool
+	idemMu    sync.Mutex
+	idemMap   map[string]time.Time
+}
+
+func (s *EventStore) handleBlock(w http.ResponseWriter, r *http.Request) {
+	if !s.checkIdempotency(r) {
+		writeJSON(w, map[string]any{"ok": true, "deduped": true})
+		return
+	}
+	var event BlockProducedEvent
+	if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if err := validateBlockEvent(&event); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	s.LastBlock = &event
+	s.mu.Unlock()
+	s.appendLog("block_produced", event)
+	s.persistBlock(event)
+	log.Printf("⛓️  Block #%d received (txs: %d, success: %d, failed: %d)", event.Height, event.TxCount, event.Successful, event.Failed)
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *EventStore) handleTx(w http.ResponseWriter, r *http.Request) {
+	if !s.checkIdempotency(r) {
+		writeJSON(w, map[string]any{"ok": true, "deduped": true})
+		return
+	}
+	var event TxAppliedEvent
+	if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if err := validateTxEvent(&event); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	s.LastTx = &event
+	s.TxTotal++
+	s.mu.Unlock()
+	s.appendLog("tx_applied", event)
+	s.persistTx(event)
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *EventStore) handleStatus(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	writeJSON(w, map[string]any{
+		"ok":       true,
+		"lastBlock": s.LastBlock,
+		"lastTx":    s.LastTx,
+		"txTotal":   s.TxTotal,
+	})
+}
+
+func (s *EventStore) handleLatestBlock(w http.ResponseWriter, _ *http.Request) {
+	if s.db == nil {
+		http.Error(w, "db not configured", http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	row := s.db.QueryRowContext(ctx, "SELECT height, hash, prev_hash, ts, tx_count FROM blocks ORDER BY height DESC LIMIT 1")
+	var height int64
+	var hash, prevHash string
+	var ts int64
+	var txCount int
+	if err := row.Scan(&height, &hash, &prevHash, &ts, &txCount); err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"height":   height,
+		"hash":     hash,
+		"prevHash": prevHash,
+		"ts":       ts,
+		"txCount":  txCount,
+	})
+}
+
+func (s *EventStore) handleListBlocks(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "db not configured", http.StatusServiceUnavailable)
+		return
+	}
+	page := parsePage(r)
+	limit := parseLimit(r)
+	offset := (page - 1) * limit
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT height, hash, prev_hash, ts, tx_count
+		FROM blocks
+		ORDER BY height DESC
+		LIMIT $1 OFFSET $2
+	`, limit, offset)
+	if err != nil {
+		http.Error(w, "query failed", http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var height int64
+		var hash, prevHash string
+		var ts int64
+		var txCount int
+		if err := rows.Scan(&height, &hash, &prevHash, &ts, &txCount); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"height":   height,
+			"hash":     hash,
+			"prevHash": prevHash,
+			"ts":       ts,
+			"txCount":  txCount,
+		})
+	}
+	writeJSON(w, map[string]any{
+		"page":  page,
+		"limit": limit,
+		"items": out,
+	})
+}
+
+func (s *EventStore) handleGetBlock(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "db not configured", http.StatusServiceUnavailable)
+		return
+	}
+	heightStr := strings.TrimPrefix(r.URL.Path, "/v1/blocks/")
+	if heightStr == "" {
+		http.Error(w, "missing height", http.StatusBadRequest)
+		return
+	}
+	var height int64
+	if _, err := fmt.Sscanf(heightStr, "%d", &height); err != nil {
+		http.Error(w, "invalid height", http.StatusBadRequest)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	row := s.db.QueryRowContext(ctx, "SELECT height, hash, prev_hash, ts, tx_count FROM blocks WHERE height=$1", height)
+	var hash, prevHash string
+	var ts int64
+	var txCount int
+	if err := row.Scan(&height, &hash, &prevHash, &ts, &txCount); err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"height":   height,
+		"hash":     hash,
+		"prevHash": prevHash,
+		"ts":       ts,
+		"txCount":  txCount,
+	})
+}
+
+func (s *EventStore) handleListTxs(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "db not configured", http.StatusServiceUnavailable)
+		return
+	}
+	page := parsePage(r)
+	limit := parseLimit(r)
+	offset := (page - 1) * limit
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT hash, height, from_addr, to_addr, amount::text, fee::text, sequence, status, ts
+		FROM transactions
+		ORDER BY ts DESC
+		LIMIT $1 OFFSET $2
+	`, limit, offset)
+	if err != nil {
+		http.Error(w, "query failed", http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var hash, from, to, amount, fee, status string
+		var height, sequence, ts int64
+		if err := rows.Scan(&hash, &height, &from, &to, &amount, &fee, &sequence, &status, &ts); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"hash":     hash,
+			"height":   height,
+			"from":     from,
+			"to":       to,
+			"amount":   amount,
+			"fee":      fee,
+			"sequence": sequence,
+			"status":   status,
+			"ts":       ts,
+		})
+	}
+	writeJSON(w, map[string]any{
+		"page":  page,
+		"limit": limit,
+		"items": out,
+	})
+}
+
+func (s *EventStore) handleGetTx(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "db not configured", http.StatusServiceUnavailable)
+		return
+	}
+	hash := strings.TrimPrefix(r.URL.Path, "/v1/tx/")
+	if hash == "" {
+		http.Error(w, "missing hash", http.StatusBadRequest)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	row := s.db.QueryRowContext(ctx, `
+		SELECT hash, height, from_addr, to_addr, amount::text, fee::text, sequence, status, ts
+		FROM transactions WHERE hash=$1
+	`, hash)
+	var height int64
+	var from, to, amount, fee, status string
+	var sequence int64
+	var ts int64
+	if err := row.Scan(&hash, &height, &from, &to, &amount, &fee, &sequence, &status, &ts); err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"hash":     hash,
+		"height":   height,
+		"from":     from,
+		"to":       to,
+		"amount":   amount,
+		"fee":      fee,
+		"sequence": sequence,
+		"status":   status,
+		"ts":       ts,
+	})
+}
+
+func (s *EventStore) handleLatestTxs(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		http.Error(w, "db not configured", http.StatusServiceUnavailable)
+		return
+	}
+	limit := 10
+	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
+		if parsed, err := strconv.Atoi(limitStr); err == nil && parsed > 0 {
+			if parsed > 100 {
+				parsed = 100
+			}
+			limit = parsed
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT hash, height, from_addr, to_addr, amount::text, fee::text, sequence, status, ts
+		FROM transactions ORDER BY ts DESC LIMIT $1
+	`, limit)
+	if err != nil {
+		http.Error(w, "query failed", http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	out := make([]map[string]any, 0, limit)
+	for rows.Next() {
+		var hash, from, to, amount, fee, status string
+		var height, sequence, ts int64
+		if err := rows.Scan(&hash, &height, &from, &to, &amount, &fee, &sequence, &status, &ts); err != nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"hash":     hash,
+			"height":   height,
+			"from":     from,
+			"to":       to,
+			"amount":   amount,
+			"fee":      fee,
+			"sequence": sequence,
+			"status":   status,
+			"ts":       ts,
+		})
+	}
+	writeJSON(w, out)
+}
+
+func (s *EventStore) handleMempool(w http.ResponseWriter, _ *http.Request) {
+	if s.rustRPC == "" {
+		http.Error(w, "rust rpc not configured", http.StatusServiceUnavailable)
+		return
+	}
+	size, err := fetchRustMempool(s.rustRPC)
+	if err != nil {
+		http.Error(w, "fetch failed", http.StatusBadGateway)
+		return
+	}
+	if s.mempool == nil {
+		writeJSON(w, map[string]any{"size": size})
+		return
+	}
+	writeJSON(w, map[string]any{
+		"rust_size": size,
+		"go":        s.mempool.GetStats(),
+	})
+}
+
+func handlePQSchemes(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, map[string]any{
+		"default": getEnv("NUSA_PQ_SCHEME", "Dilithium2"),
+		"schemes": pqSchemes,
+	})
+}
+
+type mempoolSubmitRequest struct {
+	TxHash      string `json:"tx_hash"`
+	From        string `json:"from"`
+	To          string `json:"to"`
+	Value       uint64 `json:"value"`
+	GasPrice    uint64 `json:"gas_price"`
+	GasLimit    uint64 `json:"gas_limit"`
+	Nonce       uint64 `json:"nonce"`
+	Data        string `json:"data"`
+	PubKey      string `json:"pub_key"`
+	Signature   string `json:"signature"`
+	SigAlg      string `json:"sig_alg"`
+	Replaceable bool   `json:"replaceable"`
+}
+
+func decodeHexField(field string) ([]byte, error) {
+	if field == "" {
+		return nil, nil
+	}
+	trimmed := strings.TrimPrefix(field, "0x")
+	if trimmed == "" {
+		return nil, nil
+	}
+	return hex.DecodeString(trimmed)
+}
+
+func (s *EventStore) handleMempoolSubmit(w http.ResponseWriter, r *http.Request) {
+	if s.mempool == nil {
+		http.Error(w, "mempool not configured", http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req mempoolSubmitRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	data, err := decodeHexField(req.Data)
+	if err != nil {
+		http.Error(w, "invalid data hex", http.StatusBadRequest)
+		return
+	}
+	pubKey, err := decodeHexField(req.PubKey)
+	if err != nil {
+		http.Error(w, "invalid pub_key hex", http.StatusBadRequest)
+		return
+	}
+	sig, err := decodeHexField(req.Signature)
+	if err != nil {
+		http.Error(w, "invalid signature hex", http.StatusBadRequest)
+		return
+	}
+
+	tx := &mempool.PendingTransaction{
+		TxHash:      req.TxHash,
+		From:        req.From,
+		To:          req.To,
+		Value:       req.Value,
+		GasPrice:    req.GasPrice,
+		GasLimit:    req.GasLimit,
+		Nonce:       req.Nonce,
+		Data:        data,
+		PubKey:      pubKey,
+		Signature:   sig,
+		SigAlg:      req.SigAlg,
+		Timestamp:   time.Now(),
+		Replaceable: req.Replaceable,
+	}
+
+	ok, reason := s.mempool.AddTransaction(tx)
+	writeJSON(w, map[string]any{
+		"ok":     ok,
+		"reason": reason,
+		"hash":   tx.TxHash,
+	})
+}
+
+func main() {
+	fmt.Printf(banner, version)
+	fmt.Println()
+	log.Println("🚀 NUSA Go Core starting (event receiver)...")
+
+	store := &EventStore{}
+	rustRPC := getEnv("RUST_RPC_URL", defaultRustRPC)
+	blockInterval := getEnvDurationMs("GO_BLOCK_INTERVAL_MS", 500)
+	logPath := getEnv("NUSA_GO_EVENT_LOG", "./go-events.jsonl")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		log.Fatalf("failed to open event log: %v", err)
+	}
+	store.logFile = logFile
+	store.logPath = logPath
+	store.db = initDB()
+	store.rustRPC = rustRPC
+	store.idemMap = make(map[string]time.Time)
+	store.mempool = mempool.NewMempoolWithNonceProvider(mempool.NewRustRPCNonceProvider(rustRPC))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/events/block_produced", store.handleBlock)
+	mux.HandleFunc("/v1/events/tx_applied", store.handleTx)
+	mux.HandleFunc("/v1/status", store.handleStatus)
+	mux.HandleFunc("/v1/blocks/latest", store.handleLatestBlock)
+	mux.HandleFunc("/v1/blocks", store.handleListBlocks)
+	mux.HandleFunc("/v1/blocks/", store.handleGetBlock)
+	mux.HandleFunc("/v1/tx/", store.handleGetTx)
+	mux.HandleFunc("/v1/tx", store.handleListTxs)
+	mux.HandleFunc("/v1/tx/latest", store.handleLatestTxs)
+	mux.HandleFunc("/v1/mempool", store.handleMempool)
+	mux.HandleFunc("/v1/mempool/submit", store.handleMempoolSubmit)
+	mux.HandleFunc("/v1/crypto/schemes", handlePQSchemes)
+	mux.HandleFunc("/v1/log_path", func(w http.ResponseWriter, _ *http.Request) {
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		writeJSON(w, map[string]any{
+			"ok":      true,
+			"logPath": store.logPath,
+		})
+	})
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		writeJSON(w, map[string]any{
+			"status":    "healthy",
+			"lastBlock": store.LastBlock,
+			"txTotal":   store.TxTotal,
+		})
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		w.Header().Set("Content-Type", "text/plain")
+		lastHeight := uint64(0)
+		if store.LastBlock != nil {
+			lastHeight = store.LastBlock.Height
+		}
+		fmt.Fprintf(w, "# HELP nusa_go_last_block_height Last block height observed by Go core\n")
+		fmt.Fprintf(w, "# TYPE nusa_go_last_block_height gauge\n")
+		fmt.Fprintf(w, "nusa_go_last_block_height %d\n\n", lastHeight)
+		fmt.Fprintf(w, "# HELP nusa_go_tx_total Total tx events received by Go core\n")
+		fmt.Fprintf(w, "# TYPE nusa_go_tx_total counter\n")
+		fmt.Fprintf(w, "nusa_go_tx_total %d\n", store.TxTotal)
+
+		mempoolStats := map[string]interface{}{}
+		if store.mempool != nil {
+			mempoolStats = store.mempool.GetStats()
+		}
+		fmt.Fprintf(w, "\n# HELP nusa_go_mempool_size Pending tx count in Go mempool\n")
+		fmt.Fprintf(w, "# TYPE nusa_go_mempool_size gauge\n")
+		fmt.Fprintf(w, "nusa_go_mempool_size %d\n", statsUint(mempoolStats, "pending_txs"))
+		fmt.Fprintf(w, "# HELP nusa_go_mempool_total_received Total tx submitted to Go mempool\n")
+		fmt.Fprintf(w, "# TYPE nusa_go_mempool_total_received counter\n")
+		fmt.Fprintf(w, "nusa_go_mempool_total_received %d\n", statsUint(mempoolStats, "total_received"))
+		fmt.Fprintf(w, "# HELP nusa_go_mempool_total_dropped Total tx dropped by Go mempool\n")
+		fmt.Fprintf(w, "# TYPE nusa_go_mempool_total_dropped counter\n")
+		fmt.Fprintf(w, "nusa_go_mempool_total_dropped %d\n", statsUint(mempoolStats, "total_dropped"))
+		fmt.Fprintf(w, "# HELP nusa_go_mempool_total_replaced Total tx replaced via RBF in Go mempool\n")
+		fmt.Fprintf(w, "# TYPE nusa_go_mempool_total_replaced counter\n")
+		fmt.Fprintf(w, "nusa_go_mempool_total_replaced %d\n", statsUint(mempoolStats, "total_replaced"))
+		fmt.Fprintf(w, "# HELP nusa_go_mempool_utilization Mempool utilization percentage\n")
+		fmt.Fprintf(w, "# TYPE nusa_go_mempool_utilization gauge\n")
+		fmt.Fprintf(w, "nusa_go_mempool_utilization %.2f\n", statsFloat(mempoolStats, "utilization"))
+		fmt.Fprintf(w, "# HELP nusa_go_mempool_avg_gas_price Average gas price in mempool\n")
+		fmt.Fprintf(w, "# TYPE nusa_go_mempool_avg_gas_price gauge\n")
+		fmt.Fprintf(w, "nusa_go_mempool_avg_gas_price %d\n", statsUint(mempoolStats, "avg_gas_price"))
+		fmt.Fprintf(w, "# HELP nusa_go_mempool_min_gas_price Minimum gas price enforced by mempool\n")
+		fmt.Fprintf(w, "# TYPE nusa_go_mempool_min_gas_price gauge\n")
+		fmt.Fprintf(w, "nusa_go_mempool_min_gas_price %d\n", statsUint(mempoolStats, "min_gas_price"))
+		fmt.Fprintf(w, "# HELP nusa_go_mempool_blacklisted Addresses blacklisted by spam filter\n")
+		fmt.Fprintf(w, "# TYPE nusa_go_mempool_blacklisted gauge\n")
+		fmt.Fprintf(w, "nusa_go_mempool_blacklisted %d\n", statsUint(mempoolStats, "blacklisted"))
+		seenSize := 0
+		if store.mempool != nil && store.mempool.SpamFilter != nil {
+			seenSize = len(store.mempool.SpamFilter.SeenTx)
+		}
+		fmt.Fprintf(w, "# HELP nusa_go_mempool_seen_cache Recent tx hashes cached for dedup\n")
+		fmt.Fprintf(w, "# TYPE nusa_go_mempool_seen_cache gauge\n")
+		fmt.Fprintf(w, "nusa_go_mempool_seen_cache %d\n", seenSize)
+	})
+
+	port := os.Getenv("NUSA_GO_PORT")
+	if port == "" {
+		port = defaultPort
+	}
+
+	server := &http.Server{
+		Addr:              ":" + port,
+		Handler:           withCORS(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		log.Printf("📡 Go Core listening on http://0.0.0.0:%s", port)
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	go startConsensusLoop(rustRPC, blockInterval)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	<-sigCh
+
+	log.Println("🛑 Shutting down Go Core...")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		log.Printf("shutdown error: %v", err)
+	}
+	if store.logFile != nil {
+		_ = store.logFile.Close()
+	}
+	if store.db != nil {
+		_ = store.db.Close()
+	}
+}
+
+func writeJSON(w http.ResponseWriter, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(payload); err != nil {
+		http.Error(w, "encode error", http.StatusInternalServerError)
+	}
+}
+
+func statsUint(stats map[string]interface{}, key string) uint64 {
+	if stats == nil {
+		return 0
+	}
+	switch v := stats[key].(type) {
+	case uint64:
+		return v
+	case int:
+		return uint64(v)
+	case int64:
+		return uint64(v)
+	case float64:
+		return uint64(v)
+	default:
+		return 0
+	}
+}
+
+func statsFloat(stats map[string]interface{}, key string) float64 {
+	if stats == nil {
+		return 0
+	}
+	switch v := stats[key].(type) {
+	case float64:
+		return v
+	case uint64:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	default:
+		return 0
+	}
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func parsePage(r *http.Request) int {
+	page := 1
+	if pageStr := r.URL.Query().Get("page"); pageStr != "" {
+		if parsed, err := strconv.Atoi(pageStr); err == nil && parsed > 0 {
+			page = parsed
+		}
+	}
+	return page
+}
+
+func parseLimit(r *http.Request) int {
+	limit := 20
+	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
+		if parsed, err := strconv.Atoi(limitStr); err == nil && parsed > 0 {
+			if parsed > 100 {
+				parsed = 100
+			}
+			limit = parsed
+		}
+	}
+	return limit
+}
+
+func (s *EventStore) appendLog(eventType string, payload any) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.logFile == nil {
+		return
+	}
+	wrapped := map[string]any{
+		"type": eventType,
+		"ts":   time.Now().Unix(),
+		"data": payload,
+	}
+	line, err := json.Marshal(wrapped)
+	if err != nil {
+		return
+	}
+	_, _ = s.logFile.Write(append(line, '\n'))
+}
+
+func (s *EventStore) checkIdempotency(r *http.Request) bool {
+	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if key == "" {
+		return true
+	}
+	now := time.Now()
+	s.idemMu.Lock()
+	defer s.idemMu.Unlock()
+	if ts, exists := s.idemMap[key]; exists {
+		if now.Sub(ts) < 10*time.Minute {
+			return false
+		}
+	}
+	// cleanup occasionally
+	if len(s.idemMap) > 10000 {
+		for k, v := range s.idemMap {
+			if now.Sub(v) > 10*time.Minute {
+				delete(s.idemMap, k)
+			}
+		}
+	}
+	s.idemMap[key] = now
+	return true
+}
+
+func (s *EventStore) persistBlock(event BlockProducedEvent) {
+	if s.db == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO blocks (height, hash, prev_hash, ts, tx_count)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (height)
+		DO UPDATE SET hash=EXCLUDED.hash, prev_hash=EXCLUDED.prev_hash, ts=EXCLUDED.ts, tx_count=EXCLUDED.tx_count
+	`, int64(event.Height), event.Hash, event.PrevHash, event.Timestamp, int(event.TxCount))
+	if err != nil {
+		log.Printf("db insert block failed: %v", err)
+	}
+}
+
+func (s *EventStore) persistTx(event TxAppliedEvent) {
+	if s.db == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO transactions (hash, height, from_addr, to_addr, amount, fee, sequence, status, ts)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		ON CONFLICT (hash)
+		DO UPDATE SET height=EXCLUDED.height, from_addr=EXCLUDED.from_addr, to_addr=EXCLUDED.to_addr,
+			amount=EXCLUDED.amount, fee=EXCLUDED.fee, sequence=EXCLUDED.sequence, status=EXCLUDED.status, ts=EXCLUDED.ts
+	`, event.Hash, int64(event.Height), event.From, event.To, event.Amount, event.Fee, int64(event.Sequence), event.Status, event.TS)
+	if err != nil {
+		log.Printf("db insert tx failed: %v", err)
+	}
+}
+
+func initDB() *sql.DB {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		log.Println("DATABASE_URL not set; Go core DB persistence disabled")
+		return nil
+	}
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		log.Printf("db open failed: %v", err)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		log.Printf("db ping failed: %v", err)
+		return nil
+	}
+	schema := []string{
+		`CREATE TABLE IF NOT EXISTS blocks (
+			height BIGINT PRIMARY KEY,
+			hash TEXT NOT NULL,
+			prev_hash TEXT NOT NULL,
+			ts BIGINT NOT NULL,
+			tx_count INT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS transactions (
+			hash TEXT PRIMARY KEY,
+			height BIGINT NOT NULL,
+			from_addr TEXT NOT NULL,
+			to_addr TEXT NOT NULL,
+			amount NUMERIC(78,0) NOT NULL,
+			fee NUMERIC(78,0) NOT NULL,
+			sequence BIGINT NOT NULL,
+			status TEXT NOT NULL,
+			ts BIGINT NOT NULL
+		)`,
+	}
+	for _, stmt := range schema {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			log.Printf("db schema init failed: %v", err)
+		}
+	}
+	log.Println("Go core DB persistence enabled")
+	return db
+}
+
+type rpcResponse struct {
+	Result json.RawMessage `json:"result"`
+	Error  any             `json:"error"`
+}
+
+func fetchRustMempool(rustRPC string) (uint64, error) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	payload := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "nusa_getMempoolSize",
+		"params":  []any{},
+	}
+	body, _ := json.Marshal(payload)
+	resp, err := client.Post(rustRPC, "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	var decoded rpcResponse
+	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+		return 0, err
+	}
+	if decoded.Error != nil {
+		return 0, fmt.Errorf("rpc error")
+	}
+	var sizeStr string
+	if err := json.Unmarshal(decoded.Result, &sizeStr); err == nil {
+		if val, err := strconv.ParseUint(sizeStr, 10, 64); err == nil {
+			return val, nil
+		}
+	}
+	var sizeNum uint64
+	if err := json.Unmarshal(decoded.Result, &sizeNum); err == nil {
+		return sizeNum, nil
+	}
+	return 0, fmt.Errorf("unexpected result")
+}
+
+func validateBlockEvent(event *BlockProducedEvent) error {
+	if event.Height == 0 {
+		return fmt.Errorf("invalid height")
+	}
+	if event.Hash == "" || event.PrevHash == "" {
+		return fmt.Errorf("missing block hash")
+	}
+	if event.TxCount == 0 && (event.Successful > 0 || event.Failed > 0) {
+		return fmt.Errorf("tx_count mismatch")
+	}
+	return nil
+}
+
+func validateTxEvent(event *TxAppliedEvent) error {
+	if event.Hash == "" || event.From == "" || event.To == "" {
+		return fmt.Errorf("missing tx fields")
+	}
+	if event.Amount == "" || event.Fee == "" {
+		return fmt.Errorf("missing amount/fee")
+	}
+	if event.Status != "success" && event.Status != "failed" {
+		return fmt.Errorf("invalid status")
+	}
+	return nil
+}
+
+func startConsensusLoop(rustRPC string, interval time.Duration) {
+	client := &http.Client{Timeout: 3 * time.Second}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	log.Printf("🧭 Consensus loop: trigger Rust produce_block every %s", interval)
+
+	for range ticker.C {
+		req, err := http.NewRequest(http.MethodPost, rustRPC+"/v1/control/produce_block", nil)
+		if err != nil {
+			log.Printf("consensus: build request failed: %v", err)
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Printf("consensus: Rust control unreachable: %v", err)
+			continue
+		}
+		_ = resp.Body.Close()
+	}
+}
+
+func getEnv(key, fallback string) string {
+	if val := os.Getenv(key); val != "" {
+		return val
+	}
+	return fallback
+}
+
+func getEnvDurationMs(key string, fallbackMs int) time.Duration {
+	if val := os.Getenv(key); val != "" {
+		if parsed, err := time.ParseDuration(val + "ms"); err == nil {
+			return parsed
+		}
+	}
+	return time.Duration(fallbackMs) * time.Millisecond
+}

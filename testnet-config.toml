@@ -1,0 +1,147 @@
+# NUSA Chain Testnet Configuration
+# Version: 1.0
+# Launch Date: January 2026
+
+[network]
+chain_id = 20260106
+network_name = "NUSA Testnet v1.0"
+mode = "testnet"
+genesis_time = "2026-01-10T00:00:00Z"
+
+[consensus]
+# Faster blocks for testing
+block_time_ms = 2000
+validator_set_size = 5
+min_stake_amount = 1000  # Lower barrier for testnet validators
+byzantine_threshold = 0.67  # 67% for BFT
+block_reward = 50  # NUSA per block
+halving_interval = 190000  # Blocks until reward halves
+
+[genesis]
+# Genesis accounts for testnet
+timestamp = "2026-01-10T00:00:00Z"
+
+# Validator accounts (testnet validators)
+[[genesis.validators]]
+address = "nusa1testvalidator1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+stake = 100000
+public_key = "validator1_pubkey_here"
+
+[[genesis.validators]]
+address = "nusa1testvalidator2xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+stake = 100000
+public_key = "validator2_pubkey_here"
+
+# Pre-allocated accounts
+[[genesis.accounts]]
+address = "nusa1testdevfundxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+balance = 950000  # Dev fund (5% of 19M)
+description = "Development fund"
+
+[[genesis.accounts]]
+address = "nusa1testubipoolxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+balance = 0  # Funded dynamically
+description = "UBI pool"
+
+[[genesis.accounts]]
+address = "nusa1testtreasuryxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+balance = 0  # Funded from fees
+description = "Treasury"
+
+[[genesis.accounts]]
+address = "nusa1testfaucetxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+balance = 100000  # For faucet distribution
+description = "Faucet pool"
+
+[tokenomics]
+max_supply = 19000000  # Fixed maximum supply
+initial_supply = 950000  # Genesis allocation (5%)
+block_reward_initial = 50  # NUSA per block
+halving_interval = 190000  # Blocks
+mining_tax_percentage = 2  # Goes to UBI pool
+burn_rate = 1  # 1% of fees burned
+
+[ubi]
+enabled = true
+daily_amount_per_person = 5  # NUSA
+verification_required = true
+verification_methods = ["worldid", "gitcoin", "manual"]  # Testnet: allow manual
+pool_address = "nusa1testubipoolxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+treasury_address = "nusa1testtreasuryxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+minimum_reputation = 10  # Lower for testnet
+
+[rpc]
+enabled = true
+host = "0.0.0.0"  # Listen on all interfaces
+port = 8545
+max_connections = 1000
+request_timeout_seconds = 30
+cors_allowed_origins = ["*"]  # Open for testnet (restrict for mainnet!)
+
+[api]
+rate_limit_per_minute = 100  # Generous for testing
+max_request_size_mb = 10
+enable_websocket = true
+websocket_port = 8546
+
+[database]
+url = "postgres://nusa:password@localhost/nusa_testnet"
+max_connections = 20
+connection_timeout_seconds = 10
+
+[faucet]
+enabled = true
+amount_per_request = 100  # Test NUSA
+cooldown_seconds = 3600  # 1 hour
+max_requests_per_day = 500
+max_per_address = 1000  # Total testnet NUSA per address
+source_address = "nusa1testfaucetxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+[monitoring]
+enabled = true
+prometheus_port = 9090
+metrics_export_interval_seconds = 10
+log_level = "info"  # "debug" for more verbose
+
+[security]
+# Testnet: More relaxed
+max_tx_size_kb = 100
+max_block_size_mb = 2
+rate_limiting_enabled = true
+ddos_protection = "basic"  # Upgrade for mainnet
+
+[performance]
+# Optimizations
+parallel_execution = true
+block_stm_enabled = true
+cache_size_mb = 512
+gpu_verify_enabled = false  # Enable if GPU available
+redis_cache_enabled = false  # Optional: enable for higher TPS
+
+[experimental]
+# Features under testing
+zkvm_enabled = true
+wasm_enabled = true
+rollups_enabled = true
+gamefi_enabled = true
+cross_chain_bridges_enabled = false  # Not production ready
+
+[logging]
+level = "info"
+output = "/var/log/nusa-testnet/node.log"
+max_file_size_mb = 100
+max_files = 10
+format = "json"
+
+[backup]
+enabled = true
+interval_hours = 24
+retention_days = 7
+destination = "/var/backups/nusa-testnet"
+
+# Testnet-specific warnings
+[warnings]
+this_is_testnet = true
+tokens_have_no_value = true
+network_may_reset = true
+data_may_be_deleted = true

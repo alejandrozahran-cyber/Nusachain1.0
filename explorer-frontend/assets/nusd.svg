@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="nusdSilverOuter" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="45%" stop-color="#CBD5E1" />
+      <stop offset="75%" stop-color="#64748B" />
+      <stop offset="100%" stop-color="#F1F5F9" />
+    </linearGradient>
+    <linearGradient id="nusdPinkCore" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2A0B1E" />
+      <stop offset="100%" stop-color="#0D070C" />
+    </linearGradient>
+    <linearGradient id="nusdSilverN" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="35%" stop-color="#E2E8F0" />
+      <stop offset="65%" stop-color="#94A3B8" />
+      <stop offset="100%" stop-color="#FFFFFF" />
+    </linearGradient>
+  </defs>
+
+  
+  <circle cx="128" cy="128" r="120" fill="url(#nusdSilverOuter)" />
+  
+  <circle cx="128" cy="128" r="102" fill="url(#nusdPinkCore)" stroke="#FF2E93" stroke-width="4" />
+
+  
+  <path d="M80 172 L91 172 L91 108 L153 172 L169 172 L169 84 L158 84 L158 148 L96 84 L80 84 Z" fill="url(#nusdSilverN)" />
+  
+  <rect x="68" y="117" width="120" height="6" rx="3" fill="#FF2E93" />
+  <rect x="68" y="131" width="120" height="6" rx="3" fill="url(#nusdSilverN)" />
+</svg>

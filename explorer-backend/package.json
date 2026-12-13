@@ -1,0 +1,10 @@
+{
+  "name": "nusa-explorer-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Go explorer backend (see README.md). This file only documents that there is no Node/Next.js frontend here; the frontend is the static page in ../explorer-frontend.",
+  "scripts": {
+    "build": "go build -o /tmp/nusa-explorer-backend .",
+    "start": "go run ."
+  }
+}

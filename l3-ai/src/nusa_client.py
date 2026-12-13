@@ -1,0 +1,845 @@
+"""NUSA Chain Layer-3 Python Client (Ed25519 + BLAKE3 + Signed HTTP RPC)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+import tempfile
+import threading
+import time
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+import urllib.parse
+
+from security import parse_allowed_recipients, sanitize_path_segment  # noqa: E402
+
+try:
+    import blake3  # type: ignore
+except ImportError:  # pragma: no cover - minimal host fallback
+    blake3 = None  # type: ignore
+
+try:
+    import httpx  # type: ignore
+except ImportError:  # pragma: no cover
+    httpx = None  # type: ignore
+
+try:
+    from nacl.signing import SigningKey, VerifyKey  # type: ignore
+except ImportError:  # pragma: no cover
+    SigningKey = None  # type: ignore
+    VerifyKey = None  # type: ignore
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # type: ignore
+        Ed25519PrivateKey as _CryptoEd25519PrivateKey,
+    )
+    from cryptography.hazmat.primitives import serialization as _crypto_serialization  # type: ignore
+except ImportError:  # pragma: no cover
+    _CryptoEd25519PrivateKey = None  # type: ignore
+    _crypto_serialization = None  # type: ignore
+
+
+HRP = "nusa"
+VERSION_ED25519 = 1
+ADDR_LEN = 20
+PUBKEY_LEN = 32
+SIG_LEN = 64
+NUSA_CHAIN_ID = 1_313_376_900
+BASE_UNITS_PER_NUSA = 1_000_000_000_000
+
+_BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_BECH32_GEN = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
+
+
+_BLAKE3_IV = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+]
+_BLAKE3_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+
+
+def _rotr32(v: int, n: int) -> int:
+    return ((v >> n) | (v << (32 - n))) & 0xFFFFFFFF
+
+
+def _blake3_g(s: List[int], a: int, b: int, c: int, d: int, mx: int, my: int) -> None:
+    s[a] = (s[a] + s[b] + mx) & 0xFFFFFFFF
+    s[d] = _rotr32(s[d] ^ s[a], 16)
+    s[c] = (s[c] + s[d]) & 0xFFFFFFFF
+    s[b] = _rotr32(s[b] ^ s[c], 12)
+    s[a] = (s[a] + s[b] + my) & 0xFFFFFFFF
+    s[d] = _rotr32(s[d] ^ s[a], 8)
+    s[c] = (s[c] + s[d]) & 0xFFFFFFFF
+    s[b] = _rotr32(s[b] ^ s[c], 7)
+
+
+def _blake3_compress(
+    cv: List[int], block: bytes, block_len: int, counter: int, flags: int
+) -> List[int]:
+    m = [int.from_bytes(block[i * 4 : (i + 1) * 4], "little") for i in range(16)]
+    s = list(cv) + list(_BLAKE3_IV[:4]) + [
+        counter & 0xFFFFFFFF,
+        (counter >> 32) & 0xFFFFFFFF,
+        block_len,
+        flags,
+    ]
+    for rnd in range(7):
+        _blake3_g(s, 0, 4, 8, 12, m[0], m[1])
+        _blake3_g(s, 1, 5, 9, 13, m[2], m[3])
+        _blake3_g(s, 2, 6, 10, 14, m[4], m[5])
+        _blake3_g(s, 3, 7, 11, 15, m[6], m[7])
+        _blake3_g(s, 0, 5, 10, 15, m[8], m[9])
+        _blake3_g(s, 1, 6, 11, 12, m[10], m[11])
+        _blake3_g(s, 2, 7, 8, 13, m[12], m[13])
+        _blake3_g(s, 3, 4, 9, 14, m[14], m[15])
+        if rnd < 6:
+            m = [m[p] for p in _BLAKE3_PERM]
+    for i in range(8):
+        s[i] ^= s[i + 8]
+        s[i + 8] ^= cv[i]
+    return s
+
+
+def _blake3_digest(data: bytes) -> bytes:
+    """Compute 32-byte BLAKE3 digest using C extension when installed or pure-Python fallback."""
+    if blake3 is not None:
+        return blake3.blake3(data).digest()
+    chunks: List[List[int]] = []
+    pos = 0
+    chunk_idx = 0
+    while True:
+        chunk = data[pos : pos + 1024]
+        cv = list(_BLAKE3_IV)
+        if not chunk:
+            out = _blake3_compress(cv, b"\x00" * 64, 0, chunk_idx, 1 | 2 | 8)
+            return b"".join(x.to_bytes(4, "little") for x in out[:8])
+        blocks = max(1, (len(chunk) + 63) // 64)
+        for b_idx in range(blocks):
+            blk = chunk[b_idx * 64 : (b_idx + 1) * 64]
+            blk_len = len(blk)
+            padded = blk + b"\x00" * (64 - blk_len)
+            flags = (1 if b_idx == 0 else 0) | (2 if b_idx == blocks - 1 else 0)
+            if len(data) <= 1024 and b_idx == blocks - 1:
+                flags |= 8
+            out = _blake3_compress(cv, padded, blk_len, chunk_idx, flags)
+            cv = out[:8]
+            if len(data) <= 1024 and b_idx == blocks - 1:
+                return b"".join(x.to_bytes(4, "little") for x in cv)
+        chunks.append(cv)
+        pos += 1024
+        chunk_idx += 1
+        if pos >= len(data):
+            break
+    while len(chunks) > 1:
+        next_level: List[List[int]] = []
+        i = 0
+        while i < len(chunks):
+            if i + 1 < len(chunks):
+                blk = b"".join(x.to_bytes(4, "little") for x in chunks[i] + chunks[i + 1])
+                flags = 4 | (8 if len(chunks) == 2 else 0)
+                out = _blake3_compress(_BLAKE3_IV, blk, 64, 0, flags)
+                next_level.append(out[:8])
+                if flags & 8:
+                    return b"".join(x.to_bytes(4, "little") for x in out[:8])
+                i += 2
+            else:
+                next_level.append(chunks[i])
+                i += 1
+        chunks = next_level
+    return b"".join(x.to_bytes(4, "little") for x in chunks[0])
+
+
+def _require_crypto() -> None:
+    if SigningKey is None and _CryptoEd25519PrivateKey is None:
+        raise RuntimeError(
+            "PyNaCl (or cryptography) is required; install l3-ai/requirements.txt"
+        )
+
+
+def _require_http() -> None:
+    if httpx is None:
+        raise RuntimeError("httpx is required; install l3-ai/requirements.txt")
+
+
+def _bech32_polymod(values: List[int]) -> int:
+    chk = 1
+    for value in values:
+        top = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ value
+        for i in range(5):
+            chk ^= _BECH32_GEN[i] if ((top >> i) & 1) else 0
+    return chk
+
+
+def _bech32_hrp_expand(hrp: str) -> List[int]:
+    return [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp]
+
+
+def _bech32_verify_checksum(hrp: str, data: List[int]) -> bool:
+    return _bech32_polymod(_bech32_hrp_expand(hrp) + data) == 1
+
+
+def _bech32_create_checksum(hrp: str, data: List[int]) -> List[int]:
+    values = _bech32_hrp_expand(hrp) + data
+    polymod = _bech32_polymod(values + [0, 0, 0, 0, 0, 0]) ^ 1
+    return [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
+
+
+def _convertbits(
+    data: List[int] | bytes, frombits: int, tobits: int, pad: bool = True
+) -> Optional[List[int]]:
+    acc = 0
+    bits = 0
+    ret: List[int] = []
+    maxv = (1 << tobits) - 1
+    max_acc = (1 << (frombits + tobits - 1)) - 1
+    for value in data:
+        if value < 0 or (value >> frombits):
+            return None
+        acc = ((acc << frombits) | value) & max_acc
+        bits += frombits
+        while bits >= tobits:
+            bits -= tobits
+            ret.append((acc >> bits) & maxv)
+    if pad:
+        if bits:
+            ret.append((acc << (tobits - bits)) & maxv)
+    elif bits >= frombits or ((acc << (tobits - bits)) & maxv):
+        return None
+    return ret
+
+
+def bech32_encode(hrp: str, data: bytes) -> str:
+    """Encode raw bytes into BIP-173 Bech32 (matching Rust `Variant::Bech32`)."""
+    five_bit = _convertbits(data, 8, 5, pad=True)
+    if five_bit is None:
+        raise ValueError("Failed to convert address bytes to 5-bit groups")
+    combined = five_bit + _bech32_create_checksum(hrp, five_bit)
+    return hrp + "1" + "".join(_BECH32_CHARSET[d] for d in combined)
+
+
+def bech32_decode(addr: str) -> Tuple[str, bytes]:
+    """Decode and validate a `nusa1...` Bech32 address into `(hrp, 20-byte payload)`."""
+    if not addr or any(ord(x) < 33 or ord(x) > 126 for x in addr):
+        raise ValueError("Invalid bech32 characters")
+    if addr.lower() != addr and addr.upper() != addr:
+        raise ValueError("Mixed case bech32 address is invalid")
+    lower = addr.lower()
+    pos = lower.rfind("1")
+    if pos < 1 or pos + 7 > len(lower):
+        raise ValueError("Invalid bech32 separator position")
+    hrp = lower[:pos]
+    data_part = lower[pos + 1 :]
+    if not all(ch in _BECH32_CHARSET for ch in data_part):
+        raise ValueError("Invalid bech32 data characters")
+    data = [_BECH32_CHARSET.find(ch) for ch in data_part]
+    if not _bech32_verify_checksum(hrp, data):
+        raise ValueError("Invalid bech32 checksum")
+    decoded = _convertbits(data[:-6], 5, 8, pad=False)
+    if decoded is None:
+        raise ValueError("Invalid bech32 padding")
+    payload = bytes(decoded)
+    if hrp != HRP:
+        raise ValueError(f"Invalid address prefix: expected {HRP}, got {hrp}")
+    if len(payload) != ADDR_LEN:
+        raise ValueError(f"Invalid address length: expected {ADDR_LEN}, got {len(payload)}")
+    return hrp, payload
+
+
+def parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def address_from_pubkey(pubkey_bytes: bytes) -> str:
+    """Derive `nusa1...` Bech32 address as `blake3(pubkey)[0..20]`."""
+    if len(pubkey_bytes) != PUBKEY_LEN:
+        raise ValueError(f"Expected {PUBKEY_LEN}-byte Ed25519 pubkey")
+    digest = _blake3_digest(pubkey_bytes)
+    return bech32_encode(HRP, digest[:ADDR_LEN])
+
+
+def encode_unsigned_tx(
+    version: int,
+    chain_id: int,
+    sequence: int,
+    fee: int,
+    amount: int,
+    to_addr: str,
+    pubkey_bytes: bytes,
+    memo: bytes = b"",
+) -> bytes:
+    """Encode an unsigned NusaTxV1 payload matching `src/core/nusa_tx.rs`."""
+    if len(pubkey_bytes) != PUBKEY_LEN:
+        raise ValueError(f"Pubkey must be {PUBKEY_LEN} bytes")
+    _, to_bytes = bech32_decode(to_addr)
+    clipped_memo = memo[:0xFFFF]
+    return b"".join(
+        [
+            int(version).to_bytes(1, "big"),
+            int(chain_id).to_bytes(4, "big"),
+            int(sequence).to_bytes(8, "big"),
+            int(fee).to_bytes(16, "big"),
+            int(amount).to_bytes(16, "big"),
+            to_bytes,
+            pubkey_bytes,
+            len(clipped_memo).to_bytes(2, "big"),
+            clipped_memo,
+        ]
+    )
+
+
+def hash_unsigned_tx(unsigned: bytes) -> bytes:
+    """Compute the 32-byte BLAKE3 digest signed for `NusaTxV1`."""
+    return _blake3_digest(unsigned)
+
+
+def canonical_request_payload(
+    method: str,
+    path: str,
+    body_bytes: bytes,
+    nonce: int,
+    timestamp: int,
+    chain_id: int = NUSA_CHAIN_ID,
+) -> bytes:
+    """Build exact canonical v2 HTTP auth payload bound to `chain_id` (matching `src/core/auth.rs`)."""
+    body_hash = hashlib.sha256(body_bytes).hexdigest()
+    normalized_path = path if path.startswith("/") else f"/{path}"
+    return (
+        f"nusa-signed-request:v2\n"
+        f"{int(chain_id)}\n"
+        f"{method.upper()}\n"
+        f"{normalized_path}\n"
+        f"{body_hash}\n"
+        f"{nonce}\n"
+        f"{timestamp}"
+    ).encode("utf-8")
+
+
+def _update_len_prefixed(hasher_chunks: List[bytes], data: bytes) -> None:
+    hasher_chunks.append(len(data).to_bytes(8, "big"))
+    hasher_chunks.append(data)
+
+
+def compute_l2_state_root(
+    prev_state_root: str,
+    balances: Dict[str, int],
+    storage: Dict[str, str],
+    tx_outputs: List[Tuple[str, str]],
+) -> str:
+    """Compute deterministic BLAKE3 L2 state root matching `l2-vm/src/lib.rs`."""
+    parts: List[bytes] = [b"nusa-l2-state-root:v1"]
+    _update_len_prefixed(parts, prev_state_root.encode("utf-8"))
+
+    sorted_balances = sorted(
+        ((addr, int(amt)) for addr, amt in balances.items() if int(amt) > 0),
+        key=lambda item: item[0],
+    )
+    parts.append(len(sorted_balances).to_bytes(8, "big"))
+    for addr, amt in sorted_balances:
+        _update_len_prefixed(parts, addr.encode("utf-8"))
+        parts.append(int(amt).to_bytes(16, "big"))
+
+    sorted_storage = sorted(storage.items(), key=lambda item: item[0])
+    parts.append(len(sorted_storage).to_bytes(8, "big"))
+    for key, val in sorted_storage:
+        _update_len_prefixed(parts, key.encode("utf-8"))
+        _update_len_prefixed(parts, str(val).encode("utf-8"))
+
+    parts.append(len(tx_outputs).to_bytes(8, "big"))
+    for tx_hash, output in tx_outputs:
+        _update_len_prefixed(parts, tx_hash.encode("utf-8"))
+        _update_len_prefixed(parts, output.encode("utf-8"))
+
+    return _blake3_digest(b"".join(parts)).hex()
+
+
+@dataclass
+class SignedNativeTx:
+    tx_hash: str
+    raw_signed: bytes
+    raw_hex: str
+    from_addr: str
+    to_addr: str
+    amount: int
+    fee: int
+    sequence: int
+    chain_id: int
+
+
+class NusaKeypair:
+    """Ed25519 keypair + BLAKE3 Bech32 address derivation for NUSA Chain."""
+
+    def __init__(self, signing_key: Any, raw_seed: Optional[bytes] = None):
+        _require_crypto()
+        self._signing_key = signing_key
+        if SigningKey is not None and isinstance(signing_key, SigningKey):
+            self._raw_seed = bytes(signing_key)
+            self._pubkey_bytes = bytes(signing_key.verify_key)
+        else:
+            if raw_seed is None:
+                raw_seed = signing_key.private_bytes(
+                    encoding=_crypto_serialization.Encoding.Raw,
+                    format=_crypto_serialization.PrivateFormat.Raw,
+                    encryption_algorithm=_crypto_serialization.NoEncryption(),
+                )
+            self._raw_seed = raw_seed
+            self._pubkey_bytes = signing_key.public_key().public_bytes(
+                encoding=_crypto_serialization.Encoding.Raw,
+                format=_crypto_serialization.PublicFormat.Raw,
+            )
+        self._address = address_from_pubkey(self._pubkey_bytes)
+
+    @classmethod
+    def generate(cls) -> "NusaKeypair":
+        _require_crypto()
+        if SigningKey is not None:
+            return cls(SigningKey.generate())
+        seed = os.urandom(32)
+        return cls(_CryptoEd25519PrivateKey.from_private_bytes(seed), raw_seed=seed)
+
+    @classmethod
+    def from_hex(cls, key_hex: str) -> "NusaKeypair":
+        _require_crypto()
+        cleaned = key_hex.strip()
+        if cleaned.lower().startswith("0x"):
+            cleaned = cleaned[2:]
+        raw = bytes.fromhex(cleaned)
+        if len(raw) == 64:
+            raw = raw[:32]
+        if len(raw) != 32:
+            raise ValueError("Ed25519 private seed must be 32 bytes (or 64-byte keypair)")
+        if SigningKey is not None:
+            return cls(SigningKey(raw))
+        return cls(_CryptoEd25519PrivateKey.from_private_bytes(raw), raw_seed=raw)
+
+    @classmethod
+    def from_env_or_ephemeral(
+        cls,
+        env_var: str = "NUSA_PRIVATE_KEY",
+        key_file_env: str = "NUSA_KEY_FILE",
+        allow_ephemeral: bool = True,
+    ) -> "NusaKeypair":
+        for candidate in (env_var, "NUSA_AI_PRIVATE_KEY", "NUSA_PRIVATE_KEY"):
+            raw_env = os.getenv(candidate, "").strip()
+            if raw_env:
+                return cls.from_hex(raw_env)
+
+        key_file = os.getenv(key_file_env, "").strip()
+        if key_file and os.path.exists(key_file):
+            with open(key_file, "r", encoding="utf-8") as fh:
+                content = fh.read().strip()
+            if content:
+                return cls.from_hex(content)
+
+        if not allow_ephemeral:
+            raise RuntimeError(
+                "Refusing to start in live mode (DRY_RUN=false) without an explicit private key"
+            )
+        return cls.generate()
+
+    @property
+    def pubkey_bytes(self) -> bytes:
+        return self._pubkey_bytes
+
+    @property
+    def pubkey_hex(self) -> str:
+        return "0x" + self._pubkey_bytes.hex()
+
+    @property
+    def seed_hex(self) -> str:
+        return "0x" + self._raw_seed.hex()
+
+    @property
+    def address(self) -> str:
+        return self._address
+
+    def sign_bytes(self, payload: bytes) -> bytes:
+        if SigningKey is not None and isinstance(self._signing_key, SigningKey):
+            signed = self._signing_key.sign(payload)
+            return bytes(signed.signature)
+        return bytes(self._signing_key.sign(payload))
+
+    def sign_native_tx(
+        self,
+        to_addr: str,
+        amount: int,
+        fee: int,
+        sequence: int,
+        memo: bytes = b"",
+        chain_id: int = NUSA_CHAIN_ID,
+    ) -> SignedNativeTx:
+        unsigned = encode_unsigned_tx(
+            version=VERSION_ED25519,
+            chain_id=chain_id,
+            sequence=sequence,
+            fee=fee,
+            amount=amount,
+            to_addr=to_addr,
+            pubkey_bytes=self._pubkey_bytes,
+            memo=memo,
+        )
+        raw_hash = hash_unsigned_tx(unsigned)
+        signature = self.sign_bytes(raw_hash)
+        raw_signed = unsigned + signature
+        return SignedNativeTx(
+            tx_hash="0x" + raw_hash.hex(),
+            raw_signed=raw_signed,
+            raw_hex="0x" + raw_signed.hex(),
+            from_addr=self._address,
+            to_addr=to_addr,
+            amount=amount,
+            fee=fee,
+            sequence=sequence,
+            chain_id=chain_id,
+        )
+
+    def sign_http_headers(
+        self,
+        method: str,
+        path: str,
+        body_bytes: bytes,
+        nonce: int,
+        timestamp: Optional[int] = None,
+        api_key: Optional[str] = None,
+        chain_id: int = NUSA_CHAIN_ID,
+    ) -> Dict[str, str]:
+        ts = int(time.time()) if timestamp is None else int(timestamp)
+        payload = canonical_request_payload(
+            method, path, body_bytes, nonce, ts, chain_id=chain_id
+        )
+        signature = self.sign_bytes(payload)
+        headers = {
+            "x-nusa-signer": self._address,
+            "x-nusa-pubkey": self.pubkey_hex,
+            "x-nusa-nonce": str(nonce),
+            "x-nusa-timestamp": str(ts),
+            "x-nusa-chain-id": str(int(chain_id)),
+            "x-nusa-signature": "0x" + signature.hex(),
+        }
+        if api_key:
+            headers["x-api-key"] = api_key
+        return headers
+
+
+class NusaClient:
+    """HTTP + JSON-RPC client for NUSA Layer-1 Node & Layer-2 Rollups."""
+
+    def __init__(
+        self,
+        rpc_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        chain_id: Optional[int] = None,
+        keypair: Optional[NusaKeypair] = None,
+        dry_run: Optional[bool] = None,
+        timeout: float = 10.0,
+        nonce_file: Optional[str] = None,
+        allowed_recipients: Optional[FrozenSet[str]] = None,
+    ):
+        self.rpc_url = (
+            rpc_url or os.getenv("NUSA_L1_RPC") or "http://127.0.0.1:8545"
+        ).rstrip("/")
+        self.api_key = (
+            api_key if api_key is not None else os.getenv("RPC_API_KEY", "").strip()
+        )
+        raw_chain_id = os.getenv("NUSA_CHAIN_ID") or os.getenv("CHAIN_ID") or str(NUSA_CHAIN_ID)
+        self.chain_id = int(chain_id if chain_id is not None else raw_chain_id)
+        self.dry_run = (
+            dry_run if dry_run is not None else parse_bool_env("DRY_RUN", True)
+        )
+        self.keypair = keypair or NusaKeypair.from_env_or_ephemeral(
+            allow_ephemeral=self.dry_run
+        )
+        self.timeout = timeout
+        self.allowed_recipients: FrozenSet[str] = (
+            frozenset(allowed_recipients)
+            if allowed_recipients is not None
+            else parse_allowed_recipients()
+        )
+        self.nonce_file = (
+            nonce_file
+            if nonce_file is not None
+            else os.getenv("NUSA_NONCE_FILE", "").strip() or None
+        )
+        self._nonce_lock = threading.Lock()
+        initial_nonce = int(time.time() * 1000)
+        if self.nonce_file and os.path.exists(self.nonce_file):
+            try:
+                with open(self.nonce_file, "r", encoding="utf-8") as fh:
+                    persisted = int((fh.read() or "0").strip())
+                if persisted > initial_nonce:
+                    initial_nonce = persisted
+            except (OSError, ValueError):
+                pass
+        self._nonce_counter = initial_nonce
+
+    def _persist_nonce_atomic(self, nonce: int) -> None:
+        if not self.nonce_file:
+            return
+        parent = os.path.dirname(os.path.abspath(self.nonce_file))
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".nusa_nonce_", dir=parent)
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(f"{nonce}\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.nonce_file)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    def next_nonce(self) -> int:
+        with self._nonce_lock:
+            self._nonce_counter += 1
+            self._persist_nonce_atomic(self._nonce_counter)
+            return self._nonce_counter
+
+    def validate_recipient(self, to_addr: str, dry_run: bool = True) -> None:
+        """Enforce operator allowlist (`ALLOWED_RECIPIENTS`) on outgoing transfers."""
+        bech32_decode(to_addr)
+        if self.allowed_recipients:
+            if to_addr not in self.allowed_recipients:
+                raise PermissionError(
+                    f"recipient {to_addr} is not in ALLOWED_RECIPIENTS"
+                )
+        elif not dry_run:
+            raise PermissionError(
+                "ALLOWED_RECIPIENTS must be configured when DRY_RUN=false"
+            )
+
+    def _base_headers(self) -> Dict[str, str]:
+        headers = {"content-type": "application/json"}
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
+        return headers
+
+    def json_rpc(self, method: str, params: Optional[List[Any]] = None) -> Any:
+        _require_http()
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params or [],
+        }
+        with httpx.Client(timeout=self.timeout) as client:
+            resp = client.post(
+                f"{self.rpc_url}/",
+                json=payload,
+                headers=self._base_headers(),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(f"JSON-RPC error ({method}): {data['error']}")
+        return data.get("result") if isinstance(data, dict) else data
+
+    def get_json(self, path: str) -> Any:
+        _require_http()
+        normalized = path if path.startswith("/") else f"/{path}"
+        headers: Dict[str, str] = {}
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
+        with httpx.Client(timeout=self.timeout) as client:
+            resp = client.get(f"{self.rpc_url}{normalized}", headers=headers)
+            resp.raise_for_status()
+            return resp.json()
+
+    def post_signed(
+        self,
+        path: str,
+        payload: Dict[str, Any],
+        dry_run: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        normalized = path if path.startswith("/") else f"/{path}"
+        body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        nonce = self.next_nonce()
+        timestamp = int(time.time())
+        headers = self.keypair.sign_http_headers(
+            method="POST",
+            path=normalized,
+            body_bytes=body_bytes,
+            nonce=nonce,
+            timestamp=timestamp,
+            api_key=self.api_key or None,
+            chain_id=self.chain_id,
+        )
+        headers["content-type"] = "application/json"
+
+        # Monotonic dry_run: HTTP/callers may force dry_run=True, never False when client is dry_run=True.
+        effective_dry_run = self.dry_run or bool(dry_run)
+        if effective_dry_run:
+            return {
+                "dry_run": True,
+                "method": "POST",
+                "path": normalized,
+                "signer": self.keypair.address,
+                "nonce": nonce,
+                "timestamp": timestamp,
+                "payload": payload,
+                "headers": {k: v for k, v in headers.items() if k != "x-api-key"},
+            }
+
+        _require_http()
+        with httpx.Client(timeout=self.timeout) as client:
+            resp = client.post(
+                f"{self.rpc_url}{normalized}",
+                content=body_bytes,
+                headers=headers,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    # ----- L1 JSON-RPC helpers -----
+
+    def get_balance(self, address: Optional[str] = None) -> int:
+        target = address or self.keypair.address
+        res = self.json_rpc("nusa_getBalance", [target])
+        return int(res)
+
+    def get_sequence(self, address: Optional[str] = None) -> int:
+        target = address or self.keypair.address
+        res = self.json_rpc("nusa_getSequence", [target])
+        return int(res)
+
+    def get_latest_block(self) -> Any:
+        return self.json_rpc("nusa_getLatestBlock", [])
+
+    def send_native_tx(
+        self,
+        to_addr: str,
+        amount: int,
+        fee: int = 1_000,
+        sequence: Optional[int] = None,
+        memo: bytes = b"",
+        dry_run: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        effective_dry_run = self.dry_run or bool(dry_run)
+        self.validate_recipient(to_addr, dry_run=effective_dry_run)
+        seq = 0 if (effective_dry_run and sequence is None) else (
+            self.get_sequence() if sequence is None else int(sequence)
+        )
+        signed_tx = self.keypair.sign_native_tx(
+            to_addr=to_addr,
+            amount=amount,
+            fee=fee,
+            sequence=seq,
+            memo=memo,
+            chain_id=self.chain_id,
+        )
+        if effective_dry_run:
+            return {
+                "dry_run": True,
+                "tx_hash": signed_tx.tx_hash,
+                "from": signed_tx.from_addr,
+                "to": signed_tx.to_addr,
+                "amount": signed_tx.amount,
+                "fee": signed_tx.fee,
+                "sequence": signed_tx.sequence,
+                "chain_id": signed_tx.chain_id,
+                "raw_hex": signed_tx.raw_hex,
+            }
+        tx_hash = self.json_rpc("nusa_sendRawTx", [signed_tx.raw_hex])
+        return {"dry_run": False, "tx_hash": tx_hash}
+
+    # ----- L2 Rollups REST helpers -----
+
+    def list_rollups(self) -> List[Dict[str, Any]]:
+        res = self.get_json("/rollups")
+        return list(res.get("data") or [])
+
+    def get_rollup(self, rollup_id: str) -> Dict[str, Any]:
+        safe_id = sanitize_path_segment(rollup_id, "rollup_id")
+        res = self.get_json(f"/rollups/{safe_id}")
+        return dict(res.get("data") or {})
+
+    def get_rollup_state(self, rollup_id: str) -> Dict[str, Any]:
+        safe_id = sanitize_path_segment(rollup_id, "rollup_id")
+        res = self.get_json(f"/rollups/{safe_id}/state")
+        return dict(res.get("data") or {})
+
+    def get_rollup_batch(self, rollup_id: str, batch_id: int) -> Dict[str, Any]:
+        safe_id = sanitize_path_segment(rollup_id, "rollup_id")
+        res = self.get_json(f"/rollups/{safe_id}/batch/{int(batch_id)}")
+        return dict(res.get("data") or {})
+
+    def get_rollup_stats(self) -> Dict[str, Any]:
+        res = self.get_json("/rollups/stats")
+        return dict(res.get("data") or {})
+
+    def submit_fraud_proof(
+        self,
+        rollup_id: str,
+        batch_id: int,
+        proof_bytes: bytes,
+        dry_run: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        payload = {
+            "rollup_id": rollup_id,
+            "batch_id": int(batch_id),
+            "proof": list(proof_bytes),
+        }
+        return self.post_signed("/rollups/proof/fraud", payload, dry_run=dry_run)
+
+    def submit_rollup_tx(
+        self,
+        rollup_id: str,
+        to_addr: str,
+        value: int,
+        data: bytes = b"",
+        dry_run: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        payload = {
+            "rollup_id": rollup_id,
+            "from": self.keypair.address,
+            "to": to_addr,
+            "value": int(value),
+            "data": list(data),
+        }
+        return self.post_signed("/rollups/transaction/submit", payload, dry_run=dry_run)
+
+    # ----- DEX & Oracle REST helpers -----
+
+    def get_dex_pools(self) -> Dict[str, Any]:
+        return dict(self.get_json("/dex/pools"))
+
+    def get_dex_pool(self, pool_id: str) -> Dict[str, Any]:
+        safe_pool = sanitize_path_segment(pool_id, "pool_id")
+        return dict(self.get_json(f"/dex/pool/{safe_pool}"))
+
+    def get_dex_quote(
+        self, pool_id: str, token_in: str, amount_in: int
+    ) -> Dict[str, Any]:
+        safe_pool = sanitize_path_segment(pool_id, "pool_id")
+        safe_token = sanitize_path_segment(token_in, "token_in")
+        return dict(self.get_json(f"/dex/quote/{safe_pool}/{safe_token}/{int(amount_in)}"))
+
+    def submit_dex_swap(
+        self,
+        pool_id: str,
+        token_in: str,
+        amount_in: int,
+        min_amount_out: int = 1,
+        dry_run: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        sanitize_path_segment(pool_id, "pool_id")
+        sanitize_path_segment(token_in, "token_in")
+        payload = {
+            "pool_id": pool_id,
+            "trader": self.keypair.address,
+            "token_in": token_in,
+            "amount_in": int(amount_in),
+            "min_amount_out": int(min_amount_out),
+        }
+        return self.post_signed("/dex/swap", payload, dry_run=dry_run)
+
+    def get_oracle_price(self, asset: str = "NUSA") -> Dict[str, Any]:
+        safe_asset = sanitize_path_segment(asset, "asset")
+        return dict(self.get_json(f"/oracle/price?asset={safe_asset}"))

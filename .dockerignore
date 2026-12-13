@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+!.env.example
+data
+**/node_modules
+**/.venv
+**/venv
+**/target
+**/.dart_tool

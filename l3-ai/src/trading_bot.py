@@ -1,0 +1,487 @@
+"""NUSA Chain Layer-3 AI Trading Bot (Connected to L1 DEX/Oracle & L2 Rollups)."""
+
+from __future__ import annotations
+
+from collections import deque
+from enum import Enum
+import math
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+try:
+    from fastapi import FastAPI, HTTPException  # type: ignore
+    import uvicorn  # type: ignore
+except ImportError:  # pragma: no cover - host unittest without fastapi
+    FastAPI = None  # type: ignore
+    HTTPException = Exception  # type: ignore
+    uvicorn = None  # type: ignore
+
+_SRC_DIR = str(Path(__file__).resolve().parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from nusa_client import BASE_UNITS_PER_NUSA, NusaClient  # noqa: E402
+from security import (  # noqa: E402
+    AnalyzeRequest,
+    ApiKeyAuthMiddleware,
+    MAX_BODY_BYTES,
+    MaxBodySizeMiddleware,
+    TradeRequest,
+    sanitize_path_segment,
+    validate_hex_data,
+)
+
+MAX_HISTORY_LEN = 1000
+MAX_ALLOWED_SLIPPAGE_BPS = 500
+_RISK_MULTIPLIERS = {
+    "low": 0.25,
+    "medium": 0.50,
+    "high": 1.00,
+}
+
+
+class Strategy(Enum):
+    MOMENTUM = "momentum"
+    MEAN_REVERSION = "mean_reversion"
+
+
+class AITradingBot:
+    """Autonomous L3 trading agent querying live L1/L2 state and signing real txs."""
+
+    def __init__(
+        self,
+        client: NusaClient,
+        max_trade_amount: Optional[int] = None,
+        max_daily_volume: Optional[int] = None,
+        risk_level: Optional[str] = None,
+        max_slippage_bps: Optional[int] = None,
+        max_oracle_deviation_bps: Optional[int] = None,
+    ) -> None:
+        self.client = client
+        self.default_pool_id = os.getenv("TRADING_POOL_ID", "").strip()
+        self.default_rollup_id = os.getenv("TRADING_ROLLUP_ID", "").strip()
+
+        raw_slippage = (
+            max_slippage_bps
+            if max_slippage_bps is not None
+            else int(os.getenv("TRADING_MAX_SLIPPAGE_BPS", "100"))
+        )
+        if raw_slippage <= 0 or raw_slippage > MAX_ALLOWED_SLIPPAGE_BPS:
+            raise ValueError(
+                f"max_slippage_bps must be in 1..={MAX_ALLOWED_SLIPPAGE_BPS}"
+            )
+        self.max_slippage_bps = int(raw_slippage)
+
+        raw_risk = (
+            risk_level
+            if risk_level is not None
+            else os.getenv("TRADING_RISK_LEVEL", "medium")
+        ).strip().lower()
+        if raw_risk not in _RISK_MULTIPLIERS:
+            raise ValueError(
+                f"invalid risk_level {raw_risk!r}; expected one of {sorted(_RISK_MULTIPLIERS)}"
+            )
+        self.risk_level = raw_risk
+        self.risk_fraction = _RISK_MULTIPLIERS[self.risk_level]
+
+        self.max_trade_amount = int(
+            max_trade_amount
+            if max_trade_amount is not None
+            else os.getenv("MAX_TRADE_AMOUNT", "1000000")
+        )
+        self.max_daily_volume = int(
+            max_daily_volume
+            if max_daily_volume is not None
+            else os.getenv("MAX_DAILY_VOLUME", "10000000")
+        )
+        if self.max_trade_amount <= 0 or self.max_daily_volume <= 0:
+            raise ValueError("MAX_TRADE_AMOUNT and MAX_DAILY_VOLUME must be > 0")
+
+        self.max_oracle_deviation_bps = int(
+            max_oracle_deviation_bps
+            if max_oracle_deviation_bps is not None
+            else os.getenv("MAX_ORACLE_DEVIATION_BPS", "500")
+        )
+        if self.max_oracle_deviation_bps <= 0:
+            raise ValueError("MAX_ORACLE_DEVIATION_BPS must be > 0")
+
+        self._lock = threading.Lock()
+        self.price_history: Deque[float] = deque(maxlen=MAX_HISTORY_LEN)
+        self.trade_history: Deque[Dict[str, Any]] = deque(maxlen=MAX_HISTORY_LEN)
+        self._daily_volumes: List[Tuple[int, int]] = []
+
+    def effective_max_trade_amount(self) -> int:
+        return max(1, int(self.max_trade_amount * self.risk_fraction))
+
+    def _rolling_daily_volume_locked(self, now_ts: int) -> int:
+        cutoff = now_ts - 86_400
+        self._daily_volumes = [(t, amt) for (t, amt) in self._daily_volumes if t >= cutoff]
+        return sum(amt for _, amt in self._daily_volumes)
+
+    @staticmethod
+    def _pool_spot_price(pool_data: Dict[str, Any]) -> Optional[float]:
+        prices = pool_data.get("prices")
+        if isinstance(prices, dict) and prices.get("token_a_to_b") is not None:
+            try:
+                p = float(prices["token_a_to_b"])
+                if math.isfinite(p) and p > 0:
+                    return p
+            except (TypeError, ValueError):
+                pass
+        res_a = int(pool_data.get("reserve_a", 0))
+        res_b = int(pool_data.get("reserve_b", 0))
+        if res_a <= 0 or res_b <= 0:
+            return None
+        default_decimals = {"NUSA": 12, "NUSD": 12, "USDC": 6, "USDT": 6}
+        if "decimals_a" in pool_data and "decimals_b" in pool_data:
+            dec_a = int(pool_data["decimals_a"])
+            dec_b = int(pool_data["decimals_b"])
+        elif "token_a" in pool_data and "token_b" in pool_data:
+            dec_a = default_decimals.get(str(pool_data["token_a"]).upper(), 12)
+            dec_b = default_decimals.get(str(pool_data["token_b"]).upper(), 12)
+        else:
+            dec_a = 0
+            dec_b = 0
+        return (res_b / (10 ** dec_b)) / (res_a / (10 ** dec_a))
+
+    def analyze_market(self, price_history: List[float]) -> Dict[str, Any]:
+        if len(price_history) < 20:
+            return {"signal": "HOLD", "confidence": 0.0}
+
+        sma_20 = sum(price_history[-20:]) / 20.0
+        current_price = float(price_history[-1])
+
+        signal = "HOLD"
+        confidence = 0.5
+        if current_price > sma_20:
+            signal = "BUY"
+            confidence = 0.8
+        elif current_price < sma_20:
+            signal = "SELL"
+            confidence = 0.8
+
+        return {
+            "signal": signal,
+            "confidence": confidence,
+            "current_price": current_price,
+            "sma_20": sma_20,
+        }
+
+    def fetch_market_snapshot(
+        self,
+        pool_id: Optional[str] = None,
+        rollup_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        target_pool = (pool_id or self.default_pool_id).strip()
+        target_rollup = (rollup_id or self.default_rollup_id).strip()
+        if target_pool:
+            sanitize_path_segment(target_pool, "pool_id")
+        if target_rollup:
+            sanitize_path_segment(target_rollup, "rollup_id")
+
+        l1_balance = self.client.get_balance()
+        pools_resp = self.client.get_dex_pools()
+        pools = pools_resp.get("pools") or []
+
+        selected_pool: Optional[Dict[str, Any]] = None
+        if target_pool:
+            for pool in pools:
+                if pool.get("pool_id") == target_pool:
+                    selected_pool = pool
+                    break
+        elif pools:
+            selected_pool = pools[0]
+
+        oracle_price: Optional[float] = None
+        try:
+            oracle_resp = self.client.get_oracle_price("NUSA")
+            raw_oracle = oracle_resp.get("price_usd")
+            if raw_oracle is not None:
+                oracle_price = float(raw_oracle)
+        except Exception:
+            oracle_price = None
+
+        spot_price: Optional[float] = None
+        if selected_pool is not None:
+            spot_price = self._pool_spot_price(selected_pool)
+
+        observed_price = spot_price if spot_price is not None else oracle_price
+        with self._lock:
+            if observed_price is not None and math.isfinite(observed_price) and observed_price > 0:
+                self.price_history.append(observed_price)
+            hist_snapshot = list(self.price_history)
+
+        l2_state: Optional[Dict[str, Any]] = None
+        if target_rollup:
+            try:
+                l2_state = self.client.get_rollup_state(target_rollup)
+            except Exception:
+                l2_state = None
+
+        analysis = self.analyze_market(hist_snapshot)
+        return {
+            "trader": self.client.keypair.address,
+            "dry_run": self.client.dry_run,
+            "risk_level": self.risk_level,
+            "effective_max_trade_amount": self.effective_max_trade_amount(),
+            "l1_balance_base_units": str(l1_balance),
+            "l1_balance_nusa": l1_balance / BASE_UNITS_PER_NUSA,
+            "selected_pool": selected_pool,
+            "pool_count": len(pools),
+            "oracle_price_usd": oracle_price,
+            "spot_price": spot_price,
+            "analysis": analysis,
+            "l2_rollup_id": target_rollup or None,
+            "l2_state": l2_state,
+        }
+
+    def _check_oracle_circuit_breaker(self, pool_id: str, token_in: str) -> None:
+        pool = self.client.get_dex_pool(pool_id)
+        pool_data = pool.get("pool") if isinstance(pool.get("pool"), dict) else pool
+        spot_price = self._pool_spot_price(pool_data)
+        if spot_price is None or not math.isfinite(spot_price) or spot_price <= 0:
+            raise RuntimeError("oracle circuit breaker: pool reserves must be positive")
+
+        token_a = str(pool_data.get("token_a") or "NUSA").upper()
+        token_b = str(pool_data.get("token_b") or "USDC").upper()
+
+        def _fetch_usd(asset: str) -> float:
+            if asset in ("USD", "USDC", "USDT"):
+                return 1.0
+            try:
+                oracle_resp = self.client.get_oracle_price(asset)
+            except Exception as exc:
+                raise RuntimeError(f"oracle circuit breaker: failed to fetch oracle price for {asset}: {exc}") from exc
+            raw_oracle = oracle_resp.get("price_usd")
+            if raw_oracle is None:
+                raise RuntimeError(f"oracle circuit breaker: oracle price_usd unavailable for {asset}")
+            val = float(raw_oracle)
+            if not math.isfinite(val) or val <= 0:
+                raise RuntimeError(f"oracle circuit breaker: invalid oracle price for {asset}")
+            return val
+
+        price_a = _fetch_usd(token_a)
+        price_b = _fetch_usd(token_b)
+        oracle_price = price_a / price_b
+
+        deviation_bps = abs(spot_price - oracle_price) / oracle_price * 10_000.0
+        if deviation_bps > self.max_oracle_deviation_bps:
+            raise RuntimeError(
+                f"oracle circuit breaker: AMM spot ({spot_price:.6f}) deviates "
+                f"{deviation_bps:.1f} bps from L1 oracle ({oracle_price:.6f}), "
+                f"limit {self.max_oracle_deviation_bps} bps"
+            )
+
+    def execute_trade(
+        self,
+        mode: str = "dex",
+        pool_id: Optional[str] = None,
+        rollup_id: Optional[str] = None,
+        token_in: str = "NUSA",
+        amount_in: int = 0,
+        to_address: Optional[str] = None,
+        data: bytes = b"",
+        min_amount_out: Optional[int] = None,
+        dry_run: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        if isinstance(amount_in, bool) or not isinstance(amount_in, int) or amount_in <= 0:
+            raise ValueError("amount_in must be > 0 (base units)")
+
+        # Monotonic dry_run: HTTP/callers may never turn off client.dry_run=True.
+        effective_dry_run = self.client.dry_run or bool(dry_run)
+        ts = int(time.time())
+
+        max_tx = self.effective_max_trade_amount()
+        if amount_in > max_tx:
+            raise ValueError(
+                f"amount_in {amount_in} exceeds risk-adjusted MAX_TRADE_AMOUNT ({max_tx} for risk_level={self.risk_level})"
+            )
+
+        reservation = (ts, int(amount_in))
+        with self._lock:
+            daily_vol = self._rolling_daily_volume_locked(ts)
+            if daily_vol + amount_in > self.max_daily_volume:
+                raise ValueError(
+                    f"trade would exceed MAX_DAILY_VOLUME ({daily_vol + amount_in} > {self.max_daily_volume})"
+                )
+            self._daily_volumes.append(reservation)
+
+        try:
+            if mode == "rollup":
+                target_rollup = (rollup_id or self.default_rollup_id).strip()
+                if not target_rollup:
+                    raise ValueError("rollup_id is required for mode='rollup'")
+                sanitize_path_segment(target_rollup, "rollup_id")
+                recipient = (to_address or self.client.keypair.address).strip()
+                # Fail closed on unauthorized recipients.
+                if to_address is not None or not effective_dry_run or self.client.allowed_recipients:
+                    self.client.validate_recipient(recipient, dry_run=effective_dry_run)
+
+                receipt = self.client.submit_rollup_tx(
+                    rollup_id=target_rollup,
+                    to_addr=recipient,
+                    value=int(amount_in),
+                    data=data,
+                    dry_run=effective_dry_run,
+                )
+                record = {
+                    "timestamp": ts,
+                    "mode": "rollup",
+                    "rollup_id": target_rollup,
+                    "to": recipient,
+                    "amount_in": str(amount_in),
+                    "dry_run": effective_dry_run,
+                    "receipt": receipt,
+                }
+                with self._lock:
+                    self.trade_history.append(record)
+                return record
+
+            if mode != "dex":
+                raise ValueError(f"Unsupported trade mode: {mode}")
+
+            sanitize_path_segment(token_in, "token_in")
+            target_pool = (pool_id or self.default_pool_id).strip()
+            if not target_pool:
+                pools = self.client.get_dex_pools().get("pools") or []
+                if not pools:
+                    raise RuntimeError("No DEX liquidity pools available on L1")
+                target_pool = str(pools[0]["pool_id"])
+            sanitize_path_segment(target_pool, "pool_id")
+
+            self._check_oracle_circuit_breaker(target_pool, token_in)
+
+            if min_amount_out is None:
+                quote = self.client.get_dex_quote(target_pool, token_in, int(amount_in))
+                quoted_out = int(quote.get("amount_out", 0))
+                if quoted_out <= 0:
+                    raise ValueError("swap rejected: quoted_out <= 0")
+                slippage_factor = max(0, 10_000 - self.max_slippage_bps)
+                min_amount_out = (quoted_out * slippage_factor) // 10_000
+                if min_amount_out <= 1:
+                    raise ValueError("swap rejected: computed min_amount_out <= 1 violates slippage floor")
+            else:
+                if int(min_amount_out) <= 1:
+                    raise ValueError("swap rejected: min_amount_out <= 1 violates slippage floor")
+
+            receipt = self.client.submit_dex_swap(
+                pool_id=target_pool,
+                token_in=token_in,
+                amount_in=int(amount_in),
+                min_amount_out=int(min_amount_out),
+                dry_run=effective_dry_run,
+            )
+            record = {
+                "timestamp": ts,
+                "mode": "dex",
+                "pool_id": target_pool,
+                "token_in": token_in,
+                "amount_in": str(amount_in),
+                "min_amount_out": str(min_amount_out),
+                "dry_run": effective_dry_run,
+                "receipt": receipt,
+            }
+            with self._lock:
+                self.trade_history.append(record)
+            return record
+        except Exception:
+            with self._lock:
+                try:
+                    self._daily_volumes.remove(reservation)
+                except ValueError:
+                    pass
+            raise
+
+    def get_performance(self) -> Dict[str, Any]:
+        l1_balance: Optional[str] = None
+        rpc_error: Optional[str] = None
+        try:
+            l1_balance = str(self.client.get_balance())
+        except Exception as exc:
+            rpc_error = str(exc)
+
+        with self._lock:
+            trades_snapshot = list(self.trade_history)
+
+        return {
+            "trader": self.client.keypair.address,
+            "dry_run": self.client.dry_run,
+            "risk_level": self.risk_level,
+            "l1_balance_base_units": l1_balance,
+            "total_trades": len(trades_snapshot),
+            "trades": trades_snapshot[-50:],
+            "rpc_error": rpc_error,
+        }
+
+
+nusa_client = NusaClient()
+bot = AITradingBot(nusa_client)
+
+if FastAPI is not None:
+    app = FastAPI(title="NUSA AI Trading", version="0.3.0")
+    app.add_middleware(ApiKeyAuthMiddleware, api_key_env="L3_API_KEY")
+    app.add_middleware(MaxBodySizeMiddleware, max_bytes=MAX_BODY_BYTES)
+
+    @app.get("/health")
+    def health() -> Dict[str, Any]:
+        return {
+            "status": "healthy",
+            "service": "nusa-l3-trading",
+            "dry_run": nusa_client.dry_run,
+        }
+
+    @app.get("/market")
+    def market(
+        pool_id: Optional[str] = None,
+        rollup_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        try:
+            return bot.fetch_market_snapshot(pool_id=pool_id, rollup_id=rollup_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/performance")
+    def performance() -> Dict[str, Any]:
+        return bot.get_performance()
+
+    @app.post("/analyze")
+    def analyze(payload: AnalyzeRequest) -> Dict[str, Any]:
+        if payload.prices is None:
+            with bot._lock:
+                prices = list(bot.price_history)
+        else:
+            prices = [float(p) for p in payload.prices]
+        return bot.analyze_market(prices)
+
+    @app.post("/trade")
+    def trade(payload: TradeRequest) -> Dict[str, Any]:
+        data_bytes = validate_hex_data(payload.data)
+        try:
+            return bot.execute_trade(
+                mode=payload.mode,
+                pool_id=payload.pool_id,
+                rollup_id=payload.rollup_id,
+                token_in=payload.token_in,
+                amount_in=payload.amount_in,
+                to_address=payload.to_address,
+                data=data_bytes,
+                min_amount_out=payload.min_amount_out,
+                dry_run=payload.dry_run,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+else:  # pragma: no cover
+    app = None
+
+
+if __name__ == "__main__":
+    if uvicorn is None or app is None:
+        raise RuntimeError("fastapi and uvicorn are required to run the HTTP server")
+    port = int(os.getenv("NUSA_AI_PORT", "8000"))
+    uvicorn.run(app, host="0.0.0.0", port=port)

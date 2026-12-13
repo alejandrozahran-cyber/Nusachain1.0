@@ -1,0 +1,128 @@
+# Binaries
+*.exe
+*.dll
+*.so
+*.dylib
+nusa-node
+nusa-cli
+ubi-server
+l1-core/bin/
+
+# Go
+*.test
+*.out
+vendor/
+go-events.jsonl
+
+# Rust
+target/
+# Cargo.lock is intentionally tracked for deterministic Mainnet builds
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.Python
+env/
+venv/
+.venv/
+*.pyc
+
+# Node.js
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+package-lock.json
+
+# Flutter/Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+build/
+*.g.dart
+*.freezed.dart
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
+.AppleDouble
+.LSOverride
+
+# Data & Database
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.bak
+*.tmp
+
+# Backup Files
+*.backup
+*..backup
+*.bak
+*_OLD*
+*.old
+*_BACKUP*
+*.orig
+
+# Secrets & Wallets 🔐 CRITICAL!
+keys/
+keys/*
+multisig/
+*.key
+*.pem
+*.p12
+*.pfx
+keystore.json
+wallet.json
+mnemonic.txt
+seed.txt
+*.wallet
+private_keys/
+alloc.json
+# Testnet genesis boleh di-push, mainnet genesis.json JANGAN pernah di-commit
+genesis.json
+config.local.yaml
+config/*.json
+config/*.env
+.env
+.env.*
+.env.local
+.env.*.local
+
+# Benchmark & Test Results
+benchmark_results/
+test_results/
+*.bench
+*.profraw
+*.profdata
+
+# Build & Distribution
+dist/
+build/
+out/
+*.wasm
+*.wat
+
+# Temporary Files
+*.swp
+*.swo
+*~
+.*.swp
+.*.swo
+!.env.example
+
+# Wallet keyfiles (encrypted or not, never commit)
+nusa-wallet-key.json
+*-key.json
+wallet-app/dev-wallet.json

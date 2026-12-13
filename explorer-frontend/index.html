@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; base-uri 'self'; form-action 'none';" />
+  <meta name="theme-color" content="#09090B" />
+  <title>NUSA SCAN — Nusa Chain Block Explorer</title>
+  <link rel="icon" type="image/svg+xml" href="assets/nusa.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Poppins:wght@400;500;600;700&display=swap" />
+  <link rel="stylesheet" href="styles.css" />
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+
+  <!-- Sticky Top Navigation Bar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button type="button" class="brand" id="brandHomeBtn" aria-label="NUSA SCAN Overview">
+          <img src="assets/nusa.svg" alt="NUSA" class="brand-logo" />
+          <div class="brand-text">
+            <span class="brand-title">NUSA SCAN</span>
+            <span class="brand-subtitle">Nusa Chain Explorer</span>
+          </div>
+        </button>
+
+        <div class="network-badge is-connecting" id="networkBadge" title="Live network connection status">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span id="networkBadgeLabel">Connecting</span>
+          <span class="network-chain-id mono" id="networkChainId">1313376900</span>
+        </div>
+      </div>
+
+      <nav class="main-nav" aria-label="Explorer sections" role="tablist">
+        <button type="button" class="nav-tab is-active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="blocks">Blocks</button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="transactions">Transactions</button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="validators">Validators</button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="tokenomics">Tokenomics &amp; UBI</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button type="button" class="icon-btn" id="refreshBtn" title="Refresh live data" aria-label="Refresh live data">
+          <span class="btn-icon" aria-hidden="true">↻</span>
+          <span class="hide-sm">Refresh</span>
+        </button>
+        <button type="button" class="icon-btn" id="openSettingsBtn" title="Configure API &amp; RPC endpoints" aria-label="Configure endpoints">
+          <span class="btn-icon" aria-hidden="true">⚙</span>
+          <span class="hide-md">Endpoints</span>
+        </button>
+        <a class="wallet-cta" href="../web-wallet/index.html" target="_blank" rel="noopener noreferrer">
+          <span>Open Web Wallet</span>
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Connection / Offline Banner (hidden when healthy) -->
+    <div class="alert-banner hidden" id="connectionBanner" role="status">
+      <div class="alert-content">
+        <span class="alert-dot" aria-hidden="true"></span>
+        <span id="connectionBannerText">Unable to reach explorer API.</span>
+      </div>
+      <button type="button" class="btn-ghost-sm" id="bannerConfigBtn">Configure Endpoints</button>
+    </div>
+
+    <!-- Hero Universal Search Bar -->
+    <section class="hero-search" aria-label="Universal blockchain search">
+      <div class="hero-header">
+        <div>
+          <p class="eyebrow">NUSA L1 · BFT FINALITY · ZERO-GAS UBI &amp; DEFI</p>
+          <h1>Explore the Nusa Chain Ledger</h1>
+        </div>
+        <div class="hero-meta mono" id="heroSyncMeta">Syncing tip…</div>
+      </div>
+
+      <form class="search-shell" id="searchForm" autocomplete="off">
+        <span class="search-icon" aria-hidden="true">⌕</span>
+        <input
+          type="text"
+          id="globalSearchInput"
+          class="search-input mono"
+          placeholder="Search by Block Height (e.g. 120), Tx Hash (0x…), Address (nusa1…), or Validator"
+          aria-label="Search blocks, transactions, or addresses"
+          spellcheck="false"
+        />
+        <button type="button" class="search-clear hidden" id="clearSearchBtn" aria-label="Clear search">✕</button>
+        <kbd class="kbd-hint" title="Press / to focus">/</kbd>
+        <button type="submit" class="btn-primary">Search</button>
+      </form>
+
+      <div class="search-feedback hidden" id="searchFeedback" role="alert"></div>
+
+      <div class="recent-searches hidden" id="recentSearches">
+        <span class="recent-label">Recent:</span>
+        <div class="recent-chips" id="recentChips"></div>
+        <button type="button" class="btn-text-xs" id="clearRecentBtn">Clear</button>
+      </div>
+    </section>
+
+    <!-- TAB 1: OVERVIEW -->
+    <section class="tab-panel" id="panel-overview" data-panel="overview">
+      <!-- 4 Main KPI Cards -->
+      <div class="kpi-grid" aria-label="Network KPIs">
+        <!-- KPI 1: Latest Block Height -->
+        <article class="glass-card kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Latest Block Height</span>
+            <span class="pill pill-emerald" id="kpiFinality">BFT Finalized</span>
+          </div>
+          <div class="kpi-value mono skeleton" id="kpiHeight">#—</div>
+          <div class="kpi-sub">
+            <span>Avg Block Time: <strong class="mono" id="kpiBlockTime">—</strong></span>
+            <span class="sep">·</span>
+            <span class="live-age" id="kpiTipAge" data-ts="">—</span>
+          </div>
+        </article>
+
+        <!-- KPI 2: Total Transactions & Live TPS -->
+        <article class="glass-card kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Recent Txs &amp; Live TPS</span>
+            <span class="pill pill-rose" id="kpiTpsBadge">LIVE TPS</span>
+          </div>
+          <div class="kpi-value mono skeleton" id="kpiTps">— TPS</div>
+          <div class="kpi-sub">
+            <span>Window Txs: <strong class="mono" id="kpiTxTotal">—</strong></span>
+            <span class="sep">·</span>
+            <span>Latest Block: <strong class="mono" id="kpiLatestBlockTx">—</strong></span>
+          </div>
+        </article>
+
+        <!-- KPI 3: Circulating / Max Supply -->
+        <article class="glass-card kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">Circulating / Max Supply</span>
+            <span class="pill pill-chrome mono" id="kpiMintedPct">—%</span>
+          </div>
+          <div class="kpi-value mono skeleton" id="kpiSupply">— / 19M NUSA</div>
+          <div class="progress-track" aria-label="Minted supply progress">
+            <div class="progress-fill progress-rose-emerald" id="supplyProgressBar"></div>
+          </div>
+          <div class="kpi-sub">
+            <span>Burned: <strong class="mono" id="kpiBurned">—</strong></span>
+            <span class="sep">·</span>
+            <span>Next Halving: <strong class="mono" id="kpiHalvingCountdown">—</strong></span>
+          </div>
+        </article>
+
+        <!-- KPI 4: UBI Pool & Validators -->
+        <article class="glass-card kpi-card">
+          <div class="kpi-top">
+            <span class="kpi-label">UBI Pool &amp; Validators</span>
+            <span class="pill pill-cyan mono" id="kpiValidatorCount">— Active</span>
+          </div>
+          <div class="kpi-value mono skeleton" id="kpiUbiBalance">— NUSA</div>
+          <div class="kpi-sub">
+            <span>Account: <code class="clickable-inline" id="kpiUbiPoolAddr">system:ubi-pool</code></span>
+            <span class="sep">·</span>
+            <span>Claims Ready: <strong class="mono" id="kpiUbiClaims">—</strong></span>
+          </div>
+        </article>
+      </div>
+
+      <!-- Lightweight Pure SVG Network Activity Chart -->
+      <section class="glass-card chart-card" aria-label="Network block activity chart">
+        <div class="section-header">
+          <div>
+            <h2>Network Activity <span class="muted-tag">Latest Blocks</span></h2>
+            <p class="section-sub">Transactions &amp; module operations finalized per block (hover bars to inspect)</p>
+          </div>
+          <div class="chart-stats mono">
+            <span>Peak: <strong id="chartPeakTx">0 tx</strong></span>
+            <span class="sep">·</span>
+            <span>Avg: <strong id="chartAvgTx">0.0 tx/blk</strong></span>
+          </div>
+        </div>
+        <div class="chart-wrapper" id="chartWrapper">
+          <svg id="activityChart" class="activity-svg" viewBox="0 0 760 170" preserveAspectRatio="none" role="img" aria-label="Block activity bar chart"></svg>
+          <div class="chart-tooltip hidden" id="chartTooltip" role="status"></div>
+        </div>
+      </section>
+
+      <!-- Dual-Column Live Feed -->
+      <div class="dual-feed">
+        <!-- Left Column: Latest Blocks -->
+        <section class="glass-card feed-card" aria-label="Latest blocks">
+          <div class="section-header">
+            <div class="header-with-dot">
+              <span class="pulse-dot-sm" aria-hidden="true"></span>
+              <h2>Latest Blocks</h2>
+            </div>
+            <button type="button" class="link-btn" data-jump-tab="blocks">View all blocks →</button>
+          </div>
+          <div class="feed-list" id="overviewBlocksList">
+            <div class="skeleton-row"></div>
+            <div class="skeleton-row"></div>
+            <div class="skeleton-row"></div>
+            <div class="skeleton-row"></div>
+          </div>
+        </section>
+
+        <!-- Right Column: Latest Transactions -->
+        <section class="glass-card feed-card" aria-label="Latest transactions">
+          <div class="section-header">
+            <div class="header-with-dot">
+              <span class="pulse-dot-sm pulse-cyan" aria-hidden="true"></span>
+              <h2>Latest Transactions</h2>
+            </div>
+            <button type="button" class="link-btn" data-jump-tab="transactions">View all txns →</button>
+          </div>
+          <div class="feed-list" id="overviewTxsList">
+            <div class="skeleton-row"></div>
+            <div class="skeleton-row"></div>
+            <div class="skeleton-row"></div>
+            <div class="skeleton-row"></div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 2: BLOCKS -->
+    <section class="tab-panel hidden" id="panel-blocks" data-panel="blocks">
+      <div class="glass-card">
+        <div class="section-header">
+          <div>
+            <h2>Blocks</h2>
+            <p class="section-sub">Click any block height or hash to inspect transactions, module ops, and state commitment.</p>
+          </div>
+          <div class="controls-row">
+            <label for="blocksLimitSelect" class="muted-label">Rows:</label>
+            <select id="blocksLimitSelect" class="select-ctrl mono">
+              <option value="20" selected>20</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Height</th>
+                <th>Age</th>
+                <th>Block Hash</th>
+                <th>Proposer / Consensus</th>
+                <th>Txns</th>
+                <th>Block Reward</th>
+              </tr>
+            </thead>
+            <tbody id="blocksTableBody">
+              <tr><td colspan="6" class="table-empty">Loading blocks…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: TRANSACTIONS -->
+    <section class="tab-panel hidden" id="panel-transactions" data-panel="transactions">
+      <div class="glass-card">
+        <div class="section-header wrap-header">
+          <div>
+            <h2>Recent Transactions &amp; Module Operations</h2>
+            <p class="section-sub">Aggregated from latest finalized blocks (native transfers + L1 DeFi, UBI, Staking &amp; Wasm operations).</p>
+          </div>
+          <div class="filter-pills" id="txTypeFilters" role="group" aria-label="Filter transactions by type">
+            <button type="button" class="filter-chip is-active" data-tx-filter="all">All</button>
+            <button type="button" class="filter-chip" data-tx-filter="transfer">Transfer</button>
+            <button type="button" class="filter-chip" data-tx-filter="ubi">UBI Claim</button>
+            <button type="button" class="filter-chip" data-tx-filter="dex">DEX Swap</button>
+            <button type="button" class="filter-chip" data-tx-filter="stake">Stake</button>
+            <button type="button" class="filter-chip" data-tx-filter="nusd">NUSD Mint</button>
+            <button type="button" class="filter-chip" data-tx-filter="wasm">Wasm Deploy</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Tx Hash / Op ID</th>
+                <th>Type</th>
+                <th>Block</th>
+                <th>From → To / Route</th>
+                <th>Amount</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="txsTableBody">
+              <tr><td colspan="6" class="table-empty">Scanning recent blocks…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: VALIDATORS -->
+    <section class="tab-panel hidden" id="panel-validators" data-panel="validators">
+      <div class="validator-summary-grid" id="validatorSummaryGrid">
+        <div class="glass-card mini-stat">
+          <span class="kpi-label">Active Validators</span>
+          <strong class="mono" id="valActiveCount">—</strong>
+        </div>
+        <div class="glass-card mini-stat">
+          <span class="kpi-label">Total Voting Weight</span>
+          <strong class="mono" id="valTotalWeight">—</strong>
+        </div>
+        <div class="glass-card mini-stat">
+          <span class="kpi-label">Quorum Threshold (+2/3)</span>
+          <strong class="mono" id="valQuorumWeight">—</strong>
+        </div>
+        <div class="glass-card mini-stat">
+          <span class="kpi-label">Epoch &amp; Peers</span>
+          <strong class="mono" id="valEpochPeers">—</strong>
+        </div>
+      </div>
+
+      <div class="glass-card">
+        <div class="section-header">
+          <div>
+            <h2>Top-50 BFT Validator Set</h2>
+            <p class="section-sub">Stake-weighted Tendermint/BFT quorum rotation with deterministic commit liveness tracking.</p>
+          </div>
+          <span class="pill pill-chrome mono" id="valMinStakeBadge">Min Stake: —</span>
+        </div>
+
+        <div class="info-notice hidden" id="singleNodeNotice"></div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Validator Address</th>
+                <th>Total Stake</th>
+                <th>Voting Power</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="validatorsTableBody">
+              <tr><td colspan="5" class="table-empty">Loading validator set…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: TOKENOMICS & UBI -->
+    <section class="tab-panel hidden" id="panel-tokenomics" data-panel="tokenomics">
+      <div class="tokenomics-grid">
+        <!-- Supply Breakdown -->
+        <article class="glass-card">
+          <div class="section-header">
+            <div>
+              <h2>NUSA Supply &amp; Deflation Model</h2>
+              <p class="section-sub">Fixed 19,000,000 NUSA hard cap · 12 decimals (10^12 base units)</p>
+            </div>
+            <span class="pill pill-emerald" id="tokDeflationBadge">Pre-Deflation (70/30)</span>
+          </div>
+          <dl class="metric-list" id="tokenomicsSupplyList">
+            <div class="metric-row"><dt>Max Supply</dt><dd class="mono" id="tokMaxSupply">19,000,000 NUSA</dd></div>
+            <div class="metric-row"><dt>Total Minted</dt><dd class="mono" id="tokTotalMinted">—</dd></div>
+            <div class="metric-row"><dt>Total Burned (Permanent)</dt><dd class="mono" id="tokTotalBurned">—</dd></div>
+            <div class="metric-row"><dt>Total Supply (Minted − Burned)</dt><dd class="mono" id="tokTotalSupply">—</dd></div>
+            <div class="metric-row"><dt>Circulating Supply</dt><dd class="mono highlight-emerald" id="tokCirculating">—</dd></div>
+            <div class="metric-row"><dt>Current Block Reward</dt><dd class="mono highlight-rose" id="tokCurrentReward">50 NUSA / blk</dd></div>
+            <div class="metric-row"><dt>Fee Split Mode</dt><dd class="mono" id="tokFeeMode">70% Validator · 30% UBI Pool</dd></div>
+          </dl>
+        </article>
+
+        <!-- Genesis Dev Fund & UBI Pool -->
+        <div class="tokenomics-stack">
+          <article class="glass-card">
+            <div class="section-header">
+              <div>
+                <h2>Genesis Dev Fund Vesting</h2>
+                <p class="section-sub">5% Pre-mine (950,000 NUSA) · 10% at Genesis + 5%/month × 18 mo</p>
+              </div>
+              <button type="button" class="btn-ghost-sm mono" id="inspectDevFundBtn">system:dev-fund</button>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill progress-chrome" id="devVestingBar"></div>
+            </div>
+            <div class="metric-pair-row">
+              <div>
+                <span class="kpi-label">Unlocked</span>
+                <strong class="mono" id="tokDevUnlocked">—</strong>
+              </div>
+              <div>
+                <span class="kpi-label">Locked (Unvested)</span>
+                <strong class="mono" id="tokDevLocked">—</strong>
+              </div>
+              <div>
+                <span class="kpi-label">Total Balance</span>
+                <strong class="mono" id="tokDevBalance">—</strong>
+              </div>
+            </div>
+          </article>
+
+          <article class="glass-card">
+            <div class="section-header">
+              <div>
+                <h2>Sustainable UBI Pool</h2>
+                <p class="section-sub">Funded dynamically by 2% Block Reward + 30% Gas Fees + 1% Wasm Deploy</p>
+              </div>
+              <button type="button" class="btn-ghost-sm mono" id="inspectUbiPoolBtn">system:ubi-pool</button>
+            </div>
+            <div class="metric-pair-row">
+              <div>
+                <span class="kpi-label">Pool Balance</span>
+                <strong class="mono highlight-cyan" id="tokUbiBalance">—</strong>
+              </div>
+              <div>
+                <span class="kpi-label">Daily Claim / Verified User</span>
+                <strong class="mono" id="tokUbiDaily">5 NUSA / 24h</strong>
+              </div>
+              <div>
+                <span class="kpi-label">Verified Identities</span>
+                <strong class="mono" id="tokUbiVerified">—</strong>
+              </div>
+              <div>
+                <span class="kpi-label">Total Distributed</span>
+                <strong class="mono" id="tokUbiDistributed">—</strong>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+
+      <!-- Halving Schedule Table -->
+      <article class="glass-card halving-card">
+        <div class="section-header">
+          <div>
+            <h2>Deterministic Emission &amp; Halving Schedule</h2>
+            <p class="section-sub">Halves every 190,000 blocks · 98% Block Proposer / 2% UBI Pool · Stops cleanly at 19,000,000 NUSA cap</p>
+          </div>
+          <span class="pill pill-rose mono" id="tokCurrentEpochPill">Epoch 0</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Epoch</th>
+                <th>Block Range</th>
+                <th>Reward / Block</th>
+                <th>Validator Share (98%)</th>
+                <th>UBI Pool Share (2%)</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="halvingScheduleBody"></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>NUSA SCAN · Read-only stateless Explorer over Nusa Chain L1 RPC</span>
+      <span class="mono" id="footerEndpointDisplay">API: auto</span>
+    </div>
+  </footer>
+
+  <!-- Interactive Slide-Over Detail Drawer -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop" aria-hidden="true"></div>
+  <aside class="detail-drawer hidden" id="detailDrawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+    <div class="drawer-header">
+      <div class="drawer-title-group">
+        <span class="pill pill-rose" id="drawerKindPill">Detail</span>
+        <h2 id="drawerTitle" class="mono">—</h2>
+      </div>
+      <div class="drawer-actions">
+        <button type="button" class="btn-ghost-sm" id="drawerCopyBtn" title="Copy primary identifier">Copy</button>
+        <button type="button" class="icon-close" id="closeDrawerBtn" aria-label="Close detail view">✕</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- Endpoint Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="glass-card modal-card">
+      <div class="drawer-header">
+        <h2 id="settingsTitle">Explorer Network Endpoints</h2>
+        <button type="button" class="icon-close" id="closeSettingsBtn" aria-label="Close settings">✕</button>
+      </div>
+      <p class="section-sub">
+        Supports same-origin proxy (<code>/api/*</code>), local Explorer Backend (<code>http://127.0.0.1:8090</code>), and an optional direct L1 Node RPC fallback for supply/UBI/validator telemetry.
+      </p>
+      <form id="settingsForm" class="settings-form">
+        <label class="field-label" for="apiBaseInput">Explorer API Base URL</label>
+        <input type="text" id="apiBaseInput" class="text-input mono" placeholder="Empty for same-origin, or http://127.0.0.1:8090" />
+
+        <label class="field-label" for="rpcBaseInput">Direct L1 Node RPC Base (Optional Fallback)</label>
+        <input type="text" id="rpcBaseInput" class="text-input mono" placeholder="http://127.0.0.1:8545" />
+
+        <div class="settings-error hidden" id="settingsError"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost-sm" id="resetSettingsBtn">Reset Defaults</button>
+          <button type="submit" class="btn-primary">Save &amp; Reconnect</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

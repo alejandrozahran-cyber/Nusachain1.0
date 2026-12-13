@@ -1,0 +1,1240 @@
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+use crate::core::state::WorldState;
+
+/// Native NUSA account collecting the 2.5% marketplace fee.
+pub const MARKETPLACE_FEE_ACCOUNT: &str = "system:marketplace:fees";
+/// Native NUSA account holding escrowed auction bids. At any time its
+/// balance should cover the sum of `current_bid` over active auctions
+/// that have a highest bidder.
+pub const MARKETPLACE_ESCROW_ACCOUNT: &str = "system:marketplace:escrow";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NFTItem {
+    pub token_id: String,
+    pub collection: String,
+    pub name: String,
+    pub description: String,
+    pub image_uri: String,
+    pub owner: String,
+    pub creator: String,
+    pub royalty_percentage: f64,
+    pub attributes: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketplaceListing {
+    pub nft_id: String,
+    pub seller: String,
+    pub price: u128,
+    pub currency: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuctionItem {
+    pub nft_id: String,
+    pub seller: String,
+    pub starting_bid: u128,
+    pub current_bid: u128,
+    pub highest_bidder: String,
+    pub end_time: u128,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintNFTRequest {
+    pub collection: String,
+    pub name: String,
+    pub description: String,
+    pub image_uri: String,
+    pub creator: String,
+    pub royalty_percentage: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListNFTRequest {
+    pub nft_id: String,
+    pub seller: String,
+    pub price: u128,
+    pub currency: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuyNFTRequest {
+    pub nft_id: String,
+    pub buyer: String,
+    pub payment: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateAuctionRequest {
+    pub nft_id: String,
+    pub seller: String,
+    pub starting_bid: u128,
+    pub duration: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaceBidRequest {
+    pub nft_id: String,
+    pub bidder: String,
+    pub bid_amount: u128,
+}
+
+/// NFT marketplace with real native-NUSA balance effects (phase 2).
+///
+/// All amounts are NUSA base units (1 NUSA = 1_000_000_000_000).
+/// Money movement goes through `WorldState::transfer_balance`, which is
+/// atomic per transfer (Postgres transaction / in-memory lock) and
+/// checks funds. Multi-leg operations (buy = seller leg + fee leg,
+/// bid = escrow leg + refund leg, end auction = seller leg + fee leg)
+/// are NOT one atomic unit at the WorldState layer: each operation
+/// holds the relevant marketplace locks across its legs, validates
+/// everything it can before moving money, and rolls back earlier legs
+/// if a later leg fails. Residual risk: if a rollback transfer itself
+/// fails (e.g. database outage mid-operation) or the process crashes
+/// between a balance transfer and the coordinator persisting the next
+/// module snapshot, balances and marketplace state can diverge and
+/// need manual reconciliation against the fee/escrow accounts. The
+/// locks make divergence impossible from concurrent marketplace calls
+/// alone.
+///
+/// Lock ordering (never acquire in a different order):
+/// `listings` -> `auctions` -> `nfts` -> `collections`.
+pub struct NFTMarketplace {
+    state: Arc<WorldState>,
+    nfts: Arc<RwLock<HashMap<String, NFTItem>>>,
+    listings: Arc<RwLock<HashMap<String, MarketplaceListing>>>,
+    auctions: Arc<RwLock<HashMap<String, AuctionItem>>>,
+    collections: Arc<RwLock<HashMap<String, String>>>,
+    /// Fee rate as f64 bits in an atomic so restore() can replace it through &self.
+    marketplace_fee_bits: Arc<AtomicU64>,
+    /// Monotonic counter making minted token_ids unique even within
+    /// the same second (previously `nft_{collection}_{timestamp}`
+    /// collided and silently overwrote the earlier NFT).
+    mint_counter: Arc<AtomicU64>,
+}
+
+impl Clone for NFTMarketplace {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            nfts: self.nfts.clone(),
+            listings: self.listings.clone(),
+            auctions: self.auctions.clone(),
+            collections: self.collections.clone(),
+            marketplace_fee_bits: self.marketplace_fee_bits.clone(),
+            mint_counter: self.mint_counter.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot format v1 (all u128 values are decimal strings so values above
+// u64::MAX survive serde_json, whose Number type cannot hold them):
+//
+// {
+//   "v": 1,
+//   "marketplace_fee": 0.025,
+//   "mint_counter": 123,
+//   "nfts":        { "<token_id>": {collection, name, description,
+//                      image_uri, owner, creator, royalty_percentage,
+//                      attributes}, ... },
+//   "listings":    { "<nft_id>": {seller, price: "<u128>", currency,
+//                      active}, ... },
+//   "auctions":    { "<nft_id>": {seller, starting_bid: "<u128>",
+//                      current_bid: "<u128>", highest_bidder,
+//                      end_time: "<u128>", active}, ... },
+//   "collections": { "<name>": "<value>", ... }
+// }
+//
+// NOTE: a snapshot does NOT include native balances. Restoring it into
+// a WorldState whose escrow account does not hold the active auctions'
+// bids will make refunds/payouts fail (safely, state unchanged) until
+// escrow is funded. Coordinator restores module state against the same
+// Postgres accounts, so this is consistent in normal operation.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+struct MarketplaceSnapshotV1 {
+    v: u32,
+    marketplace_fee: f64,
+    #[serde(default)]
+    mint_counter: u64,
+    #[serde(default)]
+    nfts: HashMap<String, NftSnapshotV1>,
+    #[serde(default)]
+    listings: HashMap<String, ListingSnapshotV1>,
+    #[serde(default)]
+    auctions: HashMap<String, AuctionSnapshotV1>,
+    #[serde(default)]
+    collections: HashMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct NftSnapshotV1 {
+    collection: String,
+    name: String,
+    description: String,
+    image_uri: String,
+    owner: String,
+    creator: String,
+    royalty_percentage: f64,
+    #[serde(default)]
+    attributes: HashMap<String, String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ListingSnapshotV1 {
+    seller: String,
+    price: String,
+    currency: String,
+    active: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AuctionSnapshotV1 {
+    seller: String,
+    starting_bid: String,
+    current_bid: String,
+    highest_bidder: String,
+    end_time: String,
+    active: bool,
+}
+
+fn parse_u128(s: &str, what: &str) -> Result<u128, String> {
+    s.parse::<u128>()
+        .map_err(|_| format!("Invalid {} in snapshot: {:?}", what, s))
+}
+
+impl NFTMarketplace {
+    pub fn new(state: Arc<WorldState>) -> Self {
+        Self {
+            state,
+            nfts: Arc::new(RwLock::new(HashMap::new())),
+            listings: Arc::new(RwLock::new(HashMap::new())),
+            auctions: Arc::new(RwLock::new(HashMap::new())),
+            collections: Arc::new(RwLock::new(HashMap::new())),
+            marketplace_fee_bits: Arc::new(AtomicU64::new(0.025f64.to_bits())), // 2.5%
+            mint_counter: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Marketplace fee for `amount`, floored. Integer math for the
+    /// standard 2.5% (exact at any magnitude, unlike f64); falls back
+    /// to the configured f64 rate if a restored snapshot changed it.
+    fn marketplace_fee(&self) -> f64 {
+        f64::from_bits(self.marketplace_fee_bits.load(Ordering::SeqCst))
+    }
+
+    fn fee_amount(&self, amount: u128) -> u128 {
+        if (self.marketplace_fee() - 0.025).abs() < f64::EPSILON {
+            // amount * 25 / 1000, split to avoid overflow.
+            (amount / 1000) * 25 + (amount % 1000) * 25 / 1000
+        } else {
+            (amount as f64 * self.marketplace_fee()) as u128
+        }
+    }
+
+    /// transfer_balance, skipping zero legs (avoids nonce bumps and
+    /// creating empty system accounts for free listings/bids).
+    async fn transfer(&self, from: &str, to: &str, amount: u128) -> Result<(), String> {
+        if amount == 0 {
+            return Ok(());
+        }
+        self.state
+            .transfer_balance(from, to, amount)
+            .await
+            .map(|_| ())
+    }
+
+    /// Serialize ALL marketplace state as a versioned JSON value. The
+    /// coordinator persists this (module_state table) and feeds it back
+    /// to `restore()` on startup.
+    pub async fn snapshot(&self) -> serde_json::Value {
+        let listings = self.listings.read().await;
+        let auctions = self.auctions.read().await;
+        let nfts = self.nfts.read().await;
+        let collections = self.collections.read().await;
+
+        let snap = MarketplaceSnapshotV1 {
+            v: 1,
+            marketplace_fee: self.marketplace_fee(),
+            // Read after taking the nfts lock: mint increments the
+            // counter before inserting, so any NFT visible here has
+            // its counter value already included.
+            mint_counter: self.mint_counter.load(Ordering::SeqCst),
+            nfts: nfts
+                .iter()
+                .map(|(id, nft)| {
+                    (
+                        id.clone(),
+                        NftSnapshotV1 {
+                            collection: nft.collection.clone(),
+                            name: nft.name.clone(),
+                            description: nft.description.clone(),
+                            image_uri: nft.image_uri.clone(),
+                            owner: nft.owner.clone(),
+                            creator: nft.creator.clone(),
+                            royalty_percentage: nft.royalty_percentage,
+                            attributes: nft.attributes.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            listings: listings
+                .iter()
+                .map(|(id, listing)| {
+                    (
+                        id.clone(),
+                        ListingSnapshotV1 {
+                            seller: listing.seller.clone(),
+                            price: listing.price.to_string(),
+                            currency: listing.currency.clone(),
+                            active: listing.active,
+                        },
+                    )
+                })
+                .collect(),
+            auctions: auctions
+                .iter()
+                .map(|(id, auction)| {
+                    (
+                        id.clone(),
+                        AuctionSnapshotV1 {
+                            seller: auction.seller.clone(),
+                            starting_bid: auction.starting_bid.to_string(),
+                            current_bid: auction.current_bid.to_string(),
+                            highest_bidder: auction.highest_bidder.clone(),
+                            end_time: auction.end_time.to_string(),
+                            active: auction.active,
+                        },
+                    )
+                })
+                .collect(),
+            collections: collections.clone(),
+        };
+
+        serde_json::to_value(snap).unwrap_or_else(|_| {
+            json!({"v": 1, "marketplace_fee": self.marketplace_fee(),
+                   "mint_counter": 0, "nfts": {}, "listings": {},
+                   "auctions": {}, "collections": {}})
+        })
+    }
+
+    /// Replace ALL marketplace state with a snapshot previously
+    /// produced by `snapshot()`. Intended to be called once at startup
+    /// before serving traffic. A malformed snapshot leaves current
+    /// state untouched.
+    pub async fn restore(&self, v: serde_json::Value) -> Result<(), String> {
+        let snap: MarketplaceSnapshotV1 = serde_json::from_value(v)
+            .map_err(|e| format!("Invalid marketplace snapshot: {}", e))?;
+        if snap.v != 1 {
+            return Err(format!(
+                "Unsupported marketplace snapshot version: {}",
+                snap.v
+            ));
+        }
+        if !snap.marketplace_fee.is_finite()
+            || snap.marketplace_fee < 0.0
+            || snap.marketplace_fee >= 1.0
+        {
+            return Err(format!(
+                "Invalid marketplace_fee in snapshot: {}",
+                snap.marketplace_fee
+            ));
+        }
+
+        // Parse/validate everything before touching live state.
+        let mut new_nfts: HashMap<String, NFTItem> = HashMap::new();
+        for (id, nft) in snap.nfts {
+            new_nfts.insert(
+                id.clone(),
+                NFTItem {
+                    token_id: id,
+                    collection: nft.collection,
+                    name: nft.name,
+                    description: nft.description,
+                    image_uri: nft.image_uri,
+                    owner: nft.owner,
+                    creator: nft.creator,
+                    royalty_percentage: nft.royalty_percentage,
+                    attributes: nft.attributes,
+                },
+            );
+        }
+        let mut new_listings: HashMap<String, MarketplaceListing> = HashMap::new();
+        for (id, listing) in snap.listings {
+            new_listings.insert(
+                id.clone(),
+                MarketplaceListing {
+                    nft_id: id,
+                    seller: listing.seller,
+                    price: parse_u128(&listing.price, "listing price")?,
+                    currency: listing.currency,
+                    active: listing.active,
+                },
+            );
+        }
+        let mut new_auctions: HashMap<String, AuctionItem> = HashMap::new();
+        for (id, auction) in snap.auctions {
+            new_auctions.insert(
+                id.clone(),
+                AuctionItem {
+                    nft_id: id,
+                    seller: auction.seller,
+                    starting_bid: parse_u128(&auction.starting_bid, "auction starting_bid")?,
+                    current_bid: parse_u128(&auction.current_bid, "auction current_bid")?,
+                    highest_bidder: auction.highest_bidder,
+                    end_time: parse_u128(&auction.end_time, "auction end_time")?,
+                    active: auction.active,
+                },
+            );
+        }
+
+        let mut listings = self.listings.write().await;
+        let mut auctions = self.auctions.write().await;
+        let mut nfts = self.nfts.write().await;
+        let mut collections = self.collections.write().await;
+        *nfts = new_nfts;
+        *listings = new_listings;
+        *auctions = new_auctions;
+        *collections = snap.collections;
+        self.marketplace_fee_bits
+            .store(snap.marketplace_fee.to_bits(), Ordering::SeqCst);
+        self.mint_counter.store(snap.mint_counter, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Mint NFT in marketplace
+    pub async fn mint_marketplace_nft(
+        &self,
+        req: MintNFTRequest,
+    ) -> Result<serde_json::Value, String> {
+        let seq = self.mint_counter.fetch_add(1, Ordering::SeqCst);
+        // Phase 4: deterministic id from the persisted mint counter
+        // only (was collection+wall-clock+seq, which differed per
+        // node and broke replication of later list/buy ops).
+        let token_id = format!("nft_{}_{}", req.collection, seq);
+
+        let nft = NFTItem {
+            token_id: token_id.clone(),
+            collection: req.collection.clone(),
+            name: req.name.clone(),
+            description: req.description,
+            image_uri: req.image_uri,
+            owner: req.creator.clone(),
+            creator: req.creator,
+            royalty_percentage: req.royalty_percentage,
+            attributes: HashMap::new(),
+        };
+
+        let mut nfts = self.nfts.write().await;
+        if nfts.contains_key(&token_id) {
+            return Err(format!("NFT already exists: {}", token_id));
+        }
+        nfts.insert(token_id.clone(), nft);
+
+        Ok(json!({
+            "success": true,
+            "token_id": token_id,
+            "collection": req.collection,
+            "name": req.name,
+            "message": "NFT minted successfully in marketplace"
+        }))
+    }
+
+    /// List NFT for sale. Seller must actually own the NFT, and the NFT
+    /// must not be in an active auction (double-sale prevention).
+    pub async fn list_nft(&self, req: ListNFTRequest) -> Result<serde_json::Value, String> {
+        let mut listings = self.listings.write().await;
+        let auctions = self.auctions.read().await;
+        let nfts = self.nfts.read().await;
+
+        let nft = nfts
+            .get(&req.nft_id)
+            .ok_or_else(|| format!("NFT not found: {}", req.nft_id))?;
+        if nft.owner != req.seller {
+            return Err("Not the owner of this NFT".to_string());
+        }
+        if auctions.get(&req.nft_id).map(|a| a.active).unwrap_or(false) {
+            return Err("NFT is in an active auction".to_string());
+        }
+
+        listings.insert(
+            req.nft_id.clone(),
+            MarketplaceListing {
+                nft_id: req.nft_id.clone(),
+                seller: req.seller,
+                price: req.price,
+                currency: req.currency.clone(),
+                active: true,
+            },
+        );
+
+        Ok(json!({
+            "success": true,
+            "nft_id": req.nft_id,
+            "price": req.price.to_string(),
+            "currency": req.currency,
+            "message": "NFT listed successfully"
+        }))
+    }
+
+    /// Buy NFT from listing, paying in native NUSA base units.
+    ///
+    /// The buyer actually pays: `price - fee` to the seller and the
+    /// 2.5% fee to `system:marketplace:fees`. `req.payment` is the
+    /// buyer's declared payment and must be >= price (excess is NOT
+    /// charged — exactly `price` leaves the buyer's account). If the
+    /// buyer cannot cover `price`, nothing changes: no balances move,
+    /// the listing stays active, ownership stays with the seller.
+    /// Creator royalties are not deducted (phase-2 spec: seller
+    /// receives price - fee); `royalty_percentage` remains metadata.
+    pub async fn buy_nft(&self, req: BuyNFTRequest) -> Result<serde_json::Value, String> {
+        let mut listings = self.listings.write().await;
+        let auctions = self.auctions.read().await;
+        let mut nfts = self.nfts.write().await;
+
+        let listing = listings
+            .get(&req.nft_id)
+            .ok_or_else(|| format!("Listing not found: {}", req.nft_id))?;
+        if !listing.active {
+            return Err("Listing is not active".to_string());
+        }
+        if req.payment < listing.price {
+            return Err(format!("Insufficient payment. Required: {}", listing.price));
+        }
+        if auctions.get(&req.nft_id).map(|a| a.active).unwrap_or(false) {
+            // Escrowed bids exist for this NFT; selling it here would
+            // strand them. End/cancel the auction first.
+            return Err("NFT is in an active auction".to_string());
+        }
+        let seller = listing.seller.clone();
+        let price = listing.price;
+
+        let nft = nfts
+            .get(&req.nft_id)
+            .ok_or_else(|| "NFT not found".to_string())?;
+        if nft.owner != seller {
+            return Err("Seller no longer owns this NFT".to_string());
+        }
+
+        // Fast-path funds check so the common insufficient-balance case
+        // fails before any leg moves. transfer_balance re-checks
+        // atomically, so a race here cannot overdraw.
+        let buyer_balance = self.state.get_balance(&req.buyer).await.unwrap_or(0);
+        if buyer_balance < price {
+            return Err(format!(
+                "Insufficient balance: has {}, needs {}",
+                buyer_balance, price
+            ));
+        }
+
+        let fee = self.fee_amount(price);
+        let seller_amount = price - fee;
+
+        // Leg 1: buyer -> seller. Leg 2: buyer -> fees. If leg 2
+        // fails, roll leg 1 back so the buyer is made whole and the
+        // listing/NFT remain untouched.
+        self.transfer(&req.buyer, &seller, seller_amount).await?;
+        if let Err(e) = self
+            .transfer(&req.buyer, MARKETPLACE_FEE_ACCOUNT, fee)
+            .await
+        {
+            if let Err(rollback_err) = self.transfer(&seller, &req.buyer, seller_amount).await {
+                // Residual risk (see struct docs): seller holds
+                // seller_amount, NFT/listing unchanged. Needs manual
+                // reconciliation.
+                return Err(format!(
+                    "Fee transfer failed ({}) and rollback to buyer also failed ({}); \
+                     seller {} holds {} base units for uncompleted sale of {}",
+                    e, rollback_err, seller, seller_amount, req.nft_id
+                ));
+            }
+            return Err(format!("Fee transfer failed, purchase rolled back: {}", e));
+        }
+
+        // Payment settled — now mutate marketplace state.
+        if let Some(listing) = listings.get_mut(&req.nft_id) {
+            listing.active = false;
+        }
+        if let Some(nft) = nfts.get_mut(&req.nft_id) {
+            nft.owner = req.buyer.clone();
+        }
+
+        Ok(json!({
+            "success": true,
+            "nft_id": req.nft_id,
+            "buyer": req.buyer,
+            "seller": seller,
+            "price": price.to_string(),
+            "breakdown": {
+                "seller_receives": seller_amount.to_string(),
+                "royalty_to_creator": "0",
+                "marketplace_fee": fee.to_string(),
+                "fee_account": MARKETPLACE_FEE_ACCOUNT
+            },
+            "message": "NFT purchased successfully"
+        }))
+    }
+
+    /// Create auction. Seller must own the NFT; an NFT with an active
+    /// listing or active auction cannot be auctioned (re-creating an
+    /// auction would orphan the escrowed highest bid).
+    pub async fn create_auction(
+        &self,
+        req: CreateAuctionRequest,
+    ) -> Result<serde_json::Value, String> {
+        let listings = self.listings.read().await;
+        let mut auctions = self.auctions.write().await;
+        let nfts = self.nfts.read().await;
+
+        let nft = nfts
+            .get(&req.nft_id)
+            .ok_or_else(|| format!("NFT not found: {}", req.nft_id))?;
+        if nft.owner != req.seller {
+            return Err("Not the owner of this NFT".to_string());
+        }
+        if listings.get(&req.nft_id).map(|l| l.active).unwrap_or(false) {
+            return Err("NFT has an active listing".to_string());
+        }
+        if auctions.get(&req.nft_id).map(|a| a.active).unwrap_or(false) {
+            return Err("NFT already has an active auction".to_string());
+        }
+
+        if req.duration == 0 {
+            return Err("Auction duration must be positive".to_string());
+        }
+        let now = crate::core::module_log::deterministic_now_secs().max(0) as u128;
+        let end_time = now.saturating_add(req.duration);
+
+        auctions.insert(
+            req.nft_id.clone(),
+            AuctionItem {
+                nft_id: req.nft_id.clone(),
+                seller: req.seller,
+                starting_bid: req.starting_bid,
+                current_bid: req.starting_bid,
+                highest_bidder: String::new(),
+                end_time,
+                active: true,
+            },
+        );
+
+        Ok(json!({
+            "success": true,
+            "nft_id": req.nft_id,
+            "starting_bid": req.starting_bid.to_string(),
+            "duration": req.duration,
+            "end_time": end_time,
+            "message": "Auction created successfully"
+        }))
+    }
+
+    /// Place bid on auction. The bid is escrowed in native NUSA:
+    /// bidder -> `system:marketplace:escrow` for the full bid amount,
+    /// then the previous highest bidder is refunded from escrow. If
+    /// escrowing fails (insufficient balance) nothing changes. If the
+    /// refund fails, the new bid is rolled back out of escrow and the
+    /// auction keeps the previous highest bid.
+    pub async fn place_bid(&self, req: PlaceBidRequest) -> Result<serde_json::Value, String> {
+        let mut auctions = self.auctions.write().await;
+
+        let auction = auctions
+            .get(&req.nft_id)
+            .ok_or_else(|| format!("Auction not found: {}", req.nft_id))?;
+        if !auction.active {
+            return Err("Auction has ended".to_string());
+        }
+        let now = crate::core::module_log::deterministic_now_secs().max(0) as u128;
+        if now >= auction.end_time {
+            return Err("Auction duration has expired".to_string());
+        }
+        if req.bid_amount <= auction.current_bid {
+            return Err(format!(
+                "Bid must be higher than current bid: {}",
+                auction.current_bid
+            ));
+        }
+        let previous_bidder = auction.highest_bidder.clone();
+        let previous_bid = auction.current_bid;
+        let has_previous = !previous_bidder.is_empty();
+
+        // Leg 1: escrow the new bid. Fails cleanly on insufficient funds.
+        self.transfer(&req.bidder, MARKETPLACE_ESCROW_ACCOUNT, req.bid_amount)
+            .await?;
+
+        // Leg 2: refund the outbid bidder from escrow. Escrow holds
+        // previous_bid + bid_amount at this point, so this only fails
+        // if escrow was drained outside the marketplace or the
+        // snapshot was restored against unfunded accounts.
+        if has_previous {
+            if let Err(e) = self
+                .transfer(MARKETPLACE_ESCROW_ACCOUNT, &previous_bidder, previous_bid)
+                .await
+            {
+                if let Err(rollback_err) = self
+                    .transfer(MARKETPLACE_ESCROW_ACCOUNT, &req.bidder, req.bid_amount)
+                    .await
+                {
+                    // Residual risk: both bids sit in escrow, auction
+                    // still shows the previous highest bid. Manual
+                    // reconciliation required.
+                    return Err(format!(
+                        "Refund of previous bidder failed ({}) and rollback of new bid \
+                         also failed ({}); {} base units from {} remain in escrow for {}",
+                        e, rollback_err, req.bid_amount, req.bidder, req.nft_id
+                    ));
+                }
+                return Err(format!(
+                    "Refund of previous bidder failed, bid rolled back: {}",
+                    e
+                ));
+            }
+        }
+
+        let auction = auctions.get_mut(&req.nft_id).unwrap();
+        auction.current_bid = req.bid_amount;
+        auction.highest_bidder = req.bidder.clone();
+
+        Ok(json!({
+            "success": true,
+            "nft_id": req.nft_id,
+            "bidder": req.bidder,
+            "bid_amount": req.bid_amount.to_string(),
+            "previous_bid": previous_bid.to_string(),
+            "previous_bidder": previous_bidder,
+            "refunded_previous": has_previous,
+            "escrow_account": MARKETPLACE_ESCROW_ACCOUNT,
+            "message": "Bid placed successfully"
+        }))
+    }
+
+    /// End auction once `now >= end_time`, authorized only for the auction
+    /// seller or winning bidder.
+    pub async fn end_auction(
+        &self,
+        nft_id: String,
+        caller: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let mut listings = self.listings.write().await;
+        let mut auctions = self.auctions.write().await;
+        let mut nfts = self.nfts.write().await;
+
+        let auction = auctions
+            .get(&nft_id)
+            .ok_or_else(|| format!("Auction not found: {}", nft_id))?;
+        if !auction.active {
+            return Err("Auction already ended".to_string());
+        }
+        let now = crate::core::module_log::deterministic_now_secs().max(0) as u128;
+        if now < auction.end_time {
+            return Err(format!(
+                "Auction has not ended yet (ends at {}, now {})",
+                auction.end_time, now
+            ));
+        }
+        let seller = auction.seller.clone();
+        let winner = auction.highest_bidder.clone();
+        let winning_bid = auction.current_bid;
+        match caller.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) if c == seller || (!winner.is_empty() && c == winner) => {}
+            Some(c) => {
+                return Err(format!(
+                    "403: caller {} is not the auction seller or winner",
+                    c
+                ));
+            }
+            None => {
+                return Err("403: caller (seller or winner) required to end auction".to_string());
+            }
+        }
+
+        if winner.is_empty() {
+            auctions.get_mut(&nft_id).unwrap().active = false;
+            return Ok(json!({
+                "success": true,
+                "nft_id": nft_id,
+                "winner": null,
+                "winning_bid": "0",
+                "message": "Auction ended with no bids"
+            }));
+        }
+
+        // Verify deliverability before paying anyone.
+        let nft = nfts
+            .get(&nft_id)
+            .ok_or_else(|| "NFT not found".to_string())?;
+        if nft.owner != seller {
+            return Err("Seller no longer owns this NFT; escrowed bid not released".to_string());
+        }
+
+        let fee = self.fee_amount(winning_bid);
+        let seller_amount = winning_bid - fee;
+
+        // Leg 1: escrow -> seller. Leg 2: escrow -> fees, with
+        // rollback of leg 1 on failure. Auction/NFT mutate only after
+        // both legs settle.
+        self.transfer(MARKETPLACE_ESCROW_ACCOUNT, &seller, seller_amount)
+            .await
+            .map_err(|e| format!("Escrow payout to seller failed, auction unchanged: {}", e))?;
+        if let Err(e) = self
+            .transfer(MARKETPLACE_ESCROW_ACCOUNT, MARKETPLACE_FEE_ACCOUNT, fee)
+            .await
+        {
+            if let Err(rollback_err) = self
+                .transfer(&seller, MARKETPLACE_ESCROW_ACCOUNT, seller_amount)
+                .await
+            {
+                return Err(format!(
+                    "Fee transfer from escrow failed ({}) and rollback also failed ({}); \
+                     seller {} holds {} base units, auction for {} still active",
+                    e, rollback_err, seller, seller_amount, nft_id
+                ));
+            }
+            return Err(format!(
+                "Fee transfer from escrow failed, payout rolled back: {}",
+                e
+            ));
+        }
+
+        auctions.get_mut(&nft_id).unwrap().active = false;
+        // A listing for the same NFT (only possible via restored
+        // state, since create_auction rejects active listings) must
+        // not survive the ownership change.
+        if let Some(listing) = listings.get_mut(&nft_id) {
+            listing.active = false;
+        }
+        if let Some(nft) = nfts.get_mut(&nft_id) {
+            nft.owner = winner.clone();
+        }
+
+        Ok(json!({
+            "success": true,
+            "nft_id": nft_id,
+            "winner": winner,
+            "seller": seller,
+            "winning_bid": winning_bid.to_string(),
+            "breakdown": {
+                "seller_receives": seller_amount.to_string(),
+                "marketplace_fee": fee.to_string(),
+                "fee_account": MARKETPLACE_FEE_ACCOUNT,
+                "escrow_account": MARKETPLACE_ESCROW_ACCOUNT
+            },
+            "message": "Auction ended successfully"
+        }))
+    }
+
+    /// Get all active listings
+    pub async fn get_listings(&self) -> Result<serde_json::Value, String> {
+        let listings = self.listings.read().await;
+
+        let active_listings: Vec<serde_json::Value> = listings
+            .iter()
+            .filter(|(_, listing)| listing.active)
+            .map(|(_, listing)| {
+                json!({
+                    "nft_id": listing.nft_id,
+                    "seller": listing.seller,
+                    "price": listing.price.to_string(),
+                    "currency": listing.currency
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "listings": active_listings,
+            "count": active_listings.len()
+        }))
+    }
+
+    /// Get all active auctions
+    pub async fn get_auctions(&self) -> Result<serde_json::Value, String> {
+        let auctions = self.auctions.read().await;
+
+        let active_auctions: Vec<serde_json::Value> = auctions
+            .iter()
+            .filter(|(_, auction)| auction.active)
+            .map(|(_, auction)| {
+                json!({
+                    "nft_id": auction.nft_id,
+                    "seller": auction.seller,
+                    "current_bid": auction.current_bid.to_string(),
+                    "highest_bidder": auction.highest_bidder,
+                    "end_time": auction.end_time
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "auctions": active_auctions,
+            "count": active_auctions.len()
+        }))
+    }
+
+    /// Get NFT details
+    pub async fn get_nft(&self, nft_id: String) -> Result<serde_json::Value, String> {
+        let nfts = self.nfts.read().await;
+
+        let nft = nfts
+            .get(&nft_id)
+            .ok_or_else(|| format!("NFT not found: {}", nft_id))?;
+
+        Ok(json!({
+            "token_id": nft.token_id,
+            "collection": nft.collection,
+            "name": nft.name,
+            "description": nft.description,
+            "image_uri": nft.image_uri,
+            "owner": nft.owner,
+            "creator": nft.creator,
+            "royalty_percentage": nft.royalty_percentage,
+            "attributes": nft.attributes
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NUSA: u128 = 1_000_000_000_000;
+
+    async fn setup() -> (Arc<WorldState>, NFTMarketplace, String) {
+        let state = Arc::new(WorldState::new_in_memory());
+        let market = NFTMarketplace::new(state.clone());
+        let minted = market
+            .mint_marketplace_nft(MintNFTRequest {
+                collection: "art".into(),
+                name: "Piece".into(),
+                description: "desc".into(),
+                image_uri: "ipfs://x".into(),
+                creator: "seller".into(),
+                royalty_percentage: 0.05,
+            })
+            .await
+            .unwrap();
+        let nft_id = minted["token_id"].as_str().unwrap().to_string();
+        (state, market, nft_id)
+    }
+
+    async fn balance(state: &WorldState, addr: &str) -> u128 {
+        state.get_balance(addr).await.unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn buy_nft_moves_real_balances() {
+        let (state, market, nft_id) = setup().await;
+        state.set_balance("buyer", 10 * NUSA).await;
+        state.set_balance("seller", 1 * NUSA).await;
+        market
+            .list_nft(ListNFTRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                price: 4 * NUSA,
+                currency: "NUSA".into(),
+            })
+            .await
+            .unwrap();
+
+        // Declared payment above price: exactly price is charged.
+        let res = market
+            .buy_nft(BuyNFTRequest {
+                nft_id: nft_id.clone(),
+                buyer: "buyer".into(),
+                payment: 5 * NUSA,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res["breakdown"]["marketplace_fee"], json!("100000000000")); // 2.5% of 4 NUSA
+        assert_eq!(balance(&state, "buyer").await, 6 * NUSA);
+        assert_eq!(
+            balance(&state, "seller").await,
+            1 * NUSA + 4 * NUSA - NUSA / 10
+        );
+        assert_eq!(balance(&state, MARKETPLACE_FEE_ACCOUNT).await, NUSA / 10);
+        assert_eq!(
+            market.get_nft(nft_id.clone()).await.unwrap()["owner"],
+            json!("buyer")
+        );
+        assert_eq!(market.get_listings().await.unwrap()["count"], json!(0));
+        // Listing is inactive: second buy fails, no further movement.
+        assert!(market
+            .buy_nft(BuyNFTRequest {
+                nft_id,
+                buyer: "buyer".into(),
+                payment: 4 * NUSA,
+            })
+            .await
+            .is_err());
+        assert_eq!(balance(&state, "buyer").await, 6 * NUSA);
+    }
+
+    #[tokio::test]
+    async fn buy_nft_insufficient_funds_changes_nothing() {
+        let (state, market, nft_id) = setup().await;
+        state.set_balance("buyer", 1 * NUSA).await; // price is 4 NUSA
+        market
+            .list_nft(ListNFTRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                price: 4 * NUSA,
+                currency: "NUSA".into(),
+            })
+            .await
+            .unwrap();
+
+        // Declared payment covers the price, actual balance does not.
+        assert!(market
+            .buy_nft(BuyNFTRequest {
+                nft_id: nft_id.clone(),
+                buyer: "buyer".into(),
+                payment: 4 * NUSA,
+            })
+            .await
+            .is_err());
+        assert_eq!(balance(&state, "buyer").await, 1 * NUSA);
+        assert_eq!(balance(&state, "seller").await, 0);
+        assert_eq!(balance(&state, MARKETPLACE_FEE_ACCOUNT).await, 0);
+        assert_eq!(
+            market.get_nft(nft_id).await.unwrap()["owner"],
+            json!("seller")
+        );
+        assert_eq!(market.get_listings().await.unwrap()["count"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn list_nft_requires_ownership() {
+        let (_state, market, nft_id) = setup().await;
+        assert!(market
+            .list_nft(ListNFTRequest {
+                nft_id,
+                seller: "not-the-owner".into(),
+                price: NUSA,
+                currency: "NUSA".into(),
+            })
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn auction_escrows_refunds_and_pays_out() {
+        let (state, market, nft_id) = setup().await;
+        state.set_balance("alice", 10 * NUSA).await;
+        state.set_balance("bob", 10 * NUSA).await;
+        market
+            .create_auction(CreateAuctionRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                starting_bid: NUSA,
+                duration: 3600,
+            })
+            .await
+            .unwrap();
+
+        // Alice bids 2 NUSA: escrowed immediately.
+        market
+            .place_bid(PlaceBidRequest {
+                nft_id: nft_id.clone(),
+                bidder: "alice".into(),
+                bid_amount: 2 * NUSA,
+            })
+            .await
+            .unwrap();
+        assert_eq!(balance(&state, "alice").await, 8 * NUSA);
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 2 * NUSA);
+
+        // Bob outbids with 3 NUSA: alice refunded in full from escrow.
+        market
+            .place_bid(PlaceBidRequest {
+                nft_id: nft_id.clone(),
+                bidder: "bob".into(),
+                bid_amount: 3 * NUSA,
+            })
+            .await
+            .unwrap();
+        assert_eq!(balance(&state, "alice").await, 10 * NUSA);
+        assert_eq!(balance(&state, "bob").await, 7 * NUSA);
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 3 * NUSA);
+
+        // A bid the bidder cannot cover fails and changes nothing.
+        state.set_balance("carol", 1 * NUSA).await;
+        assert!(market
+            .place_bid(PlaceBidRequest {
+                nft_id: nft_id.clone(),
+                bidder: "carol".into(),
+                bid_amount: 4 * NUSA,
+            })
+            .await
+            .is_err());
+        assert_eq!(balance(&state, "carol").await, 1 * NUSA);
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 3 * NUSA);
+
+        // Fast-forward auction end_time past now, then end as seller:
+        // seller gets 3 - 2.5% from escrow, fee to fee account, NFT to bob, escrow drained.
+        let mut snap = market.snapshot().await;
+        snap["auctions"][&nft_id]["end_time"] = json!("1");
+        market.restore(snap).await.unwrap();
+        let fee = 3 * NUSA * 25 / 1000;
+        market.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
+        assert_eq!(balance(&state, "seller").await, 3 * NUSA - fee);
+        assert_eq!(balance(&state, MARKETPLACE_FEE_ACCOUNT).await, fee);
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 0);
+        assert_eq!(market.get_nft(nft_id).await.unwrap()["owner"], json!("bob"));
+        assert_eq!(market.get_auctions().await.unwrap()["count"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn end_auction_with_no_bids_just_deactivates() {
+        let (_state, market, nft_id) = setup().await;
+        market
+            .create_auction(CreateAuctionRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                starting_bid: NUSA,
+                duration: 3600,
+            })
+            .await
+            .unwrap();
+        let mut snap = market.snapshot().await;
+        snap["auctions"][&nft_id]["end_time"] = json!("1");
+        market.restore(snap).await.unwrap();
+        let res = market.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
+        assert_eq!(res["winner"], json!(null));
+        assert_eq!(
+            market.get_nft(nft_id).await.unwrap()["owner"],
+            json!("seller")
+        );
+        assert_eq!(market.get_auctions().await.unwrap()["count"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn snapshot_restore_round_trip() {
+        let (state, market, nft_id) = setup().await;
+        state.set_balance("alice", 10 * NUSA).await;
+        market
+            .create_auction(CreateAuctionRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                starting_bid: NUSA,
+                duration: 3600,
+            })
+            .await
+            .unwrap();
+        market
+            .place_bid(PlaceBidRequest {
+                nft_id: nft_id.clone(),
+                bidder: "alice".into(),
+                bid_amount: 2 * NUSA,
+            })
+            .await
+            .unwrap();
+
+        // Second NFT with an active listing, to cover listings too.
+        let minted = market
+            .mint_marketplace_nft(MintNFTRequest {
+                collection: "art".into(),
+                name: "Piece 2".into(),
+                description: "desc".into(),
+                image_uri: "ipfs://y".into(),
+                creator: "seller".into(),
+                royalty_percentage: 0.0,
+            })
+            .await
+            .unwrap();
+        let nft2 = minted["token_id"].as_str().unwrap().to_string();
+        assert_ne!(nft_id, nft2);
+        market
+            .list_nft(ListNFTRequest {
+                nft_id: nft2.clone(),
+                seller: "seller".into(),
+                price: 5 * NUSA,
+                currency: "NUSA".into(),
+            })
+            .await
+            .unwrap();
+
+        let snap = market.snapshot().await;
+        assert_eq!(snap["v"], json!(1));
+
+        // Restore into a fresh marketplace sharing the same WorldState
+        // (escrow balance lives there): state must match and the
+        // restored auction must still settle.
+        let market2 = NFTMarketplace::new(state.clone());
+        market2.restore(snap.clone()).await.unwrap();
+        assert_eq!(market2.snapshot().await, snap);
+        assert_eq!(market2.get_listings().await.unwrap()["count"], json!(1));
+        assert_eq!(market2.get_auctions().await.unwrap()["count"], json!(1));
+
+        let mut snap = market2.snapshot().await;
+        snap["auctions"][&nft_id]["end_time"] = json!("1");
+        market2.restore(snap).await.unwrap();
+        market2.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
+        assert_eq!(
+            market2.get_nft(nft_id).await.unwrap()["owner"],
+            json!("alice")
+        );
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 0);
+
+        // Bad version rejected, state untouched.
+        assert!(market2.restore(json!({"v": 99})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn c3_7_auction_time_and_caller_enforcement() {
+        let (state, market, nft_id) = setup().await;
+        state.set_balance("alice", 10 * NUSA).await;
+        state.set_balance("bob", 10 * NUSA).await;
+        market
+            .create_auction(CreateAuctionRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                starting_bid: NUSA,
+                duration: 3600,
+            })
+            .await
+            .unwrap();
+        market
+            .place_bid(PlaceBidRequest {
+                nft_id: nft_id.clone(),
+                bidder: "alice".into(),
+                bid_amount: 2 * NUSA,
+            })
+            .await
+            .unwrap();
+
+        // Cannot close auction before end_time even as seller.
+        assert!(market
+            .end_auction(nft_id.clone(), Some("seller"))
+            .await
+            .is_err());
+
+        // Expire the auction: bids are rejected, non-seller/non-winner cannot end,
+        // winner (or seller) can end cleanly.
+        let mut snap = market.snapshot().await;
+        snap["auctions"][&nft_id]["end_time"] = json!("1");
+        market.restore(snap).await.unwrap();
+        assert!(market
+            .place_bid(PlaceBidRequest {
+                nft_id: nft_id.clone(),
+                bidder: "bob".into(),
+                bid_amount: 3 * NUSA,
+            })
+            .await
+            .is_err());
+        assert!(market
+            .end_auction(nft_id.clone(), Some("attacker"))
+            .await
+            .is_err());
+        assert!(market.end_auction(nft_id.clone(), None).await.is_err());
+        market.end_auction(nft_id.clone(), Some("alice")).await.unwrap();
+        assert_eq!(market.get_nft(nft_id).await.unwrap()["owner"], json!("alice"));
+    }
+}

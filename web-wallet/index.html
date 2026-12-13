@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; base-uri 'self'; form-action 'self';" />
+  <title>Nusa Chain Web Wallet &amp; dApp Portal</title>
+  <link rel="icon" type="image/svg+xml" href="assets/nusa.svg" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header & Live RPC Status -->
+    <header class="topbar">
+      <div class="brand">
+        <img src="assets/nusa.svg" alt="NUSA" class="coin-icon coin-icon-lg" />
+        <div>
+          <h1 class="brand-title chrome-text">NUSA WALLET &amp; dApp PORTAL</h1>
+          <div class="brand-sub">Non-Custodial Browser Keystore · Cyber Rose &amp; Iced Chrome</div>
+        </div>
+      </div>
+
+      <div class="status-strip">
+        <span class="pill" id="rpcStatusPill">
+          <span class="dot offline" id="rpcDot"></span>
+          <span id="rpcStatusText">Connecting RPC…</span>
+        </span>
+        <span class="pill mono">Block <strong id="blockHeight">-</strong></span>
+        <span class="pill mono"><strong id="networkLabel">nusa-mainnet-1</strong> · Chain ID <strong id="chainIdBadge">1313376900</strong></span>
+        <button type="button" class="btn btn-chrome btn-sm mono hidden" id="copyAddrBtn" title="Copy active address">
+          <span id="addrBadgeText">nusa1…</span>
+        </button>
+        <button type="button" class="btn btn-chrome btn-sm" id="rpcSettingsBtn">RPC</button>
+        <button type="button" class="btn btn-primary btn-sm" id="walletToggleBtn">Create / Unlock</button>
+        <a href="../explorer-frontend/index.html" class="explorer-link">Explorer ↗</a>
+      </div>
+    </header>
+
+    <!-- Wallet Lock / Onboarding Card -->
+    <section class="card card-rose wallet-banner" id="walletBanner">
+      <div>
+        <h2 id="walletGateTitle">Create or Unlock Non-Custodial Wallet</h2>
+        <div class="muted" id="walletGateDesc">
+          Keys stay encrypted locally in your browser with PBKDF2 + AES-GCM. Private keys never leave your device.
+        </div>
+        <div class="pq-box hidden" id="pqInfoBox">
+          <strong>Hybrid PQ Address (v2 commitment):</strong>
+          <div class="mono" id="hybridAddressText">-</div>
+        </div>
+      </div>
+      <div class="row">
+        <button type="button" class="btn btn-primary btn-sm" id="quickCreateBtn">Create Wallet</button>
+        <button type="button" class="btn btn-chrome btn-sm" id="quickUnlockBtn">Unlock</button>
+        <button type="button" class="btn btn-chrome btn-sm" id="importBackupBtn">Import JSON</button>
+        <button type="button" class="btn btn-chrome btn-sm hidden" id="exportBackupBtn">Export Backup</button>
+        <button type="button" class="btn btn-chrome btn-sm hidden" id="refreshAllBtn">Refresh</button>
+      </div>
+    </section>
+
+    <div class="notice hidden" id="globalNotice"></div>
+
+    <!-- Navigation Tabs -->
+    <nav class="nav-tabs" aria-label="Portal sections">
+      <button type="button" class="tab-btn active" data-tab="wallet">Wallet &amp; UBI</button>
+      <button type="button" class="tab-btn" data-tab="swap">DEX Swap</button>
+      <button type="button" class="tab-btn" data-tab="staking">Staking &amp; Validator</button>
+      <button type="button" class="tab-btn" data-tab="vault">NUSD Vault</button>
+    </nav>
+
+    <!-- TAB 1: WALLET & UBI -->
+    <section id="tab-wallet" class="tab-panel">
+      <div class="grid-3">
+        <article class="card card-rose balance-card">
+          <div class="balance-head">
+            <div class="balance-asset">
+              <img src="assets/nusa.svg" alt="NUSA" class="coin-icon" />
+              <span>NUSA</span>
+            </div>
+            <span class="balance-tag">Native · 12 dec</span>
+          </div>
+          <div class="balance-value chrome-text" id="balNusa">0</div>
+          <div class="balance-raw mono">Base units: <span id="balNusaRaw">0</span></div>
+        </article>
+
+        <article class="card balance-card">
+          <div class="balance-head">
+            <div class="balance-asset">
+              <img src="assets/nusd.svg" alt="NUSD" class="coin-icon" />
+              <span>NUSD</span>
+            </div>
+            <span class="balance-tag">Stablecoin · 12 dec</span>
+          </div>
+          <div class="balance-value chrome-text" id="balNusd">0</div>
+          <div class="balance-raw mono">Token: 0xTOKEN_NUSD</div>
+        </article>
+
+        <article class="card balance-card">
+          <div class="balance-head">
+            <div class="balance-asset">
+              <span class="coin-icon usdc-badge">$</span>
+              <span>USDC</span>
+            </div>
+            <span class="balance-tag">Bridged · 6 dec</span>
+          </div>
+          <div class="balance-value chrome-text" id="balUsdc">0</div>
+          <div class="balance-raw mono">Token: 0xTOKEN_USDC</div>
+        </article>
+      </div>
+
+      <div class="grid-2">
+        <!-- Send NUSA -->
+        <article class="card">
+          <h2>Send NUSA (NusaTxV1)</h2>
+          <p class="muted">Signed directly in browser via Ed25519 + BLAKE3 and broadcast via <code class="mono">nusa_sendRawTx</code>.</p>
+          <form id="sendTxForm">
+            <div class="field">
+              <label for="sendTo">Recipient Address (nusa1…)</label>
+              <input type="text" id="sendTo" placeholder="nusa1…" required />
+            </div>
+            <div class="row">
+              <div class="field">
+                <label for="sendAmount">Amount (NUSA)</label>
+                <input type="text" id="sendAmount" placeholder="10.5" required />
+              </div>
+              <div class="field">
+                <label for="sendFee">Fee (base units)</label>
+                <input type="text" id="sendFee" value="1" required />
+              </div>
+            </div>
+            <div class="field">
+              <label for="sendMemo">Memo (optional)</label>
+              <input type="text" id="sendMemo" placeholder="Payment reference" />
+            </div>
+            <button type="submit" class="btn btn-primary" id="sendTxSubmit">Sign &amp; Send NUSA</button>
+          </form>
+          <div class="notice hidden" id="sendTxResult"></div>
+        </article>
+
+        <!-- Claim UBI (Testnet faucet hidden on Mainnet) -->
+        <article class="card">
+          <h2>Universal Basic Income (UBI)</h2>
+          <p class="muted">Daily sustainable UBI powered by 2% block reward, 30% gas fee, and 1% Wasm deploy pool. Signed with auth v2 headers.</p>
+          <div class="quote-box">
+            <div class="between">
+              <span class="muted">UBI Service Status</span>
+              <strong id="ubiStatusLabel">Checking…</strong>
+            </div>
+            <div class="between">
+              <span class="muted">UBI Pool Balance</span>
+              <strong class="mono" id="ubiPoolBalance">-</strong>
+            </div>
+            <div class="between">
+              <span class="muted">Cooldown / Next Claim</span>
+              <strong class="mono" id="ubiCooldownLabel">-</strong>
+            </div>
+          </div>
+          <div class="field">
+            <label for="ubiHumanId">Human ID (registered biometric proof ID)</label>
+            <input type="text" id="ubiHumanId" placeholder="human-123" />
+          </div>
+          <div class="row">
+            <button type="button" class="btn btn-primary" id="claimUbiBtn">Claim UBI (POST /ubi/claim)</button>
+            <button type="button" class="btn btn-chrome hidden" id="claimFaucetBtn" disabled>Claim Testnet Faucet</button>
+          </div>
+          <div class="notice hidden" id="ubiFaucetResult"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 2: DEX SWAP -->
+    <section id="tab-swap" class="tab-panel hidden">
+      <div class="swap-shell">
+        <article class="card card-rose">
+          <div class="between">
+            <h2>AMM DEX Swap</h2>
+            <span class="muted" id="swapFeeLabel">Pool fee: 0.30%</span>
+          </div>
+
+          <div class="pair-pills" id="pairSelector">
+            <button type="button" class="pair-pill active" data-pair="NUSA-NUSD">
+              <img src="assets/nusa.svg" alt="NUSA" class="coin-icon coin-icon-sm" />
+              <img src="assets/nusd.svg" alt="NUSD" class="coin-icon coin-icon-sm" />
+              <span>NUSA / NUSD</span>
+            </button>
+            <button type="button" class="pair-pill" data-pair="NUSA-USDC">
+              <img src="assets/nusa.svg" alt="NUSA" class="coin-icon coin-icon-sm" />
+              <span class="coin-icon coin-icon-sm usdc-badge">$</span>
+              <span>NUSA / USDC</span>
+            </button>
+            <button type="button" class="pair-pill" data-pair="NUSD-USDC">
+              <img src="assets/nusd.svg" alt="NUSD" class="coin-icon coin-icon-sm" />
+              <span class="coin-icon coin-icon-sm usdc-badge">$</span>
+              <span>NUSD / USDC</span>
+            </button>
+          </div>
+
+          <div class="swap-box">
+            <div class="between">
+              <span class="muted">You Pay</span>
+              <span class="muted mono" id="swapFromBalance">Bal: 0</span>
+            </div>
+            <div class="row mt-sm">
+              <img src="assets/nusa.svg" alt="" class="coin-icon" id="swapFromIcon" />
+              <span class="coin-icon usdc-badge hidden" id="swapFromUsdc">$</span>
+              <strong id="swapFromSymbol">NUSA</strong>
+              <input type="text" id="swapAmountIn" placeholder="0.0" inputmode="decimal" />
+            </div>
+          </div>
+
+          <div class="swap-flip-wrap">
+            <button type="button" class="flip-btn" id="swapFlipBtn" title="Flip swap direction">⇅</button>
+          </div>
+
+          <div class="swap-box">
+            <div class="between">
+              <span class="muted">You Receive (Estimated)</span>
+              <span class="muted mono" id="swapToBalance">Bal: 0</span>
+            </div>
+            <div class="row mt-sm">
+              <img src="assets/nusd.svg" alt="" class="coin-icon" id="swapToIcon" />
+              <span class="coin-icon usdc-badge hidden" id="swapToUsdc">$</span>
+              <strong id="swapToSymbol">NUSD</strong>
+              <input type="text" id="swapAmountOut" readonly placeholder="0.0" />
+            </div>
+          </div>
+
+          <div class="quote-box">
+            <div class="between">
+              <span class="muted">Pool Reserves</span>
+              <span class="mono" id="swapReservesLabel">-</span>
+            </div>
+            <div class="between">
+              <span class="muted">Price Impact</span>
+              <span class="mono" id="swapImpactLabel">-</span>
+            </div>
+            <div class="between">
+              <label for="swapSlippage" class="muted">Slippage Tolerance</label>
+              <select id="swapSlippage">
+                <option value="0.001">0.1%</option>
+                <option value="0.005" selected>0.5%</option>
+                <option value="0.01">1.0%</option>
+                <option value="0.03">3.0%</option>
+              </select>
+            </div>
+            <div class="between">
+              <span class="muted">Minimum Received</span>
+              <span class="mono" id="swapMinOutLabel">-</span>
+            </div>
+          </div>
+
+          <button type="button" class="btn btn-primary" id="executeSwapBtn">Execute Signed Swap</button>
+          <div class="notice hidden" id="swapResult"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 3: STAKING & VALIDATOR -->
+    <section id="tab-staking" class="tab-panel hidden">
+      <div class="grid-2">
+        <article class="card">
+          <div class="between">
+            <h2>Active Validator Set</h2>
+            <span class="pill mono" id="epochInfoLabel">Epoch -</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Validator</th>
+                  <th>Stake Weight</th>
+                  <th>Status</th>
+                  <th>Share / Uptime</th>
+                </tr>
+              </thead>
+              <tbody id="validatorTableBody">
+                <tr><td colspan="4" class="muted">Loading validator set from /p2p/status…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card card-rose">
+          <div class="between">
+            <div class="row">
+              <img src="assets/nusa.svg" alt="NUSA" class="coin-icon coin-icon-sm" />
+              <h2>Validator Staking &amp; Operator</h2>
+            </div>
+          </div>
+          <p class="muted">Sign module ops with your validator wallet (<code class="mono">/validator/stake</code>, <code class="mono">/validator/unjail</code>).</p>
+
+          <form id="stakeForm">
+            <div class="field">
+              <label for="stakeValidatorAddr">Validator Address</label>
+              <input type="text" id="stakeValidatorAddr" placeholder="nusa1…" required />
+            </div>
+            <div class="field">
+              <label for="stakeAmountNusa">Stake / Unstake Amount (NUSA)</label>
+              <input type="text" id="stakeAmountNusa" placeholder="1000" required />
+            </div>
+            <div class="row">
+              <button type="submit" class="btn btn-primary">Delegate / Stake NUSA</button>
+              <button type="button" class="btn btn-chrome" id="unstakeBtn">Unstake</button>
+            </div>
+          </form>
+
+          <div class="divider"></div>
+          <h3>Rewards &amp; Operator Recovery</h3>
+          <div class="field">
+            <label for="stakingPoolId">GameFi / Staking Pool ID (for reward claim)</label>
+            <input type="text" id="stakingPoolId" value="default" />
+          </div>
+          <div class="row">
+            <button type="button" class="btn btn-chrome" id="claimRewardBtn">Claim Staking Reward</button>
+            <button type="button" class="btn btn-primary" id="unjailBtn">Unjail Validator</button>
+          </div>
+          <div class="notice hidden" id="stakingResult"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- TAB 4: NUSD VAULT -->
+    <section id="tab-vault" class="tab-panel hidden">
+      <div class="grid-2">
+        <article class="card card-rose">
+          <div class="between">
+            <div class="row">
+              <img src="assets/nusd.svg" alt="NUSD" class="coin-icon" />
+              <h2>NUSD Collateral Vault</h2>
+            </div>
+            <span class="balance-tag" id="vaultRatioBadge">Target CR: 150%</span>
+          </div>
+
+          <form id="vaultMintForm">
+            <div class="field">
+              <label for="vaultAsset">Collateral Asset</label>
+              <select id="vaultAsset">
+                <option value="NUSA">NUSA (Primary · 150% Collateral Ratio)</option>
+                <option value="USDC">USDC (Secondary · 110% Collateral Ratio)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="vaultCollateralAmount">Deposit Collateral Amount</label>
+              <input type="text" id="vaultCollateralAmount" placeholder="150" inputmode="decimal" required />
+            </div>
+            <div class="quote-box">
+              <div class="between">
+                <span class="muted">Oracle Reference Price</span>
+                <span class="mono" id="vaultPriceLabel">$1.00</span>
+              </div>
+              <div class="between">
+                <span class="muted">Estimated NUSD Minted</span>
+                <strong class="mono" id="vaultEstMintLabel">0 NUSD</strong>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary">Deposit Collateral &amp; Mint NUSD</button>
+          </form>
+
+          <div class="divider"></div>
+          <form id="vaultBurnForm">
+            <div class="field">
+              <label for="vaultBurnAmount">Repay &amp; Burn NUSD</label>
+              <input type="text" id="vaultBurnAmount" placeholder="50" inputmode="decimal" required />
+            </div>
+            <button type="submit" class="btn btn-chrome">Burn NUSD &amp; Withdraw Collateral</button>
+          </form>
+          <div class="notice hidden" id="vaultResult"></div>
+        </article>
+
+        <article class="card">
+          <h2>Position &amp; Health Factor</h2>
+          <div class="quote-box">
+            <div class="between">
+              <span class="muted">Collateral Locked</span>
+              <strong class="mono" id="posCollateral">-</strong>
+            </div>
+            <div class="between">
+              <span class="muted">NUSD Debt Minted</span>
+              <strong class="mono" id="posDebt">-</strong>
+            </div>
+            <div class="between">
+              <span class="muted">Collateral Ratio</span>
+              <strong class="mono" id="posCr">-</strong>
+            </div>
+            <div class="between">
+              <span class="muted">Position Status</span>
+              <span class="badge badge-active" id="posStatusBadge">No Debt</span>
+            </div>
+          </div>
+
+          <div class="health-meter">
+            <div class="between">
+              <span class="muted">Health Factor Bar</span>
+              <strong class="mono" id="posHealthValue">100%</strong>
+            </div>
+            <div class="health-track mt-sm">
+              <div class="health-fill" id="posHealthFill"></div>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+          <h3>Protocol Stats</h3>
+          <div class="quote-box">
+            <div class="between">
+              <span class="muted">Total NUSD Supply</span>
+              <span class="mono" id="vaultTotalSupply">-</span>
+            </div>
+            <div class="between">
+              <span class="muted">NUSD Market Price</span>
+              <span class="mono" id="vaultMarketPrice">$1.00</span>
+            </div>
+            <div class="between">
+              <span class="muted">Peg Deviation</span>
+              <span class="mono" id="vaultPegDev">0.00%</span>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+  </div>
+
+  <!-- Keystore & RPC Modal -->
+  <div class="modal-backdrop hidden" id="modalBackdrop" role="dialog" aria-modal="true">
+    <div class="card card-rose modal-card">
+      <div class="between">
+        <h2 id="modalTitle">Wallet Security</h2>
+        <button type="button" class="btn btn-chrome btn-sm" id="modalCloseBtn">Close</button>
+      </div>
+
+      <!-- Create / Unlock panel -->
+      <div id="modalWalletPane" class="hidden">
+        <div class="field">
+          <label for="walletPassword">Keystore Password (PBKDF2 + AES-GCM)</label>
+          <input type="password" id="walletPassword" placeholder="Minimum 4 characters" autocomplete="current-password" />
+        </div>
+        <div class="field" id="pqKeyFieldWrap">
+          <label for="pqPubkeyInput">Optional Dilithium2 Public Key Hex (for Hybrid PQ v2 display)</label>
+          <input type="text" id="pqPubkeyInput" placeholder="0x… (optional)" autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="row">
+          <button type="button" class="btn btn-primary" id="modalConfirmWalletBtn">Confirm</button>
+          <button type="button" class="btn btn-chrome" id="modalDeleteKeystoreBtn">Reset Local Keystore</button>
+        </div>
+      </div>
+
+      <!-- Import Wallet panel (Backup JSON / 12-24 Word Seed Phrase / Raw Hex Seed) -->
+      <div id="modalImportPane" class="hidden">
+        <div class="pair-pills" id="importModeSelector">
+          <button type="button" class="pair-pill active" data-import-mode="json">Backup JSON</button>
+          <button type="button" class="pair-pill" data-import-mode="mnemonic">Seed Phrase (12/24 Kata)</button>
+          <button type="button" class="pair-pill" data-import-mode="hex">Raw Private Key Hex</button>
+        </div>
+
+        <div id="importPaneJson">
+          <div class="field">
+            <label for="importFileInput">Backup JSON File (Web Keystore v1 or CLI keyfile)</label>
+            <input type="file" id="importFileInput" accept="application/json,.json" />
+          </div>
+          <div class="field">
+            <label for="importJsonText">Keystore JSON Content</label>
+            <textarea id="importJsonText" rows="4" placeholder='{"format":"nusa-web-keystore-v1",...}' autocomplete="off" spellcheck="false"></textarea>
+          </div>
+        </div>
+
+        <div id="importPaneMnemonic" class="hidden">
+          <div class="field">
+            <label for="importMnemonicText">BIP39 Seed Phrase (12 or 24 words, derived via m/44'/1313376900'/account'/0')</label>
+            <textarea id="importMnemonicText" rows="3" placeholder="word1 word2 word3 ..." autocomplete="off" spellcheck="false"></textarea>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label for="importBip39Passphrase">Optional BIP39 Passphrase</label>
+              <input type="password" id="importBip39Passphrase" placeholder="Leave blank if none" autocomplete="off" spellcheck="false" />
+            </div>
+            <div class="field">
+              <label for="importAccountIndex">Account Index</label>
+              <input type="number" id="importAccountIndex" value="0" min="0" step="1" />
+            </div>
+          </div>
+        </div>
+
+        <div id="importPaneHex" class="hidden">
+          <div class="field">
+            <label for="importRawHex">Raw Private Key Hex (64 hex chars / 32-byte Ed25519 seed)</label>
+            <input type="password" id="importRawHex" placeholder="0x… (64 hex chars)" autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="importPassword" id="importPasswordLabel">Backup Password (or new local encryption password)</label>
+          <input type="password" id="importPassword" placeholder="Minimum 4 characters" autocomplete="new-password" />
+        </div>
+        <button type="button" class="btn btn-primary" id="modalConfirmImportBtn">Import &amp; Encrypt Locally</button>
+      </div>
+
+      <!-- RPC / UBI Settings panel -->
+      <div id="modalRpcPane" class="hidden">
+        <p class="muted">Permitted endpoints: same-origin relative paths (<code class="mono">/rpc</code>), loopback/LAN (<code class="mono">127.0.0.1</code> / <code class="mono">localhost</code>), or public <code class="mono">https://</code> Mainnet RPC endpoints.</p>
+        <div class="field">
+          <label for="rpcUrlInput">Nusa L1 Node RPC URL</label>
+          <input type="text" id="rpcUrlInput" value="http://127.0.0.1:8545" />
+        </div>
+        <div class="field">
+          <label for="ubiUrlInput">UBI Service Base URL (Unified Rust L1 Node)</label>
+          <input type="text" id="ubiUrlInput" value="http://127.0.0.1:8545" />
+        </div>
+        <div class="field">
+          <label for="rpcApiKeyInput">Optional Node x-api-key</label>
+          <input type="password" id="rpcApiKeyInput" placeholder="Leave blank if unset" />
+        </div>
+        <button type="button" class="btn btn-primary" id="saveRpcSettingsBtn">Save Endpoints</button>
+      </div>
+
+      <div class="notice hidden" id="modalNotice"></div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+FROM golang:1.21-alpine AS builder
+
+WORKDIR /src
+COPY explorer-backend/go.mod ./go.mod
+COPY explorer-backend/*.go ./
+RUN mkdir -p /out \
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/nusa-explorer .
+
+FROM alpine:3.20
+
+RUN apk add --no-cache ca-certificates wget \
+    && addgroup -S nusa \
+    && adduser -S -G nusa nusa
+
+WORKDIR /app
+COPY --from=builder /out/nusa-explorer /usr/local/bin/nusa-explorer
+COPY explorer-frontend/index.html /app/frontend/index.html
+COPY explorer-frontend/styles.css /app/frontend/styles.css
+COPY explorer-frontend/app.js /app/frontend/app.js
+COPY explorer-frontend/assets /app/frontend/assets
+
+ENV EXPLORER_LISTEN=0.0.0.0:8090
+ENV EXPLORER_STATIC_DIR=/app/frontend
+
+USER nusa
+EXPOSE 8090
+HEALTHCHECK --interval=10s --timeout=3s CMD wget -qO- http://localhost:8090/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/nusa-explorer"]

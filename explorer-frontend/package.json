@@ -1,0 +1,14 @@
+{
+  "description": "Static Nusa Chain explorer page (phase 5: block txs + address history). No build step, no framework, no dependencies \u2014 index.html fetches the explorer backend JSON API.",
+  "engines": {
+    "node": ">=18"
+  },
+  "name": "nusa-explorer-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "serve": "python3 -m http.server 8091 --bind 127.0.0.1 --directory .",
+    "test": "node test.mjs"
+  },
+  "version": "0.3.0"
+}

@@ -1,0 +1,114 @@
+# Nusa Chain External Validator Node Kit (Production / Mainnet Profile)
+# Runs an isolated BFT validator + local PostgreSQL without dev faucet or L3 services.
+#
+# Quickstart:
+#   1. ./init-validator.sh            # generates hybrid Ed25519 + Dilithium2 keys & .env
+#   2. ./init-validator.sh --check-only
+#   3. docker compose -f docker-compose.validator.yml up -d
+#   4. Bootstrap state sync from a trusted RPC endpoint (optional fast-sync):
+#        curl -fsS https://rpc.nusa.network/state/snapshot/export > snapshot.json
+#        curl -fsS -X POST -H "x-api-key: $RPC_API_KEY" -H "Content-Type: application/json" \
+#          --data-binary @snapshot.json http://127.0.0.1:8545/state/snapshot/import
+
+services:
+  nusa-validator:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: nusa-validator
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER:-nusa}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required; run ./init-validator.sh}@postgres:5432/${POSTGRES_DB:-nusa_validator}"
+      # Security hardening: NEVER expose faucet or bypass auth on a validator.
+      FAUCET_ENABLED: "false"
+      TRUSTED_RPC: "false"
+      NUSA_NETWORK: "${NUSA_NETWORK:-mainnet}"
+      NUSA_REQUIRE_PQ: "${NUSA_REQUIRE_PQ:-true}"
+      NUSA_CHAIN_ID: "${NUSA_CHAIN_ID:-1313376900}"
+      RPC_BIND: "0.0.0.0"
+      RPC_PORT: "8545"
+      RPC_MAX_BODY_BYTES: "${RPC_MAX_BODY_BYTES:-33554432}"
+      RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY is required; run ./init-validator.sh}"
+      GO_EVENT_URL: "off"
+
+      # Validator identity & BFT signing keys (loaded from .env / keys/).
+      NODE_ID: "${NODE_ID:?NODE_ID (nusa1...) is required; run ./init-validator.sh}"
+      VALIDATOR_PRIVKEY: "${VALIDATOR_PRIVKEY:?VALIDATOR_PRIVKEY (32-byte Ed25519 hex) is required}"
+      VALIDATOR_PQ_PUBKEY: "${VALIDATOR_PQ_PUBKEY:-}"
+      VALIDATORS: "${VALIDATORS:-}"
+
+      # Permissionless Top-N rotation & Liveness / Auto-Jail parameters (must match network).
+      MAX_ACTIVE_VALIDATORS: "${MAX_ACTIVE_VALIDATORS:-50}"
+      EPOCH_BLOCKS: "${EPOCH_BLOCKS:-100}"
+      UNBONDING_BLOCKS: "${UNBONDING_BLOCKS:-200}"
+      MIN_VALIDATOR_STAKE: "${MIN_VALIDATOR_STAKE:-1000000000000000}"
+      LIVENESS_WINDOW_BLOCKS: "${LIVENESS_WINDOW_BLOCKS:-100}"
+      LIVENESS_MAX_MISSED_PCT: "${LIVENESS_MAX_MISSED_PCT:-50}"
+      UNJAIL_COOLDOWN_BLOCKS: "${UNJAIL_COOLDOWN_BLOCKS:-50}"
+
+      # P2P Discovery (PEX), Sentry Architecture & Peer Limits.
+      P2P_LISTEN: "0.0.0.0:30303"
+      P2P_ADVERTISE_ADDR: "${P2P_ADVERTISE_ADDR:-}"
+      SEED_PEERS: "${SEED_PEERS:-}"
+      P2P_PEERS: "${P2P_PEERS:-}"
+      PRIVATE_PEERS: "${PRIVATE_PEERS:-}"
+      SENTRY_MODE: "${SENTRY_MODE:-false}"
+      PRIVATE_PEERS_ONLY: "${PRIVATE_PEERS_ONLY:-false}"
+      P2P_MAX_PEERS: "${P2P_MAX_PEERS:-64}"
+      P2P_MAX_PEERS_PER_IP: "${P2P_MAX_PEERS_PER_IP:-4}"
+
+      # Governance & Roles (consistent across validators).
+      GOVERNANCE_MIN_PROPOSER_BALANCE: "${GOVERNANCE_MIN_PROPOSER_BALANCE:-1000000000000}"
+      GOVERNANCE_QUORUM: "${GOVERNANCE_QUORUM:-1}"
+      OPERATOR_ADDRESSES: "${OPERATOR_ADDRESSES:-}"
+      ORACLE_ADDRESSES: "${ORACLE_ADDRESSES:-}"
+    ports:
+      # RPC is strictly bound to loopback; tunnel over SSH/WireGuard for ops.
+      - "127.0.0.1:8545:8545"
+      - "30303:30303"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    pids_limit: 512
+    volumes:
+      - validator_data:/var/lib/nusa
+      - ./keys:/etc/nusa/keys:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8545/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - validator-internal
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: nusa-validator-postgres
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-nusa}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required; run ./init-validator.sh}"
+      POSTGRES_DB: "${POSTGRES_DB:-nusa_validator}"
+    volumes:
+      - validator_pg:/var/lib/postgresql/data
+    # No host port mapping: Postgres is strictly isolated to validator-internal.
+    mem_limit: 2g
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nusa} -d ${POSTGRES_DB:-nusa_validator}"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - validator-internal
+
+volumes:
+  validator_data:
+  validator_pg:
+
+networks:
+  validator-internal:
+    driver: bridge

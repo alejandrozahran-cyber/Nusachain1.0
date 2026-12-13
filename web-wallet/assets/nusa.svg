@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    
+    <linearGradient id="nusaPinkBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF77B7" />
+      <stop offset="50%" stop-color="#FF2E93" />
+      <stop offset="100%" stop-color="#9D174D" />
+    </linearGradient>
+    
+    <linearGradient id="icedSilver" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="28%" stop-color="#CBD5E1" />
+      <stop offset="52%" stop-color="#FFFFFF" />
+      <stop offset="78%" stop-color="#94A3B8" />
+      <stop offset="100%" stop-color="#F8FAFC" />
+    </linearGradient>
+    
+    <linearGradient id="silverRim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="50%" stop-color="#94A3B8" />
+      <stop offset="100%" stop-color="#E2E8F0" />
+    </linearGradient>
+    <filter id="chromeGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#4A0424" flood-opacity="0.65" />
+    </filter>
+  </defs>
+
+  
+  <circle cx="128" cy="128" r="120" fill="url(#nusaPinkBg)" stroke="url(#silverRim)" stroke-width="8" />
+  <circle cx="128" cy="128" r="100" fill="none" stroke="url(#icedSilver)" stroke-opacity="0.45" stroke-width="1.5" />
+
+  
+  <g filter="url(#chromeGlow)">
+    <path d="M74 176 L86 176 L86 106 L156 176 L174 176 L174 80 L162 80 L162 150 L92 80 L74 80 Z
+             M68 80 L96 80 L92 86 L68 86 Z
+             M156 80 L182 80 L182 86 L158 86 Z
+             M68 170 L94 170 L94 176 L68 176 Z
+             M158 170 L182 170 L182 176 L154 176 Z" fill="url(#icedSilver)" />
+    
+    <polygon points="174,66 177,74 185,77 177,80 174,88 171,80 163,77 171,74" fill="#FFFFFF" />
+  </g>
+</svg>

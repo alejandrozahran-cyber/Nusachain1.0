@@ -1,0 +1,38 @@
+# Systemd service file untuk NUSA Blockchain
+# Install: sudo cp nusa-blockchain.service /etc/systemd/system/
+# Enable: sudo systemctl enable nusa-blockchain
+# Start: sudo systemctl start nusa-blockchain
+# Status: sudo systemctl status nusa-blockchain
+
+[Unit]
+Description=NUSA Chain Blockchain Node
+Documentation=https://docs.nusachain.com
+After=network.target ubi-server.service
+Requires=ubi-server.service
+
+[Service]
+Type=simple
+User=nusa
+WorkingDirectory=/opt/nusa-chain
+ExecStart=/opt/nusa-chain/target/release/nusa-chain
+Restart=on-failure
+RestartSec=5s
+
+# Resource limits
+LimitNOFILE=65536
+MemoryLimit=4G
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nusa-blockchain
+
+# Security
+NoNewPrivileges=true
+PrivateTmp=true
+
+# Environment
+Environment="RUST_LOG=info"
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,68 @@
+# Nusa Chain External Validator Kit
+
+Operator kit for running an external Nusa Chain BFT validator node in production.
+This profile intentionally excludes dev services (`faucet`, `l3-ai`, public Postgres ports, and `TRUSTED_RPC`) and enables permissionless Top-N validator rotation, auto-liveness tracking, P2P Peer Exchange (PEX), sentry isolation, and fast state-sync snapshots.
+
+## 1. Prerequisites
+
+- Linux host with Docker Engine & Docker Compose v2 (`docker compose`)
+- At least 4 CPU cores, 8 GB RAM, 100 GB SSD
+- Ports:
+  - `30303/tcp` open to peers (or restricted to sentries if `PRIVATE_PEERS_ONLY=true`)
+  - `8545/tcp` bound strictly to `127.0.0.1` (access via SSH tunnel or internal monitoring only)
+
+## 2. Generate Keys & Validate Config
+
+```bash
+cd validator-kit
+chmod +x init-validator.sh
+./init-validator.sh
+```
+
+This creates:
+- `validator-kit/keys/validator-key.json` (`0600`) with your hybrid **Ed25519 + Dilithium2** validator identity (`nusa1...`).
+- `validator-kit/.env` (`0600`) with randomized `POSTGRES_PASSWORD` and `RPC_API_KEY`.
+
+Edit `validator-kit/.env` to set:
+- `SEED_PEERS` (e.g. `seed1.nusa.network:30303,seed2.nusa.network:30303`)
+- `P2P_ADVERTISE_ADDR` (your public `IP:30303` or DNS name if behind NAT/LB)
+- Optional sentry settings (`SENTRY_MODE`, `PRIVATE_PEERS`, `PRIVATE_PEERS_ONLY`)
+
+Re-validate configuration before starting:
+
+```bash
+./init-validator.sh --check-only
+```
+
+## 3. Fast State-Sync Bootstrap (Recommended)
+
+Instead of replaying from block 0, download a finalized state snapshot certified by `+2/3` active validator precommits:
+
+1. Start the validator stack:
+   ```bash
+   docker compose -f docker-compose.validator.yml up -d
+   ```
+2. Export from a trusted archive/seed RPC and import locally:
+   ```bash
+   source .env
+   curl -fsS https://seed-rpc.nusa.network/state/snapshot/export > snapshot.json
+   curl -fsS -X POST \
+     -H "x-api-key: ${RPC_API_KEY}" \
+     -H "Content-Type: application/json" \
+     --data-binary @snapshot.json \
+     http://127.0.0.1:8545/state/snapshot/import
+   ```
+   Peers lagging behind `FAST_SYNC_LAG_THRESHOLD` (default `50` blocks) will also automatically request chunked state snapshots over P2P (`GetSnapshot` / `SnapshotChunk`) and verify both the `+2/3` quorum certificate and `module_state_hash_post` before switching state.
+
+## 4. Sentry Node Isolation
+
+For high-value validators, keep your validator off the public P2P mesh:
+- **Sentry nodes:** set `SENTRY_MODE=true` and `PRIVATE_PEERS=<validator_ip>`, exposing `30303` to public peers.
+- **Validator node:** set `PRIVATE_PEERS_ONLY=true` and `PRIVATE_PEERS=<sentry1_ip>,<sentry2_ip>` so only your sentries can connect inbound. Invalid frames or PEX spam automatically increment peer misbehavior scores and ban/disconnect offending peers.
+
+## 5. Staking, Top-N Rotation & Unjailing
+
+- Every `EPOCH_BLOCKS` (default `100`), the network selects up to `MAX_ACTIVE_VALIDATORS` (default `50`) non-jailed, non-suspended validators with `stake >= MIN_VALIDATOR_STAKE`, ordered by `(stake DESC, address ASC)`.
+- Stake using signed `POST /validator/stake` (see `src/bin/sign_module_request.rs` or `wallet-app/`).
+- If your validator misses more than `LIVENESS_MAX_MISSED_PCT` (`50%`) of blocks within `LIVENESS_WINDOW_BLOCKS` (`100`), it is automatically marked `jailed = true` without slashing stake and removed from quorum on the next epoch.
+- Once your node is healthy again and `UNJAIL_COOLDOWN_BLOCKS` (`50`) have passed since jailing, submit a signed transaction from your validator address (`NODE_ID`) to `POST /validator/unjail` with body `{"validator":"nusa1..."}` to re-enter active set eligibility.

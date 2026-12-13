@@ -1,0 +1,5 @@
+# Keyfiles contain plaintext private keys — never commit them.
+nusa-wallet-key.json
+dev-wallet.json
+*.key.json
+*.wallet.json
