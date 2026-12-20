@@ -870,7 +870,6 @@ try {
 - Email: dev@nusachain.com
 
 **Examples:**
-- [JavaScript SDK](../web3-client/)
 - [Python Examples](../examples/python/)
 - [Test Scripts](../test-dex.sh)
 

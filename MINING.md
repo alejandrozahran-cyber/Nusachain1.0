@@ -1,3 +1,5 @@
+> **SUPERSEDED (20 Dec 2026):** The claims below do not reflect the current code and must not be quoted as current state (this includes any production-ready/mainnet, high-TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, mining-pool, or quantum-resistant end-to-end claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only.
+
 # ⛏️ NUSA CHAIN - MINING GUIDE
 
 ## 🚀 Open Source, Decentralized, Mineable!

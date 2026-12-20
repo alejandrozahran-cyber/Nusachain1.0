@@ -1,3 +1,5 @@
+> **SUPERSEDED (20 Dec 2026):** The claims and roadmap dates below do not reflect the current code or schedule and must not be quoted as current state. Current honest state: see `../README.md` and the project roadmap (`../ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only.
+
 # NUSA Chain Whitepaper v1.0
 
 ## Abstract

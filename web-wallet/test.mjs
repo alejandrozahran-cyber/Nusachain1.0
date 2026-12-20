@@ -9,7 +9,14 @@ import * as webCryptoMod from "./crypto.js";
 import {
   DEFAULT_RPC_URL,
   DEFAULT_UBI_URL,
+  MAINNET_CHAIN_ID,
+  TESTNET_CHAIN_ID,
+  UBI_CLAIM_DISABLED_REASON,
+  balanceStateFromSettled,
+  evaluateNodeChainId,
+  formatBalanceState,
   isMainnetNetwork,
+  parseNodeChainId,
   sanitizeSafeOrigin,
 } from "./app.js";
 
@@ -242,5 +249,66 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
 
     await assert.rejects(() => webCryptoMod.importWalletFromSeedHex("0x1234", "pass1234"), /64 hex/);
     await assert.rejects(() => webCryptoMod.importWalletFromSeedHex("zzzz".repeat(16), "pass1234"), /64 hex/);
+  });
+});
+
+describe("web-wallet honesty: chain-id verification, balance errors, UBI proof", () => {
+  it("parses eth_chainId hex/decimal and only accepts known Nusa chain ids", () => {
+    assert.equal(MAINNET_CHAIN_ID, 1313376900);
+    assert.equal(TESTNET_CHAIN_ID, 1313376901);
+    // Node returns hex quantity (src/rpc/server.rs eth_chainId).
+    assert.equal(parseNodeChainId("0x" + (1313376900).toString(16)), 1313376900);
+    assert.equal(parseNodeChainId("0x" + (1313376901).toString(16)), 1313376901);
+    assert.equal(parseNodeChainId("1313376900"), 1313376900);
+    assert.equal(parseNodeChainId(1313376901), 1313376901);
+    assert.equal(parseNodeChainId("garbage"), null);
+    assert.equal(parseNodeChainId(null), null);
+    assert.equal(parseNodeChainId(undefined), null);
+    assert.equal(parseNodeChainId("0x"), null);
+
+    assert.deepEqual(evaluateNodeChainId("0x" + (1313376900).toString(16)), {
+      status: "ok", actual: 1313376900, networkName: "nusa-mainnet-1", error: null,
+    });
+    assert.equal(evaluateNodeChainId(1313376901).networkName, "nusa-testnet-1");
+    const wrong = evaluateNodeChainId(1); // e.g. Ethereum mainnet node
+    assert.equal(wrong.status, "mismatch");
+    assert.match(wrong.error, /tidak cocok/);
+    assert.equal(evaluateNodeChainId("nonsense").status, "mismatch");
+    assert.equal(evaluateNodeChainId(null).actual, null);
+  });
+
+  it("distinguishes a real zero balance from a failed fetch", () => {
+    const zero = balanceStateFromSettled({ status: "fulfilled", value: "0" });
+    assert.deepEqual(zero, { ok: true, value: 0n, error: null });
+    assert.equal(formatBalanceState(zero, 12), "0");
+
+    const failed = balanceStateFromSettled({ status: "rejected", reason: new Error("HTTP 503") });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.value, null);
+    assert.match(failed.error, /503/);
+    assert.equal(formatBalanceState(failed, 12), "—");
+
+    // Token balance shape + invalid/missing payloads are errors, not zero.
+    assert.equal(balanceStateFromSettled({ status: "fulfilled", value: { balance: "5" } }, (v) => v?.balance).value, 5n);
+    assert.equal(balanceStateFromSettled({ status: "fulfilled", value: {} }, (v) => v?.balance).ok, false);
+    assert.equal(balanceStateFromSettled({ status: "fulfilled", value: "not-a-number" }).ok, false);
+    assert.equal(balanceStateFromSettled({ status: "fulfilled", value: "-3" }).ok, false);
+  });
+
+  it("never submits a fake UBI proof; claim path is disabled honestly", () => {
+    const appJs = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+    assert.doesNotMatch(appJs, /proof_id|human_id/);
+    assert.doesNotMatch(appJs, /\/ubi\/claim/);
+    assert.match(UBI_CLAIM_DISABLED_REASON, /verifikasi manusia eksternal\/operator/);
+    assert.match(UBI_CLAIM_DISABLED_REASON, /alamat sendiri bukan proof/);
+
+    const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+    assert.match(html, /id="claimUbiBtn" disabled/);
+    assert.match(html, /id="ubiHumanId"[^>]*disabled/);
+    assert.match(html, /Klaim UBI belum tersedia/);
+    // Balance/chain error surfaces exist and start unknown, not zero.
+    assert.ok(html.includes('id="chainIdNotice"'));
+    assert.ok(html.includes('id="balanceNotice"'));
+    assert.ok(html.includes('id="balNusa">—<'));
   });
 });

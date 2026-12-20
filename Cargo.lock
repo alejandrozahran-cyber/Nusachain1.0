@@ -3384,6 +3384,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c92be475cc42b6b3913eeac77f0cbc0dd8f6a1ad6400c0722dbe36ba0c3ee799"
 dependencies = [
  "bytes",
+ "futures-channel",
  "futures-util",
  "headers",
  "http",

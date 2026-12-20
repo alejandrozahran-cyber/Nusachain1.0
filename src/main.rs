@@ -111,17 +111,17 @@ async fn async_main() {
     println!("✅ Mempool initialized (max: 10,000 txs)");
 
     println!("✅ WASM VM ready");
-    println!("✅ AES-256 encryption ready");
+    println!("⚠️  Legacy crypto module is an XOR demo, NOT AES-256 — do not rely on it");
     println!("✅ Smart Contract Engine ready");
     println!("✅ Governance System ready");
     println!("✅ Upgrade Manager ready");
     println!("✅ Token Standards (ERC-20/721) ready");
 
     // 🌍 UBI System Integration
-    println!("🌍 UBI System: http://0.0.0.0:8080 (separate Go service)");
-    println!("   Register: POST /ubi/register");
+    println!("🌍 UBI: served by this node (no separate Go UBI service)");
     println!("   Claim: POST /ubi/claim");
-    println!("   Profile: GET /ubi/profile");
+    println!("   Verify: POST /ubi/verify");
+    println!("   Status: GET /ubi/status/{{address}}");
 
     // ⛏️ Check if mining mode is enabled
     let consensus_config = ConsensusConfig::from_env();

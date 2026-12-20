@@ -1,23 +1,23 @@
 pub mod auth;
-pub mod benchmark;
 pub mod block;
 pub mod executor;
-pub mod executor_batched;
-pub mod executor_mega;
-pub mod executor_fast;
-pub mod executor_extreme;
 pub mod mempool;
 pub mod module_log;
 pub mod eth_tx;
 pub mod nusa_tx;
 pub mod state;
-pub mod state_batched;
-pub mod redis_state;
 pub mod block_stm;
 pub mod block_stm_optimized;
 pub mod state_cache;
 pub mod ultra_cache;
-pub mod gpu_verify;
+
+// Quarantined 2026-12-20 (Wave 1): benchmark, executor_batched,
+// executor_mega, executor_fast, executor_extreme, state_batched,
+// redis_state and gpu_verify moved to archive/rust-core/ — fake
+// optimistic-receipt executors / simulated state / theoretical
+// benchmark, never wired into the production execution path
+// (executor::TransactionExecutor above is the real one).
+// See archive/README.md. Do not re-add without a real implementation.
 
 #[cfg(test)]
 mod parallel_tests;

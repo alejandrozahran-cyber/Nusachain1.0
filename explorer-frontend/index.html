@@ -112,7 +112,7 @@
         <article class="glass-card kpi-card">
           <div class="kpi-top">
             <span class="kpi-label">Latest Block Height</span>
-            <span class="pill pill-emerald" id="kpiFinality">BFT Finalized</span>
+            <span class="pill pill-emerald" id="kpiFinality">Finality: —</span>
           </div>
           <div class="kpi-value mono skeleton" id="kpiHeight">#—</div>
           <div class="kpi-sub">
@@ -126,7 +126,7 @@
         <article class="glass-card kpi-card">
           <div class="kpi-top">
             <span class="kpi-label">Recent Txs &amp; Live TPS</span>
-            <span class="pill pill-rose" id="kpiTpsBadge">LIVE TPS</span>
+            <span class="pill pill-rose" id="kpiTpsBadge">TPS (window blok terakhir)</span>
           </div>
           <div class="kpi-value mono skeleton" id="kpiTps">— TPS</div>
           <div class="kpi-sub">
@@ -249,9 +249,9 @@
                 <th>Height</th>
                 <th>Age</th>
                 <th>Block Hash</th>
-                <th>Proposer / Consensus</th>
+                <th>Proposer</th>
                 <th>Txns</th>
-                <th>Block Reward</th>
+                <th>Block Reward (terjadwal)</th>
               </tr>
             </thead>
             <tbody id="blocksTableBody">
@@ -361,7 +361,7 @@
               <h2>NUSA Supply &amp; Deflation Model</h2>
               <p class="section-sub">Fixed 19,000,000 NUSA hard cap · 12 decimals (10^12 base units)</p>
             </div>
-            <span class="pill pill-emerald" id="tokDeflationBadge">Pre-Deflation (70/30)</span>
+            <span class="pill pill-emerald" id="tokDeflationBadge">Mode deflasi: —</span>
           </div>
           <dl class="metric-list" id="tokenomicsSupplyList">
             <div class="metric-row"><dt>Max Supply</dt><dd class="mono" id="tokMaxSupply">19,000,000 NUSA</dd></div>
@@ -369,8 +369,8 @@
             <div class="metric-row"><dt>Total Burned (Permanent)</dt><dd class="mono" id="tokTotalBurned">—</dd></div>
             <div class="metric-row"><dt>Total Supply (Minted − Burned)</dt><dd class="mono" id="tokTotalSupply">—</dd></div>
             <div class="metric-row"><dt>Circulating Supply</dt><dd class="mono highlight-emerald" id="tokCirculating">—</dd></div>
-            <div class="metric-row"><dt>Current Block Reward</dt><dd class="mono highlight-rose" id="tokCurrentReward">50 NUSA / blk</dd></div>
-            <div class="metric-row"><dt>Fee Split Mode</dt><dd class="mono" id="tokFeeMode">70% Validator · 30% UBI Pool</dd></div>
+            <div class="metric-row"><dt>Current Block Reward</dt><dd class="mono highlight-rose" id="tokCurrentReward">—</dd></div>
+            <div class="metric-row"><dt>Fee Split Mode</dt><dd class="mono" id="tokFeeMode">—</dd></div>
           </dl>
         </article>
 
@@ -418,7 +418,7 @@
               </div>
               <div>
                 <span class="kpi-label">Daily Claim / Verified User</span>
-                <strong class="mono" id="tokUbiDaily">5 NUSA / 24h</strong>
+                <strong class="mono" id="tokUbiDaily">—</strong>
               </div>
               <div>
                 <span class="kpi-label">Verified Identities</span>
@@ -440,7 +440,7 @@
             <h2>Deterministic Emission &amp; Halving Schedule</h2>
             <p class="section-sub">Halves every 190,000 blocks · 98% Block Proposer / 2% UBI Pool · Stops cleanly at 19,000,000 NUSA cap</p>
           </div>
-          <span class="pill pill-rose mono" id="tokCurrentEpochPill">Epoch 0</span>
+          <span class="pill pill-rose mono" id="tokCurrentEpochPill">Epoch —</span>
         </div>
         <div class="table-wrap">
           <table class="data-table">

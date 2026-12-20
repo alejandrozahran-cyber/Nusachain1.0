@@ -25,7 +25,7 @@ Zero-dependency Node.js (>= 18) relayer service for bridging verified canonical 
 | `NUSA_CHAIN_ID` | Target Nusa Chain ID | `1313376900` |
 | `RPC_API_KEY` | Optional Nusa node `x-api-key` | *(empty)* |
 | `OPERATOR_SEED_HEX` | 32-byte Ed25519 seed of submitting operator (`OPERATOR_ADDRESSES`) | *(required)* |
-| `COMMITTEE_SEEDS_HEX` | Comma-separated 32-byte Ed25519 seeds of light-client committee | *(required)* |
+| `COMMITTEE_SEEDS_HEX` | Comma-separated 32-byte Ed25519 seeds of the bridge committee (committee-attested bridge, not a trustless light client; seeds currently on one host) | *(required)* |
 | `CLAIM_COSIGNER_SEEDS_HEX` | Optional comma-separated co-signer seeds (defaults to `COMMITTEE_SEEDS_HEX`) | *(committee)* |
 
 ## Usage & Verification

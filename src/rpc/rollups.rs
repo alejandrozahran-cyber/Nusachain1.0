@@ -1355,11 +1355,14 @@ pub fn rollup_routes(
         .or(finalize)
         .or(deposit)
         .or(withdraw)
+        // `stats` must precede `get_rollup`: warp tries alternatives in
+        // order, so `/rollups/{id}` would otherwise capture "stats" as a
+        // rollup_id and the stats route would be unreachable.
+        .or(stats)
         .or(get_l2_state)
         .or(get_rollup)
         .or(list_rollups)
         .or(get_batch)
-        .or(stats)
 }
 
 fn with_service(
@@ -2007,5 +2010,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.get_balance("carol").await, Some(2_000));
+    }
+
+    /// Regression: GET /rollups/stats must reach the stats handler, not
+    /// be captured by GET /rollups/{id} as a lookup for id="stats"
+    /// (which would return success=false, "rollup not found").
+    #[tokio::test]
+    async fn stats_route_not_shadowed_by_rollup_id_route() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let svc = Arc::new(RollupService::new(state));
+        let rid = svc
+            .deploy_rollup("r1".to_string(), RollupType::Optimistic, "op".to_string())
+            .unwrap();
+        let routes = rollup_routes(svc);
+
+        let resp = warp::test::request()
+            .method("GET")
+            .path("/rollups/stats")
+            .reply(&routes)
+            .await;
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = serde_json::from_slice(resp.body()).unwrap();
+        assert_eq!(body["success"], true, "stats body: {body}");
+        assert_eq!(body["data"]["total_rollups"], 1, "stats body: {body}");
+        assert!(body["data"].get("active_rollups").is_some());
+
+        // The {id} route still serves real rollup ids.
+        let resp = warp::test::request()
+            .method("GET")
+            .path(&format!("/rollups/{rid}"))
+            .reply(&routes)
+            .await;
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = serde_json::from_slice(resp.body()).unwrap();
+        assert_eq!(body["success"], true, "rollup body: {body}");
     }
 }

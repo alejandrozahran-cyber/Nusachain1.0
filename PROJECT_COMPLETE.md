@@ -1,4 +1,4 @@
-> **SUPERSEDED (12 Dec 2026):** This document predates the audit and phases 1-5 and contains claims that were not true of the code at the time (privacy/ZK proofs, Multi-VM/EVM/Move, TPS, test pass rates). Current honest state: README.md and CHANGES-FOUNDATION/PHASE2/PHASE3/PHASE4/PHASE5.md win on any conflict. Privacy is NOT implemented (endpoints return 501); the zkVM is a minimal custom straight-line STARK VM (phase 5), not RISC-V/EVM.
+> **SUPERSEDED (20 Dec 2026, strengthened):** The claims below do not reflect the current code and must not be quoted as current state (this includes production-ready/mainnet, 50K TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, and test pass-rate claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`); CHANGES-*.md phase records win on engineering history. Note: a shielded pool now exists but is gated OFF by default (`NUSA_ENABLE_EXPERIMENTAL_ZK=true`); legacy `/privacy/*` endpoints still return 501. The zkVM is a custom Winterfell STARK VM, not RISC-V/EVM. Kept for history only.
 
 # 🎉 NUSA CHAIN - PROJECT COMPLETION REPORT
 

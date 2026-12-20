@@ -1,0 +1,81 @@
+# Roadmap Implementasi Nusachain1.0 — 20 Desember 2026
+
+Program multi-wave untuk menutup semua gap audit 20 Desember 2026
+(82 butir: A23 wired+tested, B17 wired sebagian, C12 kode tidak wired,
+D18 stub/placeholder, E12 diklaim tapi absen). Prinsip: fitur dianggap
+selesai hanya bila **wired + tested**; selain itu tetap tercatat jujur
+di sini sebagai pekerjaan tersisa. Tidak ada fitur yang dipalsukan.
+
+Wave 1 (selesai, lihat `CHANGES-WAVE1-20DES.md`): pembersihan klaim,
+fix permukaan/auth/route, frontend jujur, karantina kode
+berbahaya/yatim ke `archive/`.
+
+Ukuran: S = kecil (jam), M = menengah (hari), L = besar (minggu+).
+Kolom "Butuh Zahran" = keputusan/kredensial/dependensi eksternal yang
+tidak boleh diputuskan sepihak.
+
+## Wave 2 — Core (prioritas audit 4–10 + sisa C/D)
+
+| # | Item | Sudah ada | Yang kurang | Ukuran | Butuh Zahran |
+|---|---|---|---|---|---|
+| 2.1 | Miner PoW: perbaiki atau matikan | Miner dasar wired (B17) | Tokenomics cacat: bypass hard cap, UBI ke alamat hardcoded, module op tidak dieksekusi | M | Keputusan: PoW dipertahankan atau dimatikan dari jalur produksi |
+| 2.2 | Hard cap suplai global | `capped_block_reward` di jalur producer/BFT | Penegakan di semua jalur mint (miner, genesis, faucet) + accounting `total_minted` | M | **Nilai cap final** (5.000.000 pernah dilontarkan vs akuntansi suplai 19M yang ada — belum diputuskan, tidak ditegakkan sebelum diputuskan) |
+| 2.3 | Dev fund vesting lock | Accounting di supply summary, 950.000 NUSA di `system:dev-fund` | Lock jadwal unlock ditegakkan di transfer; alamat dev fund masih placeholder; tidak ada multisig 3-of-5 | M | Alamat dev fund nyata + jadwal vesting + pemegang kunci multisig |
+| 2.4 | UBI verifikasi nyata | Mekanis: pool, claim 5 NUSA/24 jam, cooldown (A10); proof palsu web wallet sudah dicabut Wave 1 | Verifikasi eksternal (WorldID/Gitcoin) atau default `UBI_REQUIRE_OPERATOR_VERIFY=true`; core hanya menyimpan `proof_id` | M | Pilihan provider verifikasi + kredensial API (World ID app id dsb.) atau kebijakan operator |
+| 2.5 | Bridge: `mint_wrapped` kredit nyata | Committee-attested deposit EVM→Nusa (B5/B12) | `mint_wrapped` masih bookkeeping, tidak mengkredit saldo wrapped | S–M | — |
+| 2.6 | Bridge: vault Solidity + relayer withdraw | Relayer deposit satu arah | Kontrak vault di EVM + relayer withdraw Nusa→EVM, atau nyatakan resmi deposit-only | L | Keputusan arah bridge + chain EVM target + dana gas/kunci deployer |
+| 2.7 | Bridge: pisah seed committee | Threshold ≥2 co-signer di kode | Semua seed relayer di satu host (env) — threshold belum desentralisasi nyata | M | Host/operator terpisah untuk tiap co-signer |
+| 2.8 | L3 trading bot loop + deploy | Kode bot + client L3 (A23) | Tidak ada loop, tidak di-deploy (Dockerfile hanya watchdog auditor) | M | Strategi/risk limit bot; apakah bot boleh kirim transaksi nyata di testnet |
+| 2.9 | AI contract auditor nyata | 3 regex, confidence hardcoded (D12) | Analisis nyata atau turunkan klaim jadi linter sederhana | M | — (turunkan klaim = S) |
+| 2.10 | PQ selaras di L3/wallet | Dilithium2 tx v2 + signed module request, default OFF | Signing PQ di L3 Python + web wallet; kebijakan `NUSA_REQUIRE_PQ` konsisten (L3 Ed25519-only bisa tertolak bila PQ wajib) | M | Kebijakan: PQ wajib atau opsional |
+| 2.11 | Block-STM / parallel executor aman | Kode ada (C1/C2), produksi sequential | Parallel executor tanpa signature check — wiring aman butuh verifikasi tanda tangan + determinisme + benchmark finalized sebelum/ sesudah | L | — |
+| 2.12 | State/ultra cache + MiningPool + core/governance.rs yatim | Kode ada (C3/C4/C5), governance nyata di `src/rpc/governance.rs` | Wire dengan bukti manfaat terukur, atau karantina seperti Wave 1; `scripts/optimize-tps-phase1.sh` meregenerasi cache/block_stm_optimized — keputusan keep/archive | S–M | Keputusan keep vs archive untuk script regenerasi |
+| 2.13 | Explorer indexer + API Pages | Backend proxy RPC + cache (A17), frontend jujur (Wave 1) | Indexer nyata (proposer asli dari backend), konfigurasi API agar GitHub Pages tidak offline default | M | Hosting API explorer (domain/server) |
+| 2.14 | Web wallet eth_*/Add Network teruji live | Native signing nyata, chain-id diverifikasi (Wave 1); adapter `eth_*` di node (A8) | Uji Add Network + transfer dari MetaMask/Trust ke RPC testnet hidup; wallet eth_* penuh | M | RPC testnet hidup (lihat 3.5) |
+| 2.15 | CI: Python L3 + docker build + integration | CI Rust/Go/Node (B15) | Test Python L3, docker build, integration stack di CI; Go toolchain untuk `go build ./...` l1-core | M | — |
+| 2.16 | Grafana/Prometheus: betulkan atau cabut | Compose grafana tanpa datasource ter-mount; service Prometheus tidak ada (D16); `monitoring/` sudah dikarantina Wave 1 | Metrics endpoint nyata + datasource, atau cabut dari compose | M | Keputusan: observability dipertahankan atau dicabut |
+| 2.17 | GameFi achievement | Struct `Achievement` + `Player.achievements` (C12) | Tidak ada route buat, kriteria unlock, sumber dana reward | S (setelah keputusan) | (a) siapa buat achievement + set reward, (b) apa yang meng-unlock, (c) sumber payout + cap |
+| 2.18 | Privacy legacy + contract call + stub D lain | Shielded pool STARK gated OFF (A13); legacy `/privacy/*` 501, `/v1/contract/call` balas `[1,2,3,4]`, `aes.rs` XOR demo, `upgrade.rs` ganti string, flashloan tanpa callback, zkvm compress 501 | Implementasi nyata per item atau hapus endpoint + klaimnya | M per item | Prioritas mana yang dipertahankan |
+| 2.19 | Governance diperkuat | Escrow + cancel wired (Wave 1), 1 akun 1 suara, quorum default 1 | Bobot stake/snapshot, quorum nyata untuk nilai riil | M | Parameter governance (quorum, bobot) |
+| 2.20 | Token/NFT approve/allowance/mint-burn; WASM route host storage; stablecoin rebalance | Registry + marketplace + lending inti (B1–B4), route WASM stateless (B9) | Kelengkapan ERC-20-like, host storage kontrak, rebalance bukan bookkeeping | M | — |
+| 2.21 | Verifikasi boot HTTP + Postgres; test PG governance cancel | Suite hijau tanpa PG; test cancel escrow tertulis tapi `#[ignore]` | Jalankan acceptance dengan Postgres nyata (`NUSA_TEST_DATABASE_URL`) | S–M | Environment Postgres (lokal/CI service) |
+
+## Wave 3 — Arsitektur / jaringan (prioritas audit 11–12 + E)
+
+| # | Item | Sudah ada | Yang kurang | Ukuran | Butuh Zahran |
+|---|---|---|---|---|---|
+| 3.1 | EVM/Solidity (atau Move/Multi-VM) | `eth_*` transfer native saja; `eth_call` error no-EVM jujur | VM kontrak nyata = proyek arsitektur besar; alternatif resmi: nyatakan WASM-only | L | Keputusan strategis: EVM dibangun atau WASM-only dinyatakan resmi |
+| 3.2 | PQ di konsensus | Ed25519 vote/proposal/handshake; PQ di tx/modul | Dilithium2 (atau skema lain) di vote/proposal/handshake + ukuran pesan | L | Pilihan skema + toleransi overhead |
+| 3.3 | BLS aggregation konsensus | Crate `ark-*` untuk KZG bytecode, tanpa opening verification, setup seed publik | BLS nyata + setup terpercaya, atau cabut klaim | L | Keputusan bangun vs cabut |
+| 3.4 | Light client Ethereum trustless | Committee-attested checkpoint | Verifikasi konsensus Ethereum/Merkle-Patricia/BLS sync committee | L | — (tetap committee-attested sampai ini ada; jangan diklaim trustless) |
+| 3.5 | Testnet publik + seed + validator independen | Validator kit (B14), compose single-node | Seed node nyata, validator independen multi-host, RPC publik testnet menjawab, faucet testnet | L | Server/VPS + domain + operator validator independen |
+| 3.6 | Shielded hash + anonymity set; ZK STF di sirkuit | STARK asli tapi hash aljabar kustom ~64-bit, anonymity ≤1024, OFF default; ZK rollup mengikat root saja | Hash teraudit, anonymity lebih besar, state transition function di dalam sirkuit | L | — |
+| 3.7 | Sharding/IPFS/IBC/WebSocket | Tidak ada (E12, klaim dokumen lama sudah dibanner Wave 1) | Masing-masing proyek arsitektur sendiri | L | Keputusan mana yang benar-benar diinginkan |
+| 3.8 | Audit keamanan eksternal | Audit internal 20 Des 2026 | Audit eksternal konsensus/bridge/shielded/UBI sebelum mainnet bernilai riil | L | Budget + auditor eksternal |
+
+## Yang TIDAK dibangun sebagai klaim
+
+- **TurboBFT** — nama klaim, bukan fitur hilang. Yang ada Tendermint-style
+  BFT (prevote/precommit, locking, weighted quorum) dan itu nyata+teruji.
+  Solusinya penamaan jujur (sudah di Wave 1), bukan membangun "TurboBFT".
+- **kms/** — mnemonic deterministik berbahaya; tetap dikarantina di
+  `archive/`. Wallet yang sehat: `wallet-app/` (BIP39 + AES-256-GCM).
+  Jangan dihidupkan lagi tanpa penulisan ulang total + audit.
+- **Benchmark TPS teoretis / 50K** — angka in-memory, bukan throughput
+  chain. Ukuran resmi: finalized TPS `scripts/benchmark_tps.py`.
+- **Executor fake variants** — receipt optimistis tanpa apply state;
+  tetap di `archive/`. Paralelisme nyata lewat 2.11 dengan verifikasi.
+- **Mainnet bernilai riil** — tidak sebelum 3.5 + 3.8 selesai, apa pun
+  label config-nya.
+
+## Keputusan yang menunggu Zahran (ringkas)
+
+1. Nilai hard cap final (2.2) — memblokir penegakan cap.
+2. Miner PoW dipertahankan atau dimatikan (2.1).
+3. Alamat dev fund + vesting + multisig (2.3).
+4. Provider verifikasi UBI + kredensial, atau operator-verify default (2.4).
+5. Arah bridge: withdraw/vault dibangun atau deposit-only resmi (2.6).
+6. GameFi achievement: pembuat, kriteria unlock, sumber reward (2.17).
+7. EVM dibangun atau WASM-only resmi (3.1); BLS/sharding/IPFS/IBC (3.3/3.7).
+8. Server/domain/operator untuk testnet publik (3.5) dan budget audit
+   eksternal (3.8).

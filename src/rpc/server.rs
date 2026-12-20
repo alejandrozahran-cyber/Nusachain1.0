@@ -39,8 +39,13 @@ use crate::rpc::wasm::{WasmRpc, DeployRequest as WasmDeployRequest, ExecuteReque
 use crate::rpc::gamefi::GameFiService;
 use hex;
 
-const PQ_SCHEMES: [&str; 12] = [
-    "Dilithium2",
+/// PQ signature schemes actually implemented (hybrid Dilithium2 in
+/// signed-request auth). Everything else previously advertised here
+/// was not implemented; it is reported under `not_implemented` by
+/// `GET /v1/crypto/schemes` instead of being claimed as supported.
+const PQ_SCHEMES: [&str; 1] = ["Dilithium2"];
+
+const PQ_SCHEMES_NOT_IMPLEMENTED: [&str; 11] = [
     "Dilithium3",
     "Dilithium5",
     "Dilithium2-AES",
@@ -120,8 +125,12 @@ pub struct RpcServer {
     faucet_cooldown_secs: u64,
     faucet_last_claim: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     /// Optional API key (env RPC_API_KEY). When set, every POST must carry
-    /// header `x-api-key: <key>`. Unset = no auth (local dev default,
-    /// combined with the 127.0.0.1 default bind).
+    /// header `x-api-key: <key>`. Unset = no general POST auth (local dev
+    /// default, combined with the 127.0.0.1 default bind) — EXCEPT the
+    /// fail-closed control/state endpoints (`POST
+    /// /v1/control/produce_block`, `GET /state/snapshot/export`), which
+    /// reject everyone until a key is configured (see
+    /// `api_key_authorized`).
     api_key: Option<String>,
     p2p: Arc<Mutex<Option<Arc<P2pNode>>>>,
     auth_window_secs: i64,
@@ -1782,27 +1791,34 @@ impl RpcServer {
                 }
             });
 
+        // Internal control: fail-closed API-key auth (see
+        // api_key_authorized). Callers (e.g. the Go consensus loop)
+        // must send `x-api-key: $RPC_API_KEY`; with no key configured
+        // this endpoint rejects everyone rather than producing blocks
+        // for unauthenticated callers.
         let control_produce = warp::path!("v1" / "control" / "produce_block")
             .and(warp::post())
-            .and_then(move || {
+            .and(require_api_key(self.api_key.clone()))
+            .and_then(move |authorized: bool| {
                 let producer = producer.clone();
                 async move {
+                    if !authorized {
+                        return Ok::<_, warp::Rejection>(unauthorized_reply());
+                    }
                     let produced = producer.produce_once().await;
-                    Ok::<_, warp::Rejection>(warp::reply::json(&json!({
-                        "ok": true,
-                        "produced": produced
-                    })))
+                    Ok(warp::reply::with_status(
+                        warp::reply::json(&json!({
+                            "ok": true,
+                            "produced": produced
+                        })),
+                        warp::http::StatusCode::OK,
+                    ))
                 }
             });
 
         let pq_schemes = warp::path!("v1" / "crypto" / "schemes")
             .and(warp::get())
-            .map(|| {
-                warp::reply::json(&json!({
-                    "default": default_pq_scheme(),
-                    "schemes": PQ_SCHEMES,
-                }))
-            });
+            .map(|| warp::reply::json(&pq_schemes_body()));
 
         let wasm_vm_commit = self.wasm_vm.clone();
         let wasm_commit = warp::path!("v1" / "wasm" / "commit" / String)
@@ -2293,6 +2309,34 @@ impl RpcServer {
                     let status = params.get("status").cloned();
                     match gov.get_proposals(status).await {
                         Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
+        // Cancel an active proposal (proposer only) and refund its
+        // escrow. Signed-request auth + actor binding apply via the
+        // governance/ prefix (see core::auth::actor_for_path): the
+        // body's `proposer` must be the verified signer, and the
+        // handler re-checks that the caller is the proposal's proposer
+        // and that it is still active.
+        let gov_rpc_cancel = gov_rpc.clone();
+        let gov_cancel = warp::path!("governance" / "cancel" / i64)
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |id: i64, body: serde_json::Value| {
+                let gov = gov_rpc_cancel.clone();
+                async move {
+                    let proposer = match body.get("proposer").and_then(|v| v.as_str()) {
+                        Some(p) if !p.trim().is_empty() => p.to_string(),
+                        _ => {
+                            return Ok::<_, warp::Rejection>(warp::reply::json(
+                                &json!({"error": "proposer field required (signer must be the proposer)"}),
+                            ))
+                        }
+                    };
+                    match gov.cancel_proposal(id, proposer).await {
+                        Ok(result) => Ok(warp::reply::json(&result)),
                         Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                     }
                 }
@@ -2909,12 +2953,19 @@ impl RpcServer {
             });
 
         // Fast state-sync snapshot export / import (Poin #5).
+        // Export dumps full state, so it is fail-closed API-key gated
+        // (see api_key_authorized) even though it is a GET: the
+        // general POST-only x-api-key gate never covered it.
         let snap_export_self = self.clone();
         let state_snapshot_export = warp::path!("state" / "snapshot" / "export")
             .and(warp::get())
-            .and_then(move || {
+            .and(require_api_key(self.api_key.clone()))
+            .and_then(move |authorized: bool| {
                 let server = snap_export_self.clone();
                 async move {
+                    if !authorized {
+                        return Ok::<_, warp::Rejection>(unauthorized_reply());
+                    }
                     match server.export_state_snapshot_reply().await {
                         Ok(snap) => Ok::<_, warp::Rejection>(warp::reply::with_status(
                             warp::reply::json(&snap),
@@ -3022,6 +3073,7 @@ impl RpcServer {
             .or(gov_vote)
             .or(gov_get_proposal)
             .or(gov_get_proposals)
+            .or(gov_cancel)
             .or(gov_execute);
         
         // Group token routes
@@ -4115,6 +4167,8 @@ impl RpcServer {
         println!("📡 RPC bind: {}:{} (RPC_BIND/RPC_PORT to override)", bind_ip, bind_port);
         if self.api_key.is_some() {
             println!("🔐 RPC_API_KEY set: POST requests require x-api-key header");
+        } else {
+            println!("🔐 RPC_API_KEY unset: POST /v1/control/produce_block and GET /state/snapshot/export are fail-closed (401) until RPC_API_KEY is set");
         }
         println!("🔏 Signed-request auth ON for mutating module endpoints (x-nusa-* headers, window {}s)", self.auth_window_secs);
         // Phase 3 auth layer: hyper service in front of warp so the raw
@@ -4714,7 +4768,57 @@ async fn handle_get_root() -> Result<impl warp::Reply, warp::Rejection> {
 }
 
 fn default_pq_scheme() -> String {
-    std::env::var("NUSA_PQ_SCHEME").unwrap_or_else(|_| "Dilithium2".to_string())
+    // Only Dilithium2 is implemented; an env value naming anything
+    // else must not make the API claim an unimplemented scheme.
+    match std::env::var("NUSA_PQ_SCHEME") {
+        Ok(v) if PQ_SCHEMES.contains(&v.trim()) => v.trim().to_string(),
+        _ => "Dilithium2".to_string(),
+    }
+}
+
+/// Body of `GET /v1/crypto/schemes`: only implemented schemes are
+/// listed as supported; the rest are explicitly not_implemented.
+fn pq_schemes_body() -> serde_json::Value {
+    json!({
+        "default": default_pq_scheme(),
+        "schemes": PQ_SCHEMES,
+        "not_implemented": PQ_SCHEMES_NOT_IMPLEMENTED,
+    })
+}
+
+/// Fail-closed API-key check for sensitive control/state endpoints
+/// (`POST /v1/control/produce_block`, `GET /state/snapshot/export`).
+/// Unlike the general POST gate (active only when `RPC_API_KEY` is
+/// set, for local-dev ergonomics), these endpoints reject everyone
+/// when no key is configured: producing blocks and exporting full
+/// state must never be unauthenticated by default.
+fn api_key_authorized(expected: Option<&str>, provided: Option<&str>) -> bool {
+    match (expected, provided) {
+        (Some(expected), Some(provided)) => ct_eq(provided, expected),
+        _ => false,
+    }
+}
+
+/// Warp filter extracting whether the request's `x-api-key` header
+/// satisfies [`api_key_authorized`]. Handlers check the bool first
+/// and return [`unauthorized_reply`] when it is false.
+fn require_api_key(
+    api_key: Option<String>,
+) -> impl Filter<Extract = (bool,), Error = warp::Rejection> + Clone {
+    warp::header::optional::<String>("x-api-key")
+        .map(move |provided: Option<String>| {
+            api_key_authorized(api_key.as_deref(), provided.as_deref())
+        })
+}
+
+/// 401 reply for endpoints gated by [`require_api_key`].
+fn unauthorized_reply() -> warp::reply::WithStatus<warp::reply::Json> {
+    warp::reply::with_status(
+        warp::reply::json(&json!({
+            "error": "unauthorized: this endpoint requires RPC_API_KEY via x-api-key header"
+        })),
+        warp::http::StatusCode::UNAUTHORIZED,
+    )
 }
 
 async fn append_go_metrics(base: String, client: &Client, go_event_url: &str) -> String {
@@ -5263,5 +5367,114 @@ mod eth_wallet_tests {
             .as_str()
             .unwrap()
             .contains("Invalid sequence"));
+    }
+}
+
+#[cfg(test)]
+mod wave1_surface_tests {
+    use super::*;
+
+    /// Fail-closed API-key gate used by POST /v1/control/produce_block
+    /// and GET /state/snapshot/export: no configured key rejects
+    /// everyone (even with a header), wrong/missing key rejects, only
+    /// the exact configured key passes.
+    #[test]
+    fn api_key_gate_is_fail_closed() {
+        assert!(!api_key_authorized(None, None));
+        assert!(!api_key_authorized(None, Some("anything")));
+        assert!(!api_key_authorized(Some("s3cret"), None));
+        assert!(!api_key_authorized(Some("s3cret"), Some("wrong")));
+        assert!(!api_key_authorized(Some("s3cret"), Some("s3cret2")));
+        assert!(api_key_authorized(Some("s3cret"), Some("s3cret")));
+    }
+
+    /// Route-shape test of the gate filter exactly as wired into the
+    /// produce_block (POST) and snapshot-export (GET) routes:
+    /// unauthenticated -> 401, authenticated -> handler runs.
+    #[tokio::test]
+    async fn api_key_filter_rejects_unauthenticated_accepts_authenticated() {
+        fn gated(api_key: Option<String>) -> impl Filter<Extract = impl Reply, Error = warp::Rejection> + Clone {
+            warp::path!("v1" / "control" / "produce_block")
+                .and(warp::post())
+                .and(require_api_key(api_key.clone()))
+                .map(|authorized: bool| {
+                    if authorized {
+                        warp::reply::with_status(
+                            warp::reply::json(&json!({"ok": true})),
+                            warp::http::StatusCode::OK,
+                        )
+                    } else {
+                        unauthorized_reply()
+                    }
+                })
+                .or(warp::path!("state" / "snapshot" / "export")
+                    .and(warp::get())
+                    .and(require_api_key(api_key))
+                    .map(|authorized: bool| {
+                        if authorized {
+                            warp::reply::with_status(
+                                warp::reply::json(&json!({"ok": true})),
+                                warp::http::StatusCode::OK,
+                            )
+                        } else {
+                            unauthorized_reply()
+                        }
+                    }))
+        }
+
+        // Key configured: missing/wrong header -> 401 on both routes,
+        // correct header -> 200.
+        let routes = gated(Some("s3cret".to_string()));
+        for (method, path) in [
+            ("POST", "/v1/control/produce_block"),
+            ("GET", "/state/snapshot/export"),
+        ] {
+            let resp = warp::test::request().method(method).path(path).reply(&routes).await;
+            assert_eq!(resp.status(), 401, "{method} {path} without key");
+            let resp = warp::test::request()
+                .method(method)
+                .path(path)
+                .header("x-api-key", "wrong")
+                .reply(&routes)
+                .await;
+            assert_eq!(resp.status(), 401, "{method} {path} wrong key");
+            let resp = warp::test::request()
+                .method(method)
+                .path(path)
+                .header("x-api-key", "s3cret")
+                .reply(&routes)
+                .await;
+            assert_eq!(resp.status(), 200, "{method} {path} correct key");
+        }
+
+        // No key configured: fail closed even with a header present.
+        let routes = gated(None);
+        let resp = warp::test::request()
+            .method("POST")
+            .path("/v1/control/produce_block")
+            .header("x-api-key", "s3cret")
+            .reply(&routes)
+            .await;
+        assert_eq!(resp.status(), 401);
+        let resp = warp::test::request()
+            .method("GET")
+            .path("/state/snapshot/export")
+            .reply(&routes)
+            .await;
+        assert_eq!(resp.status(), 401);
+    }
+
+    /// GET /v1/crypto/schemes honesty: only Dilithium2 is claimed as
+    /// implemented/default; the other 11 are not_implemented.
+    #[test]
+    fn pq_schemes_only_claims_dilithium2() {
+        let body = pq_schemes_body();
+        assert_eq!(body["schemes"], json!(["Dilithium2"]));
+        assert_eq!(body["default"], json!("Dilithium2"));
+        let not_impl = body["not_implemented"].as_array().unwrap();
+        assert_eq!(not_impl.len(), 11);
+        assert!(not_impl.iter().any(|v| v == "Dilithium3"));
+        assert!(not_impl.iter().any(|v| v == "SPHINCS+-SHA2-256s-simple"));
+        assert!(!not_impl.iter().any(|v| v == "Dilithium2"));
     }
 }

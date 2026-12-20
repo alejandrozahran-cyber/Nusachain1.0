@@ -56,8 +56,14 @@ crossbeam = "0.8"
 name = "nusa-node"
 path = "src/main.rs"
 
+[dev-dependencies]
+# Route-level tests (warp::test) for stats/auth surface regressions.
+warp = { version = "0.4.2", features = ["test"] }
+
 [workspace]
 members = [".", "l2-vm"]
+# Quarantined code (archive/) is never part of the build. See archive/README.md.
+exclude = ["archive"]
 
 # Phase 7 release tuning. panic stays "unwind": zkVM graceful-error
 # handling relies on catch_unwind.

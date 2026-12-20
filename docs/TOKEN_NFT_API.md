@@ -385,4 +385,4 @@ print(response.json())
 └─────────────────────────────────────────────────┘
 ```
 
-**Status:** ✅ PRODUCTION READY - All features tested and working!
+**Status:** ⚠️ Pre-mainnet — implemented and unit-tested, but no live network or external audit yet (see `../README.md`).

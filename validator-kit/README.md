@@ -45,7 +45,7 @@ Instead of replaying from block 0, download a finalized state snapshot certified
 2. Export from a trusted archive/seed RPC and import locally:
    ```bash
    source .env
-   curl -fsS https://seed-rpc.nusa.network/state/snapshot/export > snapshot.json
+   curl -fsS -H "x-api-key: $RPC_API_KEY" https://seed-rpc.nusa.network/state/snapshot/export > snapshot.json  # export is fail-closed: needs the seed operator's RPC_API_KEY
    curl -fsS -X POST \
      -H "x-api-key: ${RPC_API_KEY}" \
      -H "Content-Type: application/json" \

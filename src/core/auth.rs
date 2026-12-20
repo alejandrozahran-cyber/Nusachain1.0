@@ -470,6 +470,12 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
     if p.starts_with("governance/execute/") {
         return body_field(body_json, "executor");
     }
+    // /governance/cancel/{id} — only the proposer may cancel (and
+    // recover the escrow), so the proposer named in the body must be
+    // the verified signer; the handler re-checks proposer ownership.
+    if p.starts_with("governance/cancel/") {
+        return body_field(body_json, "proposer");
+    }
 
     if p == "nft/mint" {
         return body_field(body_json, "creator").or_else(|| body_field(body_json, "owner"));
@@ -583,7 +589,10 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
 /// are not protected. `GET` is never protected, and neither are the
 /// JSON-RPC root (`/`), health/metrics, or
 /// `/v1/control/produce_block` — the latter is internal control gated
-/// separately by API key, not by user signatures.
+/// separately by a fail-closed API key (`RPC_API_KEY` via `x-api-key`;
+/// unset key = reject everyone, see `rpc::server::api_key_authorized`),
+/// not by user signatures. `GET /state/snapshot/export` carries the
+/// same fail-closed API-key gate at the route level.
 pub fn is_protected_path(method: &str, path: &str) -> bool {
     if !method.eq_ignore_ascii_case("POST") {
         return false;
@@ -1204,6 +1213,13 @@ mod tests {
                 json!({"executor": "nusa1l"}),
                 Some("nusa1l"),
             ),
+            // Cancel: signer must be the named proposer (escrow refund
+            // goes to the proposer; handler re-checks ownership).
+            (
+                "/governance/cancel/3",
+                json!({"proposer": "nusa1prop"}),
+                Some("nusa1prop"),
+            ),
             (
                 "/rollups/bridge/withdraw",
                 json!({"address": "nusa1m"}),
@@ -1266,6 +1282,7 @@ mod tests {
             "/stablecoin/pause",
             "/bridge/lock",
             "/governance/vote",
+            "/governance/cancel/3",
             "/rollups/batch/create",
             "/gamefi/player/register",
             "/wasm/deploy",

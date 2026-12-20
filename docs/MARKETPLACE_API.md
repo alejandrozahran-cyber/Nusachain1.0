@@ -518,9 +518,9 @@ print(auctions.json())
 
 ## Status
 
-✅ **PRODUCTION READY**
+⚠️ **Pre-mainnet** — implemented and unit-tested, but no live network or external audit yet (see `../README.md`).
 
-All features tested and working:
+Implemented features:
 - ✅ Minting
 - ✅ Listing
 - ✅ Buying

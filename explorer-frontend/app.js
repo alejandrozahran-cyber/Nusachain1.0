@@ -297,6 +297,24 @@ export function buildHalvingSchedule(currentHeight = 0) {
   return rows;
 }
 
+export const UNKNOWN_LABEL = "— tidak diketahui";
+
+/**
+ * Honest proposer label: only the proposer actually reported for the block.
+ * Never derive/invent one (e.g. from the active validator set by height) —
+ * when the block carries no proposer, the proposer is unknown (null).
+ */
+export function resolveProposerLabel(block) {
+  const proposer = block?.proposer;
+  return typeof proposer === "string" && proposer.trim() ? proposer.trim() : null;
+}
+
+/** Honest tx status: absent/unrecognized status is unknown, never "success". */
+export function honestTxStatus(status) {
+  const st = typeof status === "string" ? status.trim().toLowerCase() : "";
+  return st === "success" || st === "failed" ? st : "tidak diketahui";
+}
+
 // =====================================================================
 // Browser Runtime Controller (guarded so Node tests can import pure helpers)
 // =====================================================================
@@ -633,7 +651,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
             amount: tx.amount,
             fee: tx.fee,
             sequence: tx.sequence,
-            status: tx.status || "success",
+            status: honestTxStatus(tx.status),
             raw: tx,
           });
         }
@@ -652,7 +670,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
             ts,
             amount: "0",
             fee: "0",
-            status: op.success === false ? "failed" : op.success === true ? "success" : "recorded",
+            status: op.success === false ? "failed" : op.success === true ? "success" : "tidak diketahui",
             raw: op,
           });
         }
@@ -693,9 +711,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
     const kpiTps = $("kpiTps");
     kpiTps.classList.remove("skeleton");
-    kpiTps.textContent = `${metrics.tps.toFixed(2)} TPS`;
-    $("kpiTxTotal").textContent = metrics.windowTxCount.toLocaleString("en-US");
-    $("kpiLatestBlockTx").textContent = `${metrics.latestBlockTxCount} tx`;
+    kpiTps.textContent = metrics.avgBlockTimeSec !== null ? `${metrics.tps.toFixed(2)} TPS` : "—";
+    $("kpiTxTotal").textContent = state.blocks.length > 0 ? metrics.windowTxCount.toLocaleString("en-US") : "—";
+    $("kpiLatestBlockTx").textContent = state.blocks.length > 0 ? `${metrics.latestBlockTxCount} tx` : "—";
 
     // Supply & Halving KPI
     const sup = state.supply;
@@ -717,7 +735,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const pctBps = maxBig > 0n ? Number((mintedBig * 10000n) / maxBig) / 100 : 0;
       const pctClamped = Math.min(100, Math.max(0, pctBps));
       $("kpiMintedPct").textContent = `${pctClamped.toFixed(2)}%`;
-      $("supplyProgressBar").style.width = `${Math.max(2, pctClamped)}%`;
+      $("supplyProgressBar").style.width = `${pctClamped}%`;
       $("kpiBurned").textContent = `${formatNusaUnits(sup.total_burned || "0", NUSA_DECIMALS, 2)} NUSA`;
     } else {
       kpiSupply.textContent = "Connect RPC for supply";
@@ -731,7 +749,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     const ubi = state.ubiPool;
     if (ubi) {
       kpiUbi.textContent = `${formatNusaUnits(ubi.pool_balance || "0", NUSA_DECIMALS, 2)} NUSA`;
-      $("kpiUbiClaims").textContent = String(ubi.can_fund_claims ?? 0);
+      $("kpiUbiClaims").textContent = ubi.can_fund_claims !== undefined && ubi.can_fund_claims !== null ? String(ubi.can_fund_claims) : "—";
     } else if (sup?.ubi_pool_balance !== undefined) {
       kpiUbi.textContent = `${formatNusaUnits(sup.ubi_pool_balance, NUSA_DECIMALS, 2)} NUSA`;
       const claimsReady = BigInt(sup.ubi_pool_balance || "0") / (5n * NUSA_UNIT);
@@ -871,15 +889,6 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     });
   }
 
-  function resolveProposerLabel(block) {
-    if (block?.proposer) return block.proposer;
-    const active = state.validators?.active_validators;
-    if (Array.isArray(active) && active.length > 0) {
-      return active[Number(block.height) % active.length];
-    }
-    return null;
-  }
-
   function renderOverviewFeeds() {
     const blocksEl = $("overviewBlocksList");
     const txsEl = $("overviewTxsList");
@@ -905,7 +914,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
                 el("span", { textContent: "Proposer:" }),
                 proposer
                   ? makeAddressLink(proposer, 9, 5)
-                  : el("span", { className: "mono", textContent: "BFT Round-Robin" }),
+                  : el("span", { className: "mono", textContent: UNKNOWN_LABEL }),
                 proposer
                   ? el("button", {
                       type: "button",
@@ -918,7 +927,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
             ]),
           ]),
           el("div", { className: "feed-right" }, [
-            el("span", { className: "feed-amount mono", textContent: `${reward} NUSA` }),
+            el("span", { className: "feed-amount mono", title: "Reward terjadwal (halving schedule), bukan reward aktual on-chain", textContent: `${reward} NUSA` }),
             el("span", { className: "feed-meta mono", textContent: truncateHash(b.hash, 8, 5) }),
           ]),
         ]);
@@ -937,10 +946,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       for (const tx of state.recentTxs.slice(0, 8)) {
         const badge = classifyTxBadge(tx);
         const isOp = tx.kind === "module_op";
-        const ok = tx.status === "success" || tx.status === "recorded";
+        const txStatus = honestTxStatus(tx.status);
         const amountLabel = isOp
           ? "Module Call"
-          : `${formatNusaUnits(tx.amount || "0", NUSA_DECIMALS, 4)} NUSA`;
+          : tx.amount !== undefined && tx.amount !== null ? `${formatNusaUnits(tx.amount, NUSA_DECIMALS, 4)} NUSA` : UNKNOWN_LABEL;
 
         const item = el("div", { className: "feed-item" }, [
           el("div", { className: "feed-main" }, [
@@ -951,7 +960,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
                 makePill(badge.label, badge.variant),
               ]),
               el("div", { className: "feed-secondary-row" }, [
-                tx.from ? makeAddressLink(tx.from, 8, 4) : el("span", { textContent: "system" }),
+                tx.from ? makeAddressLink(tx.from, 8, 4) : el("span", { textContent: UNKNOWN_LABEL }),
                 el("span", { textContent: "→" }),
                 tx.to && (String(tx.to).startsWith("nusa1") || String(tx.to).startsWith("system:"))
                   ? makeAddressLink(tx.to, 8, 4)
@@ -961,7 +970,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           ]),
           el("div", { className: "feed-right" }, [
             el("span", { className: "feed-amount mono", textContent: amountLabel }),
-            makePill(ok ? "Success" : "Failed", ok ? "emerald" : "danger"),
+            makePill(txStatus, txStatus === "failed" ? "danger" : txStatus === "success" ? "emerald" : "chrome"),
           ]),
         ]);
         txsEl.appendChild(item);
@@ -992,9 +1001,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
               onClick: () => openBlockDrawer(b.height),
             }),
           ]),
-          el("td", {}, proposer ? makeAddressLink(proposer, 10, 6) : el("span", { className: "mono", textContent: "BFT Quorum" })),
+          el("td", {}, proposer ? makeAddressLink(proposer, 10, 6) : el("span", { className: "mono", textContent: UNKNOWN_LABEL })),
           el("td", {}, makePill(String(b.tx_count ?? 0), Number(b.tx_count) > 0 ? "rose" : "chrome")),
-          el("td", { className: "mono", textContent: `${reward} NUSA` }),
+          el("td", { className: "mono", title: "Reward terjadwal (halving schedule), bukan reward aktual on-chain", textContent: `${reward} NUSA` }),
         ])
       );
     }
@@ -1016,7 +1025,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     for (const tx of filtered.slice(0, 60)) {
       const badge = classifyTxBadge(tx);
       const isOp = tx.kind === "module_op";
-      const ok = tx.status === "success" || tx.status === "recorded";
+      const txStatus = honestTxStatus(tx.status);
       tbody.appendChild(
         el("tr", {}, [
           el("td", {}, makeTxLink(tx.hash, isOp)),
@@ -1024,7 +1033,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           el("td", {}, makeBlockLink(tx.height)),
           el("td", {}, [
             el("div", { className: "feed-secondary-row" }, [
-              tx.from ? makeAddressLink(tx.from, 9, 5) : el("span", { textContent: "system" }),
+              tx.from ? makeAddressLink(tx.from, 9, 5) : el("span", { textContent: UNKNOWN_LABEL }),
               el("span", { textContent: "→" }),
               tx.to && (String(tx.to).startsWith("nusa1") || String(tx.to).startsWith("system:"))
                 ? makeAddressLink(tx.to, 9, 5)
@@ -1033,9 +1042,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           ]),
           el("td", {
             className: "mono",
-            textContent: isOp ? "Module Op" : `${formatNusaUnits(tx.amount || "0", NUSA_DECIMALS, 4)} NUSA`,
+            textContent: isOp ? "Module Op" : tx.amount !== undefined && tx.amount !== null ? `${formatNusaUnits(tx.amount, NUSA_DECIMALS, 4)} NUSA` : UNKNOWN_LABEL,
           }),
-          el("td", {}, makePill(ok ? "Success" : "Failed", ok ? "emerald" : "danger")),
+          el("td", {}, makePill(txStatus, txStatus === "failed" ? "danger" : txStatus === "success" ? "emerald" : "chrome")),
         ])
       );
     }
@@ -1060,10 +1069,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     }
 
     if (val.enabled === false) {
-      $("valActiveCount").textContent = "1 (Local)";
-      $("valTotalWeight").textContent = "Single-Node";
-      $("valQuorumWeight").textContent = "100%";
-      $("valEpochPeers").textContent = "Epoch 0 · 0 peers";
+      $("valActiveCount").textContent = UNKNOWN_LABEL;
+      $("valTotalWeight").textContent = UNKNOWN_LABEL;
+      $("valQuorumWeight").textContent = UNKNOWN_LABEL;
+      $("valEpochPeers").textContent =
+        val.epoch !== undefined && val.peers_connected !== undefined
+          ? `Epoch ${val.epoch} · ${val.peers_connected} peers`
+          : UNKNOWN_LABEL;
       $("valMinStakeBadge").textContent = "Single-Node Mode";
       notice.textContent = val.note || "Node running in single-node dev/local mode without multi-validator P2P quorum.";
       notice.classList.remove("hidden");
@@ -1081,7 +1093,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     $("valActiveCount").textContent = `${active.length} / ${allConfigured.length}`;
     $("valTotalWeight").textContent = `${formatNusaUnits(totalWeightBig, NUSA_DECIMALS, 2)} NUSA`;
     $("valQuorumWeight").textContent = `${formatNusaUnits(val.quorum_threshold_weight || "0", NUSA_DECIMALS, 2)} NUSA`;
-    $("valEpochPeers").textContent = `Epoch ${val.epoch ?? 0} · ${val.peers_connected ?? 0} peers`;
+    $("valEpochPeers").textContent = val.epoch !== undefined && val.peers_connected !== undefined ? `Epoch ${val.epoch} · ${val.peers_connected} peers` : UNKNOWN_LABEL;
     $("valMinStakeBadge").textContent = `Min Stake: ${formatNusaUnits(val.min_validator_stake || "0", NUSA_DECIMALS, 0)} NUSA`;
 
     const union = Array.from(new Set([...active, ...allConfigured, ...suspended]));
@@ -1093,16 +1105,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
     union.forEach((addr, idx) => {
       const wBig = BigInt(weights[addr] || "0");
-      const pct = totalWeightBig > 0n
-        ? Number((wBig * 10000n) / totalWeightBig) / 100
-        : active.length > 0 && active.includes(addr)
-          ? 100 / active.length
-          : 0;
+      // Unknown total weight => unknown share; never invent equal weights.
+      const pct = totalWeightBig > 0n ? Number((wBig * 10000n) / totalWeightBig) / 100 : null;
       const isSusp = suspended.has(addr);
       const isActive = active.includes(addr) && !isSusp;
 
       const track = el("div", { className: "power-track" }, el("div", { className: "power-fill" }));
-      track.firstChild.style.width = `${Math.max(2, Math.min(100, pct))}%`;
+      track.firstChild.style.width = `${pct === null ? 0 : Math.min(100, pct)}%`;
 
       tbody.appendChild(
         el("tr", {}, [
@@ -1119,11 +1128,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           ]),
           el("td", {
             className: "mono",
-            textContent: totalWeightBig > 0n ? `${formatNusaUnits(wBig, NUSA_DECIMALS, 2)} NUSA` : "Equal Weight",
+            textContent: weights[addr] !== undefined ? `${formatNusaUnits(wBig, NUSA_DECIMALS, 2)} NUSA` : UNKNOWN_LABEL,
           }),
           el("td", {}, el("div", { className: "power-bar-cell" }, [
             track,
-            el("span", { className: "mono", textContent: `${pct.toFixed(1)}%` }),
+            el("span", { className: "mono", textContent: pct === null ? UNKNOWN_LABEL : `${pct.toFixed(1)}%` }),
           ])),
           el("td", {}, makePill(isSusp ? "Suspended" : isActive ? "Active" : "Standby", isSusp ? "amber" : isActive ? "emerald" : "chrome")),
         ])
@@ -1146,7 +1155,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       $("tokTotalBurned").textContent = `${formatNusaUnits(sup.total_burned || "0", NUSA_DECIMALS, 4)} NUSA`;
       $("tokTotalSupply").textContent = `${formatNusaUnits(sup.total_supply || "0", NUSA_DECIMALS, 4)} NUSA`;
       $("tokCirculating").textContent = `${formatNusaUnits(sup.circulating_supply || "0", NUSA_DECIMALS, 4)} NUSA`;
-      $("tokCurrentReward").textContent = `${sup.current_block_reward_nusa ?? computeBlockRewardNusa(tipHeight + 1)} NUSA / blk`;
+      $("tokCurrentReward").textContent = sup.current_block_reward_nusa !== undefined && sup.current_block_reward_nusa !== null
+        ? `${sup.current_block_reward_nusa} NUSA / blk`
+        : `${computeBlockRewardNusa(tipHeight + 1)} NUSA / blk (terjadwal)`;
       $("tokFeeMode").textContent = defl
         ? "50% Burn · 30% UBI Pool · 20% Validator"
         : "70% Validator · 30% UBI Pool";
@@ -1154,8 +1165,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const devBal = BigInt(sup.dev_fund_balance || "0");
       const devUnl = BigInt(sup.dev_fund_unlocked || "0");
       const devLock = BigInt(sup.dev_fund_locked || "0");
-      const devPct = devBal > 0n ? Number((devUnl * 10000n) / devBal) / 100 : 10;
-      $("devVestingBar").style.width = `${Math.max(3, Math.min(100, devPct))}%`;
+      const devPct = devBal > 0n ? Number((devUnl * 10000n) / devBal) / 100 : 0;
+      $("devVestingBar").style.width = `${Math.min(100, devPct)}%`;
       $("tokDevUnlocked").textContent = `${formatNusaUnits(devUnl, NUSA_DECIMALS, 2)} NUSA`;
       $("tokDevLocked").textContent = `${formatNusaUnits(devLock, NUSA_DECIMALS, 2)} NUSA`;
       $("tokDevBalance").textContent = `${formatNusaUnits(devBal, NUSA_DECIMALS, 2)} NUSA`;
@@ -1163,15 +1174,15 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
     if (ubi) {
       $("tokUbiBalance").textContent = `${formatNusaUnits(ubi.pool_balance || "0", NUSA_DECIMALS, 2)} NUSA`;
-      $("tokUbiDaily").textContent = `${formatNusaUnits(ubi.daily_claim_amount || "5000000000000", NUSA_DECIMALS, 0)} NUSA / 24h`;
-      $("tokUbiVerified").textContent = String(ubi.verified_accounts ?? 0);
+      $("tokUbiDaily").textContent = ubi.daily_claim_amount !== undefined ? `${formatNusaUnits(ubi.daily_claim_amount, NUSA_DECIMALS, 0)} NUSA / 24h` : UNKNOWN_LABEL;
+      $("tokUbiVerified").textContent = ubi.verified_accounts !== undefined && ubi.verified_accounts !== null ? String(ubi.verified_accounts) : "—";
       $("tokUbiDistributed").textContent = `${formatNusaUnits(ubi.total_distributed || "0", NUSA_DECIMALS, 2)} NUSA`;
     } else if (sup) {
       $("tokUbiBalance").textContent = `${formatNusaUnits(sup.ubi_pool_balance || "0", NUSA_DECIMALS, 2)} NUSA`;
     }
 
     const activeEpoch = Math.floor(Math.max(0, tipHeight) / HALVING_INTERVAL);
-    $("tokCurrentEpochPill").textContent = `Epoch ${activeEpoch}`;
+    $("tokCurrentEpochPill").textContent = sup || state.lastStatus ? `Epoch ${activeEpoch}` : "Epoch —";
 
     const schedBody = $("halvingScheduleBody");
     clearNode(schedBody);
@@ -1248,12 +1259,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
                 textContent: data.prev_hash || "—",
                 onClick: () => openBlockDrawer(Number(data.height) - 1),
               })
-            : el("span", { className: "mono", textContent: data.prev_hash || "0x0 (Genesis)" })
+            : el("span", { className: "mono", textContent: data.prev_hash || UNKNOWN_LABEL })
         ),
-        ...kvRow("State Root", el("span", { className: "mono", textContent: stateRoot || "— (committed on BFT vote)" })),
+        ...kvRow("State Root", el("span", { className: "mono", textContent: stateRoot || UNKNOWN_LABEL })),
         ...kvRow(
           "Proposer",
-          proposer ? makeAddressLink(proposer, 16, 10) : el("span", { className: "mono", textContent: "Local / BFT Round-Robin" })
+          proposer ? makeAddressLink(proposer, 16, 10) : el("span", { className: "mono", textContent: UNKNOWN_LABEL })
         ),
         ...kvRow(
           "Timestamp",
@@ -1263,10 +1274,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           })
         ),
         ...kvRow(
-          "Block Reward",
+          "Block Reward (terjadwal)",
           el("span", {
             className: "mono",
-            textContent: `${reward} NUSA (98% Validator: ${(reward * 0.98).toFixed(2)} · 2% UBI Pool: ${(reward * 0.02).toFixed(2)})`,
+            textContent: `${reward} NUSA terjadwal (98% Validator: ${(reward * 0.98).toFixed(2)} · 2% UBI Pool: ${(reward * 0.02).toFixed(2)}; jadwal halving, bukan reward aktual on-chain)`,
           })
         ),
       ]);
@@ -1288,7 +1299,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
               el("td", {}, makeAddressLink(tx.from, 8, 4)),
               el("td", {}, makeAddressLink(tx.to, 8, 4)),
               el("td", { className: "mono", textContent: `${formatNusaUnits(tx.amount, NUSA_DECIMALS, 4)} NUSA` }),
-              el("td", {}, makePill(tx.status || "success", tx.status === "failed" ? "danger" : "emerald")),
+              el("td", {}, makePill(honestTxStatus(tx.status), honestTxStatus(tx.status) === "failed" ? "danger" : honestTxStatus(tx.status) === "success" ? "emerald" : "chrome")),
             ])
           );
         }
@@ -1327,7 +1338,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
               ? makePill("Success", "emerald")
               : op.success === false
                 ? makePill("Failed", "danger")
-                : makePill("Recorded", "chrome");
+                : makePill("tidak diketahui", "chrome");
           tbody.appendChild(
             el("tr", {}, [
               el("td", { className: "mono", textContent: truncateHash(op.op_id || "—", 10, 6) }),
@@ -1368,13 +1379,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     try {
       const tx = await fetchJsonStrict(`${state.apiBase}/api/tx/${encodeURIComponent(hash)}`);
       clearNode(body);
-      const ok = tx.status !== "failed";
+      const txStatus = honestTxStatus(tx.status);
       const deflation = Boolean(state.supply?.deflation_active);
       const split = computeFeeSplit(tx.fee || "0", deflation);
 
       const kv = el("div", { className: "kv-grid" }, [
         ...kvRow("Tx Hash", el("span", { className: "mono", textContent: tx.hash || hash })),
-        ...kvRow("Status", makePill(ok ? "Success" : "Failed", ok ? "emerald" : "danger")),
+        ...kvRow("Status", makePill(txStatus, txStatus === "failed" ? "danger" : txStatus === "success" ? "emerald" : "chrome")),
         ...kvRow("Block Height", makeBlockLink(tx.height)),
         ...kvRow(
           "Timestamp",
@@ -1453,7 +1464,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       ...kvRow("Signer", opItem.from ? makeAddressLink(opItem.from, 16, 10) : el("span", { textContent: "—" })),
       ...kvRow(
         "Status",
-        makePill(opItem.status === "failed" ? "Failed" : "Success", opItem.status === "failed" ? "danger" : "emerald")
+        makePill(honestTxStatus(opItem.status), honestTxStatus(opItem.status) === "failed" ? "danger" : honestTxStatus(opItem.status) === "success" ? "emerald" : "chrome")
       ),
     ]);
     body.appendChild(el("section", { className: "detail-section" }, [el("h3", { textContent: "Module Operation Receipt" }), kv]));
@@ -1495,7 +1506,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       // Account Identity & Sequence
       const headerKv = el("div", { className: "kv-grid" }, [
         ...kvRow("Address", el("span", { className: "mono", textContent: acct.address || addr })),
-        ...kvRow("Sequence (Nonce)", el("span", { className: "mono", textContent: String(acct.sequence ?? 0) })),
+        ...kvRow("Sequence (Nonce)", el("span", { className: "mono", textContent: acct.sequence !== undefined && acct.sequence !== null ? String(acct.sequence) : UNKNOWN_LABEL })),
         ...kvRow(
           "UBI Status",
           ubiResp?.verified
@@ -1506,9 +1517,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       body.appendChild(el("section", { className: "detail-section" }, [el("h3", { textContent: "Account Overview" }), headerKv]));
 
       // Multi-Asset Balance Cards
-      const nusaBal = formatNusaUnits(acct.balance || "0", NUSA_DECIMALS, 4);
-      const nusdBal = nusdResp && nusdResp.balance !== undefined ? formatNusaUnits(nusdResp.balance, 12, 4) : "0";
-      const usdcBal = usdcResp && usdcResp.balance !== undefined ? formatNusaUnits(usdcResp.balance, 6, 2) : "0";
+      const nusaBal = acct.balance !== undefined && acct.balance !== null ? formatNusaUnits(acct.balance, NUSA_DECIMALS, 4) : UNKNOWN_LABEL;
+      const nusdBal = nusdResp && nusdResp.balance !== undefined ? formatNusaUnits(nusdResp.balance, 12, 4) : UNKNOWN_LABEL;
+      const usdcBal = usdcResp && usdcResp.balance !== undefined ? formatNusaUnits(usdcResp.balance, 6, 2) : UNKNOWN_LABEL;
 
       const balancesGrid = el("div", { className: "balance-cards" }, [
         el("div", { className: "balance-tile" }, [
@@ -1566,7 +1577,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
                 className: "mono",
                 textContent: isOp
                   ? "Module Call"
-                  : `${formatNusaUnits(item.amount || "0", NUSA_DECIMALS, 4)} NUSA`,
+                  : item.amount !== undefined && item.amount !== null ? `${formatNusaUnits(item.amount, NUSA_DECIMALS, 4)} NUSA` : UNKNOWN_LABEL,
               }),
             ])
           );

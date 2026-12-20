@@ -188,10 +188,7 @@ services:
 ### Health Checks
 ```bash
 # All services health
-for service in ubi-server node; do
-  echo "=== nusa-$service ==="
-  curl -s http://localhost:808${service#*-}/health | jq
-done
+curl -s http://localhost:8545/health | jq
 ```
 
 ---
@@ -202,12 +199,9 @@ done
    - Use Postman/Insomnia to test `/ubi/register` endpoint
    - Requires WorldID proof (get from https://worldcoin.org)
 
-2. **Deploy Smart Contract:**
-   ```bash
-   # Use Web3.js client
-   cd web3-client
-   node deploy-contract.js
-   ```
+2. **Deploy Smart Contract:** tidak ada jalur deploy kontrak EVM/Solidity
+   di repo ini (legacy `web3-client/` dikarantina ke `archive/`, lihat
+   `archive/README.md`).
 
 3. **Build Frontend:**
    ```bash

@@ -36,8 +36,12 @@ const (
 `
 )
 
-var pqSchemes = []string{
-	"Dilithium2", "Dilithium3", "Dilithium5",
+// Only Dilithium2 is implemented; the rest are reported as
+// not_implemented by /v1/crypto/schemes, not claimed as supported.
+var pqSchemes = []string{"Dilithium2"}
+
+var pqSchemesNotImplemented = []string{
+	"Dilithium3", "Dilithium5",
 	"Dilithium2-AES", "Dilithium3-AES", "Dilithium5-AES",
 	"SPHINCS+-SHA2-128f-simple", "SPHINCS+-SHA2-128s-simple",
 	"SPHINCS+-SHA2-192f-simple", "SPHINCS+-SHA2-192s-simple",
@@ -407,9 +411,12 @@ func (s *EventStore) handleMempool(w http.ResponseWriter, _ *http.Request) {
 }
 
 func handlePQSchemes(w http.ResponseWriter, _ *http.Request) {
+	// Default is Dilithium2, the only implemented scheme; an env
+	// value naming anything else must not claim it is supported.
 	writeJSON(w, map[string]any{
-		"default": getEnv("NUSA_PQ_SCHEME", "Dilithium2"),
-		"schemes": pqSchemes,
+		"default":         "Dilithium2",
+		"schemes":         pqSchemes,
+		"not_implemented": pqSchemesNotImplemented,
 	})
 }
 
@@ -915,6 +922,11 @@ func startConsensusLoop(rustRPC string, interval time.Duration) {
 		if err != nil {
 			log.Printf("consensus: build request failed: %v", err)
 			continue
+		}
+		// produce_block is fail-closed API-key gated on the Rust side:
+		// RPC_API_KEY must be set (same value) on both processes.
+		if key := os.Getenv("RPC_API_KEY"); key != "" {
+			req.Header.Set("x-api-key", key)
 		}
 		resp, err := client.Do(req)
 		if err != nil {

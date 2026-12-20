@@ -58,6 +58,8 @@
     </section>
 
     <div class="notice hidden" id="globalNotice"></div>
+    <div class="notice hidden" id="chainIdNotice"></div>
+    <div class="notice hidden" id="balanceNotice"></div>
 
     <!-- Navigation Tabs -->
     <nav class="nav-tabs" aria-label="Portal sections">
@@ -78,8 +80,8 @@
             </div>
             <span class="balance-tag">Native · 12 dec</span>
           </div>
-          <div class="balance-value chrome-text" id="balNusa">0</div>
-          <div class="balance-raw mono">Base units: <span id="balNusaRaw">0</span></div>
+          <div class="balance-value chrome-text" id="balNusa">—</div>
+          <div class="balance-raw mono">Base units: <span id="balNusaRaw">—</span></div>
         </article>
 
         <article class="card balance-card">
@@ -90,7 +92,7 @@
             </div>
             <span class="balance-tag">Stablecoin · 12 dec</span>
           </div>
-          <div class="balance-value chrome-text" id="balNusd">0</div>
+          <div class="balance-value chrome-text" id="balNusd">—</div>
           <div class="balance-raw mono">Token: 0xTOKEN_NUSD</div>
         </article>
 
@@ -102,7 +104,7 @@
             </div>
             <span class="balance-tag">Bridged · 6 dec</span>
           </div>
-          <div class="balance-value chrome-text" id="balUsdc">0</div>
+          <div class="balance-value chrome-text" id="balUsdc">—</div>
           <div class="balance-raw mono">Token: 0xTOKEN_USDC</div>
         </article>
       </div>
@@ -139,7 +141,8 @@
         <!-- Claim UBI (Testnet faucet hidden on Mainnet) -->
         <article class="card">
           <h2>Universal Basic Income (UBI)</h2>
-          <p class="muted">Daily sustainable UBI powered by 2% block reward, 30% gas fee, and 1% Wasm deploy pool. Signed with auth v2 headers.</p>
+          <p class="muted">Daily sustainable UBI powered by 2% block reward, 30% gas fee, and 1% Wasm deploy pool.</p>
+          <p class="muted"><strong>Klaim UBI belum tersedia di web wallet:</strong> klaim membutuhkan verifikasi manusia eksternal/operator (mis. World ID) yang belum terintegrasi. Wallet tidak mengirim proof buatan sendiri — alamat sendiri bukan proof — jadi tombol klaim dinonaktifkan sampai verifikasi nyata tersedia.</p>
           <div class="quote-box">
             <div class="between">
               <span class="muted">UBI Service Status</span>
@@ -155,11 +158,11 @@
             </div>
           </div>
           <div class="field">
-            <label for="ubiHumanId">Human ID (registered biometric proof ID)</label>
-            <input type="text" id="ubiHumanId" placeholder="human-123" />
+            <label for="ubiHumanId">Human ID (verifikasi eksternal — belum tersedia)</label>
+            <input type="text" id="ubiHumanId" placeholder="belum tersedia" disabled />
           </div>
           <div class="row">
-            <button type="button" class="btn btn-primary" id="claimUbiBtn">Claim UBI (POST /ubi/claim)</button>
+            <button type="button" class="btn btn-primary" id="claimUbiBtn" disabled>Claim UBI (belum tersedia)</button>
             <button type="button" class="btn btn-chrome hidden" id="claimFaucetBtn" disabled>Claim Testnet Faucet</button>
           </div>
           <div class="notice hidden" id="ubiFaucetResult"></div>
@@ -197,7 +200,7 @@
           <div class="swap-box">
             <div class="between">
               <span class="muted">You Pay</span>
-              <span class="muted mono" id="swapFromBalance">Bal: 0</span>
+              <span class="muted mono" id="swapFromBalance">Bal: —</span>
             </div>
             <div class="row mt-sm">
               <img src="assets/nusa.svg" alt="" class="coin-icon" id="swapFromIcon" />
@@ -214,7 +217,7 @@
           <div class="swap-box">
             <div class="between">
               <span class="muted">You Receive (Estimated)</span>
-              <span class="muted mono" id="swapToBalance">Bal: 0</span>
+              <span class="muted mono" id="swapToBalance">Bal: —</span>
             </div>
             <div class="row mt-sm">
               <img src="assets/nusd.svg" alt="" class="coin-icon" id="swapToIcon" />

@@ -6,7 +6,7 @@
 #   2. ./init-validator.sh --check-only
 #   3. docker compose -f docker-compose.validator.yml up -d
 #   4. Bootstrap state sync from a trusted RPC endpoint (optional fast-sync):
-#        curl -fsS https://rpc.nusa.network/state/snapshot/export > snapshot.json
+#        curl -fsS -H "x-api-key: $RPC_API_KEY" https://rpc.nusa.network/state/snapshot/export > snapshot.json  # fail-closed: needs seed operator RPC_API_KEY
 #        curl -fsS -X POST -H "x-api-key: $RPC_API_KEY" -H "Content-Type: application/json" \
 #          --data-binary @snapshot.json http://127.0.0.1:8545/state/snapshot/import
 

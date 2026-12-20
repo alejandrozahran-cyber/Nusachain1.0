@@ -17,7 +17,7 @@ All notable changes to NUSA Chain.
 - Real minimal custom zkVM (winterfell STARK, straight-line accumulator ISA, not RISC-V/EVM); privacy endpoints gated 501 (no ZK privacy)
 - Encrypted wallet keyfile (scrypt + AES-256-GCM); explorer block tx/op list + address history
 
-### Historical (pre-audit claims, superseded — see README.md)
+### Historical (pre-audit claims, superseded — see README.md; Multi-VM/IPFS/TurboBFT below never existed as claimed, incl. in 0.1.0)
 
 ### Added
 - 41 revolutionary blockchain features

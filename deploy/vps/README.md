@@ -1,6 +1,8 @@
-# Nusa Chain Mainnet (`nusa-mainnet-1`) — VPS Ubuntu 24.04 Deployment Guide
+# Nusa Chain Single-Node Deployment (`nusa-mainnet-1` label) — VPS Ubuntu 24.04 Guide
 
-Panduan ini menyiapkan node/RPC Mainnet (`rpc.zahran.live` -> `127.0.0.1:8545`) agar dapat diakses secara aman oleh `wallet.zahran.live` via HTTPS otomatis dari Caddy.
+> **Status (20 Dec 2026):** This deploys a **single node**, not a live decentralized mainnet: no independent validator set or public seeds exist yet, the public RPC is not currently live, and there has been no external audit. The `mainnet` naming below is a config label only.
+
+Panduan ini menyiapkan node/RPC (`rpc.zahran.live` -> `127.0.0.1:8545`) agar dapat diakses secara aman oleh `wallet.zahran.live` via HTTPS otomatis dari Caddy.
 
 ---
 

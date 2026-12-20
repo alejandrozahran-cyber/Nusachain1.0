@@ -8,3 +8,5 @@ data
 **/venv
 **/target
 **/.dart_tool
+# Quarantined code: never in the Docker build context (archive/README.md)
+archive/

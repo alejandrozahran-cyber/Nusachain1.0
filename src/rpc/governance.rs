@@ -816,9 +816,15 @@ impl GovernanceRpc {
     }
 
     /// Cancel an active proposal (proposer only) and refund its escrow.
-    /// Not yet wired to an HTTP route in server.rs; `caller` is an
-    /// unauthenticated string, so only expose this behind the same RPC
-    /// auth boundary as the other governance endpoints.
+    /// Wired as `POST /governance/cancel/{id}` with body
+    /// `{"proposer": "nusa1..."}`: signed-request auth (Ed25519, nonce
+    /// anti-replay) plus actor binding require the signer to be the
+    /// named proposer, and this handler re-checks ownership and that
+    /// the proposal is still `active` (a finalized/executed/rejected/
+    /// cancelled proposal cannot be cancelled). Conservative reading:
+    /// cancel is allowed any time while `active`, including after
+    /// voting ends but before execute finalizes it — matching the
+    /// pre-existing implementation and module docs.
     pub async fn cancel_proposal(
         &self,
         proposal_id: i64,
@@ -862,5 +868,106 @@ impl GovernanceRpc {
             "proposer": proposal.proposer,
             "message": "Proposal cancelled; escrow refunded to proposer"
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cancel on the in-memory backend fails closed with the same
+    /// "requires Postgres" error as every other governance method
+    /// (no silent no-op refund path).
+    #[tokio::test]
+    async fn cancel_proposal_requires_postgres() {
+        let gov = GovernanceRpc::new(Arc::new(WorldState::new_in_memory()));
+        let err = gov
+            .cancel_proposal(1, "nusa1proposer".to_string())
+            .await
+            .unwrap_err();
+        assert!(err.contains("requires Postgres"), "{err}");
+    }
+
+    /// Escrow refund / ownership / finalization integration test.
+    /// Ignored by default (governance is Postgres-only); run against
+    /// a scratch DB:
+    ///   NUSA_TEST_DATABASE_URL=postgres://... \
+    ///     cargo test pg_governance_cancel -- --ignored --nocapture
+    /// Proves: non-proposer cancel is rejected with escrow intact,
+    /// proposer cancel refunds the full escrow, and cancelling an
+    /// already-finalized (cancelled) proposal is rejected.
+    #[tokio::test]
+    #[ignore]
+    async fn pg_governance_cancel_refunds_escrow_proposer_only() {
+        let url = std::env::var("NUSA_TEST_DATABASE_URL")
+            .expect("set NUSA_TEST_DATABASE_URL to a scratch Postgres DB");
+        std::env::set_var("DATABASE_URL", &url);
+        let state = Arc::new(WorldState::new().await);
+        let gov = GovernanceRpc::new(state.clone());
+
+        let proposer = "nusa1cancelproposer";
+        let recipient = "nusa1cancelrecipient";
+        let amount: u128 = 5 * UNITS_PER_NUSA;
+        state.create_account(proposer.to_string(), 100 * UNITS_PER_NUSA).await;
+        state.set_balance(proposer, 100 * UNITS_PER_NUSA).await;
+        let treasury_before = state.get_balance(GOVERNANCE_TREASURY).await.unwrap_or(0);
+
+        let created = gov
+            .create_proposal(CreateProposalRequest {
+                title: "cancel test".to_string(),
+                description: "escrow refund on cancel".to_string(),
+                proposer: proposer.to_string(),
+                amount: Some(amount),
+                recipient: Some(recipient.to_string()),
+                voting_period_days: Some(7),
+            })
+            .await
+            .unwrap();
+        let id = created["proposal_id"].as_i64().unwrap();
+        assert_eq!(
+            state.get_balance(proposer).await,
+            Some(100 * UNITS_PER_NUSA - amount)
+        );
+        assert_eq!(
+            state.get_balance(GOVERNANCE_TREASURY).await,
+            Some(treasury_before + amount)
+        );
+
+        // Non-proposer cannot cancel; escrow stays locked.
+        let err = gov
+            .cancel_proposal(id, "nusa1mallory".to_string())
+            .await
+            .unwrap_err();
+        assert!(err.contains("Only the proposer"), "{err}");
+        assert_eq!(
+            state.get_balance(GOVERNANCE_TREASURY).await,
+            Some(treasury_before + amount)
+        );
+
+        // Proposer cancels: full escrow refunded, status cancelled.
+        let cancelled = gov
+            .cancel_proposal(id, proposer.to_string())
+            .await
+            .unwrap();
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(
+            state.get_balance(proposer).await,
+            Some(100 * UNITS_PER_NUSA)
+        );
+        assert_eq!(
+            state.get_balance(GOVERNANCE_TREASURY).await,
+            Some(treasury_before)
+        );
+
+        // Already finalized: a second cancel is rejected, no double refund.
+        let err = gov
+            .cancel_proposal(id, proposer.to_string())
+            .await
+            .unwrap_err();
+        assert!(err.contains("cannot be cancelled"), "{err}");
+        assert_eq!(
+            state.get_balance(proposer).await,
+            Some(100 * UNITS_PER_NUSA)
+        );
     }
 }

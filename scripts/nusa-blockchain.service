@@ -7,8 +7,7 @@
 [Unit]
 Description=NUSA Chain Blockchain Node
 Documentation=https://docs.nusachain.com
-After=network.target ubi-server.service
-Requires=ubi-server.service
+After=network.target
 
 [Service]
 Type=simple

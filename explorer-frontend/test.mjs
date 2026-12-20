@@ -16,6 +16,9 @@ import {
   computeNetworkMetrics,
   buildActivityChartSeries,
   buildHalvingSchedule,
+  resolveProposerLabel,
+  honestTxStatus,
+  UNKNOWN_LABEL,
 } from "./app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -182,4 +185,33 @@ test("HTML, CSS, CSP, and Docker static security & integrity checks", () => {
   const dockerfile = fs.readFileSync(path.resolve(__dirname, "../docker/Dockerfile.explorer"), "utf8");
   assert.match(dockerfile, /explorer-frontend\/styles\.css/);
   assert.match(dockerfile, /explorer-frontend\/app\.js/);
+});
+
+test("proposer label is never fabricated from the validator set", () => {
+  // Only a proposer actually reported on the block is shown.
+  assert.equal(resolveProposerLabel({ height: 7, proposer: "nusa1abc" }), "nusa1abc");
+  assert.equal(resolveProposerLabel({ height: 7, proposer: "  nusa1abc  " }), "nusa1abc");
+  // Absent/empty/non-string proposer => unknown, for every height (no height % validators).
+  for (const height of [0, 1, 2, 3, 100, 190001]) {
+    assert.equal(resolveProposerLabel({ height }), null);
+    assert.equal(resolveProposerLabel({ height, proposer: "" }), null);
+    assert.equal(resolveProposerLabel({ height, proposer: null }), null);
+  }
+  assert.equal(resolveProposerLabel(null), null);
+  assert.equal(resolveProposerLabel(undefined), null);
+  assert.equal(UNKNOWN_LABEL, "— tidak diketahui");
+
+  // Grep-verifiable: no modulo-validator derivation or invented consensus labels remain.
+  const appJs = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  assert.doesNotMatch(appJs, /active_validators\[.*%|height.*%.*active/);
+  assert.doesNotMatch(appJs, /BFT Round-Robin|BFT Quorum|Local \/ BFT|committed on BFT vote|Equal Weight/);
+});
+
+test("absent tx status is unknown, never success", () => {
+  assert.equal(honestTxStatus("success"), "success");
+  assert.equal(honestTxStatus("failed"), "failed");
+  assert.equal(honestTxStatus(undefined), "tidak diketahui");
+  assert.equal(honestTxStatus(null), "tidak diketahui");
+  assert.equal(honestTxStatus(""), "tidak diketahui");
+  assert.equal(honestTxStatus("recorded"), "tidak diketahui");
 });

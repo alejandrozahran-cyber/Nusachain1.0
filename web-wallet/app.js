@@ -23,6 +23,71 @@ export const DEFAULT_RPC_URL = "https://rpc.zahran.live";
 export const DEFAULT_UBI_URL = DEFAULT_RPC_URL;
 export const MAINNET_NETWORK_ID = "nusa-mainnet-1";
 export const MAINNET_CHAIN_ID = DEFAULT_CHAIN_ID;
+export const TESTNET_NETWORK_ID = "nusa-testnet-1";
+export const TESTNET_CHAIN_ID = 1313376901;
+export const KNOWN_CHAIN_IDS = Object.freeze([MAINNET_CHAIN_ID, TESTNET_CHAIN_ID]);
+
+export const UBI_CLAIM_DISABLED_REASON =
+  "Klaim UBI belum tersedia di web wallet: klaim membutuhkan verifikasi manusia eksternal/operator (mis. World ID) yang belum terintegrasi. Wallet tidak mengirim proof buatan sendiri (alamat sendiri bukan proof), jadi tidak ada klaim yang diajukan.";
+
+/** Parse an eth_chainId result (hex quantity, decimal string, or number). */
+export function parseNodeChainId(result) {
+  if (typeof result === "number" && Number.isSafeInteger(result) && result > 0) return result;
+  if (typeof result === "string") {
+    const t = result.trim().toLowerCase();
+    const n = t.startsWith("0x") ? Number.parseInt(t.slice(2), 16) : /^\d+$/.test(t) ? Number(t) : NaN;
+    if (Number.isSafeInteger(n) && n > 0) return n;
+  }
+  return null;
+}
+
+/**
+ * Evaluate the node's reported chain id against the known Nusa networks.
+ * Only mainnet/testnet are accepted; anything else (or unparseable) is a
+ * mismatch that must block sending.
+ */
+export function evaluateNodeChainId(result) {
+  const actual = parseNodeChainId(result);
+  if (actual === MAINNET_CHAIN_ID) {
+    return { status: "ok", actual, networkName: MAINNET_NETWORK_ID, error: null };
+  }
+  if (actual === TESTNET_CHAIN_ID) {
+    return { status: "ok", actual, networkName: TESTNET_NETWORK_ID, error: null };
+  }
+  return {
+    status: "mismatch",
+    actual,
+    networkName: null,
+    error: `Chain ID node ${actual === null ? "tidak dapat dibaca" : actual} tidak cocok dengan jaringan Nusa yang dikenal (mainnet ${MAINNET_CHAIN_ID} / testnet ${TESTNET_CHAIN_ID}).`,
+  };
+}
+
+/**
+ * Turn a settled balance fetch into an honest state: a failed/invalid fetch
+ * is an error, never a zero balance. A real zero stays { ok: true, value: 0n }.
+ */
+export function balanceStateFromSettled(settled, pick = (v) => v) {
+  if (!settled || settled.status !== "fulfilled") {
+    const reason = settled?.reason;
+    return { ok: false, value: null, error: String(reason?.message || reason || "fetch gagal") };
+  }
+  try {
+    const raw = pick(settled.value);
+    if (raw === undefined || raw === null || String(raw).trim() === "") {
+      throw new Error("respons saldo kosong/tidak valid");
+    }
+    const value = BigInt(String(raw).trim());
+    if (value < 0n) throw new Error("respons saldo negatif tidak valid");
+    return { ok: true, value, error: null };
+  } catch (err) {
+    return { ok: false, value: null, error: String(err?.message || err) };
+  }
+}
+
+/** Display a balance state: failed fetch shows unknown, not 0. */
+export function formatBalanceState(balanceState, decimals) {
+  return balanceState?.ok ? formatDecimalUnits(balanceState.value, decimals) : "—";
+}
 
 export function isMainnetNetwork(chainId = DEFAULT_CHAIN_ID, networkName = MAINNET_NETWORK_ID) {
   const num = Number(chainId);
@@ -51,8 +116,12 @@ const state = {
   networkName: MAINNET_NETWORK_ID,
   keystore: null,
   unlocked: null, // { privateKey, publicKeyBytes, publicKeyHex, address, pqPubkeyHex, hybridAddress }
-  balances: { NUSA: 0n, NUSD: 0n, USDC: 0n },
-  sequence: 0,
+  balances: { NUSA: null, NUSD: null, USDC: null }, // null = unknown/not loaded, never a fake 0
+  balanceErrors: { NUSA: null, NUSD: null, USDC: null },
+  sequence: null,
+  chainIdVerified: false,
+  nodeChainId: null,
+  chainIdError: "Chain ID node belum terverifikasi. Pengiriman diblokir sampai verifikasi berhasil.",
   moduleNonce: loadNonce(),
   swapPair: "NUSA-NUSD",
   swapFlipped: false,
@@ -203,6 +272,7 @@ async function signedPost(baseUrl, path, bodyString) {
   if (!state.unlocked) {
     throw new Error("Unlock your wallet first to sign this action");
   }
+  await assertVerifiedChainId();
   const ts = Math.floor(Date.now() / 1000);
   const nonce = nextNonce();
   const signedHeaders = await signedModuleHeaders(
@@ -238,6 +308,56 @@ async function signedPost(baseUrl, path, bodyString) {
   return data;
 }
 
+/**
+ * Verify the connected node's chain id via eth_chainId. Known Nusa networks
+ * (mainnet/testnet) are adopted for signing with a visible notice when they
+ * differ from the previously configured chain; unknown/unreadable/unreachable
+ * chain ids leave the wallet unverified and block sending.
+ */
+async function verifyChainId() {
+  const previousChainId = state.chainId;
+  const wasVerified = state.chainIdVerified;
+  try {
+    const result = await rpcJsonRpc("eth_chainId", []);
+    const evaluated = evaluateNodeChainId(result);
+    if (evaluated.status !== "ok") throw new Error(evaluated.error);
+    state.nodeChainId = evaluated.actual;
+    state.chainId = evaluated.actual;
+    state.networkName = evaluated.networkName;
+    state.chainIdVerified = true;
+    state.chainIdError = null;
+    updateNetworkUI();
+    const noticeEl = $("chainIdNotice");
+    if (noticeEl && evaluated.actual !== previousChainId) {
+      showNotice(
+        noticeEl,
+        `Node terhubung ke ${evaluated.networkName} (chain ID ${evaluated.actual}), bukan chain ID sebelumnya ${previousChainId}. Wallet memakai chain ID node ini untuk signing — periksa jaringan sebelum mengirim.`,
+        "err",
+      );
+    } else if (noticeEl && !wasVerified) {
+      hideNotice(noticeEl);
+    }
+    return evaluated;
+  } catch (err) {
+    state.chainIdVerified = false;
+    state.nodeChainId = null;
+    state.chainIdError =
+      `Chain ID node tidak terverifikasi: ${err.message || err} ` +
+      `Pengiriman diblokir sampai node mainnet (${MAINNET_CHAIN_ID}) atau testnet (${TESTNET_CHAIN_ID}) terhubung.`;
+    updateNetworkUI();
+    const noticeEl = $("chainIdNotice");
+    if (noticeEl) showNotice(noticeEl, state.chainIdError, "err");
+    return { status: "unverified", actual: null, networkName: null, error: state.chainIdError };
+  }
+}
+
+async function assertVerifiedChainId() {
+  await verifyChainId();
+  if (!state.chainIdVerified) {
+    throw new Error(state.chainIdError || "Chain ID node belum terverifikasi; pengiriman diblokir.");
+  }
+}
+
 // ---------------------------------------------------------------- Settings & Keystore
 
 function loadSavedSettings() {
@@ -265,7 +385,8 @@ function updateNetworkUI() {
   const mainnet = isMainnetNetwork(state.chainId, state.networkName);
   const netLabelEl = $("networkLabel");
   if (netLabelEl) {
-    netLabelEl.textContent = mainnet ? MAINNET_NETWORK_ID : (state.networkName || "testnet");
+    const label = mainnet ? MAINNET_NETWORK_ID : (state.networkName || "testnet");
+    netLabelEl.textContent = state.chainIdVerified ? label : `${label} (belum terverifikasi)`;
   }
   const chainBadgeEl = $("chainIdBadge");
   if (chainBadgeEl) {
@@ -274,7 +395,7 @@ function updateNetworkUI() {
   const faucetBtn = $("claimFaucetBtn");
   if (faucetBtn) {
     faucetBtn.classList.toggle("hidden", mainnet);
-    faucetBtn.disabled = mainnet;
+    faucetBtn.disabled = mainnet || !state.chainIdVerified;
   }
 }
 
@@ -488,11 +609,15 @@ async function refreshNodeStatus() {
     const [health, latest] = await Promise.all([
       rpcGet("/health").catch(() => null),
       rpcJsonRpc("nusa_getLatestBlock").catch(() => null),
+      verifyChainId(),
     ]);
     if (health || latest) {
-      $("rpcDot").className = "dot online";
-      $("rpcStatusText").textContent = "Node Connected";
-      $("blockHeight").textContent = latest && latest.height !== undefined ? String(latest.height) : "0";
+      $("rpcDot").className = state.chainIdVerified ? "dot online" : "dot offline";
+      $("rpcStatusText").textContent = state.chainIdVerified
+        ? "Node Connected"
+        : "Chain ID tidak terverifikasi";
+      $("blockHeight").textContent =
+        latest && latest.height !== undefined && latest.height !== null ? String(latest.height) : "—";
     } else {
       throw new Error("offline");
     }
@@ -504,32 +629,64 @@ async function refreshNodeStatus() {
 
 async function refreshBalances() {
   if (!state.unlocked) {
-    state.balances = { NUSA: 0n, NUSD: 0n, USDC: 0n };
-    $("balNusa").textContent = "0";
-    $("balNusaRaw").textContent = "0";
-    $("balNusd").textContent = "0";
-    $("balUsdc").textContent = "0";
+    state.balances = { NUSA: null, NUSD: null, USDC: null };
+    state.balanceErrors = { NUSA: null, NUSD: null, USDC: null };
+    state.sequence = null;
+    $("balNusa").textContent = "—";
+    $("balNusaRaw").textContent = "—";
+    $("balNusd").textContent = "—";
+    $("balUsdc").textContent = "—";
+    hideNotice($("balanceNotice"));
     updateSwapSideUI();
     return;
   }
   const addr = state.unlocked.address;
-  const [nusaStr, seqStr, nusdInfo, usdcInfo] = await Promise.all([
-    rpcJsonRpc("nusa_getBalance", [addr]).catch(() => "0"),
-    rpcJsonRpc("nusa_getSequence", [addr]).catch(() => "0"),
-    rpcGet(`/token/balance/0xTOKEN_NUSD/${encodeURIComponent(addr)}`).catch(() => ({ balance: "0" })),
-    rpcGet(`/token/balance/0xTOKEN_USDC/${encodeURIComponent(addr)}`).catch(() => ({ balance: "0" })),
+  const [nusaSettled, seqSettled, nusdSettled, usdcSettled] = await Promise.allSettled([
+    rpcJsonRpc("nusa_getBalance", [addr]),
+    rpcJsonRpc("nusa_getSequence", [addr]),
+    rpcGet(`/token/balance/0xTOKEN_NUSD/${encodeURIComponent(addr)}`),
+    rpcGet(`/token/balance/0xTOKEN_USDC/${encodeURIComponent(addr)}`),
   ]);
 
-  const nusaRaw = BigInt(nusaStr || "0");
-  const nusdRaw = BigInt(nusdInfo?.balance || "0");
-  const usdcRaw = BigInt(usdcInfo?.balance || "0");
-  state.balances = { NUSA: nusaRaw, NUSD: nusdRaw, USDC: usdcRaw };
-  state.sequence = Number(seqStr || 0);
+  const nusa = balanceStateFromSettled(nusaSettled);
+  const nusd = balanceStateFromSettled(nusdSettled, (v) => v?.balance);
+  const usdc = balanceStateFromSettled(usdcSettled, (v) => v?.balance);
+  state.balances = {
+    NUSA: nusa.ok ? nusa.value : null,
+    NUSD: nusd.ok ? nusd.value : null,
+    USDC: usdc.ok ? usdc.value : null,
+  };
+  state.balanceErrors = { NUSA: nusa.error, NUSD: nusd.error, USDC: usdc.error };
+  state.sequence =
+    seqSettled.status === "fulfilled" && Number.isFinite(Number(seqSettled.value))
+      ? Number(seqSettled.value)
+      : null;
 
-  $("balNusa").textContent = formatDecimalUnits(nusaRaw, 12);
-  $("balNusaRaw").textContent = nusaRaw.toString();
-  $("balNusd").textContent = formatDecimalUnits(nusdRaw, 12);
-  $("balUsdc").textContent = formatDecimalUnits(usdcRaw, 6);
+  $("balNusa").textContent = formatBalanceState(nusa, 12);
+  $("balNusaRaw").textContent = nusa.ok ? nusa.value.toString() : `gagal dimuat (${nusa.error})`;
+  $("balNusd").textContent = formatBalanceState(nusd, 12);
+  $("balNusd").title = nusd.ok ? "" : `Saldo gagal dimuat: ${nusd.error}`;
+  $("balUsdc").textContent = formatBalanceState(usdc, 6);
+  $("balUsdc").title = usdc.ok ? "" : `Saldo gagal dimuat: ${usdc.error}`;
+
+  const failures = [
+    ["NUSA", nusa],
+    ["NUSD", nusd],
+    ["USDC", usdc],
+  ].filter(([, b]) => !b.ok);
+  if (seqSettled.status !== "fulfilled") {
+    failures.push(["sequence", { error: String(seqSettled.reason?.message || seqSettled.reason || "fetch gagal") }]);
+  }
+  if (failures.length > 0) {
+    showNotice(
+      $("balanceNotice"),
+      `Saldo gagal dimuat: ${failures.map(([sym, b]) => `${sym} (${b.error})`).join("; ")}. ` +
+        `Tanda "—" berarti saldo tidak diketahui, bukan 0.`,
+      "err",
+    );
+  } else {
+    hideNotice($("balanceNotice"));
+  }
   updateSwapSideUI();
 }
 
@@ -545,7 +702,7 @@ async function refreshUbiStatus() {
     } else if (pool.pool_remaining !== undefined) {
       $("ubiPoolBalance").textContent = `${pool.pool_remaining} NUSA`;
     } else {
-      $("ubiPoolBalance").textContent = "Ready";
+      $("ubiPoolBalance").textContent = "— tidak diketahui";
     }
   } catch {
     $("ubiStatusLabel").textContent = `Service Offline (${state.ubiUrl})`;
@@ -728,8 +885,12 @@ function updateSwapSideUI() {
   setCoinIcon($("swapFromIcon"), $("swapFromUsdc"), from);
   setCoinIcon($("swapToIcon"), $("swapToUsdc"), to);
 
-  $("swapFromBalance").textContent = `Bal: ${formatDecimalUnits(state.balances[from] || 0n, ASSETS[from].decimals)}`;
-  $("swapToBalance").textContent = `Bal: ${formatDecimalUnits(state.balances[to] || 0n, ASSETS[to].decimals)}`;
+  const balLabel = (sym) =>
+    state.balances[sym] === null || state.balances[sym] === undefined
+      ? "Bal: — (tidak diketahui)"
+      : `Bal: ${formatDecimalUnits(state.balances[sym], ASSETS[sym].decimals)}`;
+  $("swapFromBalance").textContent = balLabel(from);
+  $("swapToBalance").textContent = balLabel(to);
 
   const pool = state.poolsCache[state.swapPair];
   const pairMeta = PAIRS[state.swapPair];
@@ -782,6 +943,7 @@ async function onSendTx(e) {
   hideNotice(notice);
   try {
     if (!state.unlocked) throw new Error("Unlock your wallet first");
+    await assertVerifiedChainId();
     const to = $("sendTo").value.trim();
     addressToBytes(to);
     const amountUnits = parseDecimalUnits($("sendAmount").value.trim(), 12);
@@ -809,8 +971,9 @@ async function onClaimFaucet() {
   const notice = $("ubiFaucetResult");
   hideNotice(notice);
   try {
+    await assertVerifiedChainId();
     if (isMainnetNetwork(state.chainId, state.networkName)) {
-      throw new Error("Testnet Faucet is disabled on Mainnet (nusa-mainnet-1). Use Daily UBI Claim instead.");
+      throw new Error("Testnet Faucet is disabled on Mainnet (nusa-mainnet-1).");
     }
     if (!state.unlocked) throw new Error("Unlock your wallet first");
     const res = await rpcJsonRpc("nusa_faucet", [state.unlocked.address]);
@@ -826,53 +989,9 @@ async function onClaimFaucet() {
 }
 
 async function onClaimUbi() {
-  const notice = $("ubiFaucetResult");
-  hideNotice(notice);
-  try {
-    if (!state.unlocked) throw new Error("Unlock your wallet first");
-    const humanId = $("ubiHumanId").value.trim() || state.unlocked.address;
-    const ts = Math.floor(Date.now() / 1000);
-    const nonce = nextNonce();
-    const finalBody = JSON.stringify({
-      address: state.unlocked.address,
-      human_id: humanId,
-      provider: "worldid",
-      proof_id: humanId,
-    });
-    const finalHeaders = await signedModuleHeaders(
-      state.unlocked,
-      "/ubi/claim",
-      finalBody,
-      nonce,
-      ts,
-      { chainId: state.chainId },
-    );
-    const reqHeaders = { "content-type": "application/json", ...finalHeaders };
-    if (state.rpcApiKey) reqHeaders["x-api-key"] = state.rpcApiKey;
-
-    const resp = await fetch(`${state.ubiUrl}/ubi/claim`, {
-      method: "POST",
-      headers: reqHeaders,
-      body: finalBody,
-    });
-    const data = await resp.json().catch(() => null);
-    if (!resp.ok || !data || data.success === false) {
-      throw new Error((data && (data.message || data.error)) || `UBI HTTP ${resp.status}`);
-    }
-    const nextClaimText = data.next_claim_ts
-      ? new Date(Number(data.next_claim_ts) * 1000).toISOString().replace("T", " ").slice(0, 19) + " UTC"
-      : (data.next_claim_time || "24h cooldown");
-    $("ubiCooldownLabel").textContent = nextClaimText;
-    const displayAmt = data.amount_nusa !== undefined ? String(data.amount_nusa) : formatDecimalUnits(String(data.amount || "0"), 12);
-    showNotice(
-      notice,
-      `UBI claimed: ${displayAmt} NUSA · Streak: ${data.claim_streak ?? 1} · Tx: ${data.transaction_hash || "ok"}`,
-      "ok",
-    );
-    await refreshAll();
-  } catch (err) {
-    showNotice(notice, `UBI claim failed: ${err.message || err}`, "err");
-  }
+  // Disabled honestly: no external/operator human verification exists yet,
+  // and the wallet must never submit its own address as a proof.
+  showNotice($("ubiFaucetResult"), UBI_CLAIM_DISABLED_REASON, "err");
 }
 
 async function onExecuteSwap() {
@@ -1087,6 +1206,9 @@ function initUI() {
 
   // Actions
   $("sendTxForm").addEventListener("submit", onSendTx);
+  $("claimUbiBtn").disabled = true;
+  $("claimUbiBtn").title = UBI_CLAIM_DISABLED_REASON;
+  if ($("ubiHumanId")) $("ubiHumanId").disabled = true;
   $("claimUbiBtn").addEventListener("click", onClaimUbi);
   $("claimFaucetBtn").addEventListener("click", onClaimFaucet);
 
