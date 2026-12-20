@@ -123,5 +123,25 @@ dropped without being named below.
 
 ## Verification
 
-(Filled in after the test run: exact counts, runtime rollup check,
-secret scan.)
+Verified 20 Dec 2026 on the exact pushed tree (`8a4f365`, after
+`a8bf684`), staging clone aligned to `origin/main`, clean tree:
+
+- **Tests**: `cargo test --workspace --locked` — 351 passed,
+  0 failed, 6 ignored. Per target: nusa-chain lib 93 passed /
+  3 ignored, nusa-node bin 234 passed / 3 ignored, zkvm_prove
+  17 passed, nusa-vm (l2-vm) 7 passed, other bins and doc-tests
+  0. Exit code 0. (Compiler warnings only, mostly unused imports.)
+- **Rollup/L2 surface**: 7 `rpc::rollups` tests passed, including
+  L1→L2 WASM execution + batch + withdraw flow, optimistic fraud
+  proof re-executing WASM and reverting state, ZK rollup real
+  Winterfell STARK validity proof, deposit/withdraw moving real
+  balances capped by deposits, operator-auth/deposit-replay/ZK
+  gate, and snapshot restore round-trip. A live HTTP boot check
+  was not run: the node requires a Postgres `DATABASE_URL` and no
+  local Postgres is available in this environment; testnet stayed
+  off.
+- **Secret scan**: pushed diff `f2e5520f..8a4f365` (30 files,
+  +16,922/−4,080) scanned for private-key headers, GitHub/AWS/
+  Slack/OpenAI-style tokens, credential assignments, and
+  personal/Barokah data — no hits. The only `secret`/`api_key`
+  matches are code identifiers and a test-fixture derivation.
