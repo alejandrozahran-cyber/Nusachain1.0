@@ -8,6 +8,7 @@ pub mod lending;
 pub mod stablecoin;
 pub mod bridge;
 pub mod privacy;
+pub mod private_contract;
 pub mod zkvm;
 pub mod zkvm_real;
 pub mod oracle;

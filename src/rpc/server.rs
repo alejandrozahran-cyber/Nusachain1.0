@@ -30,6 +30,7 @@ use crate::rpc::bridge::{BridgeService, ExternalCheckpoint, ExternalDepositReque
 use crate::rpc::privacy::{
     ShieldedPool, SHIELDED_CAPACITY, SHIELDED_ESCROW_ACCOUNT, SHIELDED_TREE_DEPTH,
 };
+use crate::rpc::private_contract::PrivateContractRegistry;
 use crate::rpc::zkvm::{
     CompressZkVmRequest, ExecuteZkVmRequest, VerifyCompressedRequest, VerifyZkProofRequest,
     ZkVmService,
@@ -114,6 +115,9 @@ pub struct RpcServer {
     /// mutex; deposit/withdraw hold it across the escrow transfer
     /// so pool and escrow move together.
     shielded: Arc<Mutex<ShieldedPool>>,
+    /// Batch 8 private contracts (replicated module
+    /// "private-contracts"; OFF unless experimental ZK enabled).
+    private_contracts: Arc<Mutex<PrivateContractRegistry>>,
     zkvm: ZkVmService,
     rollups: Arc<RollupService>,
     wasm_rpc: WasmRpc,
@@ -175,6 +179,7 @@ pub const ALL_PERSISTED_MODULES: &[&str] = &[
     "rollups",
     "gamefi",
     "shielded",
+    "private-contracts",
 ];
 
 impl RpcServer {
@@ -220,6 +225,7 @@ impl RpcServer {
             Err(e) => panic!("bridge light-client config invalid: {}", e),
         };
         let shielded = Arc::new(Mutex::new(ShieldedPool::from_env()));
+        let private_contracts = Arc::new(Mutex::new(PrivateContractRegistry::new()));
         println!(
             "🛡️ Shielded pool: denomination {} base units (SHIELDED_DENOMINATION_BASE_UNITS), escrow {}",
             crate::rpc::privacy::denomination_from_env(),
@@ -256,7 +262,7 @@ impl RpcServer {
             println!("🚰 Dev faucet ENABLED (nusa_faucet, max {} units, cooldown {}s) — local/dev only!", faucet_max_amount, faucet_cooldown_secs);
         }
         let chain_id = active_chain_id();
-        let server = Self { state, mempool, block_producer: block_producer.clone(), trusted_rpc, chain_id, wasm_vm, contract_engine, token_registry, nft_marketplace, dex, lending, stablecoin, bridge, oracle, shielded, zkvm, rollups, wasm_rpc, gamefi, faucet_enabled, faucet_max_amount, faucet_cooldown_secs, faucet_last_claim: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        let server = Self { state, mempool, block_producer: block_producer.clone(), trusted_rpc, chain_id, wasm_vm, contract_engine, token_registry, nft_marketplace, dex, lending, stablecoin, bridge, oracle, shielded, private_contracts, zkvm, rollups, wasm_rpc, gamefi, faucet_enabled, faucet_max_amount, faucet_cooldown_secs, faucet_last_claim: Arc::new(Mutex::new(std::collections::HashMap::new())),
             api_key: std::env::var("RPC_API_KEY").ok().filter(|v| !v.is_empty()),
             p2p: Arc::new(Mutex::new(None)),
             auth_window_secs: std::env::var("AUTH_WINDOW_SECS").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(300),
@@ -1503,6 +1509,87 @@ impl RpcServer {
         })
     }
 
+
+    // ===== Batch 8 private contracts =====
+    // Replicated module ops (signed, ordered log). Payloads are
+    // ciphertext/commitments/proofs only; plaintext code/state and
+    // viewing keys never reach the node. OFF unless
+    // NUSA_ENABLE_EXPERIMENTAL_ZK=true (same gate as shielded).
+    // - POST /private-contracts/deploy {contract_id, encrypted_blob,
+    //   wrapped_owner_key, wrapped_auditor_key?, initial_commitment,
+    //   program_hash}
+    // - POST /private-contracts/call {contract_id,
+    //   new_encrypted_blob, new_commitment, nullifier, proof_hex}
+    // - GET /private-contracts/stats -> public view only
+    //   (ids/commitments/blob sizes/nullifier count/state root).
+
+    async fn private_contract_deploy(&self, body: serde_json::Value) -> serde_json::Value {
+        let err = |msg: String| json!({"success": false, "error": msg});
+        let get_str = |field: &str| body.get(field).and_then(|v| v.as_str()).map(|v| v.trim().to_string());
+        let (contract_id, blob, wrapped_owner, program_hash) = match (
+            get_str("contract_id"), get_str("encrypted_blob"),
+            get_str("wrapped_owner_key"), get_str("program_hash"),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d)) if !a.is_empty() && !b.is_empty() && !c.is_empty() && !d.is_empty() => (a, b, c, d),
+            _ => return err("missing contract_id/encrypted_blob/wrapped_owner_key/program_hash".to_string()),
+        };
+        let wrapped_auditor = get_str("wrapped_auditor_key").filter(|v| !v.is_empty());
+        let commitment = match Self::parse_field_element(&body, "initial_commitment") {
+            Ok(c) if c != 0 => c,
+            Ok(_) => return err("initial_commitment must be nonzero".to_string()),
+            Err(e) => return err(e),
+        };
+        let mut registry = self.private_contracts.lock().await;
+        match registry.deploy(&contract_id, &blob, &wrapped_owner, wrapped_auditor.as_deref(), commitment, &program_hash) {
+            Ok(r) => json!({"success": true, "contract_id": r.contract_id,
+                "commitment": r.commitment.to_string(), "version": r.version,
+                "state_root": r.state_root}),
+            Err(e) => err(e),
+        }
+    }
+
+    async fn private_contract_call(&self, body: serde_json::Value) -> serde_json::Value {
+        let err = |msg: String| json!({"success": false, "error": msg});
+        let contract_id = match body.get("contract_id").and_then(|v| v.as_str()) {
+            Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+            _ => return err("missing contract_id".to_string()),
+        };
+        let blob = match body.get("new_encrypted_blob").and_then(|v| v.as_str()) {
+            Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+            _ => return err("missing new_encrypted_blob".to_string()),
+        };
+        let new_commitment = match Self::parse_field_element(&body, "new_commitment") {
+            Ok(c) => c, Err(e) => return err(e),
+        };
+        let nullifier = match Self::parse_field_element(&body, "nullifier") {
+            Ok(c) => c, Err(e) => return err(e),
+        };
+        let proof_hex = match body.get("proof_hex").and_then(|v| v.as_str()) {
+            Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+            _ => return err("missing proof_hex".to_string()),
+        };
+        let proof = match hex::decode(proof_hex.trim_start_matches("0x")) {
+            Ok(b) => b, Err(_) => return err("proof_hex is not valid hex".to_string()),
+        };
+        let mut registry = self.private_contracts.lock().await;
+        match registry.apply_call(&contract_id, &blob, new_commitment, nullifier, &proof) {
+            Ok(r) => json!({"success": true, "contract_id": r.contract_id,
+                "old_commitment": r.old_commitment.to_string(),
+                "new_commitment": r.new_commitment.to_string(),
+                "nullifier": r.nullifier.to_string(), "version": r.version,
+                "state_root": r.state_root, "verify_time_ms": r.verify_time_ms}),
+            Err(e) => err(e),
+        }
+    }
+
+    async fn private_contract_stats(&self) -> serde_json::Value {
+        let registry = self.private_contracts.lock().await;
+        let mut view = registry.public_view();
+        view["enabled"] = json!(registry.is_experimental_zk_enabled());
+        view["contract_count"] = json!(registry.contract_count());
+        view
+    }
+
     /// Phase 2: restore persistent module state from Postgres snapshots
     /// (module_state table) so token/DEX/lending/stablecoin/marketplace/
     /// bridge/rollups/gamefi state survives restarts. Fails closed on
@@ -1540,6 +1627,11 @@ impl RpcServer {
                     env_denomination
                 );
             }
+        }
+        if let Some(v) = self.state.load_module_state("private-contracts").await? {
+            let mut registry = self.private_contracts.lock().await;
+            registry.restore(v).map_err(|e| format!("restore private-contracts failed: {}", e))?;
+            println!("💾 Restored module state: private-contracts");
         }
         // Rollups/GameFi use sync Mutex state.
         if let Some(v) = self.state.load_module_state("rollups").await? {
@@ -1687,6 +1779,16 @@ impl RpcServer {
             .restore(shielded_v)
             .map_err(|e| format!("rollback restore shielded failed: {}", e))?;
 
+        let private_v = match by_name.remove("private-contracts") {
+            Some(v) => v,
+            None => PrivateContractRegistry::new().snapshot(),
+        };
+        self.private_contracts
+            .lock()
+            .await
+            .restore(private_v)
+            .map_err(|e| format!("rollback restore private-contracts failed: {}", e))?;
+
         self.clear_dirty_modules();
         Ok(())
     }
@@ -1711,6 +1813,7 @@ impl RpcServer {
             "rollups" => Some(self.rollups.snapshot()),
             "gamefi" => Some(self.gamefi.snapshot()),
             "shielded" => Some(self.shielded.lock().await.snapshot()),
+            "private-contracts" => Some(self.private_contracts.lock().await.snapshot()),
             _ => None,
         }
     }
@@ -3519,6 +3622,30 @@ impl RpcServer {
             .or(shielded_path)
             .or(shielded_stats);
 
+
+        let server_pc_deploy = self.clone();
+        let pc_deploy = warp::path!("private-contracts" / "deploy")
+            .and(warp::post()).and(warp::body::json())
+            .and_then(move |body: serde_json::Value| {
+                let server = server_pc_deploy.clone();
+                async move { Ok::<_, warp::Rejection>(warp::reply::json(&server.private_contract_deploy(body).await)) }
+            });
+        let server_pc_call = self.clone();
+        let pc_call = warp::path!("private-contracts" / "call")
+            .and(warp::post()).and(warp::body::json())
+            .and_then(move |body: serde_json::Value| {
+                let server = server_pc_call.clone();
+                async move { Ok::<_, warp::Rejection>(warp::reply::json(&server.private_contract_call(body).await)) }
+            });
+        let server_pc_stats = self.clone();
+        let pc_stats = warp::path!("private-contracts" / "stats")
+            .and(warp::get())
+            .and_then(move || {
+                let server = server_pc_stats.clone();
+                async move { Ok::<_, warp::Rejection>(warp::reply::json(&server.private_contract_stats().await)) }
+            });
+        let private_contract_routes = pc_deploy.or(pc_call).or(pc_stats);
+
         // ===== zkVM Routes =====
 
         let server_zkvm_execute = self.clone();
@@ -4016,6 +4143,7 @@ impl RpcServer {
             .or(stablecoin_routes)
             .or(bridge_routes)
             .or(shielded_routes)
+            .or(private_contract_routes)
             .or(zkvm_routes)
             .or(rollups_routes)
             .or(wasm_routes)

@@ -38,17 +38,34 @@
 // the pool supply index. `callback_data` without a registered
 // callback is rejected (it used to be silently ignored); with no
 // callback and no `callback_data` the legacy immediate-repay path
-// still runs. NOTE: callbacks are trusted in-process module code and
-// the registry is not replicated/persisted — external borrower
-// contracts would need WASM host imports for balance/transfer (the
-// current WASM VM has none), which is an architecture decision, not
-// something this module fakes.
+// still runs.
+//
+// External borrower contracts: `register_flash_loan_wasm_callback`
+// registers WASM bytecode exporting `on_flash_loan() -> i32` with
+// `nusa.*` host imports (balance/transfer/loan/fee/repay amounts,
+// callback_data; see `vm::wasm`). The contract runs on a blocking
+// thread against a borrower-balance snapshot taken after
+// disbursement: host `transfer` calls validate against and deduct
+// from the snapshot (so `balance()` reflects earlier legs) and
+// journal intended legs, which are applied for real — and added to
+// the same revert journal — only after the callback returns 0,
+// before the repayment-invariant check. A trap/nonzero return
+// applies no legs at all; a leg that fails at apply time (e.g. the
+// borrower was drained concurrently outside lending) fails the
+// outcome and the whole loan reverts through the existing
+// journal/snapshot/ambient path. Nested `nusa.flash_loan` imports
+// always return an error status. Neither registry (in-process
+// closures, WASM bytecode) is replicated/persisted, and there is no
+// HTTP registration endpoint for either.
 
 #![allow(dead_code)]
 
 use crate::core::WorldState;
 use crate::rpc::oracle::OracleService;
 use crate::rpc::token::TokenRegistry;
+use crate::vm::wasm::{
+    execute_flash_loan_callback, validate_flash_loan_module, FlashLoanHost, DEFAULT_WASM_FUEL,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -486,6 +503,10 @@ pub struct LendingProtocol {
     /// Registered borrower flash-loan callbacks, keyed by account.
     /// In-process only: closures cannot be snapshotted/replicated.
     flash_callbacks: Arc<RwLock<HashMap<String, FlashLoanCallback>>>,
+    /// Registered external borrower contracts (WASM bytecode), keyed
+    /// by account. Registering one kind of callback replaces the
+    /// other for that account, so at most one runs per loan.
+    flash_wasm_callbacks: Arc<RwLock<HashMap<String, Vec<u8>>>>,
     /// Reentrancy guard: true while a flash loan (incl. its
     /// callback) is executing.
     flash_active: Arc<AtomicBool>,
@@ -520,15 +541,15 @@ impl LendingProtocol {
                 flash_loan_fee: 0.0009,
             })),
             flash_callbacks: Arc::new(RwLock::new(HashMap::new())),
+            flash_wasm_callbacks: Arc::new(RwLock::new(HashMap::new())),
             flash_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Register (or replace) the flash-loan callback for borrower
-    /// account `user`. In-process module API: there is deliberately
-    /// no HTTP registration endpoint, since arbitrary borrower code
-    /// cannot be uploaded as JSON and the WASM VM has no balance /
-    /// transfer host imports to run a borrower contract with.
+    /// Register (or replace) the in-process flash-loan callback for
+    /// borrower account `user`, replacing any WASM borrower contract
+    /// registered for the same account. In-process module API: there
+    /// is deliberately no HTTP registration endpoint.
     pub async fn register_flash_loan_callback(
         &self,
         user: &str,
@@ -537,6 +558,7 @@ impl LendingProtocol {
         if user.is_empty() || user.starts_with("system:") {
             return Err("Invalid flash-loan callback borrower account".to_string());
         }
+        self.flash_wasm_callbacks.write().await.remove(user);
         self.flash_callbacks
             .write()
             .await
@@ -544,14 +566,161 @@ impl LendingProtocol {
         Ok(())
     }
 
-    /// Remove a borrower's flash-loan callback, if any.
-    pub async fn unregister_flash_loan_callback(&self, user: &str) -> bool {
-        self.flash_callbacks.write().await.remove(user).is_some()
+    /// Register (or replace) an external WASM borrower contract for
+    /// account `user`, replacing any in-process callback registered
+    /// for the same account. The bytecode is validated up front
+    /// (compiles, only `nusa.*` host imports with exact signatures,
+    /// `on_flash_loan() -> i32` export, exported memory when needed;
+    /// see `vm::wasm`), so an invalid contract is rejected here
+    /// rather than mid-loan. In-process module API only: no HTTP
+    /// registration endpoint, and the registry is not
+    /// replicated/persisted.
+    pub async fn register_flash_loan_wasm_callback(
+        &self,
+        user: &str,
+        bytecode: Vec<u8>,
+    ) -> Result<(), String> {
+        if user.is_empty() || user.starts_with("system:") {
+            return Err("Invalid flash-loan callback borrower account".to_string());
+        }
+        validate_flash_loan_module(&bytecode)
+            .map_err(|e| format!("invalid flash-loan wasm callback: {}", e))?;
+        self.flash_callbacks.write().await.remove(user);
+        self.flash_wasm_callbacks
+            .write()
+            .await
+            .insert(user.to_string(), bytecode);
+        Ok(())
     }
 
-    /// Whether `user` has a registered flash-loan callback.
+    /// Remove a borrower's flash-loan callback (either kind), if any.
+    pub async fn unregister_flash_loan_callback(&self, user: &str) -> bool {
+        let in_process = self.flash_callbacks.write().await.remove(user).is_some();
+        let wasm = self.flash_wasm_callbacks.write().await.remove(user).is_some();
+        in_process || wasm
+    }
+
+    /// Whether `user` has a registered flash-loan callback (either
+    /// in-process or WASM).
     pub async fn has_flash_loan_callback(&self, user: &str) -> bool {
         self.flash_callbacks.read().await.contains_key(user)
+            || self.flash_wasm_callbacks.read().await.contains_key(user)
+    }
+
+    /// Run a WASM borrower contract after disbursement and apply its
+    /// journaled transfer legs. The contract executes on a blocking
+    /// thread against a snapshot of the borrower's post-disbursement
+    /// balance: host transfers validate (recipient nonempty, not the
+    /// borrower, not `system:`/pool escrow, amount > 0 and covered
+    /// by the snapshot) and deduct from the snapshot, so the
+    /// contract's `balance()` reflects its earlier legs, but no real
+    /// balance moves until the contract returns 0. Legs are then
+    /// applied in order and journaled for revert; any failure
+    /// (trap, nonzero return, leg failing at apply time) errors the
+    /// loan outcome, which reverts atomically in `flash_loan_inner`.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_flash_loan_wasm_callback(
+        &self,
+        asset: &str,
+        user: &str,
+        amount: u128,
+        fee: u128,
+        total_repayment: u128,
+        callback_data: Option<String>,
+        bytecode: Vec<u8>,
+        journal: &Arc<tokio::sync::Mutex<Vec<FlashJournalLeg>>>,
+    ) -> Result<(), String> {
+        // Snapshot the borrower balance the contract will see and
+        // spend against (loan already disbursed).
+        let snapshot_balance = self.asset_balance(asset, user).await?;
+        let escrow = pool_escrow_account(asset);
+        let snapshot = Arc::new(std::sync::Mutex::new((
+            snapshot_balance,
+            Vec::<(String, u128)>::new(),
+        )));
+
+        let balance_snapshot = snapshot.clone();
+        let transfer_snapshot = snapshot.clone();
+        let transfer_user = user.to_string();
+        let host = FlashLoanHost {
+            loan_amount: amount,
+            fee_amount: fee,
+            repay_amount: total_repayment,
+            callback_data: callback_data.unwrap_or_default().into_bytes(),
+            balance_fn: Box::new(move || {
+                balance_snapshot
+                    .lock()
+                    .map(|state| state.0)
+                    .unwrap_or(0)
+            }),
+            transfer_fn: Box::new(move |recipient: &str, leg_amount: u128| {
+                if leg_amount == 0 {
+                    return Err("Amount must be greater than zero".to_string());
+                }
+                if recipient.is_empty() || recipient == transfer_user {
+                    return Err(
+                        "Invalid flash-loan callback transfer recipient".to_string()
+                    );
+                }
+                if recipient == escrow {
+                    return Err(
+                        "flash-loan repayment is pulled by the protocol; do not pay the pool escrow from the callback"
+                            .to_string(),
+                    );
+                }
+                if recipient.starts_with("system:") {
+                    return Err(
+                        "flash-loan callback cannot transfer to a system account"
+                            .to_string(),
+                    );
+                }
+                let mut state = transfer_snapshot
+                    .lock()
+                    .map_err(|_| "flash-loan snapshot lock poisoned".to_string())?;
+                if leg_amount > state.0 {
+                    return Err(format!(
+                        "insufficient borrower balance for flash-loan callback transfer: has {}, needs {}",
+                        state.0, leg_amount
+                    ));
+                }
+                state.0 -= leg_amount;
+                state.1.push((recipient.to_string(), leg_amount));
+                Ok(())
+            }),
+        };
+
+        tokio::task::spawn_blocking(move || {
+            execute_flash_loan_callback(&bytecode, host, DEFAULT_WASM_FUEL)
+        })
+        .await
+        .map_err(|e| format!("flash loan wasm callback task failed: {}", e))?
+        .map_err(|e| format!("flash loan callback failed: {}", e))?;
+
+        // Callback returned 0: apply the journaled legs for real,
+        // in order, before the repayment-invariant check. Each
+        // applied leg joins the revert journal.
+        let legs = snapshot
+            .lock()
+            .map_err(|_| "flash-loan snapshot lock poisoned".to_string())?
+            .1
+            .clone();
+        for (recipient, leg_amount) in legs {
+            self.move_leg(asset, user, &recipient, leg_amount)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "flash loan wasm callback transfer {} -> {} failed at apply time: {}",
+                        leg_amount, recipient, e
+                    )
+                })?;
+            journal.lock().await.push((
+                asset.to_string(),
+                user.to_string(),
+                recipient,
+                leg_amount,
+            ));
+        }
+        Ok(())
     }
 
     /// Reject lending mutations while a flash loan callback is
@@ -1875,10 +2044,17 @@ impl LendingProtocol {
             .ok_or("Flash loan requires 'user' (borrower account)")?
             .to_string();
 
-        // Callback resolution: registered hook runs; callback_data
-        // with no hook is an error, never silently ignored.
+        // Callback resolution: registered hook (in-process or WASM
+        // borrower contract) runs; callback_data with no hook is an
+        // error, never silently ignored.
         let callback = self.flash_callbacks.read().await.get(&user).cloned();
+        let wasm_callback = if callback.is_none() {
+            self.flash_wasm_callbacks.read().await.get(&user).cloned()
+        } else {
+            None
+        };
         if callback.is_none()
+            && wasm_callback.is_none()
             && req
                 .callback_data
                 .as_deref()
@@ -1951,7 +2127,7 @@ impl LendingProtocol {
 
         let journal: Arc<tokio::sync::Mutex<Vec<FlashJournalLeg>>> =
             Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let callback_invoked = callback.is_some();
+        let callback_invoked = callback.is_some() || wasm_callback.is_some();
 
         let outcome: Result<(), String> = async {
             // Leg 1: escrow -> borrower.
@@ -1974,6 +2150,21 @@ impl LendingProtocol {
                 callback(ctx)
                     .await
                     .map_err(|e| format!("flash loan callback failed: {}", e))?;
+            } else if let Some(bytecode) = wasm_callback {
+                // External borrower contract: runs against a balance
+                // snapshot, legs applied + journaled on success
+                // (see run_flash_loan_wasm_callback).
+                self.run_flash_loan_wasm_callback(
+                    &asset,
+                    &user,
+                    amount,
+                    fee,
+                    total_repayment,
+                    req.callback_data.clone(),
+                    bytecode,
+                    &journal,
+                )
+                .await?;
             }
 
             // Repayment invariant: borrower must cover amount + fee
@@ -2833,6 +3024,344 @@ mod tests {
         assert_eq!(bal("sink").await, 0);
         assert_eq!(bal("system:lending:pool:DEMO").await, 10_000);
         let _ = state;
+    }
+
+    // ----- Hand-assembled WASM borrower contracts (no wat crate) -----
+    // Fixed type table:
+    //   0: () -> i64   1: (i32, i32, i64) -> i32   2: (i64) -> i32
+    //   3: () -> i32   4: (i32) -> i32
+    fn wasm_uleb(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn wasm_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        wasm_uleb(out, payload.len() as u64);
+        out.extend_from_slice(payload);
+    }
+
+    fn wasm_name(out: &mut Vec<u8>, s: &str) {
+        wasm_uleb(out, s.len() as u64);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    /// Module importing `imports` (module, name, type index) in order
+    /// (import function indices follow that order), one memory,
+    /// exporting `export_name` with type `func_type` (plus "memory"
+    /// when `export_memory`), an optional data segment at offset 0,
+    /// and `body` as the function body (locals/end appended here).
+    fn wasm_flash_module(
+        imports: &[(&str, &str, u8)],
+        data: Option<&str>,
+        export_name: &str,
+        func_type: u8,
+        export_memory: bool,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut m = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let types: &[&[u8]] = &[
+            &[0x60, 0x00, 0x01, 0x7e],
+            &[0x60, 0x03, 0x7f, 0x7f, 0x7e, 0x01, 0x7f],
+            &[0x60, 0x01, 0x7e, 0x01, 0x7f],
+            &[0x60, 0x00, 0x01, 0x7f],
+            &[0x60, 0x01, 0x7f, 0x01, 0x7f],
+        ];
+        let mut p = vec![types.len() as u8];
+        for t in types {
+            p.extend_from_slice(t);
+        }
+        wasm_section(&mut m, 1, &p);
+        if !imports.is_empty() {
+            let mut p = vec![imports.len() as u8];
+            for (module, name, ty) in imports {
+                wasm_name(&mut p, module);
+                wasm_name(&mut p, name);
+                p.push(0x00); // func import
+                p.push(*ty);
+            }
+            wasm_section(&mut m, 2, &p);
+        }
+        wasm_section(&mut m, 3, &[0x01, func_type]);
+        wasm_section(&mut m, 5, &[0x01, 0x00, 0x01]); // memory, min 1 page
+        let mut p = vec![1 + export_memory as u8];
+        if export_memory {
+            wasm_name(&mut p, "memory");
+            p.extend_from_slice(&[0x02, 0x00]);
+        }
+        wasm_name(&mut p, export_name);
+        p.push(0x00);
+        p.push(imports.len() as u8);
+        wasm_section(&mut m, 7, &p);
+        let mut func = vec![0x00]; // no locals
+        func.extend_from_slice(body);
+        func.push(0x0b);
+        let mut p = vec![0x01];
+        wasm_uleb(&mut p, func.len() as u64);
+        p.extend_from_slice(&func);
+        wasm_section(&mut m, 10, &p);
+        if let Some(data) = data {
+            let mut p = vec![0x01, 0x00, 0x41, 0x00, 0x0b];
+            wasm_uleb(&mut p, data.len() as u64);
+            p.extend_from_slice(data.as_bytes());
+            wasm_section(&mut m, 11, &p);
+        }
+        m
+    }
+
+    #[tokio::test]
+    async fn flash_loan_wasm_callback_happy_path() {
+        let (state, lending) = flash_setup().await;
+        state.set_balance("flasher", 1_000).await;
+        // Imports: 0 balance, 1 transfer, 2 repay_amount,
+        // 3 callback_data_len, 4 callback_data. The contract checks
+        // balance/repay/callback_data, transfers 500 to
+        // "counterparty" (data segment at 0), then checks balance()
+        // reflects the leg (snapshot semantics); distinct nonzero
+        // returns identify which check failed.
+        let body: &[u8] = &[
+            0x10, 0x00, // call balance
+            0x42, 0xf8, 0xd5, 0x00, // i64.const 11000
+            0x52, // i64.ne
+            0x04, 0x40, 0x41, 0x07, 0x0f, 0x0b, // if { return 7 }
+            0x10, 0x02, // call repay_amount
+            0x42, 0x99, 0xce, 0x00, // i64.const 10009
+            0x52, 0x04, 0x40, 0x41, 0x08, 0x0f, 0x0b, // if ne { return 8 }
+            0x10, 0x03, // call callback_data_len
+            0x41, 0x03, 0x47, // i32.const 3; i32.ne
+            0x04, 0x40, 0x41, 0x09, 0x0f, 0x0b, // if { return 9 }
+            0x41, 0x20, 0x10, 0x04, // i32.const 32; call callback_data
+            0x41, 0x03, 0x47, 0x04, 0x40, 0x41, 0x0a, 0x0f, 0x0b, // != 3 -> 10
+            0x41, 0x20, 0x2d, 0x00, 0x00, // i32.const 32; i32.load8_u
+            0x41, 0xe1, 0x00, 0x47, // i32.const 97 ('a'); i32.ne
+            0x04, 0x40, 0x41, 0x0b, 0x0f, 0x0b, // if { return 11 }
+            0x41, 0x00, 0x41, 0x0c, // recipient ptr 0, len 12
+            0x42, 0xf4, 0x03, // i64.const 500
+            0x10, 0x01, 0x1a, // call transfer; drop status
+            0x10, 0x00, // call balance
+            0x42, 0x84, 0xd2, 0x00, // i64.const 10500
+            0x52, 0x04, 0x40, 0x41, 0x0c, 0x0f, 0x0b, // if ne { return 12 }
+            0x41, 0x00, // return 0
+        ];
+        let module = wasm_flash_module(
+            &[
+                ("nusa", "balance", 0),
+                ("nusa", "transfer", 1),
+                ("nusa", "repay_amount", 0),
+                ("nusa", "callback_data_len", 3),
+                ("nusa", "callback_data", 4),
+            ],
+            Some("counterparty"),
+            "on_flash_loan",
+            3,
+            true,
+            body,
+        );
+        lending
+            .register_flash_loan_wasm_callback("flasher", module)
+            .await
+            .unwrap();
+        assert!(lending.has_flash_loan_callback("flasher").await);
+
+        let resp = lending.flash_loan(flash_req("flasher")).await.unwrap();
+        assert!(resp.callback_invoked);
+        assert_eq!(resp.fee, "9");
+        assert_eq!(resp.total_repayment, "10009");
+        // 1_000 + 10_000 - 500 (wasm leg) - 10_009 (repayment pull).
+        assert_eq!(state.get_balance("flasher").await, Some(491));
+        assert_eq!(state.get_balance("counterparty").await, Some(500));
+        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
+        assert_eq!(lending.get_pool("NUSA").await.unwrap().total_supplied, "10009");
+    }
+
+    #[tokio::test]
+    async fn flash_loan_wasm_under_repay_reverts() {
+        let (state, lending) = flash_setup().await;
+        state.set_balance("flasher", 100).await;
+        // transfer("sink", 5000); return 0 — leaves < amount + fee.
+        let body: &[u8] = &[
+            0x41, 0x00, 0x41, 0x04, // ptr 0, len 4
+            0x42, 0x88, 0x27, // i64.const 5000
+            0x10, 0x00, 0x1a, // call transfer; drop
+            0x41, 0x00,
+        ];
+        let module = wasm_flash_module(
+            &[("nusa", "transfer", 1)],
+            Some("sink"),
+            "on_flash_loan",
+            3,
+            true,
+            body,
+        );
+        lending
+            .register_flash_loan_wasm_callback("flasher", module)
+            .await
+            .unwrap();
+        let err = lending.flash_loan(flash_req("flasher")).await.unwrap_err();
+        assert!(err.contains("under-repaid"), "unexpected: {}", err);
+        assert_eq!(state.get_balance("flasher").await, Some(100));
+        assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
+        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+        assert_eq!(lending.get_pool("NUSA").await.unwrap().total_supplied, "10000");
+    }
+
+    #[tokio::test]
+    async fn flash_loan_wasm_error_and_trap_revert() {
+        // Nonzero return after a transfer leg: no leg is applied and
+        // the disbursement reverts.
+        for (body_tail, expect) in [
+            (&[0x41, 0x03][..], "returned error code 3"),
+            (&[0x00, 0x41, 0x00][..], "trap"), // unreachable; i32.const 0
+        ] {
+            let (state, lending) = flash_setup().await;
+            state.set_balance("flasher", 1_000).await;
+            let mut body: Vec<u8> = vec![
+                0x41, 0x00, 0x41, 0x04, // ptr 0, len 4 ("sink")
+                0x42, 0xe8, 0x07, // i64.const 1000
+                0x10, 0x00, 0x1a, // call transfer; drop
+            ];
+            body.extend_from_slice(body_tail);
+            let module = wasm_flash_module(
+                &[("nusa", "transfer", 1)],
+                Some("sink"),
+                "on_flash_loan",
+                3,
+                true,
+                &body,
+            );
+            lending
+                .register_flash_loan_wasm_callback("flasher", module)
+                .await
+                .unwrap();
+            let err = lending.flash_loan(flash_req("flasher")).await.unwrap_err();
+            assert!(err.contains(expect), "expected {:?} in: {}", expect, err);
+            assert_eq!(state.get_balance("flasher").await, Some(1_000));
+            assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
+            assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+        }
+    }
+
+    #[tokio::test]
+    async fn flash_loan_wasm_reentrancy_and_system_recipient_rejected() {
+        let (state, lending) = flash_setup().await;
+        state.set_balance("flasher", 1_000).await;
+        // Imports: 0 flash_loan, 1 transfer. Nested flash_loan must
+        // return -1 and transfer to a system: account must return -2;
+        // the contract returns 0 only if it observes both, and the
+        // outer loan then completes normally.
+        let body: &[u8] = &[
+            0x42, 0xe4, 0x00, // i64.const 100
+            0x10, 0x00, // call flash_loan
+            0x41, 0x7f, 0x47, // i32.const -1; i32.ne
+            0x04, 0x40, 0x41, 0x05, 0x0f, 0x0b, // if { return 5 }
+            0x41, 0x00, 0x41, 0x0b, // ptr 0, len 11 ("system:evil")
+            0x42, 0x0a, // i64.const 10
+            0x10, 0x01, // call transfer
+            0x41, 0x7e, 0x47, // i32.const -2; i32.ne
+            0x04, 0x40, 0x41, 0x06, 0x0f, 0x0b, // if { return 6 }
+            0x41, 0x00,
+        ];
+        let module = wasm_flash_module(
+            &[("nusa", "flash_loan", 2), ("nusa", "transfer", 1)],
+            Some("system:evil"),
+            "on_flash_loan",
+            3,
+            true,
+            body,
+        );
+        lending
+            .register_flash_loan_wasm_callback("flasher", module)
+            .await
+            .unwrap();
+        let resp = lending.flash_loan(flash_req("flasher")).await.unwrap();
+        assert!(resp.callback_invoked);
+        assert_eq!(state.get_balance("flasher").await, Some(991));
+        assert_eq!(state.get_balance("system:evil").await.unwrap_or(0), 0);
+        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
+    }
+
+    #[tokio::test]
+    async fn flash_loan_wasm_invalid_bytecode_rejected_at_registration() {
+        let (_state, lending) = flash_setup().await;
+        let ok_body: &[u8] = &[0x41, 0x00];
+        let valid = wasm_flash_module(&[], None, "on_flash_loan", 3, true, ok_body);
+
+        // Garbage bytes and a module with no entrypoint.
+        assert!(lending
+            .register_flash_loan_wasm_callback("flasher", vec![1, 2, 3])
+            .await
+            .is_err());
+        let empty = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let err = lending
+            .register_flash_loan_wasm_callback("flasher", empty)
+            .await
+            .unwrap_err();
+        assert!(err.contains("on_flash_loan"), "unexpected: {}", err);
+        // Wrong export name.
+        let wrong_name = wasm_flash_module(&[], None, "run", 3, true, ok_body);
+        assert!(lending
+            .register_flash_loan_wasm_callback("flasher", wrong_name)
+            .await
+            .is_err());
+        // Entrypoint with wrong type (() -> i64).
+        let wrong_type = wasm_flash_module(&[], None, "on_flash_loan", 0, true, &[0x42, 0x00]);
+        let err = lending
+            .register_flash_loan_wasm_callback("flasher", wrong_type)
+            .await
+            .unwrap_err();
+        assert!(err.contains("() -> i32"), "unexpected: {}", err);
+        // Unknown import module / name, and wrong host signature.
+        let env_import =
+            wasm_flash_module(&[("env", "foo", 3)], None, "on_flash_loan", 3, true, ok_body);
+        let err = lending
+            .register_flash_loan_wasm_callback("flasher", env_import)
+            .await
+            .unwrap_err();
+        assert!(err.contains("unsupported import"), "unexpected: {}", err);
+        let bad_sig =
+            wasm_flash_module(&[("nusa", "transfer", 3)], None, "on_flash_loan", 3, true, ok_body);
+        let err = lending
+            .register_flash_loan_wasm_callback("flasher", bad_sig)
+            .await
+            .unwrap_err();
+        assert!(err.contains("wrong signature"), "unexpected: {}", err);
+        // transfer import without an exported memory.
+        let no_memory = wasm_flash_module(
+            &[("nusa", "transfer", 1)],
+            None,
+            "on_flash_loan",
+            3,
+            false,
+            ok_body,
+        );
+        let err = lending
+            .register_flash_loan_wasm_callback("flasher", no_memory)
+            .await
+            .unwrap_err();
+        assert!(err.contains("memory"), "unexpected: {}", err);
+        // System borrower account.
+        assert!(lending
+            .register_flash_loan_wasm_callback("system:evil", valid.clone())
+            .await
+            .is_err());
+
+        // Nothing stuck from the failures; a valid module registers
+        // and unregisters cleanly.
+        assert!(!lending.has_flash_loan_callback("flasher").await);
+        lending
+            .register_flash_loan_wasm_callback("flasher", valid)
+            .await
+            .unwrap();
+        assert!(lending.has_flash_loan_callback("flasher").await);
+        assert!(lending.unregister_flash_loan_callback("flasher").await);
+        assert!(!lending.has_flash_loan_callback("flasher").await);
     }
 
     #[tokio::test]

@@ -630,6 +630,7 @@ pub fn is_protected_path(method: &str, path: &str) -> bool {
         "oracle/",
         "validator/",
         "shielded/",
+        "private-contracts/",
         "ubi/",
     ];
     PROTECTED_PREFIXES

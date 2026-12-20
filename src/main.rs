@@ -28,6 +28,27 @@ async fn async_main() {
     // ✅ LOAD .env PERTAMA
     dotenv().ok();
 
+    // Upgrade startup guard (batch 8): resolve admin pubkey / node
+    // version / state schema from env and check the persisted
+    // upgrade state before anything else starts. Production
+    // (mainnet, VALIDATORS set, or NUSA_PRODUCTION=true) fails
+    // closed without NUSA_UPGRADE_ADMIN_PUBKEY; a persisted
+    // version/schema newer than this binary refuses to start
+    // (downgrade protection). Dev without a pubkey runs with
+    // upgrades explicitly disabled. The startup outcome (and its
+    // UpgradeManager) is retained for the node's lifetime; there
+    // is no proposal RPC yet, so execution goes through
+    // core::upgrade::execute_and_persist in-process.
+    let upgrade_startup = match core::upgrade::UpgradeConfig::from_env()
+        .and_then(|config| core::upgrade::run_startup_guard(&config))
+    {
+        Ok(startup) => startup,
+        Err(e) => {
+            eprintln!("❌ Upgrade startup guard refused to start: {e}");
+            std::process::exit(1);
+        }
+    };
+
     println!("╔═══════════════════════════════════════════════════════════╗");
     println!("║                                                           ║");
     println!("║       🌌 NUSA CHAIN - PRODUCTION BLOCKCHAIN 🌌             ║");
@@ -114,7 +135,7 @@ async fn async_main() {
     println!("✅ Crypto module: AES-256-GCM (scrypt KDF in password mode)");
     println!("✅ Contract call executes deployed WASM in the sandboxed VM (in-memory registry, zero-param ABI)");
     println!("✅ Governance module ready (1-account-1-vote, quorum 1 — hardening pending)");
-    println!("⚠️  Upgrade manager: signed monotonic upgrades + migration guard implemented, not yet wired into node startup");
+    println!("{}", upgrade_startup.status_line());
     println!("✅ Token/NFT modules ready (no ERC-20 allowance semantics yet)");
 
     // 🌍 UBI System Integration

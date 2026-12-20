@@ -306,6 +306,8 @@ pub fn affected_modules_for_path(path: &str) -> &'static [&'static str] {
         &["gamefi", "token"]
     } else if trimmed.starts_with("shielded/") {
         &["shielded"]
+    } else if trimmed.starts_with("private-contracts/") {
+        &["private-contracts"]
     } else {
         &[]
     }
@@ -349,6 +351,7 @@ pub fn is_replicated_path(path: &str) -> bool {
         "oracle/",
         "validator/",
         "shielded/",
+        "private-contracts/",
         "ubi/",
     ];
     PREFIXES.iter().any(|prefix| p.starts_with(prefix))
