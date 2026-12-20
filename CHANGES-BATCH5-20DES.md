@@ -15,6 +15,8 @@ docs `.txt` placeholders, `l1-core/pkg/ubi/ubi.txt`) are deleted from
 the tree. History remains in git. Live replacements already exist:
 web3-client `index.mjs`, monitoring Prometheus/Grafana wiring, kms
 rewrite, Go sidecar modules, executor variants, optimizer script.
+Deletion pushed via plain git/SSH on 21 Dec 2026 after Zahran added
+the VM deploy key (snapshot push could not delete paths).
 
 ## 2. kms CLI restored
 
