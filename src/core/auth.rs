@@ -574,7 +574,7 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         // stablecoin/rebalance|pause|unpause,
         // rollups/batch/*, rollups/proof/*, tournament/create|complete,
         // staking/create, lootbox/create, nft/upgrade,
-        // wasm/contract/privacy/zkvm
+        // wasm/contract/zkvm
         // deploys and calls, ...): any valid signer, no specific actor.
         _ => return None,
     };
@@ -585,8 +585,8 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
 ///
 /// True only for `POST` to the mutating module prefixes. Read-only
 /// exceptions inside those prefixes (`bridge/fee/estimate`,
-/// `privacy/tx/verify`, `privacy/contract/state/read`, `zkvm/verify`)
-/// are not protected. `GET` is never protected, and neither are the
+/// `zkvm/verify`, `zkvm/compress/verify`) are not protected.
+/// `GET` is never protected, and neither are the
 /// JSON-RPC root (`/`), health/metrics, or
 /// `/v1/control/produce_block` — the latter is internal control gated
 /// separately by a fail-closed API key (`RPC_API_KEY` via `x-api-key`;
@@ -607,9 +607,8 @@ pub fn is_protected_path(method: &str, path: &str) -> bool {
         | "metrics"
         | "v1/control/produce_block"
         | "bridge/fee/estimate"
-        | "privacy/tx/verify"
-        | "privacy/contract/state/read"
-        | "zkvm/verify" => return false,
+        | "zkvm/verify"
+        | "zkvm/compress/verify" => return false,
         _ => {}
     }
 
@@ -627,7 +626,6 @@ pub fn is_protected_path(method: &str, path: &str) -> bool {
         "wasm/",
         "v1/wasm/",
         "v1/contract/",
-        "privacy/",
         "zkvm/",
         "oracle/",
         "validator/",
@@ -1288,8 +1286,8 @@ mod tests {
             "/wasm/deploy",
             "/v1/wasm/execute",
             "/v1/contract/call",
-            "/privacy/tx/create",
             "/zkvm/execute",
+            "/zkvm/compress",
             "/oracle/price",
             "/validator/stake",
             "/validator/slash",
@@ -1307,9 +1305,9 @@ mod tests {
             "/metrics",
             "/v1/control/produce_block",
             "/bridge/fee/estimate",
-            "/privacy/tx/verify",
-            "/privacy/contract/state/read",
+            "/privacy/tx/create",
             "/zkvm/verify",
+            "/zkvm/compress/verify",
             "/tokenx/transfer", // prefix must be a full segment
         ] {
             assert!(

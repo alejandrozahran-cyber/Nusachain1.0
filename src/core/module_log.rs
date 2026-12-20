@@ -75,11 +75,11 @@
 //! moves through account balances, so deposit/withdraw replicate
 //! like other modules) — all signed mutating endpoints under those
 //! prefixes. Excluded, still executed locally under phase 3 auth
-//! only: `wasm/`, `v1/wasm/`, `v1/contract/`, `privacy/`, `zkvm/` —
+//! only: `wasm/`, `v1/wasm/`, `v1/contract/`, `zkvm/` —
 //! their state is not part of the persisted module snapshots (wasm
-//! contracts live in a separate table / in-memory engines, legacy
-//! privacy endpoints are 501-gated, zkvm execute/prove/verify are
-//! stateless apart from counters), so replicating the requests
+//! contracts live in a separate table / in-memory engines, zkvm
+//! execute/prove/verify/compress are stateless apart from
+//! counters), so replicating the requests
 //! would not replicate their state and is not claimed.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -2013,8 +2013,8 @@ pub async fn execution_guard() -> tokio::sync::MutexGuard<'static, ()> {
     EXECUTION_LOCK.lock().await
 }
 
-/// Phase 6: guard for LOCAL-ONLY mutations (dev faucet, wasm/
-/// privacy/zkvm local execution, mining-mode module execution, and
+/// Phase 6: guard for LOCAL-ONLY mutations (dev faucet, wasm/zkvm
+/// local execution, mining-mode module execution, and
 /// the RPC server's persist-module-states-after-request for
 /// non-internal requests). It is the same lock as
 /// [`execution_guard`]: while a block apply/speculation holds it, a

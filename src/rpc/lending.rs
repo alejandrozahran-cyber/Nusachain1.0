@@ -20,6 +20,29 @@
 // NUSA and default 12 if unspecified). Interest accrues per block
 // automatically via pool supply/borrow indices before every state
 // mutation and on position/pool queries.
+//
+// Flash loans: the borrower may register an in-process callback hook
+// (`register_flash_loan_callback`, keyed by borrower account). When
+// registered, the loan is disbursed escrow -> borrower, the callback
+// is invoked with the funds in the borrower's account (it can move
+// them via `FlashLoanContext::transfer`, which journals every leg),
+// and only then does the protocol pull `amount + fee` back. If the
+// callback errors or the borrower cannot cover `amount + fee`
+// afterwards (under-/no-repay), the whole loan reverts: journal legs
+// are reversed, lending/token snapshots are restored, and — when no
+// ambient block transaction is already open — the disbursement runs
+// inside an ambient transaction that is rolled back, so native
+// balance effects of the callback revert too. A reentrancy guard
+// rejects nested flash loans and other lending mutations while a
+// flash loan is active. The fee is distributed to suppliers through
+// the pool supply index. `callback_data` without a registered
+// callback is rejected (it used to be silently ignored); with no
+// callback and no `callback_data` the legacy immediate-repay path
+// still runs. NOTE: callbacks are trusted in-process module code and
+// the registry is not replicated/persisted — external borrower
+// contracts would need WASM host imports for balance/transfer (the
+// current WASM VM has none), which is an architecture decision, not
+// something this module fakes.
 
 #![allow(dead_code)]
 
@@ -29,6 +52,9 @@ use crate::rpc::token::TokenRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -234,11 +260,14 @@ pub struct RepayRequest {
 pub struct FlashLoanRequest {
     pub asset: String,
     pub amount: String,
-    pub callback_data: Option<String>,  // For arbitrage logic
-    /// Borrower account. Required for native (NUSA) flash loans, which
-    /// move real balance escrow -> user -> escrow(+fee); optional for
-    /// non-native ledger-only flash loans. Defaults to None so existing
-    /// request JSON without this field still parses.
+    /// Opaque data handed to the borrower's registered flash-loan
+    /// callback. Non-empty `callback_data` with no callback
+    /// registered for `user` is rejected rather than ignored.
+    #[serde(default)]
+    pub callback_data: Option<String>,
+    /// Borrower account (required for every asset): the loan is
+    /// disbursed to this account, its registered callback (if any)
+    /// runs, then `amount + fee` is pulled back from it.
     #[serde(default)]
     pub user: Option<String>,
 }
@@ -285,6 +314,9 @@ pub struct FlashLoanResponse {
     pub amount: String,
     pub fee: String,
     pub total_repayment: String,
+    /// True when a registered borrower callback was invoked between
+    /// disbursement and repayment.
+    pub callback_invoked: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -351,6 +383,88 @@ struct Position {
     last_accrual_block: u64,
 }
 
+// ===== Flash-loan callback hook =====
+
+/// One journaled balance leg made by a flash-loan callback:
+/// (asset, from, to, amount). Reversed in reverse order on revert.
+type FlashJournalLeg = (String, String, String, u128);
+
+/// Context handed to a borrower's flash-loan callback after the loan
+/// has been disbursed into the borrower's account and before the
+/// protocol pulls `total_repayment` back. Balance moves made through
+/// [`FlashLoanContext::transfer`] are journaled so an under-/no-repay
+/// (or a callback error) reverts them together with the loan.
+pub struct FlashLoanContext {
+    pub asset: String,
+    pub amount: u128,
+    pub fee: u128,
+    pub total_repayment: u128,
+    pub user: String,
+    pub callback_data: Option<String>,
+    lending: LendingProtocol,
+    journal: Arc<tokio::sync::Mutex<Vec<FlashJournalLeg>>>,
+}
+
+impl FlashLoanContext {
+    /// The lending protocol (read queries work; lending mutations and
+    /// nested flash loans are rejected by the reentrancy guard while
+    /// the callback runs).
+    pub fn lending(&self) -> &LendingProtocol {
+        &self.lending
+    }
+
+    /// Borrower's current balance in the loan asset.
+    pub async fn balance(&self) -> Result<u128, String> {
+        self.lending.asset_balance(&self.asset, &self.user).await
+    }
+
+    /// Move `amount` of the loan asset from the borrower to `to`
+    /// (e.g. paying a counterparty mid-arbitrage). Journaled for
+    /// revert. Repayment itself is pulled by the protocol, so the
+    /// pool escrow cannot be paid directly here.
+    pub async fn transfer(&self, to: &str, amount: u128) -> Result<(), String> {
+        if amount == 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        if to.is_empty() || to == self.user {
+            return Err("Invalid flash-loan callback transfer recipient".to_string());
+        }
+        if to == pool_escrow_account(&self.asset) {
+            return Err(
+                "flash-loan repayment is pulled by the protocol; do not pay the pool escrow from the callback"
+                    .to_string(),
+            );
+        }
+        self.lending
+            .move_leg(&self.asset, &self.user, to, amount)
+            .await?;
+        self.journal
+            .lock()
+            .await
+            .push((self.asset.clone(), self.user.clone(), to.to_string(), amount));
+        Ok(())
+    }
+}
+
+/// A registered borrower flash-loan callback: trusted in-process
+/// module code invoked with the loan funds in the borrower's
+/// account. Returning `Err`, or leaving the borrower unable to cover
+/// `amount + fee`, reverts the whole loan.
+pub type FlashLoanCallback = Arc<
+    dyn Fn(FlashLoanContext) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// RAII reset for the flash-loan reentrancy guard.
+struct FlashLoanGuard(Arc<AtomicBool>);
+
+impl Drop for FlashLoanGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 // ===== Main Lending Protocol =====
 
 #[derive(Debug, Clone, Copy)]
@@ -369,6 +483,12 @@ pub struct LendingProtocol {
     positions: Arc<RwLock<HashMap<String, Position>>>,
     // Behind a lock so restore(&self) can replace params too.
     params: Arc<RwLock<LendingParams>>,
+    /// Registered borrower flash-loan callbacks, keyed by account.
+    /// In-process only: closures cannot be snapshotted/replicated.
+    flash_callbacks: Arc<RwLock<HashMap<String, FlashLoanCallback>>>,
+    /// Reentrancy guard: true while a flash loan (incl. its
+    /// callback) is executing.
+    flash_active: Arc<AtomicBool>,
 }
 
 impl LendingProtocol {
@@ -399,6 +519,62 @@ impl LendingProtocol {
                 liquidation_bonus: 0.05,
                 flash_loan_fee: 0.0009,
             })),
+            flash_callbacks: Arc::new(RwLock::new(HashMap::new())),
+            flash_active: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Register (or replace) the flash-loan callback for borrower
+    /// account `user`. In-process module API: there is deliberately
+    /// no HTTP registration endpoint, since arbitrary borrower code
+    /// cannot be uploaded as JSON and the WASM VM has no balance /
+    /// transfer host imports to run a borrower contract with.
+    pub async fn register_flash_loan_callback(
+        &self,
+        user: &str,
+        callback: FlashLoanCallback,
+    ) -> Result<(), String> {
+        if user.is_empty() || user.starts_with("system:") {
+            return Err("Invalid flash-loan callback borrower account".to_string());
+        }
+        self.flash_callbacks
+            .write()
+            .await
+            .insert(user.to_string(), callback);
+        Ok(())
+    }
+
+    /// Remove a borrower's flash-loan callback, if any.
+    pub async fn unregister_flash_loan_callback(&self, user: &str) -> bool {
+        self.flash_callbacks.write().await.remove(user).is_some()
+    }
+
+    /// Whether `user` has a registered flash-loan callback.
+    pub async fn has_flash_loan_callback(&self, user: &str) -> bool {
+        self.flash_callbacks.read().await.contains_key(user)
+    }
+
+    /// Reject lending mutations while a flash loan callback is
+    /// running (reentrancy guard; nested flash loans are rejected in
+    /// `flash_loan` itself).
+    fn ensure_no_flash_loan_active(&self, op: &str) -> Result<(), String> {
+        if self.flash_active.load(Ordering::SeqCst) {
+            return Err(format!(
+                "reentrant lending {} rejected while a flash loan is active",
+                op
+            ));
+        }
+        Ok(())
+    }
+
+    /// Balance of `holder` in `asset` (native via WorldState,
+    /// non-native via TokenRegistry; unknown token assets error).
+    async fn asset_balance(&self, asset: &str, holder: &str) -> Result<u128, String> {
+        if is_native(asset) {
+            Ok(self.state.get_balance(holder).await.unwrap_or(0))
+        } else {
+            let addr = self.tokens.resolve_erc20(asset).await?;
+            self.tokens.erc20_balance_amount(&addr, holder).await
         }
     }
 
@@ -470,6 +646,13 @@ impl LendingProtocol {
     /// leaves the protocol unchanged. Protocol params
     /// (threshold/bonus/flash fee) are restored when present.
     pub async fn restore(&self, v: serde_json::Value) -> Result<(), String> {
+        self.ensure_no_flash_loan_active("restore")?;
+        self.restore_inner(v).await
+    }
+
+    /// `restore` without the flash-loan reentrancy check, for the
+    /// flash-loan revert path itself.
+    async fn restore_inner(&self, v: serde_json::Value) -> Result<(), String> {
         let obj = v.as_object().ok_or("lending snapshot must be a JSON object")?;
         if obj.get("v").and_then(|x| x.as_u64()) != Some(1) {
             return Err("unsupported lending snapshot version".to_string());
@@ -979,6 +1162,7 @@ impl LendingProtocol {
     /// Explicitly accrue interest on `asset` pool and all positions holding
     /// supply/debt in `asset` up to the current block height.
     pub async fn accrue_interest(&self, asset: &str) -> Result<(), String> {
+        self.ensure_no_flash_loan_active("accrue_interest")?;
         let asset = canonical_asset(asset)?;
         let current_block = self.current_block().await;
         let mut pools = self.pools.write().await;
@@ -998,6 +1182,7 @@ impl LendingProtocol {
     // ===== Pool Management =====
     
     pub async fn create_pool(&self, req: CreatePoolRequest) -> Result<LendingPool, String> {
+        self.ensure_no_flash_loan_active("create_pool")?;
         crate::core::auth::require_operator(req.operator.as_deref())?;
         let asset = canonical_asset(&req.asset)?;
         if !req.collateral_factor.is_finite()
@@ -1075,6 +1260,7 @@ impl LendingProtocol {
     /// mutation; insufficient balance (or unknown token) fails with
     /// pool/position unchanged.
     pub async fn supply(&self, req: SupplyRequest) -> Result<SupplyResponse, String> {
+        self.ensure_no_flash_loan_active("supply")?;
         let asset = canonical_asset(&req.asset)?;
         let amount = req.amount.parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
@@ -1184,6 +1370,7 @@ impl LendingProtocol {
     /// accrues interest to the current block, checks supplied balance and
     /// pool liquidity, pays out from pool escrow before mutating ledger.
     pub async fn withdraw(&self, req: WithdrawRequest) -> Result<WithdrawResponse, String> {
+        self.ensure_no_flash_loan_active("withdraw")?;
         let asset = canonical_asset(&req.asset)?;
         let amount = req.amount.parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
@@ -1273,6 +1460,7 @@ impl LendingProtocol {
     /// interest up to current block first; enforces post-borrow health
     /// factor >= liquidation_threshold; paid out of pool escrow.
     pub async fn borrow(&self, req: BorrowRequest) -> Result<BorrowResponse, String> {
+        self.ensure_no_flash_loan_active("borrow")?;
         let asset_name = canonical_asset(&req.asset)?;
         let amount = req.amount.parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
@@ -1384,6 +1572,7 @@ impl LendingProtocol {
     /// first, then debits the user into the collateral escrow holder before
     /// any ledger mutation; insufficient balance fails with position unchanged.
     pub async fn deposit_collateral(&self, req: DepositCollateralRequest) -> Result<PositionResponse, String> {
+        self.ensure_no_flash_loan_active("deposit_collateral")?;
         let asset = canonical_asset(&req.asset)?;
         let amount = req.amount.parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
@@ -1463,6 +1652,7 @@ impl LendingProtocol {
         &self,
         req: WithdrawCollateralRequest,
     ) -> Result<PositionResponse, String> {
+        self.ensure_no_flash_loan_active("withdraw_collateral")?;
         let asset = canonical_asset(&req.asset)?;
         let amount = req
             .amount
@@ -1539,6 +1729,7 @@ impl LendingProtocol {
     /// escrow holder before any ledger mutation; insufficient balance fails
     /// with debt unchanged.
     pub async fn repay(&self, req: RepayRequest) -> Result<SupplyResponse, String> {
+        self.ensure_no_flash_loan_active("repay")?;
         let asset_name = canonical_asset(&req.asset)?;
         let amount = req.amount.parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
@@ -1621,102 +1812,281 @@ impl LendingProtocol {
     }
 
     // ===== Flash Loans =====
-    
-    /// Flash loan (any asset, phase 5): requires `user`, moves
-    /// pool escrow -> user `amount`, then user -> pool escrow `amount + fee`
-    /// in the asset itself (native or ERC20).
-    pub async fn flash_loan(&self, req: FlashLoanRequest) -> Result<FlashLoanResponse, String> {
-        let asset = canonical_asset(&req.asset)?;
-        let amount = req.amount.parse::<u128>()
-            .map_err(|_| "Invalid amount".to_string())?;
 
+    /// Distribute a flash-loan fee to suppliers through the pool
+    /// supply index (same mechanics as supply-interest accrual), so
+    /// `total_supplied` grows by (up to rounding) the fee instead of
+    /// the fee sitting unaccounted in the escrow.
+    fn distribute_flash_fee(pool: &mut PoolData, fee: u128) -> Result<(), String> {
+        if fee == 0 {
+            return Ok(());
+        }
+        if pool.total_supplied == 0 || pool.total_supply_shares == 0 {
+            return Err("flash-loan fee cannot be distributed: pool has no suppliers".to_string());
+        }
+        let idx_delta = mul_div_u128(pool.supply_index, fee, pool.total_supplied)?;
+        pool.supply_index = pool
+            .supply_index
+            .checked_add(idx_delta)
+            .ok_or("Overflow distributing flash-loan fee")?;
+        pool.total_supplied =
+            mul_div_u128(pool.total_supply_shares, pool.supply_index, INDEX_SCALE)?;
+        Self::update_pool_rates_static(pool);
+        Ok(())
+    }
+
+    /// Flash loan (any asset): disburse pool escrow -> borrower,
+    /// invoke the borrower's registered callback (if any) with the
+    /// funds in the borrower's account, then pull `amount + fee`
+    /// back into the escrow and distribute the fee to suppliers.
+    ///
+    /// Atomicity: callback error or a post-callback borrower balance
+    /// below `amount + fee` (under-/no-repay) reverts the whole
+    /// loan — journaled callback transfers are reversed, lending and
+    /// token snapshots taken before disbursement are restored, and
+    /// when no ambient block transaction is already open the loan
+    /// runs inside one that is rolled back on failure (reverting
+    /// native balance effects). Inside an ambient block transaction
+    /// the journal + snapshot restore is the revert mechanism, so
+    /// callbacks must move balances through `FlashLoanContext`.
+    /// Nested flash loans and other lending mutations during the
+    /// callback are rejected by the reentrancy guard.
+    pub async fn flash_loan(&self, req: FlashLoanRequest) -> Result<FlashLoanResponse, String> {
+        if self.flash_active.swap(true, Ordering::SeqCst) {
+            return Err("reentrant flash loan rejected while a flash loan is active".to_string());
+        }
+        let _guard = FlashLoanGuard(self.flash_active.clone());
+        self.flash_loan_inner(req).await
+    }
+
+    async fn flash_loan_inner(&self, req: FlashLoanRequest) -> Result<FlashLoanResponse, String> {
+        let asset = canonical_asset(&req.asset)?;
+        let amount = req
+            .amount
+            .parse::<u128>()
+            .map_err(|_| "Invalid amount".to_string())?;
         if amount == 0 {
             return Err("Amount must be greater than zero".to_string());
         }
+        let user = req
+            .user
+            .as_deref()
+            .filter(|u| !u.is_empty() && !u.starts_with("system:"))
+            .ok_or("Flash loan requires 'user' (borrower account)")?
+            .to_string();
+
+        // Callback resolution: registered hook runs; callback_data
+        // with no hook is an error, never silently ignored.
+        let callback = self.flash_callbacks.read().await.get(&user).cloned();
+        if callback.is_none()
+            && req
+                .callback_data
+                .as_deref()
+                .map(|d| !d.is_empty())
+                .unwrap_or(false)
+        {
+            return Err(format!(
+                "flash loan callback_data supplied but no callback is registered for borrower {}",
+                user
+            ));
+        }
 
         let current_block = self.current_block().await;
-        let pools = self.pools.read().await;
-
-        let mut pool = pools
-            .get(&asset)
-            .cloned()
-            .ok_or_else(|| "Pool not found".to_string())?;
+        let mut pool = {
+            let pools = self.pools.read().await;
+            pools
+                .get(&asset)
+                .cloned()
+                .ok_or_else(|| "Pool not found".to_string())?
+        };
         Self::accrue_pool_at(&mut pool, current_block)?;
-
-        let available = pool.total_supplied.checked_sub(pool.total_borrowed)
+        let available = pool
+            .total_supplied
+            .checked_sub(pool.total_borrowed)
             .ok_or("Pool accounting inconsistent: borrowed exceeds supplied")?;
         if available < amount {
             return Err("Insufficient liquidity for flash loan".to_string());
         }
 
-        // Calculate fee (0.09%)
-        let fee = ((amount as f64) * self.params.read().await.flash_loan_fee) as u128;
-        let total_repayment = amount.checked_add(fee)
+        // Exact integer fee (ceil of amount * fee_bps / 10_000); the
+        // f64 param is converted to bps once instead of multiplying
+        // a lossy f64 amount.
+        let fee_bps = (self.params.read().await.flash_loan_fee * 10_000.0).round();
+        if !fee_bps.is_finite() || fee_bps < 0.0 || fee_bps > 10_000.0 {
+            return Err("Invalid flash loan fee parameter".to_string());
+        }
+        let fee = mul_div_u128_ceil(amount, fee_bps as u128, 10_000)?;
+        let total_repayment = amount
+            .checked_add(fee)
             .ok_or("Overflow in calculation")?;
-
+        // Pre-validate fee distribution so it cannot fail after the
+        // repayment leg has moved.
         {
-            let user = req.user.as_deref()
-                .ok_or("Flash loan requires 'user' (borrower account)")?;
-            let escrow = pool_escrow_account(&asset);
+            let mut probe = pool.clone();
+            Self::distribute_flash_fee(&mut probe, fee)?;
+        }
 
-            let balance_of = |holder: &str| {
-                let asset_ref = asset.clone();
-                let holder = holder.to_string();
-                async move {
-                    if is_native(&asset_ref) {
-                        self.state.get_balance(&holder).await.unwrap_or(0)
-                    } else {
-                        match self.tokens.resolve_erc20(&asset_ref).await {
-                            Ok(addr) => self
-                                .tokens
-                                .erc20_balance_amount(&addr, &holder)
-                                .await
-                                .unwrap_or(0),
-                            Err(_) => 0,
-                        }
-                    }
-                }
-            };
-            let escrow_balance = balance_of(&escrow).await;
-            if escrow_balance < amount {
-                return Err(format!(
-                    "Insufficient escrow balance for flash loan: has {}, needs {}",
-                    escrow_balance, amount
-                ));
-            }
-            let user_balance = balance_of(user).await;
-            if user_balance < fee {
-                return Err(format!(
-                    "Flash loan borrower must hold at least the fee: has {}, fee {}",
-                    user_balance, fee
-                ));
-            }
+        let escrow = pool_escrow_account(&asset);
+        let escrow_balance = self.asset_balance(&asset, &escrow).await?;
+        if escrow_balance < amount {
+            return Err(format!(
+                "Insufficient escrow balance for flash loan: has {}, needs {}",
+                escrow_balance, amount
+            ));
+        }
 
-            // Leg 1: escrow -> user.
-            self.move_leg(&asset, &escrow, user, amount)
+        // Pre-loan snapshots for revert (in-memory module state is
+        // not covered by the ambient transaction).
+        let lending_snapshot = self.snapshot().await;
+        let token_snapshot = self.tokens.snapshot().await;
+        // Standalone (non-replicated) execution: run inside an
+        // ambient transaction so native callback effects revert
+        // with the loan. Inside a block transaction we cannot nest;
+        // journal + snapshot restore below is the revert path.
+        let mut ambient_guard = if self.state.ambient_tx_active() {
+            None
+        } else {
+            Some(self.state.begin_ambient_tx_guard().await?)
+        };
+
+        let journal: Arc<tokio::sync::Mutex<Vec<FlashJournalLeg>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let callback_invoked = callback.is_some();
+
+        let outcome: Result<(), String> = async {
+            // Leg 1: escrow -> borrower.
+            self.move_leg(&asset, &escrow, &user, amount)
                 .await
                 .map_err(|e| format!("Flash loan disbursement failed: {}", e))?;
 
-            // Leg 2: user -> escrow amount + fee. On failure pull the
-            // principal back so the escrow is made whole.
-            if let Err(e) = self.move_leg(&asset, user, &escrow, total_repayment).await {
-                let rollback_note = match self.move_leg(&asset, user, &escrow, amount).await {
-                    Ok(()) => "principal rolled back to escrow".to_string(),
-                    Err(re) => format!("ROLLBACK ALSO FAILED: {}", re),
+            // Borrower hook with the funds in the borrower's account.
+            if let Some(callback) = callback {
+                let ctx = FlashLoanContext {
+                    asset: asset.clone(),
+                    amount,
+                    fee,
+                    total_repayment,
+                    user: user.clone(),
+                    callback_data: req.callback_data.clone(),
+                    lending: self.clone(),
+                    journal: journal.clone(),
                 };
+                callback(ctx)
+                    .await
+                    .map_err(|e| format!("flash loan callback failed: {}", e))?;
+            }
+
+            // Repayment invariant: borrower must cover amount + fee
+            // now (it may have earned the fee during the callback;
+            // no pre-held-fee requirement).
+            let borrower_balance = self.asset_balance(&asset, &user).await?;
+            if borrower_balance < total_repayment {
                 return Err(format!(
-                    "Flash loan repayment failed: {} ({})",
-                    e, rollback_note
+                    "flash loan under-repaid: borrower holds {}, repayment is {} (amount {} + fee {}); loan reverted",
+                    borrower_balance, total_repayment, amount, fee
                 ));
             }
-        }
+            // Leg 2: borrower -> escrow amount + fee.
+            self.move_leg(&asset, &user, &escrow, total_repayment)
+                .await
+                .map_err(|e| format!("Flash loan repayment failed: {}", e))?;
 
-        Ok(FlashLoanResponse {
-            success: true,
-            amount: amount.to_string(),
-            fee: fee.to_string(),
-            total_repayment: total_repayment.to_string(),
-        })
+            // Fee accounting: distribute to suppliers via supply index.
+            let mut pools = self.pools.write().await;
+            let live_pool = pools
+                .get_mut(&asset)
+                .ok_or_else(|| "Pool not found".to_string())?;
+            Self::accrue_pool_at(live_pool, current_block)?;
+            Self::distribute_flash_fee(live_pool, fee)?;
+            Ok(())
+        }
+        .await;
+
+        match outcome {
+            Ok(()) => {
+                if let Some(guard) = ambient_guard.take() {
+                    // Ambiguous on error (commit may have landed):
+                    // do not restore snapshots over possibly-committed
+                    // balances; surface it for reload/recheck.
+                    guard.commit().await.map_err(|e| {
+                        format!(
+                            "flash loan executed but ambient commit failed (ambiguous, reload state before retrying): {}",
+                            e
+                        )
+                    })?;
+                }
+                Ok(FlashLoanResponse {
+                    success: true,
+                    amount: amount.to_string(),
+                    fee: fee.to_string(),
+                    total_repayment: total_repayment.to_string(),
+                    callback_invoked,
+                })
+            }
+            Err(e) => {
+                let mut rollback_errors: Vec<String> = Vec::new();
+                if let Some(guard) = ambient_guard.take() {
+                    // Reverts every native balance effect (disbursement
+                    // + callback transfers).
+                    if let Err(re) = guard.rollback().await {
+                        rollback_errors.push(format!("ambient rollback: {}", re));
+                    }
+                } else {
+                    // Inside a block transaction: reverse journaled
+                    // callback legs, then pull the principal back.
+                    // (Token balances are additionally restored from
+                    // snapshot below; native legs need the journal.)
+                    let legs = journal.lock().await.clone();
+                    for (leg_asset, from, to, leg_amount) in legs.iter().rev() {
+                        if let Err(re) =
+                            self.move_leg(leg_asset, to, from, *leg_amount).await
+                        {
+                            rollback_errors.push(format!(
+                                "journal reversal {} {} -> {}: {}",
+                                leg_amount, to, from, re
+                            ));
+                        }
+                    }
+                    if is_native(&asset) {
+                        match self.asset_balance(&asset, &user).await {
+                            Ok(balance) => {
+                                let pull = balance.min(amount);
+                                if pull > 0 {
+                                    if let Err(re) =
+                                        self.move_leg(&asset, &user, &escrow, pull).await
+                                    {
+                                        rollback_errors
+                                            .push(format!("principal pull-back: {}", re));
+                                    }
+                                }
+                                if pull < amount {
+                                    rollback_errors.push(format!(
+                                        "principal shortfall: recovered {} of {} from borrower",
+                                        pull, amount
+                                    ));
+                                }
+                            }
+                            Err(re) => rollback_errors.push(format!("balance check: {}", re)),
+                        }
+                    }
+                }
+                if let Err(re) = self.restore_inner(lending_snapshot).await {
+                    rollback_errors.push(format!("lending snapshot restore: {}", re));
+                }
+                if let Err(re) = self.tokens.restore(token_snapshot).await {
+                    rollback_errors.push(format!("token snapshot restore: {}", re));
+                }
+                if rollback_errors.is_empty() {
+                    Err(e)
+                } else {
+                    Err(format!(
+                        "{} (ROLLBACK INCOMPLETE: {})",
+                        e,
+                        rollback_errors.join("; ")
+                    ))
+                }
+            }
+        }
     }
 
     // ===== Liquidations =====
@@ -1727,6 +2097,7 @@ impl LendingProtocol {
     /// bonus) from each collateral escrow to `req.liquidator`. Any leg
     /// failure rolls back prior transfers and leaves state unchanged.
     pub async fn liquidate(&self, req: LiquidateRequest) -> Result<LiquidateResponse, String> {
+        self.ensure_no_flash_loan_active("liquidate")?;
         if req.liquidator == req.user {
             return Err("Self-liquidation is not allowed".to_string());
         }
@@ -2153,7 +2524,9 @@ mod tests {
         assert_eq!(state.get_balance("poor").await, Some(10));
         assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
 
-        // Flash loan 10_000 (fee 9): user must hold the fee; escrow nets +9.
+        // Legacy no-callback flash loan 10_000 (fee 9): escrow nets
+        // +9 and the fee is distributed to suppliers (pool supplied
+        // grows by the fee).
         state.set_balance("flasher", 100).await;
         let resp = lending
             .flash_loan(FlashLoanRequest {
@@ -2165,10 +2538,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.fee, "9");
+        assert!(!resp.callback_invoked);
         assert_eq!(state.get_balance("flasher").await, Some(91));
         assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
+        assert_eq!(lending.get_pool("NUSA").await.unwrap().total_supplied, "10009");
 
-        // Flash loan without user, and with user unable to cover fee: fail clean.
+        // Flash loan without user, and under-repay (borrower cannot
+        // cover amount + fee): fail clean, whole loan reverted.
         assert!(lending
             .flash_loan(FlashLoanRequest {
                 asset: "NUSA".to_string(),
@@ -2190,6 +2566,273 @@ mod tests {
             .is_err());
         assert_eq!(state.get_balance("broke").await, Some(1));
         assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
+    }
+
+    /// Register a callback built from an async closure body helper:
+    /// wraps `f` so tests can write plain async blocks.
+    fn callback<F, Fut>(f: F) -> FlashLoanCallback
+    where
+        F: Fn(FlashLoanContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        Arc::new(move |ctx| Box::pin(f(ctx)))
+    }
+
+    async fn flash_setup() -> (Arc<WorldState>, LendingProtocol) {
+        let (state, lending) = setup().await;
+        state.set_balance("supplier", 100_000).await;
+        lending
+            .supply(SupplyRequest {
+                user: "supplier".to_string(),
+                asset: "NUSA".to_string(),
+                amount: "10000".to_string(),
+            })
+            .await
+            .unwrap();
+        (state, lending)
+    }
+
+    fn flash_req(user: &str) -> FlashLoanRequest {
+        FlashLoanRequest {
+            asset: "NUSA".to_string(),
+            amount: "10000".to_string(),
+            callback_data: Some("arb".to_string()),
+            user: Some(user.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn flash_loan_callback_invoked_correct_repay_fee_accounting() {
+        let (state, lending) = flash_setup().await;
+        state.set_balance("flasher", 1_000).await;
+        let observed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let observed_cb = observed.clone();
+        lending
+            .register_flash_loan_callback(
+                "flasher",
+                callback(move |ctx| {
+                    let observed = observed_cb.clone();
+                    async move {
+                        // Funds are in the borrower's account now.
+                        observed
+                            .lock()
+                            .await
+                            .push((ctx.balance().await?, ctx.callback_data.clone()));
+                        // Use part of the loan mid-callback.
+                        ctx.transfer("counterparty", 500).await?;
+                        Ok(())
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+        let resp = lending.flash_loan(flash_req("flasher")).await.unwrap();
+        assert!(resp.callback_invoked);
+        assert_eq!(resp.fee, "9");
+        assert_eq!(resp.total_repayment, "10009");
+        assert_eq!(
+            *observed.lock().await,
+            vec![(11_000, Some("arb".to_string()))]
+        );
+        // 1_000 + 10_000 - 500 (callback) - 10_009 (repayment pull).
+        assert_eq!(state.get_balance("flasher").await, Some(491));
+        assert_eq!(state.get_balance("counterparty").await, Some(500));
+        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
+        // Fee distributed to suppliers: pool supplied + supplier
+        // position both grow by the fee.
+        assert_eq!(lending.get_pool("NUSA").await.unwrap().total_supplied, "10009");
+        let pos = lending.get_position("supplier").await.unwrap();
+        assert_eq!(pos.supplied.get("NUSA").map(|s| s.as_str()), Some("10009"));
+    }
+
+    #[tokio::test]
+    async fn flash_loan_under_repay_and_no_repay_revert_whole_loan() {
+        // Under-repay: callback spends 5_000, leaving < amount + fee.
+        let (state, lending) = flash_setup().await;
+        state.set_balance("flasher", 100).await;
+        lending
+            .register_flash_loan_callback(
+                "flasher",
+                callback(|ctx| async move { ctx.transfer("sink", 5_000).await }),
+            )
+            .await
+            .unwrap();
+        let err = lending.flash_loan(flash_req("flasher")).await.unwrap_err();
+        assert!(err.contains("under-repaid"), "unexpected: {}", err);
+        // Whole loan reverted: borrower, sink and escrow restored.
+        assert_eq!(state.get_balance("flasher").await, Some(100));
+        assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
+        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+        assert_eq!(lending.get_pool("NUSA").await.unwrap().total_supplied, "10000");
+
+        // No-repay: callback spends everything including the fee.
+        let (state, lending) = flash_setup().await;
+        state.set_balance("flasher", 100).await;
+        lending
+            .register_flash_loan_callback(
+                "flasher",
+                callback(|ctx| async move { ctx.transfer("sink", 10_100).await }),
+            )
+            .await
+            .unwrap();
+        let err = lending.flash_loan(flash_req("flasher")).await.unwrap_err();
+        assert!(err.contains("under-repaid"), "unexpected: {}", err);
+        assert_eq!(state.get_balance("flasher").await, Some(100));
+        assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
+        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+
+        // Callback error also reverts, including its transfers.
+        let (state, lending) = flash_setup().await;
+        state.set_balance("flasher", 100).await;
+        lending
+            .register_flash_loan_callback(
+                "flasher",
+                callback(|ctx| async move {
+                    ctx.transfer("sink", 1_000).await?;
+                    Err("strategy failed".to_string())
+                }),
+            )
+            .await
+            .unwrap();
+        let err = lending.flash_loan(flash_req("flasher")).await.unwrap_err();
+        assert!(err.contains("callback failed"), "unexpected: {}", err);
+        assert_eq!(state.get_balance("flasher").await, Some(100));
+        assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
+        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+    }
+
+    #[tokio::test]
+    async fn flash_loan_reentrancy_rejected() {
+        let (state, lending) = flash_setup().await;
+        state.set_balance("flasher", 1_000).await;
+        let inner = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let inner_cb = inner.clone();
+        lending
+            .register_flash_loan_callback(
+                "flasher",
+                callback(move |ctx| {
+                    let inner = inner_cb.clone();
+                    async move {
+                        // Nested flash loan must be rejected.
+                        let nested = ctx
+                            .lending()
+                            .flash_loan(FlashLoanRequest {
+                                asset: "NUSA".to_string(),
+                                amount: "100".to_string(),
+                                callback_data: None,
+                                user: Some("flasher".to_string()),
+                            })
+                            .await;
+                        inner.lock().await.push(
+                            nested.map(|_| "ok".to_string()).unwrap_or_else(|e| e),
+                        );
+                        // Other lending mutations are rejected too.
+                        let supply = ctx
+                            .lending()
+                            .supply(SupplyRequest {
+                                user: "flasher".to_string(),
+                                asset: "NUSA".to_string(),
+                                amount: "100".to_string(),
+                            })
+                            .await;
+                        inner.lock().await.push(
+                            supply.map(|_| "ok".to_string()).unwrap_or_else(|e| e),
+                        );
+                        Ok(())
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+
+        let resp = lending.flash_loan(flash_req("flasher")).await.unwrap();
+        assert!(resp.callback_invoked);
+        let inner = inner.lock().await;
+        assert!(inner[0].contains("reentrant flash loan"), "unexpected: {}", inner[0]);
+        assert!(inner[1].contains("reentrant"), "unexpected: {}", inner[1]);
+        assert_eq!(state.get_balance("flasher").await, Some(991));
+        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
+    }
+
+    #[tokio::test]
+    async fn flash_loan_callback_data_without_callback_rejected() {
+        let (state, lending) = flash_setup().await;
+        state.set_balance("flasher", 1_000).await;
+        let err = lending.flash_loan(flash_req("flasher")).await.unwrap_err();
+        assert!(err.contains("no callback is registered"), "unexpected: {}", err);
+        assert_eq!(state.get_balance("flasher").await, Some(1_000));
+        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+    }
+
+    #[tokio::test]
+    async fn flash_loan_token_callback_under_repay_reverts() {
+        let (state, lending) = setup().await;
+        lending
+            .tokens
+            .create_token(crate::rpc::token::CreateTokenRequest {
+                creator: Some("supplier".to_string()),
+                name: "Demo".to_string(),
+                symbol: "DEMO".to_string(),
+                total_supply: 100_000,
+                token_type: "ERC20".to_string(),
+                decimals: None,
+            })
+            .await
+            .unwrap();
+        lending
+            .create_pool(CreatePoolRequest {
+                asset: "DEMO".to_string(),
+                collateral_factor: 0.75,
+                operator: Some(test_op()),
+            })
+            .await
+            .unwrap();
+        lending
+            .supply(SupplyRequest {
+                user: "supplier".to_string(),
+                asset: "DEMO".to_string(),
+                amount: "10000".to_string(),
+            })
+            .await
+            .unwrap();
+        lending
+            .tokens
+            .transfer_asset("DEMO", "supplier", "flasher", 100)
+            .await
+            .unwrap();
+        lending
+            .register_flash_loan_callback(
+                "flasher",
+                callback(|ctx| async move { ctx.transfer("sink", 5_000).await }),
+            )
+            .await
+            .unwrap();
+
+        let err = lending
+            .flash_loan(FlashLoanRequest {
+                asset: "DEMO".to_string(),
+                amount: "10000".to_string(),
+                callback_data: Some("arb".to_string()),
+                user: Some("flasher".to_string()),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("under-repaid"), "unexpected: {}", err);
+        let bal = |holder: &'static str| {
+            let lending = lending.clone();
+            async move {
+                lending
+                    .tokens
+                    .erc20_balance_amount("0xTOKEN_DEMO", holder)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(bal("flasher").await, 100);
+        assert_eq!(bal("sink").await, 0);
+        assert_eq!(bal("system:lending:pool:DEMO").await, 10_000);
+        let _ = state;
     }
 
     #[tokio::test]

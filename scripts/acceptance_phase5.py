@@ -179,9 +179,11 @@ def main():
     op(ports[0], "bob", "/validator/stake",
        {"validator": ADDR["bob"], "amount": 2000000000000}, "validator/stake bob 2 NUSA")
 
-    # Privacy stub gated; zkVM fake proof rejected (real prove/verify in shell step).
+    # Legacy privacy stub removed (batch 6): route is gone (404),
+    # not a 501 stub. zkVM fake proof rejected (real prove/verify
+    # in shell step).
     code, resp, _ = http(ports[0], "POST", "/privacy/tx/create", {"x": 1})
-    check("privacy endpoint 501 not implemented", code == 501,
+    check("legacy privacy endpoint removed (404)", code == 404,
           f"code={code} resp={resp}")
     code, resp, _ = http(ports[0], "POST", "/zkvm/verify",
         {"program": [{"op": "SQUARE", "operand": 0}], "program_id": "00",

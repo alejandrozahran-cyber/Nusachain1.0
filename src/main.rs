@@ -111,10 +111,10 @@ async fn async_main() {
     println!("✅ Mempool initialized (max: 10,000 txs)");
 
     println!("✅ WASM VM ready");
-    println!("⚠️  Legacy crypto module is an XOR demo, NOT AES-256 — do not rely on it");
-    println!("⚠️  Contract call endpoint is a stub (returns fixed bytes) — not a contract engine yet");
+    println!("✅ Crypto module: AES-256-GCM (scrypt KDF in password mode)");
+    println!("✅ Contract call executes deployed WASM in the sandboxed VM (in-memory registry, zero-param ABI)");
     println!("✅ Governance module ready (1-account-1-vote, quorum 1 — hardening pending)");
-    println!("⚠️  Upgrade manager is a version-string swap stub — no real upgrade path yet");
+    println!("⚠️  Upgrade manager: signed monotonic upgrades + migration guard implemented, not yet wired into node startup");
     println!("✅ Token/NFT modules ready (no ERC-20 allowance semantics yet)");
 
     // 🌍 UBI System Integration

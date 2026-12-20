@@ -28,11 +28,12 @@ use crate::rpc::lending::{LendingProtocol, CreatePoolRequest as LendingCreatePoo
 use crate::rpc::stablecoin::{Stablecoin, MintRequest as StablecoinMintRequest, BurnRequest as StablecoinBurnRequest, RebalanceRequest};
 use crate::rpc::bridge::{BridgeService, ExternalCheckpoint, ExternalDepositRequest, ExternalWithdrawRequest, LockAssetsRequest, MintWrappedRequest, BurnUnlockRequest, Chain};
 use crate::rpc::privacy::{
-    PrivacyService, ShieldedPool, CreatePrivateTxRequest, VerifyPrivateTxRequest, DeployPrivateContractRequest,
-    CallPrivateFunctionRequest, ReadPrivateStateRequest, WritePrivateStateRequest, CreateViewingKeyRequest,
-    SHIELDED_CAPACITY, SHIELDED_ESCROW_ACCOUNT, SHIELDED_TREE_DEPTH,
+    ShieldedPool, SHIELDED_CAPACITY, SHIELDED_ESCROW_ACCOUNT, SHIELDED_TREE_DEPTH,
 };
-use crate::rpc::zkvm::{ZkVmService, ExecuteZkVmRequest, VerifyZkProofRequest};
+use crate::rpc::zkvm::{
+    CompressZkVmRequest, ExecuteZkVmRequest, VerifyCompressedRequest, VerifyZkProofRequest,
+    ZkVmService,
+};
 use crate::rpc::oracle::{OracleService, SubmitPriceRequest};
 use crate::rpc::rollups::RollupService;
 use crate::rpc::wasm::{WasmRpc, DeployRequest as WasmDeployRequest, ExecuteRequest as WasmExecuteRequest, CallRequest as WasmCallRequest};
@@ -107,7 +108,6 @@ pub struct RpcServer {
     stablecoin: Stablecoin,
     bridge: BridgeService,
     oracle: OracleService,
-    privacy: PrivacyService,
     /// Phase 6 fixed-denomination shielded pool (replicated
     /// module "shielded"; snapshot persisted in module_state,
     /// escrow in account balances). Sync pool behind a tokio
@@ -219,7 +219,6 @@ impl RpcServer {
             }
             Err(e) => panic!("bridge light-client config invalid: {}", e),
         };
-        let privacy = PrivacyService::new();
         let shielded = Arc::new(Mutex::new(ShieldedPool::from_env()));
         println!(
             "🛡️ Shielded pool: denomination {} base units (SHIELDED_DENOMINATION_BASE_UNITS), escrow {}",
@@ -257,7 +256,7 @@ impl RpcServer {
             println!("🚰 Dev faucet ENABLED (nusa_faucet, max {} units, cooldown {}s) — local/dev only!", faucet_max_amount, faucet_cooldown_secs);
         }
         let chain_id = active_chain_id();
-        let server = Self { state, mempool, block_producer: block_producer.clone(), trusted_rpc, chain_id, wasm_vm, contract_engine, token_registry, nft_marketplace, dex, lending, stablecoin, bridge, oracle, privacy, shielded, zkvm, rollups, wasm_rpc, gamefi, faucet_enabled, faucet_max_amount, faucet_cooldown_secs, faucet_last_claim: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        let server = Self { state, mempool, block_producer: block_producer.clone(), trusted_rpc, chain_id, wasm_vm, contract_engine, token_registry, nft_marketplace, dex, lending, stablecoin, bridge, oracle, shielded, zkvm, rollups, wasm_rpc, gamefi, faucet_enabled, faucet_max_amount, faucet_cooldown_secs, faucet_last_claim: Arc::new(Mutex::new(std::collections::HashMap::new())),
             api_key: std::env::var("RPC_API_KEY").ok().filter(|v| !v.is_empty()),
             p2p: Arc::new(Mutex::new(None)),
             auth_window_secs: std::env::var("AUTH_WINDOW_SECS").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(300),
@@ -2094,7 +2093,15 @@ impl RpcServer {
                             ))
                         }
                     };
-                    let address = engine.deploy(code).await;
+                    let address = match engine.deploy(code).await {
+                        Ok(address) => address,
+                        Err(err) => {
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": err.to_string()})),
+                                warp::http::StatusCode::BAD_REQUEST,
+                            ))
+                        }
+                    };
                     Ok::<_, warp::Rejection>(warp::reply::with_status(
                         warp::reply::json(&json!({ "address": address })),
                         warp::http::StatusCode::OK,
@@ -2140,7 +2147,7 @@ impl RpcServer {
                         Ok(bytes) => bytes,
                         Err(err) => {
                             return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                                warp::reply::json(&json!({"error": err})),
+                                warp::reply::json(&json!({"error": err.to_string()})),
                                 warp::http::StatusCode::BAD_REQUEST,
                             ))
                         }
@@ -3443,125 +3450,10 @@ impl RpcServer {
             .or(bridge_stats)
             .or(bridge_fee_estimate);
 
-        // ===== Privacy Routes =====
-
-        let server_privacy_create_tx = self.clone();
-        let privacy_create_tx = warp::path!("privacy" / "tx" / "create")
-            .and(warp::post())
-            .and(warp::body::json())
-            .and_then(move |req: CreatePrivateTxRequest| {
-                let server = server_privacy_create_tx.clone();
-                async move {
-                    match server.privacy.create_private_tx(req).await {
-                        Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
-                    }
-                }
-            });
-
-        let server_privacy_verify_tx = self.clone();
-        let privacy_verify_tx = warp::path!("privacy" / "tx" / "verify")
-            .and(warp::post())
-            .and(warp::body::json())
-            .and_then(move |req: VerifyPrivateTxRequest| {
-                let server = server_privacy_verify_tx.clone();
-                async move {
-                    match server.privacy.verify_private_tx(req).await {
-                        Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
-                    }
-                }
-            });
-
-        let server_privacy_deploy = self.clone();
-        let privacy_contract_deploy = warp::path!("privacy" / "contract" / "deploy")
-            .and(warp::post())
-            .and(warp::body::json())
-            .and_then(move |req: DeployPrivateContractRequest| {
-                let server = server_privacy_deploy.clone();
-                async move {
-                    match server.privacy.deploy_private_contract(req).await {
-                        Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
-                    }
-                }
-            });
-
-        let server_privacy_call = self.clone();
-        let privacy_contract_call = warp::path!("privacy" / "contract" / "call")
-            .and(warp::post())
-            .and(warp::body::json())
-            .and_then(move |req: CallPrivateFunctionRequest| {
-                let server = server_privacy_call.clone();
-                async move {
-                    match server.privacy.call_private_function(req).await {
-                        Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
-                    }
-                }
-            });
-
-        let server_privacy_read = self.clone();
-        let privacy_state_read = warp::path!("privacy" / "contract" / "state" / "read")
-            .and(warp::post())
-            .and(warp::body::json())
-            .and_then(move |req: ReadPrivateStateRequest| {
-                let server = server_privacy_read.clone();
-                async move {
-                    match server.privacy.read_private_state(req).await {
-                        Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
-                    }
-                }
-            });
-
-        let server_privacy_write = self.clone();
-        let privacy_state_write = warp::path!("privacy" / "contract" / "state" / "write")
-            .and(warp::post())
-            .and(warp::body::json())
-            .and_then(move |req: WritePrivateStateRequest| {
-                let server = server_privacy_write.clone();
-                async move {
-                    match server.privacy.write_private_state(req).await {
-                        Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
-                    }
-                }
-            });
-
-        let server_privacy_viewing_key = self.clone();
-        let privacy_viewing_key = warp::path!("privacy" / "keys" / "viewing")
-            .and(warp::post())
-            .and(warp::body::json())
-            .and_then(move |req: CreateViewingKeyRequest| {
-                let server = server_privacy_viewing_key.clone();
-                async move {
-                    match server.privacy.create_viewing_key(req).await {
-                        Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
-                    }
-                }
-            });
-
-        let server_privacy_stats = self.clone();
-        let privacy_stats = warp::path!("privacy" / "stats")
-            .and(warp::get())
-            .and_then(move || {
-                let server = server_privacy_stats.clone();
-                async move {
-                    let stats = server.privacy.get_stats().await;
-                    Ok::<_, warp::Rejection>(warp::reply::json(&stats))
-                }
-            });
-
-        let privacy_routes = privacy_create_tx
-            .or(privacy_verify_tx)
-            .or(privacy_contract_deploy)
-            .or(privacy_contract_call)
-            .or(privacy_state_read)
-            .or(privacy_state_write)
-            .or(privacy_viewing_key)
-            .or(privacy_stats);
+        // Legacy /privacy/* routes were removed (batch 6): the
+        // stub had no ZK/real encryption and its semantics do not
+        // map onto the fixed-denomination shielded pool below.
+        // Requests to /privacy/* now 404.
 
         // ===== Shielded Pool Routes (phase 6) =====
         let server_shielded_deposit = self.clone();
@@ -3678,18 +3570,43 @@ impl RpcServer {
                 }
             });
 
-        // Block compression is not implemented; say so (501)
-        // instead of the old stub's fabricated state root.
+        // Batch proof compression: 2..=5 v1 executions proved as
+        // one aggregate v2 STARK (see rpc::zkvm docs). Not block
+        // compression, not recursive proof aggregation. Proving is
+        // CPU work, so it takes the compute semaphore like prove.
+        let server_zkvm_compress = self.clone();
         let zkvm_compress = warp::path!("zkvm" / "compress")
             .and(warp::post())
-            .map(|| {
-                warp::reply::with_status(
-                    warp::reply::json(&serde_json::json!({
-                        "success": false,
-                        "error": "not implemented: zkVM block compression"
-                    })),
-                    warp::http::StatusCode::NOT_IMPLEMENTED,
-                )
+            .and(warp::body::json())
+            .and_then(move |req: CompressZkVmRequest| {
+                let server = server_zkvm_compress.clone();
+                async move {
+                    let _permit = match server.compute_semaphore.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({
+                                "success": false,
+                                "error": "compute limiter closed"
+                            })));
+                        }
+                    };
+                    match server.zkvm.compress(req).await {
+                        Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
+                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                    }
+                }
+            });
+
+        let server_zkvm_compress_verify = self.clone();
+        let zkvm_compress_verify = warp::path!("zkvm" / "compress" / "verify")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |req: VerifyCompressedRequest| {
+                let server = server_zkvm_compress_verify.clone();
+                async move {
+                    let resp = server.zkvm.verify_compressed(req).await;
+                    Ok::<_, warp::Rejection>(warp::reply::json(&resp))
+                }
             });
 
         let server_zkvm_stats = self.clone();
@@ -3707,6 +3624,7 @@ impl RpcServer {
             .or(zkvm_prove)
             .or(zkvm_verify)
             .or(zkvm_compress)
+            .or(zkvm_compress_verify)
             .or(zkvm_stats);
 
         // ===== WASM Routes =====
@@ -4097,7 +4015,6 @@ impl RpcServer {
             .or(lending_routes)
             .or(stablecoin_routes)
             .or(bridge_routes)
-            .or(privacy_routes)
             .or(shielded_routes)
             .or(zkvm_routes)
             .or(rollups_routes)
@@ -4297,19 +4214,6 @@ impl RpcServer {
                                     }
                                 }
                             }
-                            // Phase 5 privacy gate: no ZK proof system
-                            // exists in the privacy module, so every
-                            // privacy endpoint is 501 unless explicitly
-                            // enabled for local experiments. Checked
-                            // before auth so gated calls burn no nonce.
-                            if path.starts_with("/privacy/")
-                                && !crate::rpc::privacy::experimental_enabled()
-                            {
-                                return Ok(json_err(
-                                    501,
-                                    crate::rpc::privacy::NOT_IMPLEMENTED_ERROR.to_string(),
-                                ));
-                            }
                             // Phase 6 local-mutation guard: only actual state-mutating
                             // non-replicated endpoints hold EXECUTION_LOCK; read/CPU-only
                             // endpoints (/zkvm/prove, /v1/wasm/execute, GETs) do not.
@@ -4464,7 +4368,7 @@ impl RpcServer {
                                                 }
                                             }
                                         }
-                                        // Excluded paths (wasm/privacy/zkvm)
+                                        // Excluded paths (wasm/zkvm)
                                         // and mining mode: phase 3 local
                                         // execution, nonce claimed here.
                                         match auth_state.claim_auth_nonce(&verified.address, verified.nonce).await {
@@ -4684,13 +4588,15 @@ pub(crate) fn should_persist_module_states(
     if mining_mode && is_replicated_path(path) {
         return true;
     }
-    let trimmed = path.trim_start_matches('/');
-    trimmed.starts_with("privacy/")
+    // No local-only endpoint persists module state any more (the
+    // legacy /privacy/* stub was the only one; removed batch 6).
+    false
 }
 
 /// True only for non-internal local-only state mutations that must serialize
 /// against block execution via `local_mutation_guard`. Read/compute endpoints
-/// (`/zkvm/prove`, `/zkvm/execute`, `/zkvm/verify`, `/v1/wasm/execute`, GETs)
+/// (`/zkvm/prove`, `/zkvm/execute`, `/zkvm/verify`, `/zkvm/compress`,
+/// `/zkvm/compress/verify`, `/v1/wasm/execute`, GETs)
 /// do NOT hold `EXECUTION_LOCK`.
 pub(crate) fn needs_local_mutation_guard(
     method: &str,
@@ -4708,7 +4614,6 @@ pub(crate) fn needs_local_mutation_guard(
     trimmed == "wasm/deploy"
         || trimmed == "v1/wasm/deploy"
         || trimmed.starts_with("v1/contract/")
-        || trimmed.starts_with("privacy/")
         || trimmed == "state/snapshot/import"
 }
 

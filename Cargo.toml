@@ -50,6 +50,10 @@ nusa-vm = { path = "l2-vm" }
 sha3 = "0.10"
 k256 = { version = "0.13", features = ["ecdsa"] }
 dashmap = "5.5"
+# Real AES-256-GCM for src/crypto/aes.rs (was XOR demo); scrypt KDF
+# mirrors kms/keyfile.go + wallet-app keyfile params (N=65536,r=8,p=1).
+aes-gcm = "0.10"
+scrypt = "0.11"
 crossbeam = "0.8"
 
 [[bin]]

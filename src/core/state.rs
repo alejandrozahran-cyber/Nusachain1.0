@@ -2369,7 +2369,7 @@ impl WorldState {
     /// effects included). Computed from the persisted form so it is
     /// identical across restarts; callers should persist in-memory
     /// snapshots first. Auth nonces are deliberately excluded:
-    /// excluded endpoints (wasm/privacy/zkvm) claim nonces locally,
+    /// excluded endpoints (wasm/zkvm) claim nonces locally,
     /// which must not look like replicated-state divergence.
     pub async fn module_state_hash(&self) -> Result<String, String> {
         if let Some(db) = self.mem() {

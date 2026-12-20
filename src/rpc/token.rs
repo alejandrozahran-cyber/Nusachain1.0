@@ -355,7 +355,7 @@ impl TokenRegistry {
             // NUSD/NUSA plus the canonical bridged assets (USDC/USDT/WETH):
             // nobody may front-run a counterfeit token the stablecoin or
             // DEX would later treat as the real one.
-            if matches!(sym_upper.as_str(), "NUSD" | "NUSA")
+            if matches!(sym_upper.as_str(), "NUSD" | "NUSA" | "WNUSA")
                 || crate::rpc::bridge::is_canonical_bridge_symbol(&sym_upper)
             {
                 return Err(format!(
@@ -1115,7 +1115,7 @@ mod tests {
     #[tokio::test]
     async fn c3_5_reserved_nusd_and_nusa_rejected_for_users() {
         let reg = registry();
-        for sym in ["NUSD", "nusd", "NUSA", "nusa", "USDC", "usdc", "USDT", "WETH"] {
+        for sym in ["NUSD", "nusd", "NUSA", "nusa", "WNUSA", "wnusa", "USDC", "usdc", "USDT", "WETH"] {
             let err = reg
                 .create_token(CreateTokenRequest {
                     creator: Some("attacker".into()),

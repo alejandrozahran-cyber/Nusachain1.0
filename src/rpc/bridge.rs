@@ -8,8 +8,18 @@
 //   capped by the locked bookkeeping for that tx. Both validate first,
 //   transfer second, mutate bookkeeping last, so a failed transfer leaves
 //   bridge state unchanged.
-// - `mint_wrapped` bookkeeping is still not a real wrapped balance,
-//   but phase 5 makes mint/unlock threshold-authorized: the operator
+// - `mint_wrapped` credits a real wrapped-native balance: WNUSA
+//   (12 decimals, like native NUSA) held in the shared TokenRegistry.
+//   The full WNUSA supply cap sits in the bridge reserve
+//   (`system:bridge:reserve:WNUSA`); mint moves reserve -> recipient
+//   and `burn_and_unlock` moves holder -> reserve before unlocking
+//   native, so outstanding WNUSA (cap - reserve balance) must always
+//   equal the locked backing of minted transactions. That invariant
+//   is checked before and after every mint/burn and fails closed
+//   (e.g. a counterfeit front-run WNUSA token, or a pre-fix
+//   bookkeeping-only mint restored from an old snapshot, cannot be
+//   burned/unlocked until the wrapped balance really exists).
+//   Phase 5 makes mint/unlock threshold-authorized: the operator
 //   submitting the request must be in `OPERATOR_ADDRESSES` (body
 //   `operator`, bound to the signer), AND the body must carry at
 //   least `BRIDGE_THRESHOLD` (default 2) distinct Ed25519
@@ -141,6 +151,16 @@ pub fn is_canonical_bridge_symbol(symbol: &str) -> bool {
 /// withdraw = user -> reserve).
 pub fn wrapped_reserve_account(symbol: &str) -> String {
     format!("system:bridge:reserve:{}", symbol)
+}
+
+/// Wrapped-native token symbol credited by `mint_wrapped` against
+/// native NUSA locked in `BRIDGE_ESCROW` (12 decimals, 1:1 base units).
+pub const WRAPPED_NATIVE_SYMBOL: &str = "WNUSA";
+
+/// WNUSA supply cap in base units (held by the reserve; outstanding
+/// = cap - reserve balance).
+fn wrapped_native_cap() -> u128 {
+    WRAPPED_SUPPLY_CAP_WHOLE * 10u128.pow(NATIVE_DECIMALS as u32)
 }
 
 /// Whole-token daily outflow cap (`MAX_DAILY_BRIDGE_OUTFLOW`).
@@ -853,6 +873,14 @@ pub struct MintWrappedResponse {
     pub wrapped_token_id: String,
     pub amount: String,
     pub to_address: String,
+    /// Wrapped-native token credited to `to_address` (WNUSA).
+    pub wrapped_symbol: String,
+    /// Recipient's WNUSA balance after the mint.
+    pub recipient_wrapped_balance: String,
+    /// Total WNUSA outstanding after the mint (== `total_backing`).
+    pub total_wrapped_outstanding: String,
+    /// Total locked native backing minted transactions after the mint.
+    pub total_backing: String,
     pub validators_count: usize,
     /// Phase 6: true when a light-client proof was verified.
     pub light_client_verified: bool,
@@ -866,6 +894,12 @@ pub struct BurnUnlockResponse {
     pub tx_id: String,
     pub amount_unlocked: String,
     pub to_address: String,
+    /// WNUSA debited from `from_address` back to the reserve.
+    pub wrapped_burned: String,
+    /// Total WNUSA outstanding after the burn (== `total_backing`).
+    pub total_wrapped_outstanding: String,
+    /// Total locked native backing minted transactions after the burn.
+    pub total_backing: String,
     pub status: BridgeStatus,
     pub light_client_verified: bool,
     pub external_height: Option<u64>,
@@ -879,6 +913,14 @@ pub struct BridgeStats {
     pub supported_chains: Vec<String>,
     pub locked_assets: HashMap<String, String>,
     pub validators_count: usize,
+    /// Wrapped-native token symbol (WNUSA).
+    pub wrapped_symbol: String,
+    /// WNUSA outstanding (cap - reserve balance); 0 before first mint.
+    pub total_wrapped_outstanding: String,
+    /// Locked native backing minted transactions. Must equal
+    /// `total_wrapped_outstanding`; a mismatch is reported honestly
+    /// here and makes mint/burn fail closed.
+    pub total_backing: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1363,6 +1405,107 @@ impl BridgeService {
             .map_err(|e| format!("creating canonical {} token failed: {}", asset.symbol, e))
     }
 
+    /// Make sure the WNUSA wrapped-native token exists with native
+    /// decimals and exactly the reserve supply cap. An existing
+    /// WNUSA with different decimals/supply is a counterfeit
+    /// front-run and is rejected (WNUSA is not in TokenRegistry's
+    /// reserved-symbol list, so supply is verified here).
+    async fn ensure_wrapped_native_token(&self) -> Result<(), String> {
+        let cap = wrapped_native_cap();
+        if self.tokens.resolve_erc20(WRAPPED_NATIVE_SYMBOL).await.is_ok() {
+            let dec = self.tokens.token_decimals(WRAPPED_NATIVE_SYMBOL).await?;
+            if dec != NATIVE_DECIMALS {
+                return Err(format!(
+                    "token {} exists with decimals {} but wrapped-native decimals are {}",
+                    WRAPPED_NATIVE_SYMBOL, dec, NATIVE_DECIMALS
+                ));
+            }
+            let listed = self.tokens.list_erc20_tokens().await?;
+            let supply = listed["tokens"]
+                .as_array()
+                .and_then(|tokens| {
+                    tokens.iter().find(|t| {
+                        t["symbol"].as_str() == Some(WRAPPED_NATIVE_SYMBOL)
+                    })
+                })
+                .and_then(|t| t["total_supply"].as_str())
+                .and_then(|s| s.parse::<u128>().ok())
+                .ok_or("wrapped-native token supply not found")?;
+            if supply != cap {
+                return Err(format!(
+                    "token {} exists with total supply {} but wrapped-native cap is {} (counterfeit front-run rejected)",
+                    WRAPPED_NATIVE_SYMBOL, supply, cap
+                ));
+            }
+            return Ok(());
+        }
+        self.tokens
+            .create_system_token(CreateTokenRequest {
+                creator: Some(wrapped_reserve_account(WRAPPED_NATIVE_SYMBOL)),
+                name: "Wrapped NUSA (bridged)".to_string(),
+                symbol: WRAPPED_NATIVE_SYMBOL.to_string(),
+                total_supply: cap,
+                token_type: "ERC20".to_string(),
+                decimals: Some(NATIVE_DECIMALS),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("creating {} token failed: {}", WRAPPED_NATIVE_SYMBOL, e))
+    }
+
+    /// WNUSA outstanding = cap - reserve balance (0 if the token
+    /// has not been created yet).
+    async fn wrapped_native_outstanding(&self) -> Result<u128, String> {
+        if self.tokens.resolve_erc20(WRAPPED_NATIVE_SYMBOL).await.is_err() {
+            return Ok(0);
+        }
+        let reserve = self
+            .tokens
+            .erc20_balance_amount(
+                &format!("0xTOKEN_{}", WRAPPED_NATIVE_SYMBOL),
+                &wrapped_reserve_account(WRAPPED_NATIVE_SYMBOL),
+            )
+            .await?;
+        wrapped_native_cap().checked_sub(reserve).ok_or_else(|| {
+            format!(
+                "wrapped-native reserve balance {} exceeds supply cap {}",
+                reserve,
+                wrapped_native_cap()
+            )
+        })
+    }
+
+    /// Locked native backing minted (wrapped-outstanding)
+    /// transactions: sum of `locked_assets` over txs that have a
+    /// wrapped token issued and not yet fully burned.
+    fn wrapped_backing(data: &BridgeData) -> Result<u128, String> {
+        let mut total: u128 = 0;
+        for tx_id in data.wrapped_tokens.keys() {
+            let locked = data.locked_assets.get(tx_id).copied().unwrap_or(0);
+            total = total
+                .checked_add(locked)
+                .ok_or("wrapped backing accounting overflow")?;
+        }
+        Ok(total)
+    }
+
+    /// Supply invariant: WNUSA outstanding must equal locked
+    /// backing. Returns (outstanding, backing).
+    async fn verify_wrapped_invariant(
+        &self,
+        data: &BridgeData,
+    ) -> Result<(u128, u128), String> {
+        let outstanding = self.wrapped_native_outstanding().await?;
+        let backing = Self::wrapped_backing(data)?;
+        if outstanding != backing {
+            return Err(format!(
+                "wrapped supply invariant violated: {} outstanding {} != locked backing {} (failing closed)",
+                WRAPPED_NATIVE_SYMBOL, outstanding, backing
+            ));
+        }
+        Ok((outstanding, backing))
+    }
+
     /// New outflow window state after spending `amount` of `asset`, or
     /// an error when the daily cap would be exceeded. Pure: callers
     /// commit the returned window only after the payout succeeded.
@@ -1713,16 +1856,23 @@ impl BridgeService {
         })
     }
 
-    // Mint wrapped tokens on destination chain (bookkeeping).
+    // Mint wrapped-native (WNUSA) against locked native NUSA: real
+    // reserve -> recipient token credit in the shared TokenRegistry.
     //
     // Phase 5 authorization: submitting operator must be in
     // OPERATOR_ADDRESSES and the claim must carry >= BRIDGE_THRESHOLD
     // distinct operator/validator Ed25519 co-signatures over
     // `nusa-bridge-claim:v1:{claim_id}:{to_address}:{amount}:{source_chain}`.
-    // Amount must match the locked bookkeeping, and the claim id is
-    // consumed (replay rejected, persisted in the snapshot). Phase 6:
-    // with a checkpoint configured, a verified light-client proof of
-    // the matching lock event is additionally required (module doc).
+    // Amount must match the locked bookkeeping, the tx must still be
+    // Locked (a second mint — double-mint — is rejected even with a
+    // fresh claim id), and the claim id is consumed (replay rejected,
+    // persisted in the snapshot). Phase 6: with a checkpoint
+    // configured, a verified light-client proof of the matching lock
+    // event is additionally required (module doc). The WNUSA supply
+    // invariant (outstanding == locked backing) is verified before
+    // and after the credit; bookkeeping is mutated only after the
+    // credit succeeds, and a post-credit invariant failure credits
+    // the reserve back.
     pub async fn mint_wrapped(&self, req: MintWrappedRequest) -> Result<MintWrappedResponse, String> {
         auth::require_operator(req.operator.as_deref())?;
         let mut data = self.data.write().await;
@@ -1731,11 +1881,18 @@ impl BridgeService {
             .ok_or("Transaction not found")?;
         let status = tx.status.clone();
         let from_chain = Self::chain_name(&tx.from_chain).to_string();
+        let locked_token = tx.token.clone();
 
         if !matches!(status, BridgeStatus::Locked) {
-            return Err("Transaction not in locked state".to_string());
+            return Err("Transaction not in locked state (already minted or completed; double-mint rejected)".to_string());
         }
-        if req.to_address.is_empty() {
+        if !locked_token.eq_ignore_ascii_case("NUSA") {
+            return Err(format!(
+                "mint_wrapped only wraps locked native NUSA, tx token is {:?} (canonical assets mint via deposit_external)",
+                locked_token
+            ));
+        }
+        if req.to_address.is_empty() || is_system_address(&req.to_address) {
             return Err("Invalid to_address".to_string());
         }
 
@@ -1771,9 +1928,34 @@ impl BridgeService {
             &source_chain,
         )?;
 
-        // Generate wrapped token ID and consume the claim.
+        // Real wrapped credit, invariant-checked on both sides.
+        self.ensure_wrapped_native_token().await?;
+        self.verify_wrapped_invariant(&data).await?;
+        let reserve = wrapped_reserve_account(WRAPPED_NATIVE_SYMBOL);
+        self.tokens
+            .transfer_asset(WRAPPED_NATIVE_SYMBOL, &reserve, &req.to_address, amount)
+            .await
+            .map_err(|e| format!("wrapped {} mint failed: {}", WRAPPED_NATIVE_SYMBOL, e))?;
+
+        // Bookkeeping last; if the post-mint invariant somehow fails,
+        // credit the reserve back and leave the tx Locked/unclaimed.
         let wrapped_token_id = format!("w{:?}-{}", req.to_chain, req.tx_id);
         data.wrapped_tokens.insert(req.tx_id.clone(), wrapped_token_id.clone());
+        let invariant = self.verify_wrapped_invariant(&data).await;
+        let (outstanding, backing) = match invariant {
+            Ok(pair) => pair,
+            Err(e) => {
+                data.wrapped_tokens.remove(&req.tx_id);
+                let rollback = self
+                    .tokens
+                    .transfer_asset(WRAPPED_NATIVE_SYMBOL, &req.to_address, &reserve, amount)
+                    .await;
+                return Err(match rollback {
+                    Ok(()) => e,
+                    Err(re) => format!("{} (ROLLBACK ALSO FAILED: {})", e, re),
+                });
+            }
+        };
         data.processed_claims.insert(claim_id);
 
         let tx = data.transactions.get_mut(&req.tx_id)
@@ -1781,27 +1963,44 @@ impl BridgeService {
         tx.status = BridgeStatus::Minted;
         tx.validators = signers.clone();
 
+        let recipient_wrapped_balance = self
+            .tokens
+            .erc20_balance_amount(
+                &format!("0xTOKEN_{}", WRAPPED_NATIVE_SYMBOL),
+                &req.to_address,
+            )
+            .await
+            .unwrap_or(0);
+
         Ok(MintWrappedResponse {
             success: true,
             tx_id: req.tx_id,
             wrapped_token_id,
             amount: amount.to_string(),
             to_address: req.to_address,
+            wrapped_symbol: WRAPPED_NATIVE_SYMBOL.to_string(),
+            recipient_wrapped_balance: recipient_wrapped_balance.to_string(),
+            total_wrapped_outstanding: outstanding.to_string(),
+            total_backing: backing.to_string(),
             validators_count: signers.len(),
             light_client_verified,
             external_height,
         })
     }
 
-    // Burn wrapped and unlock original assets: credit escrow -> user.
+    // Burn wrapped and unlock original assets: debit WNUSA
+    // holder -> reserve, then credit native escrow -> user.
     // Phase 5: operator-only submission plus >= BRIDGE_THRESHOLD
     // distinct co-signatures over the claim message (recipient =
     // to_address); claim id consumed on success (replay rejected).
     // The unlocked amount is capped by the locked bookkeeping for
-    // this tx (partial unlocks allowed, each with its own claim).
-    // Everything is validated before the transfer, and bookkeeping
-    // is mutated only after it succeeds. No proof of burning on the
-    // other chain is verified (no light client — see module doc).
+    // this tx (partial unlocks allowed, each with its own claim)
+    // and by the holder's real WNUSA balance — unlocking without
+    // burning wrapped is impossible. Everything is validated
+    // (including the WNUSA supply invariant) before either leg
+    // moves; if the native leg fails after the burn, the wrapped
+    // leg is credited back. Bookkeeping is mutated only after both
+    // legs succeed.
     pub async fn burn_and_unlock(&self, req: BurnUnlockRequest) -> Result<BurnUnlockResponse, String> {
         auth::require_operator(req.operator.as_deref())?;
         let mut data = self.data.write().await;
@@ -1812,6 +2011,9 @@ impl BridgeService {
             Some(id) if id == &req.wrapped_token_id => {}
             Some(_) => return Err("Wrapped token ID mismatch".to_string()),
             None => return Err("Wrapped token not found".to_string()),
+        }
+        if req.from_address.is_empty() || is_system_address(&req.from_address) {
+            return Err("Invalid from_address".to_string());
         }
         if req.to_address.is_empty() || is_system_address(&req.to_address) {
             return Err("Invalid to_address".to_string());
@@ -1871,11 +2073,55 @@ impl BridgeService {
             now,
         )?;
 
-        // Real balance effect: escrow -> user. Bookkeeping below only runs
-        // after this succeeds.
-        self.state
+        // Invariant + holder balance validated before any leg moves.
+        // (No ensure_*: a missing WNUSA token here means the mint
+        // was bookkeeping-only/legacy — fail closed, do not invent
+        // a wrapped balance to burn.)
+        self.verify_wrapped_invariant(&data).await?;
+        let holder_balance = self
+            .tokens
+            .erc20_balance_amount(
+                &format!("0xTOKEN_{}", WRAPPED_NATIVE_SYMBOL),
+                &req.from_address,
+            )
+            .await
+            .map_err(|e| format!("wrapped {} balance unavailable: {}", WRAPPED_NATIVE_SYMBOL, e))?;
+        if holder_balance < amount {
+            return Err(format!(
+                "insufficient wrapped {} balance to burn: holder {} has {}, needs {}",
+                WRAPPED_NATIVE_SYMBOL, req.from_address, holder_balance, amount
+            ));
+        }
+        let escrow_balance = self.state.get_balance(BRIDGE_ESCROW).await.unwrap_or(0);
+        if escrow_balance < amount {
+            return Err(format!(
+                "insufficient bridge escrow balance to unlock: has {}, needs {}",
+                escrow_balance, amount
+            ));
+        }
+
+        // Leg 1: burn WNUSA holder -> reserve.
+        let reserve = wrapped_reserve_account(WRAPPED_NATIVE_SYMBOL);
+        self.tokens
+            .transfer_asset(WRAPPED_NATIVE_SYMBOL, &req.from_address, &reserve, amount)
+            .await
+            .map_err(|e| format!("wrapped {} burn failed: {}", WRAPPED_NATIVE_SYMBOL, e))?;
+
+        // Leg 2: native escrow -> user. On failure credit the burn back.
+        if let Err(e) = self
+            .state
             .transfer_balance(BRIDGE_ESCROW, &req.to_address, amount)
-            .await?;
+            .await
+        {
+            let rollback = self
+                .tokens
+                .transfer_asset(WRAPPED_NATIVE_SYMBOL, &reserve, &req.from_address, amount)
+                .await;
+            return Err(match rollback {
+                Ok(()) => format!("native unlock failed: {} (wrapped burn rolled back)", e),
+                Err(re) => format!("native unlock failed: {} (ROLLBACK ALSO FAILED: {})", e, re),
+            });
+        }
 
         data.outflow.insert("NUSA".to_string(), outflow_window);
         data.processed_claims.insert(claim_id);
@@ -1894,11 +2140,16 @@ impl BridgeService {
             tx.status = status.clone();
         }
 
+        let (outstanding, backing) = self.verify_wrapped_invariant(&data).await?;
+
         Ok(BurnUnlockResponse {
             success: true,
             tx_id: req.tx_id,
             amount_unlocked: amount.to_string(),
             to_address: req.to_address,
+            wrapped_burned: amount.to_string(),
+            total_wrapped_outstanding: outstanding.to_string(),
+            total_backing: backing.to_string(),
             status,
             light_client_verified,
             external_height,
@@ -1944,6 +2195,13 @@ impl BridgeService {
             ],
             locked_assets,
             validators_count: data.validators.len(),
+            wrapped_symbol: WRAPPED_NATIVE_SYMBOL.to_string(),
+            total_wrapped_outstanding: self
+                .wrapped_native_outstanding()
+                .await
+                .unwrap_or(0)
+                .to_string(),
+            total_backing: Self::wrapped_backing(&data).unwrap_or(0).to_string(),
         }
     }
 
@@ -2123,6 +2381,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(minted.validators_count, 2);
+        // Real WNUSA credit: recipient balance + supply invariant.
+        assert_eq!(minted.wrapped_symbol, "WNUSA");
+        assert_eq!(minted.recipient_wrapped_balance, "400");
+        assert_eq!(minted.total_wrapped_outstanding, "400");
+        assert_eq!(minted.total_backing, "400");
+        assert_eq!(
+            bridge.tokens.erc20_balance_amount("0xTOKEN_WNUSA", "0xdest").await.unwrap(),
+            400
+        );
 
         // Unlock above locked bookkeeping rejected, state unchanged.
         assert!(bridge
@@ -2160,6 +2427,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.get_balance("alice").await, Some(750));
+        // Burn debited WNUSA: 400 - 150 = 250 outstanding == backing.
+        assert_eq!(
+            bridge.tokens.erc20_balance_amount("0xTOKEN_WNUSA", "0xdest").await.unwrap(),
+            250
+        );
+        let stats = bridge.get_stats().await;
+        assert_eq!(stats.total_wrapped_outstanding, "250");
+        assert_eq!(stats.total_backing, "250");
         let replay = bridge
             .burn_and_unlock(BurnUnlockRequest {
                 tx_id: "tx1".to_string(),
@@ -2194,8 +2469,176 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(done.status, BridgeStatus::Completed));
+        assert_eq!(done.wrapped_burned, "250");
+        assert_eq!(done.total_wrapped_outstanding, "0");
+        assert_eq!(done.total_backing, "0");
         assert_eq!(state.get_balance("alice").await, Some(1_000));
         assert_eq!(state.get_balance(BRIDGE_ESCROW).await, Some(0));
+        assert_eq!(
+            bridge.tokens.erc20_balance_amount("0xTOKEN_WNUSA", "0xdest").await.unwrap(),
+            0
+        );
+    }
+
+    fn mint_req(tx_id: &str, claim_id: &str, to: &str, amount: u128) -> MintWrappedRequest {
+        MintWrappedRequest {
+            tx_id: tx_id.to_string(),
+            to_chain: Chain::Ethereum,
+            to_address: to.to_string(),
+            amount: amount.to_string(),
+            operator: Some(addr(11)),
+            claim_id: Some(claim_id.to_string()),
+            source_chain: Some("NUSA".to_string()),
+            signatures: claim_sigs("mint", tx_id, claim_id, to, amount, "NUSA"),
+            light_client: None,
+        }
+    }
+
+    async fn wnusa(bridge: &BridgeService, holder: &str) -> u128 {
+        bridge
+            .tokens
+            .erc20_balance_amount("0xTOKEN_WNUSA", holder)
+            .await
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn mint_wrapped_credits_balance_invariant_and_rejects_double_and_unauthorized() {
+        setup_env();
+        let state = Arc::new(WorldState::new_in_memory());
+        state.set_balance("alice", 1_000).await;
+        let bridge = BridgeService::new(state.clone());
+        bridge.lock_assets(lock_req("txw", "alice", 400)).await.unwrap();
+        assert_eq!(wnusa(&bridge, "0xdest").await, 0);
+
+        // Unauthorized: non-operator submitter, and single-signature
+        // threshold failure — no wrapped credit either way.
+        let mut req = mint_req("txw", "claim-w1", "0xdest", 400);
+        req.operator = Some(addr(99));
+        assert!(bridge.mint_wrapped(req).await.is_err());
+        let mut req = mint_req("txw", "claim-w1", "0xdest", 400);
+        req.signatures.truncate(1);
+        assert!(bridge.mint_wrapped(req).await.is_err());
+        assert_eq!(wnusa(&bridge, "0xdest").await, 0);
+        let stats = bridge.get_stats().await;
+        assert_eq!(stats.total_wrapped_outstanding, "0");
+        assert_eq!(stats.total_backing, "0");
+
+        // Authorized mint credits WNUSA; outstanding == backing.
+        let minted = bridge.mint_wrapped(mint_req("txw", "claim-w1", "0xdest", 400)).await.unwrap();
+        assert_eq!(wnusa(&bridge, "0xdest").await, 400);
+        assert_eq!(minted.total_wrapped_outstanding, minted.total_backing);
+        assert_eq!(
+            wnusa(&bridge, &wrapped_reserve_account(WRAPPED_NATIVE_SYMBOL)).await,
+            wrapped_native_cap() - 400
+        );
+
+        // Double-mint with a fresh claim id and valid signatures is
+        // rejected; balance and invariant unchanged.
+        let err = bridge
+            .mint_wrapped(mint_req("txw", "claim-w2", "0xdest", 400))
+            .await
+            .unwrap_err();
+        assert!(err.contains("double-mint"), "unexpected: {}", err);
+        assert_eq!(wnusa(&bridge, "0xdest").await, 400);
+        let stats = bridge.get_stats().await;
+        assert_eq!(stats.total_wrapped_outstanding, "400");
+        assert_eq!(stats.total_backing, "400");
+
+        // Unlock without burning wrapped is impossible: a holder
+        // with no WNUSA cannot unlock native.
+        let err = bridge
+            .burn_and_unlock(BurnUnlockRequest {
+                tx_id: "txw".to_string(),
+                from_address: "mallory".to_string(),
+                to_address: "alice".to_string(),
+                amount: "400".to_string(),
+                wrapped_token_id: minted.wrapped_token_id.clone(),
+                operator: Some(addr(11)),
+                claim_id: Some("claim-w-unlock-mallory".to_string()),
+                source_chain: Some("Ethereum".to_string()),
+                signatures: claim_sigs(
+                    "unlock", "txw", "claim-w-unlock-mallory", "alice", 400, "Ethereum",
+                ),
+                light_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("insufficient wrapped"), "unexpected: {}", err);
+        assert_eq!(state.get_balance("alice").await, Some(600));
+        assert_eq!(state.get_balance(BRIDGE_ESCROW).await, Some(400));
+        assert_eq!(wnusa(&bridge, "0xdest").await, 400);
+
+        // Real holder burns and unlocks; invariant back to zero.
+        let done = bridge
+            .burn_and_unlock(BurnUnlockRequest {
+                tx_id: "txw".to_string(),
+                from_address: "0xdest".to_string(),
+                to_address: "alice".to_string(),
+                amount: "400".to_string(),
+                wrapped_token_id: minted.wrapped_token_id,
+                operator: Some(addr(11)),
+                claim_id: Some("claim-w-unlock".to_string()),
+                source_chain: Some("Ethereum".to_string()),
+                signatures: claim_sigs("unlock", "txw", "claim-w-unlock", "alice", 400, "Ethereum"),
+                light_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(done.wrapped_burned, "400");
+        assert_eq!(wnusa(&bridge, "0xdest").await, 0);
+        assert_eq!(state.get_balance("alice").await, Some(1_000));
+        let stats = bridge.get_stats().await;
+        assert_eq!(stats.total_wrapped_outstanding, "0");
+        assert_eq!(stats.total_backing, "0");
+    }
+
+    #[tokio::test]
+    async fn mint_wrapped_rejects_counterfeit_front_run_token() {
+        setup_env();
+        let state = Arc::new(WorldState::new_in_memory());
+        state.set_balance("alice", 1_000).await;
+        let bridge = BridgeService::new(state.clone());
+        // Attacker front-run of WNUSA is now rejected at creation
+        // (reserved symbol); simulate a legacy counterfeit that predates
+        // the reservation via the system path to prove mint still
+        // fail-closes on it.
+        assert!(bridge
+            .tokens
+            .create_token(CreateTokenRequest {
+                creator: Some("mallory".to_string()),
+                name: "Fake Wrapped".to_string(),
+                symbol: WRAPPED_NATIVE_SYMBOL.to_string(),
+                total_supply: 1_000_000,
+                token_type: "ERC20".to_string(),
+                decimals: Some(NATIVE_DECIMALS),
+            })
+            .await
+            .is_err());
+        bridge
+            .tokens
+            .create_system_token(CreateTokenRequest {
+                creator: Some("mallory".to_string()),
+                name: "Fake Wrapped".to_string(),
+                symbol: WRAPPED_NATIVE_SYMBOL.to_string(),
+                total_supply: 1_000_000,
+                token_type: "ERC20".to_string(),
+                decimals: Some(NATIVE_DECIMALS),
+            })
+            .await
+            .unwrap();
+        bridge.lock_assets(lock_req("txfake", "alice", 400)).await.unwrap();
+        let err = bridge
+            .mint_wrapped(mint_req("txfake", "claim-fake", "0xdest", 400))
+            .await
+            .unwrap_err();
+        assert!(err.contains("counterfeit"), "unexpected: {}", err);
+        assert_eq!(wnusa(&bridge, "0xdest").await, 0);
+        // Tx remains Locked (not consumed by the failed mint).
+        assert!(matches!(
+            bridge.get_transaction("txfake").await.unwrap().status,
+            BridgeStatus::Locked
+        ));
     }
 
     #[tokio::test]
@@ -2383,7 +2826,8 @@ mod tests {
             merkle_proof: external_merkle_proof("ext-test", &[unlock_event], 0).unwrap(),
             event_height: Some(12),
         };
-        let bridge_unlock = BridgeService::with_checkpoint(state.clone(), Some(cp2));
+        let bridge_unlock =
+            BridgeService::with_deps(state.clone(), bridge.tokens.clone(), Some(cp2));
         bridge_unlock.restore(bridge.snapshot().await).await.unwrap();
 
         // Cross-action signature ("mint" instead of "unlock") must fail.
