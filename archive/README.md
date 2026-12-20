@@ -22,8 +22,12 @@ states what that requires. Per Zahran's direction (2026-12-20 evening),
 quarantine is a fix-and-restore queue, not a permanent home: every item
 below is to be fixed, wired, and tested back into the tree in daily
 batches, until no unused code remains. Revived so far: `web3-client/`, `monitoring/`, `pq-ffi/` (batch 1) and
-executor variants + benchmarks (batch 2), same evening. Remaining: `scripts/` only (generators that recreate fake executors;
-awaiting Zahran's decision: delete permanently or rewrite honestly).
+executor variants + benchmarks (batch 2), same evening. Remaining after batch 3: `scripts/` only. Batch 4 (2026-12-20) rewrote
+those generators as the honest measured optimizer
+`scripts/executor_optimizer.py`; the archive is now empty of code items
+in the canonical local tree. Copies of revived items may still exist on
+the remote because the snapshot push cannot delete paths; physical
+deletion awaits a regular git push.
 Batch 3 (2026-12-20) revived `kms/` as a secure rewrite and wired all
 16 Go packages into `l1-core/cmd/nusa`; see
 `CHANGES-DEQUARANTINE3-20DES.md`.
@@ -177,8 +181,12 @@ it regenerates `state_cache.rs` / `block_stm_optimized.rs`, which are
 orphan-but-not-fake (audit C1/C3) and outside this slice — flagged for a
 later decision.
 
-Revive condition: none; optimization work happens in the real executor
-with finalized-TPS measurement.
+Revived 2026-12-20 (de-quarantine batch 4): rewritten as
+`scripts/executor_optimizer.py`, which measures executor variants on
+identical signed tx sets, verifies outcome equivalence, and recommends
+a variant only above a margin threshold. The three old script names now
+delegate to it. `ubi-server.service` was not revived: the Go UBI module
+is wired into the l1-core sidecar (batch 3), no separate binary exists.
 
 ---
 

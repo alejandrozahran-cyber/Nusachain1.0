@@ -121,6 +121,52 @@ services:
     networks:
       - nusa-network
 
+  # L3 trading bot loop. Profile-gated: does not start with the default
+  # stack. Start explicitly with:
+  #   docker compose --profile trading up nusa-trading-bot
+  # Dry-run by default; live submission additionally requires
+  # TRADING_LIVE_ENABLED=true, DRY_RUN=false, and an explicit operator
+  # private key in the environment. TRADING_KILL_SWITCH=true halts it.
+  nusa-trading-bot:
+    profiles: ["trading"]
+    build:
+      context: ./l3-ai
+      dockerfile: Dockerfile
+    container_name: nusa-trading-bot
+    command: ["python", "src/trading_bot.py"]
+    environment:
+      TRADING_BOT_MODE: "both"
+      NUSA_L1_RPC: "http://nusa-node:8545"
+      RPC_API_KEY: "${RPC_API_KEY:-}"
+      L3_API_KEY: "${L3_API_KEY:-}"
+      ALLOWED_RECIPIENTS: "${ALLOWED_RECIPIENTS:-}"
+      DRY_RUN: "${DRY_RUN:-true}"
+      TRADING_LIVE_ENABLED: "${TRADING_LIVE_ENABLED:-false}"
+      TRADING_KILL_SWITCH: "${TRADING_KILL_SWITCH:-false}"
+      TRADING_LOOP_INTERVAL_SECS: "${TRADING_LOOP_INTERVAL_SECS:-60}"
+      TRADING_MAX_POSITION: "${TRADING_MAX_POSITION:-1000000}"
+      TRADING_MAX_DAILY_LOSS: "${TRADING_MAX_DAILY_LOSS:-100}"
+      MAX_TRADE_AMOUNT: "${MAX_TRADE_AMOUNT:-1000000}"
+      MAX_DAILY_VOLUME: "${MAX_DAILY_VOLUME:-10000000}"
+      TRADING_POOL_ID: "${TRADING_POOL_ID:-}"
+      NUSA_CHAIN_ID: "${NUSA_CHAIN_ID:-1313376900}"
+      CHAIN_ID: "${CHAIN_ID:-1313376900}"
+      NUSA_AI_PORT: "8001"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    depends_on:
+      - nusa-node
+    networks:
+      - nusa-network
+
   # Scrapes the node's real GET /metrics (nusa_block_height,
   # nusa_tx_total). Config + dashboard live in monitoring/; see
   # monitoring/README.md. Localhost-only: Prometheus has no auth.

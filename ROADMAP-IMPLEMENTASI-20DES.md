@@ -18,9 +18,15 @@ hidup lagi dengan fix + tes. De-karantina batch 2 (selesai, lihat
 `CHANGES-DEQUARANTINE3-20DES.md`): kms ditulis ulang aman dari nol
 (BIP39 acak, Ed25519, keyfile scrypt+AES-256-GCM kompatibel
 wallet-app) dan 16 package Go orphan di-wire ke sidecar cmd/nusa
-sebagai modul non-otoritatif dengan tes. Antrean archive tersisa:
-`archive/scripts/` (generator executor palsu — keputusan Zahran:
-hapus permanen atau tulis ulang sebagai optimizer jujur).
+sebagai modul non-otoritatif dengan tes. De-karantina batch 4
+(selesai, lihat `CHANGES-DEQUARANTINE4-20DES.md`): generator executor
+palsu di `archive/scripts/` ditulis ulang sebagai optimizer jujur
+`scripts/executor_optimizer.py` (ukur ekuivalensi + timing, rekomendasi
+hanya di atas ambang margin) dan L3 trading bot mendapat loop polling
+dry-run-default dengan kill switch + batas posisi/rugi harian, ter-deploy
+via compose profile `trading`. Archive kini kosong dari item kode di
+tree lokal kanonis; salinan lama di remote menunggu penghapusan fisik
+via git push biasa (snapshot push tidak bisa menghapus path).
 
 Ukuran: S = kecil (jam), M = menengah (hari), L = besar (minggu+).
 Kolom "Butuh Zahran" = keputusan/kredensial/dependensi eksternal yang
@@ -37,7 +43,7 @@ tidak boleh diputuskan sepihak.
 | 2.5 | Bridge: `mint_wrapped` kredit nyata | Committee-attested deposit EVM→Nusa (B5/B12) | `mint_wrapped` masih bookkeeping, tidak mengkredit saldo wrapped | S–M | — |
 | 2.6 | Bridge: vault Solidity + relayer withdraw | Relayer deposit satu arah | Kontrak vault di EVM + relayer withdraw Nusa→EVM, atau nyatakan resmi deposit-only | L | Keputusan arah bridge + chain EVM target + dana gas/kunci deployer |
 | 2.7 | Bridge: pisah seed committee | Threshold ≥2 co-signer di kode | Semua seed relayer di satu host (env) — threshold belum desentralisasi nyata | M | Host/operator terpisah untuk tiap co-signer |
-| 2.8 | L3 trading bot loop + deploy | Kode bot + client L3 (A23) | Tidak ada loop, tidak di-deploy (Dockerfile hanya watchdog auditor) | M | Strategi/risk limit bot; apakah bot boleh kirim transaksi nyata di testnet |
+| 2.8 | ~~L3 trading bot loop + deploy~~ SELESAI de-karantina batch 4 | Loop polling dry-run-default, kill switch, batas posisi/rugi harian, compose profile `trading`, tes mock | Live trading tetap butuh keputusan + testnet hidup | M | Apakah bot boleh kirim transaksi nyata di testnet (TRADING_LIVE_ENABLED) |
 | 2.9 | AI contract auditor nyata | 3 regex, confidence hardcoded (D12) | Analisis nyata atau turunkan klaim jadi linter sederhana | M | — (turunkan klaim = S) |
 | 2.10 | PQ selaras di L3/wallet | Dilithium2 tx v2 + signed module request, default OFF | Signing PQ di L3 Python + web wallet; kebijakan `NUSA_REQUIRE_PQ` konsisten (L3 Ed25519-only bisa tertolak bila PQ wajib) | M | Kebijakan: PQ wajib atau opsional |
 | 2.11 | Block-STM / parallel executor aman | Kode ada (C1/C2), produksi sequential | Parallel executor tanpa signature check — wiring aman butuh verifikasi tanda tangan + determinisme + benchmark finalized sebelum/ sesudah | L | — |

@@ -1,4 +1,5 @@
 #!/bin/sh
-# Quarantined in Wave 1 (20 Dec 2026): moved to archive/scripts/implement-aggressive-cache.sh. See archive/README.md. Do not use.
-echo 'quarantined: disabled' >&2
-exit 1
+# Replaced 20 Dec 2026 (de-quarantine batch 4): this script used to
+# generate fake executor code. It now delegates to the honest measured
+# optimizer; see scripts/executor_optimizer.py.
+exec python3 "$(dirname "$0")/executor_optimizer.py" "$@"

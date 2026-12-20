@@ -418,8 +418,202 @@ class AITradingBot:
         }
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+class TradingLoop:
+    """Autonomous polling loop around AITradingBot.
+
+    Safety model (fail-closed):
+    - Dry-run by default. Live submission requires BOTH
+      TRADING_LIVE_ENABLED=true in the environment AND a client whose
+      dry_run is False (which itself requires an explicit private key).
+      The loop passes dry_run=True to execute_trade in every other case,
+      and execute_trade/client dry-run is monotonic on top of that.
+    - Kill switch: TRADING_KILL_SWITCH=true (checked every iteration,
+      so flipping it stops the next iteration) halts before any fetch.
+    - Hard limits: max open position (base units), max daily loss
+      (quote units, realized + unrealized mark-to-market), plus the
+      bot's existing per-trade and daily-volume limits.
+    - Structured JSON logging, one line per iteration.
+    """
+
+    def __init__(
+        self,
+        bot: "AITradingBot",
+        interval_secs: Optional[float] = None,
+        max_position: Optional[int] = None,
+        max_daily_loss: Optional[float] = None,
+        min_confidence: float = 0.7,
+        clock=time.time,
+        sleeper=time.sleep,
+        logger=None,
+    ) -> None:
+        self.bot = bot
+        self.interval_secs = float(
+            interval_secs
+            if interval_secs is not None
+            else os.getenv("TRADING_LOOP_INTERVAL_SECS", "60")
+        )
+        if self.interval_secs <= 0:
+            raise ValueError("TRADING_LOOP_INTERVAL_SECS must be > 0")
+        self.max_position = int(
+            max_position
+            if max_position is not None
+            else os.getenv("TRADING_MAX_POSITION", "1000000")
+        )
+        if self.max_position <= 0:
+            raise ValueError("TRADING_MAX_POSITION must be > 0")
+        self.max_daily_loss = float(
+            max_daily_loss
+            if max_daily_loss is not None
+            else os.getenv("TRADING_MAX_DAILY_LOSS", "100")
+        )
+        if self.max_daily_loss <= 0:
+            raise ValueError("TRADING_MAX_DAILY_LOSS must be > 0")
+        self.min_confidence = float(min_confidence)
+        self.clock = clock
+        self.sleeper = sleeper
+        self.logger = logger
+        self.position_amount = 0  # base units currently held (simulated in dry-run)
+        self.position_entry_price: Optional[float] = None
+        self.realized_pnl = 0.0  # quote units
+        self.halted = False
+        self.halt_reason: Optional[str] = None
+
+    @property
+    def live_enabled(self) -> bool:
+        return _env_bool("TRADING_LIVE_ENABLED", False) and not self.bot.client.dry_run
+
+    def _log(self, event: Dict[str, Any]) -> None:
+        if self.logger is not None:
+            self.logger(event)
+        else:
+            import json as _json
+
+            print(_json.dumps({"service": "nusa-l3-trading-loop", **event}), flush=True)
+
+    def _unrealized_pnl(self, price: Optional[float]) -> float:
+        if price is None or self.position_amount <= 0 or self.position_entry_price is None:
+            return 0.0
+        return (price - self.position_entry_price) * (
+            self.position_amount / BASE_UNITS_PER_NUSA
+        )
+
+    def _halt(self, reason: str) -> Dict[str, Any]:
+        self.halted = True
+        self.halt_reason = reason
+        event = {"event": "halted", "reason": reason, "ts": int(self.clock())}
+        self._log(event)
+        return {"action": "halted", "reason": reason}
+
+    def run_once(self) -> Dict[str, Any]:
+        if self.halted:
+            return {"action": "halted", "reason": self.halt_reason}
+        if _env_bool("TRADING_KILL_SWITCH", False):
+            return self._halt("kill switch TRADING_KILL_SWITCH is on")
+
+        snapshot = self.bot.fetch_market_snapshot()
+        analysis = snapshot.get("analysis") or {}
+        signal = analysis.get("signal", "HOLD")
+        confidence = float(analysis.get("confidence") or 0.0)
+        price = snapshot.get("spot_price") or snapshot.get("oracle_price_usd")
+        dry_run = not self.live_enabled
+
+        total_pnl = self.realized_pnl + self._unrealized_pnl(price)
+        if total_pnl <= -self.max_daily_loss:
+            return self._halt(
+                f"max daily loss reached: pnl {total_pnl:.4f} <= -{self.max_daily_loss}"
+            )
+
+        result: Dict[str, Any] = {
+            "action": "hold",
+            "signal": signal,
+            "confidence": confidence,
+            "price": price,
+            "position_amount": self.position_amount,
+            "realized_pnl": self.realized_pnl,
+            "dry_run": dry_run,
+        }
+        if confidence < self.min_confidence or price is None:
+            self._log({"event": "iteration", **result, "ts": int(self.clock())})
+            return result
+
+        if signal == "BUY":
+            room = self.max_position - self.position_amount
+            amount = min(room, self.bot.effective_max_trade_amount())
+            if amount <= 0:
+                result["action"] = "rejected_max_position"
+                self._log({"event": "iteration", **result, "ts": int(self.clock())})
+                return result
+            receipt = self.bot.execute_trade(
+                mode="dex", token_in="NUSA", amount_in=int(amount), dry_run=dry_run
+            )
+            # Weighted-average entry price for the enlarged position.
+            prev_value = (self.position_entry_price or price) * self.position_amount
+            self.position_amount += int(amount)
+            self.position_entry_price = (prev_value + price * amount) / self.position_amount
+            result.update(
+                action="buy", amount_in=int(amount), receipt=receipt,
+                position_amount=self.position_amount,
+            )
+        elif signal == "SELL" and self.position_amount > 0:
+            amount = min(self.position_amount, self.bot.effective_max_trade_amount())
+            receipt = self.bot.execute_trade(
+                mode="dex", token_in="NUSA", amount_in=int(amount), dry_run=dry_run
+            )
+            entry = self.position_entry_price or price
+            self.realized_pnl += (price - entry) * (amount / BASE_UNITS_PER_NUSA)
+            self.position_amount -= int(amount)
+            if self.position_amount == 0:
+                self.position_entry_price = None
+            result.update(
+                action="sell", amount_in=int(amount), receipt=receipt,
+                position_amount=self.position_amount,
+                realized_pnl=self.realized_pnl,
+            )
+
+        self._log({"event": "iteration", **result, "ts": int(self.clock())})
+        return result
+
+    def run(
+        self,
+        max_iterations: Optional[int] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> int:
+        """Poll until halted, stopped, or max_iterations reached."""
+        iterations = 0
+        while not self.halted:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if max_iterations is not None and iterations >= max_iterations:
+                break
+            try:
+                self.run_once()
+            except Exception as exc:  # keep loop alive on transient RPC errors
+                self._log(
+                    {"event": "iteration_error", "error": str(exc),
+                     "ts": int(self.clock())}
+                )
+            iterations += 1
+            if self.halted:
+                break
+            if max_iterations is not None and iterations >= max_iterations:
+                break
+            if stop_event is not None:
+                stop_event.wait(self.interval_secs)
+            else:
+                self.sleeper(self.interval_secs)
+        return iterations
+
+
 nusa_client = NusaClient()
 bot = AITradingBot(nusa_client)
+trading_loop = TradingLoop(bot)
 
 if FastAPI is not None:
     app = FastAPI(title="NUSA AI Trading", version="0.3.0")
@@ -432,6 +626,9 @@ if FastAPI is not None:
             "status": "healthy",
             "service": "nusa-l3-trading",
             "dry_run": nusa_client.dry_run,
+            "loop_halted": trading_loop.halted,
+            "loop_live_enabled": trading_loop.live_enabled,
+            "position_amount": trading_loop.position_amount,
         }
 
     @app.get("/market")
@@ -481,7 +678,21 @@ else:  # pragma: no cover
 
 
 if __name__ == "__main__":
-    if uvicorn is None or app is None:
-        raise RuntimeError("fastapi and uvicorn are required to run the HTTP server")
-    port = int(os.getenv("NUSA_AI_PORT", "8000"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    # TRADING_BOT_MODE: api (default, HTTP only), loop (polling only),
+    # both (loop thread + HTTP). The loop itself is dry-run unless
+    # TRADING_LIVE_ENABLED=true and the client is live (see TradingLoop).
+    mode = os.getenv("TRADING_BOT_MODE", "api").strip().lower()
+    if mode not in ("api", "loop", "both"):
+        raise RuntimeError(f"invalid TRADING_BOT_MODE {mode!r}; expected api|loop|both")
+    if mode in ("loop", "both") or _env_bool("TRADING_LOOP_ENABLED", False):
+        if mode == "loop":
+            trading_loop.run()
+        else:
+            threading.Thread(
+                target=trading_loop.run, name="trading-loop", daemon=True
+            ).start()
+    if mode in ("api", "both"):
+        if uvicorn is None or app is None:
+            raise RuntimeError("fastapi and uvicorn are required to run the HTTP server")
+        port = int(os.getenv("NUSA_AI_PORT", "8000"))
+        uvicorn.run(app, host="0.0.0.0", port=port)
