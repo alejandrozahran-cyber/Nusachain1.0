@@ -8,7 +8,13 @@ di sini sebagai pekerjaan tersisa. Tidak ada fitur yang dipalsukan.
 
 Wave 1 (selesai, lihat `CHANGES-WAVE1-20DES.md`): pembersihan klaim,
 fix permukaan/auth/route, frontend jujur, karantina kode
-berbahaya/yatim ke `archive/`.
+berbahaya/yatim ke `archive/`. Arahan Zahran 20 Des malam: karantina
+adalah antrean fix-and-restore — semua terimplementasi dan terintegrasi,
+tidak ada kode tidak terpakai. De-karantina batch 1 (selesai, lihat
+`CHANGES-DEQUARANTINE1-20DES.md`): web3-client, monitoring, pq-ffi
+hidup lagi dengan fix + tes. Antrean de-karantina berikutnya: kms
+tulis ulang aman, executor variants eksekusi nyata, benchmark
+pengukuran nyata, 16 package Go orphan di-wire satu-satu.
 
 Ukuran: S = kecil (jam), M = menengah (hari), L = besar (minggu+).
 Kolom "Butuh Zahran" = keputusan/kredensial/dependensi eksternal yang
@@ -33,7 +39,7 @@ tidak boleh diputuskan sepihak.
 | 2.13 | Explorer indexer + API Pages | Backend proxy RPC + cache (A17), frontend jujur (Wave 1) | Indexer nyata (proposer asli dari backend), konfigurasi API agar GitHub Pages tidak offline default | M | Hosting API explorer (domain/server) |
 | 2.14 | Web wallet eth_*/Add Network teruji live | Native signing nyata, chain-id diverifikasi (Wave 1); adapter `eth_*` di node (A8) | Uji Add Network + transfer dari MetaMask/Trust ke RPC testnet hidup; wallet eth_* penuh | M | RPC testnet hidup (lihat 3.5) |
 | 2.15 | CI: Python L3 + docker build + integration | CI Rust/Go/Node (B15) | Test Python L3, docker build, integration stack di CI; Go toolchain untuk `go build ./...` l1-core | M | — |
-| 2.16 | Grafana/Prometheus: betulkan atau cabut | Compose grafana tanpa datasource ter-mount; service Prometheus tidak ada (D16); `monitoring/` sudah dikarantina Wave 1 | Metrics endpoint nyata + datasource, atau cabut dari compose | M | Keputusan: observability dipertahankan atau dicabut |
+| 2.16 | ~~Grafana/Prometheus~~ SELESAI de-karantina batch 1 | Prometheus scrape `/metrics` node, Grafana datasource+dashboard seri nyata, tes wiring statis | Verifikasi stack hidup saat Docker tersedia | S | — |
 | 2.17 | GameFi achievement | Struct `Achievement` + `Player.achievements` (C12) | Tidak ada route buat, kriteria unlock, sumber dana reward | S (setelah keputusan) | (a) siapa buat achievement + set reward, (b) apa yang meng-unlock, (c) sumber payout + cap |
 | 2.18 | Privacy legacy + contract call + stub D lain | Shielded pool STARK gated OFF (A13); legacy `/privacy/*` 501, `/v1/contract/call` balas `[1,2,3,4]`, `aes.rs` XOR demo, `upgrade.rs` ganti string, flashloan tanpa callback, zkvm compress 501 | Implementasi nyata per item atau hapus endpoint + klaimnya | M per item | Prioritas mana yang dipertahankan |
 | 2.19 | Governance diperkuat | Escrow + cancel wired (Wave 1), 1 akun 1 suara, quorum default 1 | Bobot stake/snapshot, quorum nyata untuk nilai riil | M | Parameter governance (quorum, bobot) |

@@ -1,0 +1,147 @@
+# NusaChain web3 client
+
+Zero-dependency Node.js (>= 18) client for the NusaChain JSON-RPC
+surface, revived 2026-12-20 from the quarantined legacy scripts
+(`archive/README.md` §4). The old scripts (axios/ethers/web3, no signing,
+stale methods like `nusa_tokenInfo`, a fake `deploy-contract`) are gone;
+this is a single ESM library, `index.mjs`, using only Node built-ins and
+`fetch`. Native Ed25519 signing reuses `../wallet-app/lib.mjs`.
+
+**Native transfers only.** NusaChain has no EVM. There is no contract
+deployment or contract call support, no `eth_sendTransaction`, and no
+unlocked accounts (`eth_accounts` is always `[]`). `eth_call`,
+`eth_getStorageAt` and `eth_createAccessList` surface the node's honest
+JSON-RPC error (`-32000`, "NusaChain has no EVM: ...").
+
+## Units
+
+| Unit | Meaning |
+|---|---|
+| native base unit | smallest on-chain unit; **1 NUSA = 10^12** |
+| wei (eth adapter) | native base units × 10^6, so 1 NUSA = 10^18 wei |
+
+Amounts in this library are `BigInt` native base units unless a name
+says `Wei` or `Nusa`. Helpers: `parseNusa("1.5") -> 1500000000000n`,
+`formatNusa(1500000000000n) -> "1.5"`, `nativeToWei`, `weiToNative`
+(throws below native precision, like the node).
+
+Accounts have two forms of the same 20 bytes: `nusa1...` (bech32) and
+`0x...`. `toNusaAddress` / `toEthAddress` convert; most methods accept
+either form.
+
+## Usage
+
+```js
+import { NusaClient, parseNusa, formatNusa, keypairFromSeed } from "./index.mjs";
+
+const client = new NusaClient({
+  rpcUrl: "http://127.0.0.1:8545",   // default
+  expectedChainId: 1313376900,       // default mainnet; 1313376901 = testnet
+});
+
+console.log(await client.getChainId());                    // 1313376900
+console.log(formatNusa(await client.getBalanceNative("nusa1..."))); // "1.5"
+
+// Ed25519 (native v1): fetches sequence, verifies chain id, signs
+// locally, submits via nusa_sendRawTx.
+const keypair = keypairFromSeed(seed32Bytes); // your key, never hardcoded
+const sent = await client.sendTransfer({
+  keypair, to: "nusa1...", amountNative: parseNusa("0.25"),
+}); // fee defaults to 1000 native base units
+console.log(sent.hash);
+
+// secp256k1 (v3 wallet-compat): EIP-1559 by default (type: 0 for
+// legacy EIP-155), submitted via eth_sendRawTransaction. The charged
+// fee is the fixed 1000 native base units; gas params only cover it.
+const sentEth = await client.sendEthTransfer({
+  privateKey: process.env.NUSA_SECP256K1_PRIVATE_KEY_HEX,
+  to: "0x...", amountNative: parseNusa("1"),
+});
+console.log(sentEth.hash);
+```
+
+Signing helpers verify the node's chain id against `expectedChainId`
+**before** signing and throw `ChainIdMismatchError` on mismatch —
+nothing is signed or sent. Pass `expectedChainId: null` only if you
+deliberately want to sign for whatever chain the node reports.
+
+Offline signing is also exported: `buildSignedTx` (Ed25519, from
+wallet-app), `buildEthTransferTx` (secp256k1), `secp256k1Account`,
+`keccak256`, plus address/unit helpers. Externally signed raw txs can be
+submitted with `sendRawTx` (native) or `sendRawTransaction` (Ethereum
+legacy/EIP-1559 transfer, e.g. from MetaMask).
+
+## RPC coverage
+
+Exactly the node's surface (`src/rpc/server.rs`); quantities are
+returned as `BigInt`, chain id / net version as `Number`.
+
+| Library | RPC |
+|---|---|
+| `getChainId`, `netVersion`, `clientVersion`, `netListening`, `syncing`, `accounts`, `blockNumber` | `eth_chainId`, `net_version`, `web3_clientVersion`, `net_listening`, `eth_syncing`, `eth_accounts`, `eth_blockNumber` |
+| `gasPrice`, `maxPriorityFeePerGas` | `eth_gasPrice`, `eth_maxPriorityFeePerGas` (wei) |
+| `getBalanceWei`, `getTransactionCount`, `estimateGas`, `getCode` | `eth_getBalance`, `eth_getTransactionCount`, `eth_estimateGas`, `eth_getCode` |
+| `sendRawTransaction`, `getTransactionByHash`, `getTransactionReceipt`, `getBlockByNumber`, `getBlockByHash` | same-named `eth_*` |
+| `ethCall`, `getStorageAt`, `createAccessList` | `eth_call`, `eth_getStorageAt`, `eth_createAccessList` — always the node's no-EVM error |
+| `getBalanceNative`, `getSequence`, `getMempoolSize` | `nusa_getBalance`, `nusa_getSequence`, `nusa_getMempoolSize` |
+| `sendRawTx`, `sendTx`, `getTx`, `getBlock`, `getLatestBlock`, `faucet` | `nusa_sendRawTx`, `nusa_sendTx`, `nusa_getTx`, `nusa_getBlock`, `nusa_getLatestBlock`, `nusa_faucet` |
+| `call(method, params)` | raw JSON-RPC escape hatch |
+
+Notes and honest limits:
+
+- JSON-RPC errors throw `RpcError` with the node's `code`, `message`,
+  `data`, plus `method` (and `httpStatus` for transport failures).
+- `estimateGas` is always 21000 for a plain transfer; call data or a
+  missing `to` (deployment) gets the node's no-EVM error.
+- Historical balances are not available on the node; `getBalanceWei`
+  with an old block number surfaces that error. Unknown block tags are
+  rejected client-side instead of silently meaning "latest".
+- `sendTx` (`nusa_sendTx`) only works when the node runs a trusted RPC;
+  otherwise the node replies "nusa_sendTx disabled; use
+  nusa_sendRawTx". Prefer `sendTransfer` / `sendRawTx`.
+- `faucet` is dev-only: the node must run with `FAUCET_ENABLED=true`
+  (never on mainnet) and enforces its own cap/cooldown.
+- `waitForReceipt(hash)` polls `eth_getTransactionReceipt`.
+
+## secp256k1 signing, honestly
+
+Node's `crypto` has secp256k1 ECDH and ECDSA, but it cannot sign a
+Keccak-256 prehash: `crypto.sign(null, digest, ecKey)` silently hashes
+the input with SHA-256 first (verified experimentally), which would
+produce signatures the node rejects. So `buildEthTransferTx` does
+ECDSA itself: RFC 6979 deterministic nonces (HMAC-SHA256 from
+`node:crypto`), BigInt curve arithmetic, low-s normalisation, and a
+pure-JS Keccak-256 (OpenSSL's `keccak-256` is not present on every
+Node build). It is verified in `test.mjs` against the EIP-155 example
+transaction byte-for-byte. Caveat: BigInt arithmetic is **not
+constant-time** — same caveat as other pure-JS signers; only sign on a
+machine you trust, and prefer a hardware/external wallet
+(`sendRawTransaction` pass-through) for serious keys.
+
+One node quirk is worked around: a signature whose `r` or `s` has a
+leading zero byte is rejected by the node's decoder/reconstruction, so
+the signer takes the next RFC 6979 candidate in that rare case instead
+of emitting an unusable tx.
+
+## Examples
+
+```sh
+node examples/chain-info.mjs
+node examples/check-balance.mjs nusa1...        # or 0x...
+NUSA_PRIVATE_KEY_SEED_HEX=<64 hex> node examples/send-transfer.mjs nusa1... 0.25
+NUSA_SECP256K1_PRIVATE_KEY_HEX=<64 hex> node examples/send-transfer.mjs 0x... 1
+```
+
+Environment: `NUSA_RPC_URL` (default `http://127.0.0.1:8545`),
+`NUSA_CHAIN_ID` (expected chain id). Keys come from the environment
+only — never hardcode or commit a key.
+
+## Tests
+
+```sh
+npm test   # node test.mjs — offline, mock JSON-RPC + one HTTP round-trip
+```
+
+Covers RPC encoding, error surfacing, balance scaling, Ed25519 and
+secp256k1 signing determinism/addresses (incl. the EIP-155 vector), and
+chain-id mismatch refusal on both signing paths.

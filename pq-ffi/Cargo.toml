@@ -1,7 +1,21 @@
 [package]
-name = "quarantined-pq-ffi"
-version = "0.0.0"
+name = "nusa-pq-ffi"
+version = "0.1.0"
 edition = "2021"
+description = "C FFI for Ed25519, Dilithium and SPHINCS+ detached signatures (Nusachain1.0)"
+license = "MIT OR Apache-2.0"
 
 [lib]
-path = "src/lib.rs"
+name = "nusa_pq"
+# cdylib for C/Flutter consumers, rlib so Rust consumers, tests and the
+# pq_roundtrip example can link the same exported symbols.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+# Pre-standard Dilithium / SPHINCS+ (PQClean via pqcrypto), NOT FIPS 204
+# ML-DSA / FIPS 205 SLH-DSA. See README.md.
+pqcrypto-dilithium = "0.5"
+pqcrypto-sphincsplus = "0.7"
+pqcrypto-traits = "0.3"
+rand_core = { version = "0.6", features = ["getrandom"] }

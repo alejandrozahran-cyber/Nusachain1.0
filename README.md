@@ -149,7 +149,8 @@ docker compose up -d --build
 | `nusa-l3-ai` | `nusa-l3-ai` | Internal Docker network (`8000`) | L3 Rollup Watchdog Auditor (trading bot not deployed) |
 | `explorer-backend` | `nusa-explorer` | `127.0.0.1:8090` | Go Block Explorer API & static UI proxy |
 | `postgres` | `nusa-postgres` | Internal Docker network (`5432`) | PostgreSQL L1/L2 state & block storage |
-| `grafana` | `nusa-grafana` | `127.0.0.1:3001` | Monitoring dashboard (`admin` / `GRAFANA_ADMIN_PASSWORD`) |
+| `prometheus` | `nusa-prometheus` | `127.0.0.1:9090` | Scrapes node `GET /metrics` (`nusa_block_height`, `nusa_tx_total`); config in `monitoring/` |
+| `grafana` | `nusa-grafana` | `127.0.0.1:3001` | Monitoring dashboard, provisioned from `monitoring/grafana/` (`admin` / `GRAFANA_ADMIN_PASSWORD`) |
 
 Quick health verification:
 

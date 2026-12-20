@@ -18,7 +18,11 @@ was removed.
 
 To revive any item: it must come back as a real implementation wired into
 a production path with tests, not by moving the file back. Each entry
-states what that requires.
+states what that requires. Per Zahran's direction (2026-12-20 evening),
+quarantine is a fix-and-restore queue, not a permanent home: every item
+below is to be fixed, wired, and tested back into the tree in daily
+batches, until no unused code remains. Revived so far: `web3-client/`,
+`monitoring/`, `pq-ffi/` (de-quarantine batch 1, same evening).
 
 ---
 
@@ -40,33 +44,39 @@ encryption for export, and test vectors — then get it reviewed before
 any real key touches it. Wallets already created with the old code (if
 any) must be treated as compromised and emptied.
 
-## 2. `pq-ffi/` — orphan FFI (audit C6)
+## 2. `pq-ffi/` — orphan FFI (audit C6) — REVIVED 2026-12-20
 
 Formerly `pq-ffi/` (Rust cdylib, Dilithium/SPHINCS+ FFI).
 
 Why quarantined: outside the Cargo workspace, zero tests, and its only
 intended consumer (a Dart/Flutter wallet) no longer exists in this repo.
-Nothing imports it. The root `Cargo.toml` now also lists
-`exclude = ["archive"]` so it can never join the workspace by accident.
 
-Revive condition: a real consumer exists again, the FFI surface gets
-tests (including misuse cases across the unsafe boundary), and it is
-added to the workspace + CI deliberately.
+Revived 2026-12-20 (de-quarantine batch 1): back in the workspace as a
+tested library surface — 10 tests (roundtrip/tamper/misuse/buffer
+protocol), a runnable example consumer, a C header, and a compiled C
+consumer proof. Misleading `dilithium*-aes` aliases now return
+unsupported instead of silently running non-AES code. Honest limit: no
+in-repo production consumer yet; it is a library for external wallets,
+documented as such in `pq-ffi/README.md`. The archived copy was removed.
 
-## 3. `monitoring/` — not deployed, partially uncompilable (audit C10)
+## 3. `monitoring/` — not deployed, partially uncompilable (audit C10) — REVIVED 2026-12-20
 
 Formerly `monitoring/` (`economics.py`, `enterprise_security.go`,
 `metrics.go`, `security.go`).
 
 Why quarantined: referenced by no compose service, no CI job, and no
-Dockerfile; parts do not compile as-is. The live stack's monitoring
-story is Grafana in `docker-compose.yml` (whose datasource/Prometheus
-gaps are a separate audit item, D16 — not fixed here).
+Dockerfile; parts do not compile as-is; economics/security claims were
+invented.
 
-Revive condition: pick one monitoring approach, make it compile, wire it
-into compose + CI, and delete whichever of the two approaches loses.
+Revived 2026-12-20 (de-quarantine batch 1) as real observability config:
+`monitoring/` now holds the Prometheus scrape config (node `/metrics`),
+Grafana provisioning (datasource + dashboard querying only real series
+`nusa_block_height`/`nusa_tx_total`), and a wiring test; compose gained
+a Prometheus service and Grafana points at it. The legacy Go/Python
+code and the fabricated-constant dashboards were deleted, not restored
+(history remains in git). See `monitoring/README.md`.
 
-## 4. `web3-client/` — legacy client (audit C9)
+## 4. `web3-client/` — legacy client (audit C9) — REVIVED 2026-12-20
 
 Formerly `web3-client/` (Node scripts).
 
@@ -75,8 +85,12 @@ usage, superseded by `wallet-app/` (CLI, real signing) and
 `web-wallet/` (browser, real signing). Live doc references
 (`DOCKER_QUICKSTART.md`, `docs/DEX_API.md`) were updated/removed.
 
-Revive condition: none planned. New JS client work belongs in
-`wallet-app/` / `web-wallet/` against the current RPC surface.
+Revived 2026-12-20 per Zahran's direction (everything implemented and
+integrated, no unused code): the archived copy was removed and
+`web3-client/` now contains a real zero-dependency ESM client library
+for the current RPC surface, with Ed25519 signing via `wallet-app/`
+primitives, secp256k1 v3 transfer signing, examples, and offline tests
+(`web3-client/README.md`). The legacy scripts were not restored.
 
 ## 5. `rust-core/` — fake executor variants + simulated state (audit D5–D8)
 

@@ -1,7 +1,7 @@
 # Docker Compose Quick Start
 
-Compose runs the Rust node, PostgreSQL, the Go RPC-proxy explorer, and
-Grafana. The retired `l1-core` and `l3-ai` services are not included.
+Compose runs the Rust node, PostgreSQL, the Go RPC-proxy explorer,
+Prometheus, and Grafana. The retired `l1-core` and `l3-ai` services are not included.
 
 Set a strong, non-empty `RPC_API_KEY` in `.env` before starting; Compose
 fails closed when it is missing. For example, copy `.env.example`, replace
@@ -16,7 +16,8 @@ docker compose up -d --build
 | Rust node RPC | 8545 | JSON-RPC and chain HTTP endpoints |
 | PostgreSQL | 5432 | Node state database |
 | Go explorer | 8090 | Static explorer page and RPC-proxy API |
-| Grafana | 3001 | Monitoring dashboard |
+| Prometheus | 9090 | Scrapes node `/metrics` (localhost only) |
+| Grafana | 3001 | Monitoring dashboard (localhost only) |
 
 Check the node and explorer:
 
@@ -175,15 +176,18 @@ services:
 
 ### Grafana Dashboard
 1. Open http://localhost:3001
-2. Login: `admin` / `admin`
-3. Navigate to **NUSA Chain Dashboard**
+2. Login with `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` from `.env`
+3. Open the provisioned **Nusa Node** dashboard
 
-**Metrics available:**
-- TPS (Transactions Per Second)
-- Block production rate
-- Active validators
-- UBI distribution stats
-- Memory/CPU usage
+Prometheus (http://localhost:9090, localhost only) scrapes the node's
+real `GET /metrics` every 15s. Config lives in `monitoring/`
+(see `monitoring/README.md`).
+
+**Metrics available (the only series the node exports):**
+- `nusa_block_height` — current block height
+- `nusa_tx_total` — cumulative transactions; the dashboard's tx/s panel
+  is the observed `rate(nusa_tx_total[5m])`, not a throughput benchmark
+- `up{job="nusa-node"}` — whether scrapes are succeeding
 
 ### Health Checks
 ```bash
