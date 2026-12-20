@@ -3,11 +3,15 @@ use tokio::sync::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::vm::wasm::WasmVM;
+use crate::vm::wasm::{WasmVM, MAX_WASM_BYTECODE_BYTES};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployRequest {
     pub code: String,  // Base64 or hex encoded WASM bytecode
+    #[serde(default)]
+    pub fee: Option<String>,
+    #[serde(default)]
+    pub deployer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +53,13 @@ impl WasmRpc {
         if code.len() < 4 {
             return Err("WASM code too small (minimum 4 bytes)".to_string());
         }
+        if code.len() > MAX_WASM_BYTECODE_BYTES {
+            return Err(format!(
+                "WASM bytecode exceeds maximum size ({} > {} bytes)",
+                code.len(),
+                MAX_WASM_BYTECODE_BYTES
+            ));
+        }
 
         // Check WASM magic number (0x00 0x61 0x73 0x6d)
         if &code[0..4] != b"\x00asm" {
@@ -85,8 +96,18 @@ impl WasmRpc {
             vec![]
         };
 
-        let vm = self.vm.read().await;
-        let result = vm.execute(&contract_id, &method, params_bytes)?;
+        let (engine, code, gas_limit) = {
+            let vm = self.vm.read().await;
+            let (engine, code) = vm.get_contract_code_and_engine(&contract_id)?;
+            (engine, code, vm.gas_limit())
+        };
+        let cid_exec = contract_id.clone();
+        let method_exec = method.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            WasmVM::execute_code_with_fuel(&engine, &cid_exec, &code, &method_exec, params_bytes, gas_limit)
+        })
+        .await
+        .map_err(|e| format!("wasm execution task failed: {e}"))??;
 
         // Try to interpret result as string, otherwise return hex
         let result_str = String::from_utf8(result.clone())

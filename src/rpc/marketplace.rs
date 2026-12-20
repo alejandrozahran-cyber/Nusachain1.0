@@ -609,6 +609,12 @@ impl NFTMarketplace {
             return Err("NFT already has an active auction".to_string());
         }
 
+        if req.duration == 0 {
+            return Err("Auction duration must be positive".to_string());
+        }
+        let now = crate::core::module_log::deterministic_now_secs().max(0) as u128;
+        let end_time = now.saturating_add(req.duration);
+
         auctions.insert(
             req.nft_id.clone(),
             AuctionItem {
@@ -617,9 +623,7 @@ impl NFTMarketplace {
                 starting_bid: req.starting_bid,
                 current_bid: req.starting_bid,
                 highest_bidder: String::new(),
-                // Pre-existing semantics: `duration` is stored raw in
-                // end_time and not enforced. Unchanged in phase 2.
-                end_time: req.duration,
+                end_time,
                 active: true,
             },
         );
@@ -629,6 +633,7 @@ impl NFTMarketplace {
             "nft_id": req.nft_id,
             "starting_bid": req.starting_bid.to_string(),
             "duration": req.duration,
+            "end_time": end_time,
             "message": "Auction created successfully"
         }))
     }
@@ -647,6 +652,10 @@ impl NFTMarketplace {
             .ok_or_else(|| format!("Auction not found: {}", req.nft_id))?;
         if !auction.active {
             return Err("Auction has ended".to_string());
+        }
+        let now = crate::core::module_log::deterministic_now_secs().max(0) as u128;
+        if now >= auction.end_time {
+            return Err("Auction duration has expired".to_string());
         }
         if req.bid_amount <= auction.current_bid {
             return Err(format!(
@@ -708,12 +717,13 @@ impl NFTMarketplace {
         }))
     }
 
-    /// End auction. With a highest bidder: seller is paid
-    /// `winning_bid - fee` from escrow, the fee goes from escrow to
-    /// `system:marketplace:fees`, and the NFT moves to the winner.
-    /// With no bids the auction is simply deactivated. On any payment
-    /// failure the auction stays active and the NFT does not move.
-    pub async fn end_auction(&self, nft_id: String) -> Result<serde_json::Value, String> {
+    /// End auction once `now >= end_time`, authorized only for the auction
+    /// seller or winning bidder.
+    pub async fn end_auction(
+        &self,
+        nft_id: String,
+        caller: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
         let mut listings = self.listings.write().await;
         let mut auctions = self.auctions.write().await;
         let mut nfts = self.nfts.write().await;
@@ -724,9 +734,28 @@ impl NFTMarketplace {
         if !auction.active {
             return Err("Auction already ended".to_string());
         }
+        let now = crate::core::module_log::deterministic_now_secs().max(0) as u128;
+        if now < auction.end_time {
+            return Err(format!(
+                "Auction has not ended yet (ends at {}, now {})",
+                auction.end_time, now
+            ));
+        }
         let seller = auction.seller.clone();
         let winner = auction.highest_bidder.clone();
         let winning_bid = auction.current_bid;
+        match caller.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) if c == seller || (!winner.is_empty() && c == winner) => {}
+            Some(c) => {
+                return Err(format!(
+                    "403: caller {} is not the auction seller or winner",
+                    c
+                ));
+            }
+            None => {
+                return Err("403: caller (seller or winner) required to end auction".to_string());
+            }
+        }
 
         if winner.is_empty() {
             auctions.get_mut(&nft_id).unwrap().active = false;
@@ -1048,10 +1077,13 @@ mod tests {
         assert_eq!(balance(&state, "carol").await, 1 * NUSA);
         assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 3 * NUSA);
 
-        // End: seller gets 3 - 2.5% from escrow, fee to fee account,
-        // NFT to bob, escrow drained.
+        // Fast-forward auction end_time past now, then end as seller:
+        // seller gets 3 - 2.5% from escrow, fee to fee account, NFT to bob, escrow drained.
+        let mut snap = market.snapshot().await;
+        snap["auctions"][&nft_id]["end_time"] = json!("1");
+        market.restore(snap).await.unwrap();
         let fee = 3 * NUSA * 25 / 1000;
-        market.end_auction(nft_id.clone()).await.unwrap();
+        market.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
         assert_eq!(balance(&state, "seller").await, 3 * NUSA - fee);
         assert_eq!(balance(&state, MARKETPLACE_FEE_ACCOUNT).await, fee);
         assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 0);
@@ -1071,7 +1103,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let res = market.end_auction(nft_id.clone()).await.unwrap();
+        let mut snap = market.snapshot().await;
+        snap["auctions"][&nft_id]["end_time"] = json!("1");
+        market.restore(snap).await.unwrap();
+        let res = market.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
         assert_eq!(res["winner"], json!(null));
         assert_eq!(
             market.get_nft(nft_id).await.unwrap()["owner"],
@@ -1138,7 +1173,10 @@ mod tests {
         assert_eq!(market2.get_listings().await.unwrap()["count"], json!(1));
         assert_eq!(market2.get_auctions().await.unwrap()["count"], json!(1));
 
-        market2.end_auction(nft_id.clone()).await.unwrap();
+        let mut snap = market2.snapshot().await;
+        snap["auctions"][&nft_id]["end_time"] = json!("1");
+        market2.restore(snap).await.unwrap();
+        market2.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
         assert_eq!(
             market2.get_nft(nft_id).await.unwrap()["owner"],
             json!("alice")
@@ -1147,5 +1185,56 @@ mod tests {
 
         // Bad version rejected, state untouched.
         assert!(market2.restore(json!({"v": 99})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn c3_7_auction_time_and_caller_enforcement() {
+        let (state, market, nft_id) = setup().await;
+        state.set_balance("alice", 10 * NUSA).await;
+        state.set_balance("bob", 10 * NUSA).await;
+        market
+            .create_auction(CreateAuctionRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                starting_bid: NUSA,
+                duration: 3600,
+            })
+            .await
+            .unwrap();
+        market
+            .place_bid(PlaceBidRequest {
+                nft_id: nft_id.clone(),
+                bidder: "alice".into(),
+                bid_amount: 2 * NUSA,
+            })
+            .await
+            .unwrap();
+
+        // Cannot close auction before end_time even as seller.
+        assert!(market
+            .end_auction(nft_id.clone(), Some("seller"))
+            .await
+            .is_err());
+
+        // Expire the auction: bids are rejected, non-seller/non-winner cannot end,
+        // winner (or seller) can end cleanly.
+        let mut snap = market.snapshot().await;
+        snap["auctions"][&nft_id]["end_time"] = json!("1");
+        market.restore(snap).await.unwrap();
+        assert!(market
+            .place_bid(PlaceBidRequest {
+                nft_id: nft_id.clone(),
+                bidder: "bob".into(),
+                bid_amount: 3 * NUSA,
+            })
+            .await
+            .is_err());
+        assert!(market
+            .end_auction(nft_id.clone(), Some("attacker"))
+            .await
+            .is_err());
+        assert!(market.end_auction(nft_id.clone(), None).await.is_err());
+        market.end_auction(nft_id.clone(), Some("alice")).await.unwrap();
+        assert_eq!(market.get_nft(nft_id).await.unwrap()["owner"], json!("alice"));
     }
 }

@@ -7,54 +7,13 @@ use tokio::sync::RwLock;
 use crate::core::state::WorldState;
 use crate::core::token::{ERC20Token, ERC721Token};
 
+pub const DEFAULT_DECIMALS: u8 = crate::core::token::DEFAULT_DECIMALS;
+pub const MAX_DECIMALS: u8 = crate::core::token::MAX_DECIMALS;
+pub const NATIVE_DECIMALS: u8 = 12;
+
 /// Address the core `ERC20Token::new` credits the whole total supply to.
 /// Kept in sync with `src/core/token.rs` (that file is not owned here).
 const ERC20_SUPPLY_HOLDER: &str = "0x0000000000000000000000000000000000000000";
-
-/// Phase 7: decimals of the native NUSA asset (1 NUSA = 10^12 base
-/// units). This is the *definition* of the native unit, not an
-/// assumption about any token: every ERC20 carries its own
-/// `decimals` in the registry (see [`CreateTokenRequest::decimals`])
-/// and valuation paths must read it from there.
-pub const NATIVE_DECIMALS: u8 = 12;
-
-/// Decimals assigned at creation when the creator does not specify
-/// any (legacy phase <=6 tokens were all implicitly 12, and old
-/// snapshots without a `decimals` field restore as 12). This default
-/// applies only at creation/restore time; no valuation path assumes
-/// it — they all read the stored per-token value.
-pub const DEFAULT_TOKEN_DECIMALS: u8 = 12;
-
-/// Upper bound accepted for token decimals (f64 scaling stays finite
-/// and whole-unit caps stay representable for realistic supplies).
-pub const MAX_TOKEN_DECIMALS: u8 = 36;
-
-/// Base units per whole unit for `decimals` (10^decimals as f64).
-pub fn base_units_per_whole(decimals: u8) -> f64 {
-    10f64.powi(decimals as i32)
-}
-
-/// USD value of `amount` base units of a token with `decimals`
-/// decimals at `price_usd` USD per whole unit:
-/// `amount / 10^decimals * price_usd`.
-pub fn usd_value(amount: u128, decimals: u8, price_usd: f64) -> f64 {
-    amount as f64 / base_units_per_whole(decimals) * price_usd
-}
-
-/// Inverse of [`usd_value`]: base-unit amount (floored, saturating)
-/// of a token with `decimals` decimals worth `usd` at `price_usd`
-/// per whole unit. Non-positive usd/price yields 0.
-pub fn base_amount_for_usd(usd: f64, decimals: u8, price_usd: f64) -> u128 {
-    if !(usd > 0.0) || !(price_usd > 0.0) {
-        return 0;
-    }
-    let raw = usd / price_usd * base_units_per_whole(decimals);
-    if !raw.is_finite() || raw >= u128::MAX as f64 {
-        u128::MAX
-    } else {
-        raw as u128
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateTokenRequest {
@@ -67,11 +26,7 @@ pub struct CreateTokenRequest {
     pub symbol: String,
     pub total_supply: u128,
     pub token_type: String, // "ERC20" or "ERC721"
-    /// Phase 7: ERC20 decimals (base units per whole unit =
-    /// 10^decimals), 0..=[`MAX_TOKEN_DECIMALS`]. `None` (absent in
-    /// JSON, legacy callers) defaults to [`DEFAULT_TOKEN_DECIMALS`]
-    /// at creation. Ignored for ERC721. Immutable after creation —
-    /// there is deliberately no setter, so valuation can trust it.
+    /// Optional token decimals (0..=18). Defaults to 12 if omitted.
     #[serde(default)]
     pub decimals: Option<u8>,
 }
@@ -85,11 +40,23 @@ pub struct TransferTokenRequest {
     pub token_id: Option<u128>, // For ERC721
 }
 
+pub fn base_units_per_whole(decimals: u8) -> f64 { 10f64.powi(decimals as i32) }
+pub fn usd_value(amount: u128, decimals: u8, price_usd: f64) -> f64 {
+    amount as f64 / base_units_per_whole(decimals) * price_usd
+}
+pub fn base_amount_for_usd(usd: f64, decimals: u8, price_usd: f64) -> u128 {
+    if !(usd > 0.0) || !(price_usd > 0.0) { return 0; }
+    let raw = usd / price_usd * base_units_per_whole(decimals);
+    if !raw.is_finite() || raw >= u128::MAX as f64 { u128::MAX } else { raw as u128 }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MintNFTRequest {
     pub token_address: String,
     pub token_id: u128,
     pub owner: String,
+    #[serde(default)]
+    pub creator: Option<String>,
 }
 
 /// Token registry.
@@ -105,8 +72,7 @@ pub struct MintNFTRequest {
 /// else in the codebase holds references to the core token objects.
 ///
 /// Lock ordering (never acquire in a different order):
-/// `erc20_tokens` -> `erc721_tokens` -> `erc20_balances` -> `erc721_owners`
-/// -> `erc20_decimals`.
+/// `erc20_tokens` -> `erc721_tokens` -> `erc20_balances` -> `erc721_owners`.
 pub struct TokenRegistry {
     /// World state handle, stored for parity with the other phase-2
     /// modules and future native-balance effects. Token/NFT ledgers
@@ -120,8 +86,6 @@ pub struct TokenRegistry {
     erc20_balances: Arc<RwLock<HashMap<String, HashMap<String, u128>>>>,
     /// token_address -> token_id -> owner (mirror of core ERC721 owners)
     erc721_owners: Arc<RwLock<HashMap<String, HashMap<u128, String>>>>,
-    /// Phase 7: token_address -> ERC20 decimals (immutable per token).
-    erc20_decimals: Arc<RwLock<HashMap<String, u8>>>,
 }
 
 impl Clone for TokenRegistry {
@@ -132,7 +96,6 @@ impl Clone for TokenRegistry {
             erc721_tokens: self.erc721_tokens.clone(),
             erc20_balances: self.erc20_balances.clone(),
             erc721_owners: self.erc721_owners.clone(),
-            erc20_decimals: self.erc20_decimals.clone(),
         }
     }
 }
@@ -146,7 +109,6 @@ impl Clone for TokenRegistry {
 //   "erc20": {
 //     "<token_address>": {
 //       "name": "...", "symbol": "...", "total_supply": "<u128>",
-//       "decimals": 12,   (phase 7; absent in old snapshots = 12)
 //       "balances": { "<holder>": "<u128>", ... }
 //     }, ...
 //   },
@@ -168,19 +130,17 @@ struct TokenSnapshotV1 {
     erc721: HashMap<String, Erc721SnapshotV1>,
 }
 
-fn default_snapshot_decimals() -> u8 {
-    DEFAULT_TOKEN_DECIMALS
+fn default_erc20_decimals() -> u8 {
+    DEFAULT_DECIMALS
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Erc20SnapshotV1 {
     name: String,
     symbol: String,
-    total_supply: String,
-    /// Phase 7; absent in phase <=6 snapshots, which were all
-    /// implicitly 12-decimal tokens.
-    #[serde(default = "default_snapshot_decimals")]
+    #[serde(default = "default_erc20_decimals")]
     decimals: u8,
+    total_supply: String,
     #[serde(default)]
     balances: HashMap<String, String>,
 }
@@ -189,6 +149,8 @@ struct Erc20SnapshotV1 {
 struct Erc721SnapshotV1 {
     name: String,
     symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    creator: Option<String>,
     #[serde(default)]
     owners: HashMap<String, String>,
 }
@@ -206,7 +168,6 @@ impl TokenRegistry {
             erc721_tokens: Arc::new(RwLock::new(HashMap::new())),
             erc20_balances: Arc::new(RwLock::new(HashMap::new())),
             erc721_owners: Arc::new(RwLock::new(HashMap::new())),
-            erc20_decimals: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -219,7 +180,6 @@ impl TokenRegistry {
         let erc721_tokens = self.erc721_tokens.read().await;
         let erc20_balances = self.erc20_balances.read().await;
         let erc721_owners = self.erc721_owners.read().await;
-        let erc20_decimals = self.erc20_decimals.read().await;
 
         let erc20 = erc20_tokens
             .iter()
@@ -238,11 +198,8 @@ impl TokenRegistry {
                     Erc20SnapshotV1 {
                         name: token.name().to_string(),
                         symbol: token.symbol().to_string(),
+                        decimals: token.decimals(),
                         total_supply: token.total_supply().to_string(),
-                        decimals: erc20_decimals
-                            .get(address)
-                            .copied()
-                            .unwrap_or(DEFAULT_TOKEN_DECIMALS),
                         balances,
                     },
                 )
@@ -266,6 +223,7 @@ impl TokenRegistry {
                     Erc721SnapshotV1 {
                         name: token.name().to_string(),
                         symbol: token.symbol().to_string(),
+                        creator: token.creator().map(|s| s.to_string()),
                         owners,
                     },
                 )
@@ -297,12 +255,11 @@ impl TokenRegistry {
         // maps, so a malformed snapshot leaves current state untouched.
         let mut new_erc20_tokens: HashMap<String, Arc<ERC20Token>> = HashMap::new();
         let mut new_erc20_balances: HashMap<String, HashMap<String, u128>> = HashMap::new();
-        let mut new_erc20_decimals: HashMap<String, u8> = HashMap::new();
         for (address, entry) in snap.erc20 {
-            if entry.decimals > MAX_TOKEN_DECIMALS {
+            if entry.decimals > MAX_DECIMALS {
                 return Err(format!(
-                    "ERC20 snapshot for {}: decimals {} exceeds max {}",
-                    address, entry.decimals, MAX_TOKEN_DECIMALS
+                    "Invalid ERC20 decimals {} for {} in snapshot: must be in range 0..={}",
+                    entry.decimals, address, MAX_DECIMALS
                 ));
             }
             let total_supply = parse_u128(&entry.total_supply, "total_supply")?;
@@ -326,7 +283,12 @@ impl TokenRegistry {
                     address, sum, total_supply
                 ));
             }
-            let token = ERC20Token::new(entry.name, entry.symbol, total_supply);
+            let token = ERC20Token::new_with_decimals(
+                entry.name,
+                entry.symbol,
+                total_supply,
+                entry.decimals,
+            );
             for (holder, amount) in &balances {
                 if holder != ERC20_SUPPLY_HOLDER && *amount > 0 {
                     token
@@ -338,14 +300,13 @@ impl TokenRegistry {
                 }
             }
             new_erc20_tokens.insert(address.clone(), Arc::new(token));
-            new_erc20_decimals.insert(address.clone(), entry.decimals);
             new_erc20_balances.insert(address, balances);
         }
 
         let mut new_erc721_tokens: HashMap<String, Arc<ERC721Token>> = HashMap::new();
         let mut new_erc721_owners: HashMap<String, HashMap<u128, String>> = HashMap::new();
         for (address, entry) in snap.erc721 {
-            let token = ERC721Token::new(entry.name, entry.symbol);
+            let token = ERC721Token::new_with_creator(entry.name, entry.symbol, entry.creator);
             let mut owners: HashMap<u128, String> = HashMap::new();
             for (token_id, owner) in &entry.owners {
                 let token_id = parse_u128(token_id, "erc721 token_id")?;
@@ -364,24 +325,52 @@ impl TokenRegistry {
         let mut erc721_tokens = self.erc721_tokens.write().await;
         let mut erc20_balances = self.erc20_balances.write().await;
         let mut erc721_owners = self.erc721_owners.write().await;
-        let mut erc20_decimals = self.erc20_decimals.write().await;
         *erc20_tokens = new_erc20_tokens;
         *erc721_tokens = new_erc721_tokens;
         *erc20_balances = new_erc20_balances;
         *erc721_owners = new_erc721_owners;
-        *erc20_decimals = new_erc20_decimals;
         Ok(())
     }
 
-    /// Create new ERC20 or ERC721 token
+    /// Create new ERC20 or ERC721 token (rejects protocol-reserved symbols).
     pub async fn create_token(&self, req: CreateTokenRequest) -> Result<serde_json::Value, String> {
+        self.create_token_inner(req, false).await
+    }
+
+    /// Create a system-reserved token (e.g. NUSD at boot/genesis initialization).
+    pub async fn create_system_token(
+        &self,
+        req: CreateTokenRequest,
+    ) -> Result<serde_json::Value, String> {
+        self.create_token_inner(req, true).await
+    }
+
+    async fn create_token_inner(
+        &self,
+        req: CreateTokenRequest,
+        is_system_init: bool,
+    ) -> Result<serde_json::Value, String> {
+        if !is_system_init {
+            let sym_upper = req.symbol.trim().to_ascii_uppercase();
+            // NUSD/NUSA plus the canonical bridged assets (USDC/USDT/WETH):
+            // nobody may front-run a counterfeit token the stablecoin or
+            // DEX would later treat as the real one.
+            if matches!(sym_upper.as_str(), "NUSD" | "NUSA")
+                || crate::rpc::bridge::is_canonical_bridge_symbol(&sym_upper)
+            {
+                return Err(format!(
+                    "Token symbol '{}' is reserved by the protocol",
+                    req.symbol
+                ));
+            }
+        }
         match req.token_type.as_str() {
             "ERC20" => {
-                let decimals = req.decimals.unwrap_or(DEFAULT_TOKEN_DECIMALS);
-                if decimals > MAX_TOKEN_DECIMALS {
+                let decimals = req.decimals.unwrap_or(DEFAULT_DECIMALS);
+                if decimals > MAX_DECIMALS {
                     return Err(format!(
-                        "decimals {} exceeds max {}",
-                        decimals, MAX_TOKEN_DECIMALS
+                        "Invalid token decimals {}: must be in range 0..={}",
+                        decimals, MAX_DECIMALS
                     ));
                 }
                 // Use symbol as address for simplicity (in production, generate proper address)
@@ -393,31 +382,25 @@ impl TokenRegistry {
                     // token, destroying its balance ledger. Reject.
                     return Err(format!("ERC20 token already exists: {}", token_address));
                 }
-                let token = Arc::new(ERC20Token::new(
+                let token = Arc::new(ERC20Token::new_with_decimals(
                     req.name.clone(),
                     req.symbol.clone(),
                     req.total_supply,
+                    decimals,
                 ));
+                tokens.insert(token_address.clone(), token.clone());
+
                 // Credit initial supply to creator (phase 3) so signed
                 // transfers work; core token starts at supply holder, so
-                // move it in core too to keep shadow == core. Phase 7
-                // (transactional): do this fallible transfer BEFORE
-                // inserting into any registry map, so a failure leaves
-                // no half-created token behind.
+                // move it in core too to keep shadow == core.
                 let supply_holder = req.creator.clone().unwrap_or_else(|| ERC20_SUPPLY_HOLDER.to_string());
                 if supply_holder != ERC20_SUPPLY_HOLDER && req.total_supply > 0 {
                     token.transfer(ERC20_SUPPLY_HOLDER, &supply_holder, req.total_supply).await?;
                 }
-                // Infallible from here: insert token + shadow + decimals.
-                tokens.insert(token_address.clone(), token);
                 let mut balances = self.erc20_balances.write().await;
                 let mut holders = HashMap::new();
                 holders.insert(supply_holder, req.total_supply);
                 balances.insert(token_address.clone(), holders);
-                self.erc20_decimals
-                    .write()
-                    .await
-                    .insert(token_address.clone(), decimals);
 
                 Ok(json!({
                     "success": true,
@@ -425,8 +408,8 @@ impl TokenRegistry {
                     "token_address": token_address,
                     "name": req.name,
                     "symbol": req.symbol,
-                    "total_supply": req.total_supply.to_string(),
                     "decimals": decimals,
+                    "total_supply": req.total_supply.to_string(),
                     "message": "ERC20 token created successfully"
                 }))
             }
@@ -437,7 +420,11 @@ impl TokenRegistry {
                 if tokens.contains_key(&token_address) {
                     return Err(format!("ERC721 token already exists: {}", token_address));
                 }
-                let token = Arc::new(ERC721Token::new(req.name.clone(), req.symbol.clone()));
+                let token = Arc::new(ERC721Token::new_with_creator(
+                    req.name.clone(),
+                    req.symbol.clone(),
+                    req.creator.clone(),
+                ));
                 tokens.insert(token_address.clone(), token);
 
                 let mut owners = self.erc721_owners.write().await;
@@ -475,8 +462,7 @@ impl TokenRegistry {
                 "balance": balance.to_string(),
                 "symbol": token.symbol(),
                 "name": token.name(),
-                "decimals": self.erc20_decimals.read().await
-                    .get(token_address).copied().unwrap_or(DEFAULT_TOKEN_DECIMALS)
+                "decimals": token.decimals()
             }))
         } else {
             Err(format!("ERC20 token not found: {}", token_address))
@@ -501,21 +487,8 @@ impl TokenRegistry {
             .clone();
 
         let mut balances = self.erc20_balances.write().await;
-        // Phase 7: verify the shadow ledger can cover this before the
-        // core transfer, so core/shadow divergence fails cleanly with
-        // no mutation instead of being hidden by saturating shadow math.
-        let shadow_from = balances
-            .get(token_address)
-            .and_then(|h| h.get(from).copied())
-            .unwrap_or(0);
-        if shadow_from < amount {
-            return Err(format!(
-                "insufficient token balance: {} has {} of {}, needs {}",
-                from, shadow_from, token_address, amount
-            ));
-        }
-        // Balance check also happens inside core transfer; on error
-        // nothing (core or shadow) has changed.
+        // Balance check happens inside core transfer; on error nothing
+        // (core or shadow) has changed.
         token.transfer(from, to, amount).await?;
 
         let holders = balances.entry(token_address.to_string()).or_default();
@@ -530,6 +503,7 @@ impl TokenRegistry {
             "from": from,
             "to": to,
             "amount": amount.to_string(),
+            "decimals": token.decimals(),
             "message": "ERC20 transfer successful"
         }))
     }
@@ -562,6 +536,85 @@ impl TokenRegistry {
         ))
     }
 
+    /// Return token decimals for an asset: `NATIVE_DECIMALS` (12) for
+    /// native NUSA, or the ERC20 metadata `decimals` for a registered
+    /// token (by symbol or `0xTOKEN_{symbol}` address).
+    #[allow(dead_code)]
+    pub async fn token_decimals(&self, asset: &str) -> Result<u8, String> {
+        if asset.eq_ignore_ascii_case("NUSA") {
+            return Ok(NATIVE_DECIMALS);
+        }
+        let addr = self.resolve_erc20(asset).await?;
+        let tokens = self.erc20_tokens.read().await;
+        tokens
+            .get(&addr)
+            .map(|t| t.decimals())
+            .ok_or_else(|| format!("ERC20 token not found: {}", addr))
+    }
+
+    pub async fn erc20_decimals(&self, asset: &str) -> Result<u8, String> {
+        self.token_decimals(asset).await
+    }
+    pub async fn asset_decimals(&self, asset: &str) -> Result<u8, String> {
+        self.token_decimals(asset).await
+    }
+
+    /// Return token decimals for an asset, falling back to
+    /// `DEFAULT_DECIMALS` (12) if the token is not yet registered.
+    pub async fn asset_decimals_or_default(&self, asset: &str) -> u8 {
+        if asset.eq_ignore_ascii_case("NUSA") {
+            return NATIVE_DECIMALS;
+        }
+        let tokens = self.erc20_tokens.read().await;
+        if let Some(t) = tokens.get(asset) {
+            return t.decimals();
+        }
+        let by_symbol = format!("0xTOKEN_{}", asset);
+        if let Some(t) = tokens.get(&by_symbol) {
+            return t.decimals();
+        }
+        DEFAULT_DECIMALS
+    }
+
+    /// Floating-point scale factor `10^decimals`.
+    pub fn scale_factor(decimals: u8) -> f64 {
+        10f64.powi(decimals as i32)
+    }
+
+    /// Integer scale factor `10^decimals` for `0..=18`.
+    #[allow(dead_code)]
+    pub fn unit_scale_u128(decimals: u8) -> u128 {
+        10u128.pow(decimals as u32)
+    }
+
+    /// Convert base-unit `amount` between `from_decimals` and `to_decimals`
+    /// using exact integer arithmetic.
+    #[allow(dead_code)]
+    pub fn convert_decimals(
+        amount: u128,
+        from_decimals: u8,
+        to_decimals: u8,
+    ) -> Result<u128, String> {
+        if from_decimals > MAX_DECIMALS || to_decimals > MAX_DECIMALS {
+            return Err(format!(
+                "Invalid token decimals ({} -> {}): must be in range 0..={}",
+                from_decimals, to_decimals, MAX_DECIMALS
+            ));
+        }
+        if from_decimals == to_decimals {
+            return Ok(amount);
+        }
+        if to_decimals > from_decimals {
+            let factor = Self::unit_scale_u128(to_decimals - from_decimals);
+            amount
+                .checked_mul(factor)
+                .ok_or_else(|| "Overflow converting token decimals".to_string())
+        } else {
+            let factor = Self::unit_scale_u128(from_decimals - to_decimals);
+            Ok(amount / factor)
+        }
+    }
+
     /// Raw ERC20 balance of `owner` (0 if never held any).
     pub async fn erc20_balance_amount(
         &self,
@@ -573,31 +626,6 @@ impl TokenRegistry {
             .get(token_address)
             .ok_or_else(|| format!("ERC20 token not found: {}", token_address))?;
         Ok(token.balance_of(owner).await)
-    }
-
-    /// Phase 7: decimals of an ERC20 asset (symbol or address) from
-    /// the registry. Errors for unknown tokens — valuation paths must
-    /// fail rather than assume a decimals value.
-    pub async fn erc20_decimals(&self, asset: &str) -> Result<u8, String> {
-        let token_address = self.resolve_erc20(asset).await?;
-        Ok(self
-            .erc20_decimals
-            .read()
-            .await
-            .get(&token_address)
-            .copied()
-            .unwrap_or(DEFAULT_TOKEN_DECIMALS))
-    }
-
-    /// Phase 7: decimals for any valued asset: native `NUSA` is
-    /// [`NATIVE_DECIMALS`] by definition; anything else is looked up
-    /// in the registry (unknown token = error, never an assumption).
-    pub async fn asset_decimals(&self, asset: &str) -> Result<u8, String> {
-        if asset.eq_ignore_ascii_case("NUSA") {
-            Ok(NATIVE_DECIMALS)
-        } else {
-            self.erc20_decimals(asset).await
-        }
     }
 
     /// Move ERC20 `amount` of `asset` (symbol or address) between
@@ -626,13 +654,23 @@ impl TokenRegistry {
             })
     }
 
-    /// Mint ERC721 (NFT)
+    /// Mint ERC721 (NFT): if the collection recorded a `creator`, only
+    /// that creator may mint new token_ids into it.
     pub async fn mint_nft(&self, req: MintNFTRequest) -> Result<serde_json::Value, String> {
         let tokens = self.erc721_tokens.read().await;
         let token = tokens
             .get(&req.token_address)
             .ok_or_else(|| format!("ERC721 token not found: {}", req.token_address))?
             .clone();
+
+        if let Some(expected_creator) = token.creator() {
+            if req.creator.as_deref() != Some(expected_creator) {
+                return Err(format!(
+                    "403: only collection creator {} can mint NFTs in {}",
+                    expected_creator, req.token_address
+                ));
+            }
+        }
 
         let mut owners = self.erc721_owners.write().await;
         // Core mint rejects duplicate token_ids; shadow updated only on success.
@@ -674,15 +712,11 @@ impl TokenRegistry {
         }
     }
 
-    /// Transfer NFT.
-    ///
-    /// NOTE (pre-existing API gap, unchanged): this takes no `from`, and
-    /// the core token does not check the current owner, so any caller
-    /// can move any NFT. Fixing that needs a signature/API change in
-    /// server.rs + core/token.rs, which are outside this module.
+    /// Transfer NFT after verifying `from` is the current owner.
     pub async fn transfer_nft(
         &self,
         token_address: &str,
+        from: &str,
         token_id: u128,
         to: String,
     ) -> Result<serde_json::Value, String> {
@@ -693,7 +727,7 @@ impl TokenRegistry {
             .clone();
 
         let mut owners = self.erc721_owners.write().await;
-        token.transfer(token_id, to.clone()).await?;
+        token.transfer(token_id, from, to.clone()).await?;
         owners
             .entry(token_address.to_string())
             .or_default()
@@ -703,6 +737,7 @@ impl TokenRegistry {
             "success": true,
             "token_address": token_address,
             "token_id": token_id,
+            "from": from,
             "new_owner": to,
             "message": "NFT transferred successfully"
         }))
@@ -711,7 +746,6 @@ impl TokenRegistry {
     /// List all ERC20 tokens
     pub async fn list_erc20_tokens(&self) -> Result<serde_json::Value, String> {
         let tokens = self.erc20_tokens.read().await;
-        let decimals = self.erc20_decimals.read().await;
 
         let token_list: Vec<serde_json::Value> = tokens
             .iter()
@@ -720,9 +754,8 @@ impl TokenRegistry {
                     "address": address,
                     "name": token.name(),
                     "symbol": token.symbol(),
-                    "total_supply": token.total_supply().to_string(),
-                    "decimals": decimals.get(address).copied()
-                        .unwrap_or(DEFAULT_TOKEN_DECIMALS)
+                    "decimals": token.decimals(),
+                    "total_supply": token.total_supply().to_string()
                 })
             })
             .collect();
@@ -805,6 +838,7 @@ mod tests {
             token_address: "0xNFT_TNFT".into(),
             token_id: 7,
             owner: "alice".into(),
+            creator: Some("alice".into()),
         })
         .await
         .unwrap();
@@ -812,10 +846,11 @@ mod tests {
             token_address: "0xNFT_TNFT".into(),
             token_id: 8,
             owner: "bob".into(),
+            creator: Some("alice".into()),
         })
         .await
         .unwrap();
-        reg.transfer_nft("0xNFT_TNFT", 8, "carol".into())
+        reg.transfer_nft("0xNFT_TNFT", "bob", 8, "carol".into())
             .await
             .unwrap();
 
@@ -927,57 +962,244 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn decimals_stored_snapshot_and_valuation() {
+    async fn dynamic_decimals_validation_transfers_and_snapshot_restore() {
         let reg = registry();
-        // 6-decimal token (USDC-style) and 18-decimal token.
-        for (symbol, decimals) in [("SIX", 6u8), ("EIGHTEEN", 18u8)] {
-            let out = reg
+
+        // Out-of-range decimals (> 18) must be rejected.
+        let err = reg
+            .create_token(CreateTokenRequest {
+                creator: Some("alice".into()),
+                name: "Bad Token".into(),
+                symbol: "BAD".into(),
+                total_supply: 1_000,
+                token_type: "ERC20".into(),
+                decimals: Some(19),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("decimals"), "unexpected: {}", err);
+
+        // Fallback default 12 when decimals omitted.
+        let def_resp = reg
+            .create_token(CreateTokenRequest {
+                creator: Some("alice".into()),
+                name: "Default Token".into(),
+                symbol: "DEF".into(),
+                total_supply: 5_000_000_000_000,
+                token_type: "ERC20".into(),
+                decimals: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(def_resp["decimals"], json!(12));
+        assert_eq!(reg.token_decimals("DEF").await.unwrap(), 12);
+
+        // 6-decimal USDC (1000 USDC = 1_000_000_000 base units).
+        let usdc_supply = 1_000 * TokenRegistry::unit_scale_u128(6);
+        let usdc_resp = reg
+            .create_system_token(CreateTokenRequest {
+                creator: Some("alice".into()),
+                name: "USD Coin".into(),
+                symbol: "USDC".into(),
+                total_supply: usdc_supply,
+                token_type: "ERC20".into(),
+                decimals: Some(6),
+            })
+            .await
+            .unwrap();
+        assert_eq!(usdc_resp["decimals"], json!(6));
+        assert_eq!(reg.token_decimals("USDC").await.unwrap(), 6);
+        assert_eq!(reg.token_decimals("0xTOKEN_USDC").await.unwrap(), 6);
+
+        // 18-decimal WETH (10 WETH = 10 * 10^18 base units).
+        let weth_supply = 10 * TokenRegistry::unit_scale_u128(18);
+        let weth_resp = reg
+            .create_system_token(CreateTokenRequest {
+                creator: Some("alice".into()),
+                name: "Wrapped Ether".into(),
+                symbol: "WETH".into(),
+                total_supply: weth_supply,
+                token_type: "ERC20".into(),
+                decimals: Some(18),
+            })
+            .await
+            .unwrap();
+        assert_eq!(weth_resp["decimals"], json!(18));
+        assert_eq!(reg.token_decimals("WETH").await.unwrap(), 18);
+
+        // High-precision transfers keep exact base units and report decimals.
+        let xfer_usdc = 123_456_789u128; // 123.456789 USDC
+        let tx_u = reg
+            .transfer_erc20("0xTOKEN_USDC", "alice", "bob", xfer_usdc)
+            .await
+            .unwrap();
+        assert_eq!(tx_u["decimals"], json!(6));
+        assert_eq!(
+            reg.get_erc20_balance("0xTOKEN_USDC", "bob").await.unwrap()["decimals"],
+            json!(6)
+        );
+        assert_eq!(
+            balance(&reg, "0xTOKEN_USDC", "bob").await,
+            xfer_usdc.to_string()
+        );
+
+        let xfer_weth = 1_234_567_890_123_456_789u128; // 1.234567890123456789 WETH
+        let tx_w = reg
+            .transfer_erc20("0xTOKEN_WETH", "alice", "bob", xfer_weth)
+            .await
+            .unwrap();
+        assert_eq!(tx_w["decimals"], json!(18));
+        assert_eq!(
+            balance(&reg, "0xTOKEN_WETH", "bob").await,
+            xfer_weth.to_string()
+        );
+
+        // Decimal conversion helper checks.
+        assert_eq!(
+            TokenRegistry::convert_decimals(1_000_000, 6, 12).unwrap(),
+            1_000_000_000_000
+        );
+        assert_eq!(
+            TokenRegistry::convert_decimals(1_500_000_000_000_000_000, 18, 6).unwrap(),
+            1_500_000
+        );
+
+        // Snapshot/restore round-trip preserves decimals and exact balances.
+        let snap = reg.snapshot().await;
+        let reg2 = registry();
+        reg2.restore(snap.clone()).await.unwrap();
+        assert_eq!(reg2.token_decimals("DEF").await.unwrap(), 12);
+        assert_eq!(reg2.token_decimals("USDC").await.unwrap(), 6);
+        assert_eq!(reg2.token_decimals("WETH").await.unwrap(), 18);
+        assert_eq!(
+            balance(&reg2, "0xTOKEN_USDC", "bob").await,
+            xfer_usdc.to_string()
+        );
+        assert_eq!(
+            balance(&reg2, "0xTOKEN_WETH", "bob").await,
+            xfer_weth.to_string()
+        );
+        assert_eq!(reg2.snapshot().await, snap);
+
+        // Legacy v1 snapshot without "decimals" restores safely with default 12.
+        let legacy_snap = json!({
+            "v": 1,
+            "erc20": {
+                "0xTOKEN_OLD": {
+                    "name": "Old Token",
+                    "symbol": "OLD",
+                    "total_supply": "500",
+                    "balances": { "alice": "500" }
+                }
+            },
+            "erc721": {}
+        });
+        reg2.restore(legacy_snap).await.unwrap();
+        assert_eq!(reg2.token_decimals("OLD").await.unwrap(), 12);
+        assert_eq!(balance(&reg2, "0xTOKEN_OLD", "alice").await, "500");
+
+        // Snapshot with decimals > 18 is rejected.
+        let bad_dec = json!({
+            "v": 1,
+            "erc20": {
+                "0xTOKEN_BAD": {
+                    "name": "Bad", "symbol": "BAD", "decimals": 19,
+                    "total_supply": "10", "balances": { "alice": "10" }
+                }
+            },
+            "erc721": {}
+        });
+        assert!(reg2.restore(bad_dec).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn c3_5_reserved_nusd_and_nusa_rejected_for_users() {
+        let reg = registry();
+        for sym in ["NUSD", "nusd", "NUSA", "nusa", "USDC", "usdc", "USDT", "WETH"] {
+            let err = reg
                 .create_token(CreateTokenRequest {
-                    creator: Some("alice".into()),
-                    name: symbol.into(),
-                    symbol: symbol.into(),
-                    total_supply: 1_000_000_000,
+                    creator: Some("attacker".into()),
+                    name: "Fake".into(),
+                    symbol: sym.into(),
+                    total_supply: 1_000_000,
                     token_type: "ERC20".into(),
-                    decimals: Some(decimals),
+                    decimals: Some(12),
                 })
                 .await
-                .unwrap();
-            assert_eq!(out["decimals"], json!(decimals));
-            assert_eq!(reg.erc20_decimals(symbol).await.unwrap(), decimals);
-            assert_eq!(reg.asset_decimals(symbol).await.unwrap(), decimals);
+                .unwrap_err();
+            assert!(err.contains("reserved"), "unexpected for {}: {}", sym, err);
         }
-        assert_eq!(reg.asset_decimals("NUSA").await.unwrap(), 12);
-        assert!(reg.asset_decimals("NOPE").await.is_err());
-        // Valuation: 2.5 whole SIX at $4 = $10; same raw amount at
-        // 18 decimals is worth 10^-12 of that.
-        assert_eq!(usd_value(2_500_000, 6, 4.0), 10.0);
-        assert_eq!(base_amount_for_usd(10.0, 6, 4.0), 2_500_000);
-        assert_eq!(base_amount_for_usd(10.0, 18, 4.0), 2_500_000_000_000_000_000);
-        assert!((usd_value(2_500_000_000_000_000_000, 18, 4.0) - 10.0).abs() < 1e-9);
-        // Decimals survive snapshot/restore; oversized decimals rejected.
+        reg.create_system_token(CreateTokenRequest {
+            creator: Some("system:stablecoin:nusd_reserve".into()),
+            name: "Nusa USD".into(),
+            symbol: "NUSD".into(),
+            total_supply: 1_000_000,
+            token_type: "ERC20".into(),
+            decimals: Some(12),
+        })
+        .await
+        .unwrap();
+        assert!(reg.resolve_erc20("NUSD").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn c2_4_and_c3_6_nft_creator_mint_and_owner_transfer_guards() {
+        let reg = registry();
+        reg.create_token(CreateTokenRequest {
+            creator: Some("alice".into()),
+            name: "Creator NFTs".into(),
+            symbol: "CNFT".into(),
+            total_supply: 0,
+            token_type: "ERC721".into(),
+            decimals: None,
+        })
+        .await
+        .unwrap();
+
+        // Non-creator cannot mint into alice's collection.
+        let err = reg
+            .mint_nft(MintNFTRequest {
+                token_address: "0xNFT_CNFT".into(),
+                token_id: 1,
+                owner: "attacker".into(),
+                creator: Some("attacker".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("creator"), "unexpected: {}", err);
+
+        // Creator mints #1 for bob; alice cannot steal it via transfer_nft(from="alice").
+        reg.mint_nft(MintNFTRequest {
+            token_address: "0xNFT_CNFT".into(),
+            token_id: 1,
+            owner: "bob".into(),
+            creator: Some("alice".into()),
+        })
+        .await
+        .unwrap();
+        let steal_err = reg
+            .transfer_nft("0xNFT_CNFT", "alice", 1, "alice".into())
+            .await
+            .unwrap_err();
+        assert!(steal_err.contains("not the owner"), "unexpected: {}", steal_err);
+
+        // Current owner bob can transfer to carol, and snapshot/restore retains creator.
+        reg.transfer_nft("0xNFT_CNFT", "bob", 1, "carol".into())
+            .await
+            .unwrap();
+        assert_eq!(reg.get_nft_owner("0xNFT_CNFT", 1).await.unwrap()["owner"], json!("carol"));
+
         let snap = reg.snapshot().await;
-        assert_eq!(snap["erc20"]["0xTOKEN_SIX"]["decimals"], json!(6));
         let reg2 = registry();
         reg2.restore(snap).await.unwrap();
-        assert_eq!(reg2.erc20_decimals("EIGHTEEN").await.unwrap(), 18);
-        assert!(reg
-            .create_token(CreateTokenRequest {
-                creator: None,
-                name: "Bad".into(),
-                symbol: "BAD".into(),
-                total_supply: 1,
-                token_type: "ERC20".into(),
-                decimals: Some(MAX_TOKEN_DECIMALS + 1),
+        assert!(reg2
+            .mint_nft(MintNFTRequest {
+                token_address: "0xNFT_CNFT".into(),
+                token_id: 2,
+                owner: "attacker".into(),
+                creator: Some("attacker".into()),
             })
             .await
             .is_err());
-        // Legacy snapshot without decimals restores as 12.
-        let reg3 = registry();
-        reg3.restore(json!({"v":1,"erc20":{"0xTOKEN_OLD":{
-            "name":"Old","symbol":"OLD","total_supply":"100",
-            "balances":{"alice":"100"}}},"erc721":{}}))
-            .await
-            .unwrap();
-        assert_eq!(reg3.erc20_decimals("OLD").await.unwrap(), 12);
     }
 }

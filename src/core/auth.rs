@@ -50,15 +50,20 @@ use std::collections::HashMap;
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use pqcrypto_dilithium::dilithium2;
+use pqcrypto_traits::sign::{DetachedSignature as PqDetachedSignature, PublicKey as PqPublicKey};
 use sha2::{Digest, Sha256};
 
-use crate::core::nusa_tx::NusaTxV1;
+use crate::core::nusa_tx::{active_chain_id, require_pq, NusaTxV1};
 
 pub const HEADER_SIGNER: &str = "x-nusa-signer";
 pub const HEADER_PUBKEY: &str = "x-nusa-pubkey";
 pub const HEADER_NONCE: &str = "x-nusa-nonce";
 pub const HEADER_TIMESTAMP: &str = "x-nusa-timestamp";
 pub const HEADER_SIGNATURE: &str = "x-nusa-signature";
+pub const HEADER_CHAIN_ID: &str = "x-nusa-chain-id";
+pub const HEADER_PQ_PUBKEY: &str = "x-nusa-pq-pubkey";
+pub const HEADER_PQ_SIGNATURE: &str = "x-nusa-pq-sig";
 
 /// A signer whose signature, timestamp window and address/pubkey binding
 /// have been verified. Nonce replay and actor binding are still the
@@ -101,10 +106,11 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
-/// The exact bytes that get signed:
+/// The exact bytes signed for Ed25519 (bound to `chain_id`):
 ///
 /// ```text
-/// nusa-signed-request:v1
+/// nusa-signed-request:v2
+/// {chain_id}
 /// {METHOD}
 /// {path}
 /// {sha256_hex(body)}
@@ -121,9 +127,56 @@ pub fn canonical_payload(
     nonce: u64,
     timestamp: i64,
 ) -> Vec<u8> {
+    canonical_payload_with_chain_id(active_chain_id(), method, path, body, nonce, timestamp)
+}
+
+/// Canonical Ed25519 request payload bound explicitly to `chain_id`.
+pub fn canonical_payload_with_chain_id(
+    chain_id: u32,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    nonce: u64,
+    timestamp: i64,
+) -> Vec<u8> {
+    canonical_payload_prefixed("nusa-signed-request:v2", chain_id, method, path, body, nonce, timestamp)
+}
+
+/// Canonical Dilithium2 request payload bound explicitly to `chain_id`
+/// with a separate domain prefix from Ed25519.
+pub fn canonical_pq_payload_with_chain_id(
+    chain_id: u32,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    nonce: u64,
+    timestamp: i64,
+) -> Vec<u8> {
+    canonical_payload_prefixed(
+        "nusa-signed-request-pq:v2",
+        chain_id,
+        method,
+        path,
+        body,
+        nonce,
+        timestamp,
+    )
+}
+
+fn canonical_payload_prefixed(
+    prefix: &str,
+    chain_id: u32,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    nonce: u64,
+    timestamp: i64,
+) -> Vec<u8> {
     let body_hash = hex::encode(Sha256::digest(body));
     format!(
-        "nusa-signed-request:v1\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        prefix,
+        chain_id,
         method.to_ascii_uppercase(),
         path,
         body_hash,
@@ -133,9 +186,7 @@ pub fn canonical_payload(
     .into_bytes()
 }
 
-/// Sign one request and return the `x-nusa-*` headers to send with it:
-/// signer address, `0x`-hex pubkey, nonce, timestamp and the `0x`-hex
-/// ed25519 signature over [`canonical_payload`] bytes directly.
+/// Sign one request using the active `chain_id` and return the `x-nusa-*` headers.
 pub fn sign_request(
     signing_key: &SigningKey,
     method: &str,
@@ -144,9 +195,30 @@ pub fn sign_request(
     nonce: u64,
     timestamp: i64,
 ) -> Vec<(String, String)> {
+    sign_request_with_chain_id(
+        signing_key,
+        active_chain_id(),
+        method,
+        path,
+        body,
+        nonce,
+        timestamp,
+    )
+}
+
+/// Sign one request with an explicit `chain_id` and return the `x-nusa-*` headers.
+pub fn sign_request_with_chain_id(
+    signing_key: &SigningKey,
+    chain_id: u32,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    nonce: u64,
+    timestamp: i64,
+) -> Vec<(String, String)> {
     let pubkey = signing_key.verifying_key().to_bytes();
     let address = NusaTxV1::address_from_pubkey(&pubkey);
-    let payload = canonical_payload(method, path, body, nonce, timestamp);
+    let payload = canonical_payload_with_chain_id(chain_id, method, path, body, nonce, timestamp);
     let signature = signing_key.sign(&payload);
     vec![
         (HEADER_SIGNER.to_string(), address),
@@ -156,9 +228,55 @@ pub fn sign_request(
         ),
         (HEADER_NONCE.to_string(), nonce.to_string()),
         (HEADER_TIMESTAMP.to_string(), timestamp.to_string()),
+        (HEADER_CHAIN_ID.to_string(), chain_id.to_string()),
         (
             HEADER_SIGNATURE.to_string(),
             format!("0x{}", hex::encode(signature.to_bytes())),
+        ),
+    ]
+}
+
+/// Sign one request using Hybrid Ed25519 + Dilithium2 keys bound to `chain_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_request_hybrid(
+    signing_key: &SigningKey,
+    pq_pubkey: &dilithium2::PublicKey,
+    pq_secret: &dilithium2::SecretKey,
+    chain_id: u32,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    nonce: u64,
+    timestamp: i64,
+) -> Vec<(String, String)> {
+    let pubkey = signing_key.verifying_key().to_bytes();
+    let pq_pk_bytes = pq_pubkey.as_bytes();
+    let address = NusaTxV1::address_from_hybrid_pubkeys(&pubkey, pq_pk_bytes);
+    let payload = canonical_payload_with_chain_id(chain_id, method, path, body, nonce, timestamp);
+    let pq_payload =
+        canonical_pq_payload_with_chain_id(chain_id, method, path, body, nonce, timestamp);
+    let signature = signing_key.sign(&payload);
+    let pq_sig = dilithium2::detached_sign(&pq_payload, pq_secret);
+    vec![
+        (HEADER_SIGNER.to_string(), address),
+        (
+            HEADER_PUBKEY.to_string(),
+            format!("0x{}", hex::encode(pubkey)),
+        ),
+        (HEADER_NONCE.to_string(), nonce.to_string()),
+        (HEADER_TIMESTAMP.to_string(), timestamp.to_string()),
+        (HEADER_CHAIN_ID.to_string(), chain_id.to_string()),
+        (
+            HEADER_SIGNATURE.to_string(),
+            format!("0x{}", hex::encode(signature.to_bytes())),
+        ),
+        (
+            HEADER_PQ_PUBKEY.to_string(),
+            format!("0x{}", hex::encode(pq_pk_bytes)),
+        ),
+        (
+            HEADER_PQ_SIGNATURE.to_string(),
+            format!("0x{}", hex::encode(pq_sig.as_bytes())),
         ),
     ]
 }
@@ -172,16 +290,7 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, AuthError> {
     hex::decode(stripped).map_err(|_| AuthError::unauthorized("invalid hex in auth header"))
 }
 
-/// Verify the `x-nusa-*` headers of one request.
-///
-/// `headers` keys must be lowercase. Checks, in order: all five headers
-/// present (401), nonce/timestamp parse (401), timestamp within
-/// `now ± window_secs` (401), pubkey is 32 bytes / signature is 64 bytes /
-/// hex is valid (401), the signer header equals the address derived from
-/// the pubkey (403), and the ed25519 signature verifies strictly over
-/// [`canonical_payload`] (401).
-///
-/// Does NOT check nonce replay or the actor field — see module docs.
+/// Verify the `x-nusa-*` headers of one request using active `chain_id` and `NUSA_REQUIRE_PQ`.
 pub fn verify_signed_request(
     method: &str,
     path: &str,
@@ -190,18 +299,46 @@ pub fn verify_signed_request(
     now: i64,
     window_secs: i64,
 ) -> Result<VerifiedSigner, AuthError> {
-    let get = |name: &str| -> Result<&str, AuthError> {
+    verify_signed_request_with_options(
+        method,
+        path,
+        body,
+        headers,
+        now,
+        window_secs,
+        active_chain_id(),
+        require_pq(),
+    )
+}
+
+/// Verify the `x-nusa-*` headers of one request with explicit `expected_chain_id`
+/// and `require_pq` policy.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_signed_request_with_options(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    headers: &HashMap<String, String>,
+    now: i64,
+    window_secs: i64,
+    expected_chain_id: u32,
+    require_pq_flag: bool,
+) -> Result<VerifiedSigner, AuthError> {
+    let opt = |name: &str| -> Option<&str> {
         headers
             .get(name)
             .map(|v| v.trim())
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| AuthError::unauthorized(format!("missing header: {name}")))
+    };
+    let get = |name: &str| -> Result<&str, AuthError> {
+        opt(name).ok_or_else(|| AuthError::unauthorized(format!("missing header: {name}")))
     };
 
     let signer = get(HEADER_SIGNER)?;
     let pubkey_hex = get(HEADER_PUBKEY)?;
     let nonce_raw = get(HEADER_NONCE)?;
     let timestamp_raw = get(HEADER_TIMESTAMP)?;
+    let chain_id_raw = get(HEADER_CHAIN_ID)?;
     let signature_hex = get(HEADER_SIGNATURE)?;
 
     let nonce: u64 = nonce_raw
@@ -210,6 +347,15 @@ pub fn verify_signed_request(
     let timestamp: i64 = timestamp_raw
         .parse()
         .map_err(|_| AuthError::unauthorized("invalid timestamp"))?;
+    let chain_id: u32 = chain_id_raw
+        .parse()
+        .map_err(|_| AuthError::unauthorized("invalid chain_id"))?;
+    if chain_id != expected_chain_id {
+        return Err(AuthError::unauthorized(format!(
+            "chain_id mismatch: expected {}, got {}",
+            expected_chain_id, chain_id
+        )));
+    }
 
     // i128 math so extreme timestamps cannot overflow the window check.
     let skew = (now as i128 - timestamp as i128).abs();
@@ -226,18 +372,49 @@ pub fn verify_signed_request(
         .try_into()
         .map_err(|_| AuthError::unauthorized("signature must be 64 bytes"))?;
 
-    let derived_address = NusaTxV1::address_from_pubkey(&pubkey);
-    if derived_address != signer {
-        return Err(AuthError::forbidden("signer address does not match pubkey"));
+    let pq_pubkey_opt = opt(HEADER_PQ_PUBKEY);
+    let pq_sig_opt = opt(HEADER_PQ_SIGNATURE);
+    if pq_pubkey_opt.is_some() != pq_sig_opt.is_some() {
+        return Err(AuthError::unauthorized("incomplete hybrid PQ auth headers"));
+    }
+    if require_pq_flag && pq_pubkey_opt.is_none() {
+        return Err(AuthError::unauthorized(
+            "PQ signature required (NUSA_REQUIRE_PQ=true)",
+        ));
     }
 
     let verifying_key =
         VerifyingKey::from_bytes(&pubkey).map_err(|_| AuthError::unauthorized("invalid pubkey"))?;
     let signature = Signature::from_bytes(&signature_array);
-    let payload = canonical_payload(method, path, body, nonce, timestamp);
-    verifying_key
-        .verify_strict(&payload, &signature)
-        .map_err(|_| AuthError::unauthorized("invalid signature"))?;
+    let payload = canonical_payload_with_chain_id(chain_id, method, path, body, nonce, timestamp);
+
+    let derived_address = if let (Some(pq_pk_hex), Some(pq_sig_hex)) = (pq_pubkey_opt, pq_sig_opt) {
+        let pq_pubkey_bytes = decode_hex(pq_pk_hex)?;
+        let pq_sig_bytes = decode_hex(pq_sig_hex)?;
+        let hybrid_addr = NusaTxV1::address_from_hybrid_pubkeys(&pubkey, &pq_pubkey_bytes);
+        if hybrid_addr != signer {
+            return Err(AuthError::forbidden(
+                "signer address does not match hybrid pubkeys",
+            ));
+        }
+        verifying_key
+            .verify_strict(&payload, &signature)
+            .map_err(|_| AuthError::unauthorized("invalid signature"))?;
+        let pq_payload =
+            canonical_pq_payload_with_chain_id(chain_id, method, path, body, nonce, timestamp);
+        NusaTxV1::verify_pq_detached(&pq_payload, &pq_pubkey_bytes, &pq_sig_bytes)
+            .map_err(AuthError::unauthorized)?;
+        hybrid_addr
+    } else {
+        let addr = NusaTxV1::address_from_pubkey(&pubkey);
+        if addr != signer {
+            return Err(AuthError::forbidden("signer address does not match pubkey"));
+        }
+        verifying_key
+            .verify_strict(&payload, &signature)
+            .map_err(|_| AuthError::unauthorized("invalid signature"))?;
+        addr
+    };
 
     Ok(VerifiedSigner {
         address: derived_address,
@@ -294,9 +471,25 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         return body_field(body_json, "executor");
     }
 
+    if p == "nft/mint" {
+        return body_field(body_json, "creator").or_else(|| body_field(body_json, "owner"));
+    }
+
+    if p == "gamefi/nft/upgrade" {
+        return body_field(body_json, "caller").or_else(|| body_field(body_json, "owner"));
+    }
+    if matches!(
+        p,
+        "gamefi/tournament/create" | "gamefi/staking/create" | "gamefi/lootbox/create"
+    ) {
+        return body_field(body_json, "operator")
+            .or_else(|| body_field(body_json, "developer"))
+            .or_else(|| body_field(body_json, "creator"));
+    }
+
     let field = match p {
         "token/transfer" | "nft/transfer" | "rollups/transaction/submit" => "from",
-        "nft/mint" | "gamefi/nft/mint" => "owner",
+        "gamefi/nft/mint" => "owner",
         "marketplace/mint" | "token/create" => "creator",
         "marketplace/list" | "marketplace/auction/create" | "gamefi/marketplace/list" => "seller",
         "marketplace/buy" | "gamefi/marketplace/buy" => "buyer",
@@ -304,23 +497,28 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         "dex/liquidity/add" | "dex/liquidity/remove" => "provider",
         "dex/swap" => "trader",
         "lending/supply"
+        | "lending/withdraw"
         | "lending/borrow"
         | "lending/collateral/deposit"
+        | "lending/collateral/withdraw"
+        | "lending/withdraw-collateral"
         | "lending/repay"
         | "lending/flashloan"
         | "stablecoin/mint"
         | "stablecoin/burn" => "user",
+        "ubi/claim" => "address",
+        "ubi/verify" => "operator",
         "lending/liquidate" => "liquidator",
-        "bridge/lock" => "from_address",
+        "bridge/lock" | "bridge/withdraw" => "from_address",
         // Phase 5: bridge mint/unlock are operator actions; the
         // operator named in the body must be the signer (and, checked
         // separately, a member of OPERATOR_ADDRESSES). The recipient
         // no longer signs.
-        "bridge/mint" | "bridge/burn" => "operator",
+        "bridge/mint" | "bridge/burn" | "bridge/deposit" | "dex/pool/bootstrap" => "operator",
         // Phase 5 oracle + validator staking (core workstream owns
         // the validator handlers; binding lives here).
         "oracle/price" => "oracle",
-        "validator/stake" | "validator/unstake" => "validator",
+        "validator/stake" | "validator/unstake" | "validator/unjail" => "validator",
         // Any signer may report (evidence is checked by the handler).
         "validator/slash" | "validator/slash-oracle" => "reporter",
         // Phase 6: unsuspend is an operator action; the named
@@ -337,12 +535,13 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         "rollups/bridge/deposit" | "rollups/bridge/withdraw" | "gamefi/player/register" => {
             "address"
         }
-        "rollups/deploy" => "operator",
+        "rollups/deploy" | "rollups/batch/create" | "rollups/batch/finalize" => "operator",
         // Phase 5 operator endpoints: signer must be the named
         // operator (membership checked separately). rewards/fund
         // additionally requires funder == operator in the handler,
         // so an operator can only debit itself.
         "gamefi/rewards/fund"
+        | "gamefi/staking/fund"
         | "gamefi/player/reward"
         | "gamefi/tournament/complete"
         | "stablecoin/pause"
@@ -353,15 +552,23 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         "gamefi/tournament/join"
         | "gamefi/guild/join"
         | "gamefi/staking/stake"
+        | "gamefi/staking/unstake"
         | "gamefi/lootbox/open"
         | "gamefi/lootbox/claim" => "player_address",
         "gamefi/guild/create" => "leader",
         "gamefi/game/launch" => "developer",
+        "lending/pool/create" => "operator",
+        _ if p.starts_with("stablecoin/liquidate/") => {
+            return body_field(body_json, "liquidator");
+        }
+        _ if p.starts_with("marketplace/auction/end/") => {
+            return body_field(body_json, "caller").or_else(|| body_field(body_json, "seller"));
+        }
         // Everything else (token/create, dex/pool/create,
-        // lending/pool/create, stablecoin/rebalance|pause|unpause,
+        // stablecoin/rebalance|pause|unpause,
         // rollups/batch/*, rollups/proof/*, tournament/create|complete,
         // staking/create, lootbox/create, nft/upgrade,
-        // marketplace/auction/end/{id}, wasm/contract/privacy/zkvm
+        // wasm/contract/privacy/zkvm
         // deploys and calls, ...): any valid signer, no specific actor.
         _ => return None,
     };
@@ -416,6 +623,7 @@ pub fn is_protected_path(method: &str, path: &str) -> bool {
         "oracle/",
         "validator/",
         "shielded/",
+        "ubi/",
     ];
     PROTECTED_PREFIXES
         .iter()
@@ -493,12 +701,17 @@ pub fn required_role(path: &str) -> Option<Role> {
         "oracle/price" => Some(Role::Oracle),
         "bridge/mint"
         | "bridge/burn"
+        | "bridge/deposit"
+        | "dex/pool/bootstrap"
         | "gamefi/player/reward"
         | "gamefi/rewards/fund"
+        | "gamefi/staking/fund"
         | "gamefi/tournament/complete"
+        | "lending/pool/create"
         | "stablecoin/pause"
         | "stablecoin/unpause"
         | "stablecoin/rebalance"
+        | "ubi/verify"
         | "validator/unsuspend" => Some(Role::Operator),
         _ => None,
     }
@@ -556,23 +769,62 @@ pub fn require_oracle(oracle: Option<&str>) -> Result<String, String> {
 /// the UTF-8 bytes, no hashing):
 ///
 /// ```text
-/// nusa-bridge-claim:v1:{claim_id}:{recipient}:{amount}:{source_chain}
+/// nusa-bridge-claim:v2
+/// {chain_id}
+/// {len(action)}:{action}
+/// {len(tx_id)}:{tx_id}
+/// {len(claim_id)}:{claim_id}
+/// {len(recipient)}:{recipient}
+/// {amount}
+/// {len(source_chain)}:{source_chain}
 /// ```
 ///
-/// `amount` is the decimal base-unit amount, `recipient` the
-/// destination address string, `source_chain` the chain the assets
-/// came from (e.g. `Ethereum`). Binding claim id + recipient + amount
-/// + source chain prevents replaying a signature set for a different
-/// payout; the bridge additionally persists processed claim ids.
+/// Length-prefixed string framing eliminates `:` delimiter collisions,
+/// and binding `chain_id`, `action` (`"mint"` vs `"unlock"`), + `tx_id`
+/// prevents cross-chain and cross-action signature replay.
 pub fn bridge_claim_message(
+    action: &str,
+    tx_id: &str,
+    claim_id: &str,
+    recipient: &str,
+    amount: u128,
+    source_chain: &str,
+) -> String {
+    bridge_claim_message_with_chain_id(
+        active_chain_id(),
+        action,
+        tx_id,
+        claim_id,
+        recipient,
+        amount,
+        source_chain,
+    )
+}
+
+/// Bridge claim message bound explicitly to `chain_id`.
+pub fn bridge_claim_message_with_chain_id(
+    chain_id: u32,
+    action: &str,
+    tx_id: &str,
     claim_id: &str,
     recipient: &str,
     amount: u128,
     source_chain: &str,
 ) -> String {
     format!(
-        "nusa-bridge-claim:v1:{}:{}:{}:{}",
-        claim_id, recipient, amount, source_chain
+        "nusa-bridge-claim:v2\n{}\n{}:{}\n{}:{}\n{}:{}\n{}:{}\n{}\n{}:{}\n",
+        chain_id,
+        action.len(),
+        action,
+        tx_id.len(),
+        tx_id,
+        claim_id.len(),
+        claim_id,
+        recipient.len(),
+        recipient,
+        amount,
+        source_chain.len(),
+        source_chain
     )
 }
 
@@ -591,6 +843,8 @@ pub struct ClaimSignature {
 /// [`bridge_claim_message`], signers must be distinct, and the count
 /// must reach `threshold`. Returns the distinct signer list.
 pub fn verify_bridge_claim(
+    action: &str,
+    tx_id: &str,
     claim_id: &str,
     recipient: &str,
     amount: u128,
@@ -599,6 +853,8 @@ pub fn verify_bridge_claim(
     threshold: usize,
 ) -> Result<Vec<String>, String> {
     verify_bridge_claim_with(
+        action,
+        tx_id,
         claim_id,
         recipient,
         amount,
@@ -612,6 +868,8 @@ pub fn verify_bridge_claim(
 /// [`verify_bridge_claim`] with an explicit signer-set predicate
 /// (unit-testable without env mutation).
 pub fn verify_bridge_claim_with(
+    action: &str,
+    tx_id: &str,
     claim_id: &str,
     recipient: &str,
     amount: u128,
@@ -621,7 +879,7 @@ pub fn verify_bridge_claim_with(
     allowed: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<String>, String> {
     let threshold = threshold.max(1);
-    let message = bridge_claim_message(claim_id, recipient, amount, source_chain);
+    let message = bridge_claim_message(action, tx_id, claim_id, recipient, amount, source_chain);
     let mut signers: Vec<String> = Vec::new();
     for entry in signatures {
         let signer = entry.signer.trim();
@@ -720,7 +978,8 @@ mod tests {
     fn canonical_payload_format_is_exact() {
         let payload = canonical_payload("post", "/dex/swap", b"{}", 9, 123);
         let expected = format!(
-            "nusa-signed-request:v1\nPOST\n/dex/swap\n{}\n9\n123",
+            "nusa-signed-request:v2\n{}\nPOST\n/dex/swap\n{}\n9\n123",
+            crate::core::nusa_tx::NUSA_CHAIN_ID,
             hex::encode(Sha256::digest(b"{}"))
         );
         assert_eq!(payload, expected.into_bytes());
@@ -1089,15 +1348,18 @@ mod tests {
 
     #[test]
     fn bridge_claim_threshold_verification() {
-        let msg = bridge_claim_message("claim-1", "nusa1dest", 500, "Ethereum");
-        assert_eq!(msg, "nusa-bridge-claim:v1:claim-1:nusa1dest:500:Ethereum");
+        let msg = bridge_claim_message("mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum");
+        assert!(msg.starts_with(&format!(
+            "nusa-bridge-claim:v2\n{}\n4:mint\n4:tx-1\n",
+            crate::core::nusa_tx::NUSA_CHAIN_ID
+        )));
         let a = claim_sig(11, &msg);
         let b = claim_sig(12, &msg);
         let allowed = |addr: &str| addr == a.signer || addr == b.signer;
 
         // Two distinct allowed signers reach threshold 2.
         let signers = verify_bridge_claim_with(
-            "claim-1", "nusa1dest", 500, "Ethereum",
+            "mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum",
             &[a.clone(), b.clone()], 2, &allowed,
         )
         .unwrap();
@@ -1105,25 +1367,25 @@ mod tests {
 
         // Single operator is rejected at threshold 2.
         assert!(verify_bridge_claim_with(
-            "claim-1", "nusa1dest", 500, "Ethereum", &[a.clone()], 2, &allowed,
+            "mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum", &[a.clone()], 2, &allowed,
         )
         .is_err());
         // Duplicate signer does not count twice.
         assert!(verify_bridge_claim_with(
-            "claim-1", "nusa1dest", 500, "Ethereum",
+            "mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum",
             &[a.clone(), a.clone()], 2, &allowed,
         )
         .is_err());
         // Signer outside the set is rejected even with a valid sig.
         let outsider = claim_sig(13, &msg);
         assert!(verify_bridge_claim_with(
-            "claim-1", "nusa1dest", 500, "Ethereum",
+            "mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum",
             &[a.clone(), outsider], 2, &allowed,
         )
         .is_err());
         // Signature over a different amount does not verify.
         assert!(verify_bridge_claim_with(
-            "claim-1", "nusa1dest", 501, "Ethereum",
+            "mint", "tx-1", "claim-1", "nusa1dest", 501, "Ethereum",
             &[a.clone(), b.clone()], 2, &allowed,
         )
         .is_err());
@@ -1131,8 +1393,216 @@ mod tests {
         let mut forged = b.clone();
         forged.signer = a.signer.clone();
         assert!(verify_bridge_claim_with(
-            "claim-1", "nusa1dest", 500, "Ethereum",
+            "mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum",
             &[forged], 1, &allowed,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn c3_11_bridge_claim_domain_and_delimiter_ambiguity_rejected() {
+        let mint_msg = bridge_claim_message("mint", "tx-1", "a:b", "c", 100, "Ethereum");
+        let a = claim_sig(11, &mint_msg);
+        let a_signer = a.signer.clone();
+        let allowed = |addr: &str| addr == a_signer;
+
+        // Mint claim signature cannot replay under "unlock" action.
+        assert!(verify_bridge_claim_with(
+            "unlock", "tx-1", "a:b", "c", 100, "Ethereum",
+            &[a.clone()], 1, &allowed,
+        )
+        .is_err());
+
+        // Length-prefix prevents delimiter shifting ("a:b" + "c" != "a" + "b:c").
+        assert_ne!(
+            bridge_claim_message("mint", "tx-1", "a:b", "c", 100, "Ethereum"),
+            bridge_claim_message("mint", "tx-1", "a", "b:c", 100, "Ethereum")
+        );
+        assert!(verify_bridge_claim_with(
+            "mint", "tx-1", "a", "b:c", 100, "Ethereum",
+            &[a], 1, &allowed,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn chain_id_mismatch_and_missing_rejected() {
+        let headers = headers_map(sign_request_with_chain_id(
+            &key(7),
+            crate::core::nusa_tx::NUSA_CHAIN_ID + 1,
+            "POST",
+            "/token/transfer",
+            b"{}",
+            1,
+            NOW,
+        ));
+        let err = verify_signed_request_with_options(
+            "POST",
+            "/token/transfer",
+            b"{}",
+            &headers,
+            NOW,
+            WINDOW,
+            crate::core::nusa_tx::NUSA_CHAIN_ID,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 401);
+        assert!(err.message.contains("chain_id mismatch"));
+
+        let mut missing_chain = headers.clone();
+        missing_chain.remove(HEADER_CHAIN_ID);
+        let err_missing = verify_signed_request_with_options(
+            "POST",
+            "/token/transfer",
+            b"{}",
+            &missing_chain,
+            NOW,
+            WINDOW,
+            crate::core::nusa_tx::NUSA_CHAIN_ID,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_missing.status, 401);
+    }
+
+    #[test]
+    fn hybrid_pq_auth_verifies_and_enforces_require_pq() {
+        let ed = key(7);
+        let (pq_pk, pq_sk) = dilithium2::keypair();
+        let chain_id = crate::core::nusa_tx::NUSA_CHAIN_ID;
+        let headers = headers_map(sign_request_hybrid(
+            &ed,
+            &pq_pk,
+            &pq_sk,
+            chain_id,
+            "POST",
+            "/token/transfer",
+            br#"{"amount":5}"#,
+            10,
+            NOW,
+        ));
+
+        let verified = verify_signed_request_with_options(
+            "POST",
+            "/token/transfer",
+            br#"{"amount":5}"#,
+            &headers,
+            NOW,
+            WINDOW,
+            chain_id,
+            true,
+        )
+        .expect("hybrid PQ auth must pass under require_pq=true");
+        let expected = NusaTxV1::address_from_hybrid_pubkeys(
+            &ed.verifying_key().to_bytes(),
+            pq_pk.as_bytes(),
+        );
+        assert_eq!(verified.address, expected);
+        assert_eq!(verified.nonce, 10);
+
+        // Legacy Ed25519-only request must be rejected when require_pq=true.
+        let legacy_headers = headers_map(sign_request_with_chain_id(
+            &ed,
+            chain_id,
+            "POST",
+            "/token/transfer",
+            br#"{"amount":5}"#,
+            11,
+            NOW,
+        ));
+        let err = verify_signed_request_with_options(
+            "POST",
+            "/token/transfer",
+            br#"{"amount":5}"#,
+            &legacy_headers,
+            NOW,
+            WINDOW,
+            chain_id,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 401);
+        assert!(err.message.contains("PQ signature required"));
+
+        // Swapping PQ pubkey fails address/key binding (403).
+        let (other_pq_pk, _) = dilithium2::keypair();
+        let mut swapped = headers.clone();
+        swapped.insert(
+            HEADER_PQ_PUBKEY.to_string(),
+            format!("0x{}", hex::encode(other_pq_pk.as_bytes())),
+        );
+        let err_swap = verify_signed_request_with_options(
+            "POST",
+            "/token/transfer",
+            br#"{"amount":5}"#,
+            &swapped,
+            NOW,
+            WINDOW,
+            chain_id,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err_swap.status, 403);
+
+        // Tampering PQ signature fails (401).
+        let mut tampered_sig = headers.clone();
+        let mut bad_sig = decode_hex(&tampered_sig[HEADER_PQ_SIGNATURE]).unwrap();
+        bad_sig[0] ^= 0xff;
+        tampered_sig.insert(
+            HEADER_PQ_SIGNATURE.to_string(),
+            format!("0x{}", hex::encode(bad_sig)),
+        );
+        let err_sig = verify_signed_request_with_options(
+            "POST",
+            "/token/transfer",
+            br#"{"amount":5}"#,
+            &tampered_sig,
+            NOW,
+            WINDOW,
+            chain_id,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err_sig.status, 401);
+    }
+
+    #[test]
+    fn bridge_claim_message_binds_chain_id() {
+        let msg_a = bridge_claim_message_with_chain_id(
+            1,
+            "mint",
+            "tx-1",
+            "claim-1",
+            "nusa1dest",
+            500,
+            "Ethereum",
+        );
+        let msg_b = bridge_claim_message_with_chain_id(
+            2,
+            "mint",
+            "tx-1",
+            "claim-1",
+            "nusa1dest",
+            500,
+            "Ethereum",
+        );
+        assert_ne!(msg_a, msg_b);
+
+        let a = claim_sig(11, &msg_b);
+        let a_signer = a.signer.clone();
+        let allowed = |addr: &str| addr == a_signer;
+        // Signature created for chain_id=2 fails verification under active chain_id.
+        assert!(verify_bridge_claim_with(
+            "mint",
+            "tx-1",
+            "claim-1",
+            "nusa1dest",
+            500,
+            "Ethereum",
+            &[a],
+            1,
+            &allowed,
         )
         .is_err());
     }

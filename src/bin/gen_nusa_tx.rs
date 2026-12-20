@@ -2,6 +2,7 @@ use rand_core::OsRng;
 use ed25519_dalek::SigningKey;
 use nusa_chain::core::{NusaTxV1, sign_nusa_tx};
 use nusa_chain::core::nusa_tx::sign_nusa_tx_pq;
+use nusa_chain::core::nusa_tx::NUSA_CHAIN_ID;
 use pqcrypto_dilithium::dilithium2;
 use pqcrypto_traits::sign::{PublicKey as PqPublicKey, SecretKey as PqSecretKey};
 
@@ -49,7 +50,7 @@ fn main() {
     let chain_id: u32 = std::env::var("NUSA_CHAIN_ID")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(1_313_376_900);
+        .unwrap_or(NUSA_CHAIN_ID);
 
     let memo = std::env::var("NUSA_MEMO")
         .ok()
@@ -70,8 +71,7 @@ fn main() {
                 _ => panic!("set both NUSA_PQ_PUBKEY and NUSA_PQ_PRIVKEY"),
             };
             let to_addr = to_env.clone().unwrap_or_else(|| {
-                let pq_addr = NusaTxV1::address_from_pq_pubkey(pq_pubkey.as_bytes());
-                pq_addr
+                NusaTxV1::address_from_hybrid_pubkeys(&pubkey, pq_pubkey.as_bytes())
             });
             let tx = sign_nusa_tx_pq(
                 &signing_key,

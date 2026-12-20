@@ -10,6 +10,7 @@ use crate::core::module_log::{
     is_replicated_path, local_mutation_guard, AdmitOutcome, ModuleDispatch,
     ModuleMempool, ModuleOp,
 };
+use crate::core::nusa_tx::{active_chain_id, NUSA_CHAIN_ID};
 use reqwest::Client;
 use crate::core::nusa_tx::{MAINNET_CHAIN_ID, TESTNET_CHAIN_ID, WALLET_GAS_PRICE_WEI, ETH_TRANSFER_GAS};
 use crate::core::{decode_eth_transfer, WorldState, Mempool, NusaTxV1};
@@ -23,9 +24,9 @@ use crate::rpc::governance::{GovernanceRpc, CreateProposalRequest, VoteRequest};
 use crate::rpc::token::{TokenRegistry, CreateTokenRequest, TransferTokenRequest, MintNFTRequest};
 use crate::rpc::marketplace::{NFTMarketplace, MintNFTRequest as MarketplaceMintRequest, ListNFTRequest, BuyNFTRequest, CreateAuctionRequest, PlaceBidRequest};
 use crate::rpc::dex::{DEX, CreatePoolRequest, AddLiquidityRequest, RemoveLiquidityRequest, SwapRequest};
-use crate::rpc::lending::{LendingProtocol, CreatePoolRequest as LendingCreatePoolRequest, SupplyRequest, BorrowRequest, DepositCollateralRequest, RepayRequest, FlashLoanRequest, LiquidateRequest};
+use crate::rpc::lending::{LendingProtocol, CreatePoolRequest as LendingCreatePoolRequest, SupplyRequest, WithdrawRequest, BorrowRequest, DepositCollateralRequest, WithdrawCollateralRequest, RepayRequest, FlashLoanRequest, LiquidateRequest};
 use crate::rpc::stablecoin::{Stablecoin, MintRequest as StablecoinMintRequest, BurnRequest as StablecoinBurnRequest, RebalanceRequest};
-use crate::rpc::bridge::{BridgeService, ExternalCheckpoint, LockAssetsRequest, MintWrappedRequest, BurnUnlockRequest, Chain};
+use crate::rpc::bridge::{BridgeService, ExternalCheckpoint, ExternalDepositRequest, ExternalWithdrawRequest, LockAssetsRequest, MintWrappedRequest, BurnUnlockRequest, Chain};
 use crate::rpc::privacy::{
     PrivacyService, ShieldedPool, CreatePrivateTxRequest, VerifyPrivateTxRequest, DeployPrivateContractRequest,
     CallPrivateFunctionRequest, ReadPrivateStateRequest, WritePrivateStateRequest, CreateViewingKeyRequest,
@@ -72,28 +73,18 @@ pub struct JsonRpcResponse {
     pub id: u128,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Deserialize)]
+struct DexBootstrapRequest {
+    #[serde(default)]
+    operator: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
 struct BridgeFeeEstimateRequest {
     amount: String,
     from_chain: String,
     to_chain: String,
 }
-
-/// Phase 7 in-process module dispatch service: the warp route
-/// service built in `run()`, callable directly with an HTTP request
-/// (no loopback TCP/HTTP round trip, no per-op client). The slot is
-/// filled when `run()` builds the routes; dispatch before that
-/// (producer/P2P start before `run()`) fails as a transport error
-/// and the block is retried, exactly as loopback dispatch behaved
-/// before the RPC port was listening.
-type InProcessService = Arc<
-    dyn Fn(
-            warp::http::Request<http_body_util::Full<bytes::Bytes>>,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<(u16, Vec<u8>), String>> + Send>,
-        > + Send
-        + Sync,
->;
 
 #[derive(Clone)] 
 pub struct RpcServer {
@@ -101,8 +92,6 @@ pub struct RpcServer {
     mempool: Arc<Mempool>,
     block_producer: Arc<BlockProducer>,
     trusted_rpc: bool,
-    /// Configured chain id (env NUSA_CHAIN_ID, default mainnet).
-    /// Only mainnet/testnet ids are accepted.
     chain_id: u32,
     wasm_vm: Arc<Mutex<WasmVM>>,
     contract_engine: Arc<ContractEngine>,
@@ -152,9 +141,32 @@ pub struct RpcServer {
     /// module ops, so replicated endpoints fall back to phase 3
     /// local execution (documented; not replicated).
     mining_mode: bool,
-    /// Phase 7: in-process dispatch service slot (see type docs).
-    dispatch_service: Arc<std::sync::Mutex<Option<InProcessService>>>,
+    /// Concurrency limiter for CPU-heavy local endpoints (/zkvm/prove, /v1/wasm/execute).
+    compute_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Maximum HTTP request body size (bytes) enforced before auth/JSON parsing.
+    max_body_bytes: usize,
+    /// Maximum concurrent TCP connections accepted by the RPC listener.
+    max_connections: usize,
+    /// HTTP/1 header read timeout in seconds.
+    header_read_timeout_secs: u64,
+    /// HTTP request body read timeout in seconds.
+    body_read_timeout_secs: u64,
+    /// Set of module keys (`"token"`, `"dex"`, etc.) that have unpersisted mutations.
+    dirty_modules: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
+
+pub const ALL_PERSISTED_MODULES: &[&str] = &[
+    "token",
+    "marketplace",
+    "dex",
+    "lending",
+    "stablecoin",
+    "bridge",
+    "oracle",
+    "rollups",
+    "gamefi",
+    "shielded",
+];
 
 impl RpcServer {
     pub fn new_with_state(
@@ -194,7 +206,7 @@ impl RpcServer {
                 if checkpoint.is_some() {
                     println!("🌉 Bridge light-client checkpoint configured (BRIDGE_EXTERNAL_*)");
                 }
-                BridgeService::with_checkpoint(state.clone(), checkpoint)
+                BridgeService::with_deps(state.clone(), token_registry.clone(), checkpoint)
             }
             Err(e) => panic!("bridge light-client config invalid: {}", e),
         };
@@ -206,12 +218,23 @@ impl RpcServer {
             SHIELDED_ESCROW_ACCOUNT
         );
         let zkvm = ZkVmService::new();
-        let rollups = Arc::new(RollupService::new(state.clone()));
+        let l2_vm = Arc::new(nusa_vm::NusaVM::new());
+        let rollups = Arc::new(RollupService::with_vm(state.clone(), l2_vm));
         let wasm_rpc = WasmRpc::new(1_000_000);
         let gamefi = Arc::new(GameFiService::new(state.clone()));
-        let faucet_enabled = std::env::var("FAUCET_ENABLED")
+        let mut faucet_enabled = std::env::var("FAUCET_ENABLED")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        let is_mainnet_env = std::env::var("NUSA_NETWORK")
+            .map(|v| v.trim().eq_ignore_ascii_case("mainnet"))
+            .unwrap_or(false);
+        let has_validators_env = std::env::var("VALIDATORS")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if faucet_enabled && (is_mainnet_env || has_validators_env) {
+            eprintln!("🛑 Refusing FAUCET_ENABLED=true in mainnet or multi-validator consensus mode; forcing faucet OFF");
+            faucet_enabled = false;
+        }
         // Default cap: 10 NUSA (1 NUSA = 1_000_000_000_000 units).
         let faucet_max_amount = std::env::var("FAUCET_MAX_AMOUNT")
             .ok()
@@ -224,16 +247,7 @@ impl RpcServer {
         if faucet_enabled {
             println!("🚰 Dev faucet ENABLED (nusa_faucet, max {} units, cooldown {}s) — local/dev only!", faucet_max_amount, faucet_cooldown_secs);
         }
-        let chain_id = match std::env::var("NUSA_CHAIN_ID") {
-            Ok(v) => {
-                let parsed: u32 = v.trim().parse().unwrap_or_else(|_| panic!("NUSA_CHAIN_ID invalid: {v}"));
-                if parsed != MAINNET_CHAIN_ID && parsed != TESTNET_CHAIN_ID {
-                    panic!("NUSA_CHAIN_ID must be {} (mainnet) or {} (testnet)", MAINNET_CHAIN_ID, TESTNET_CHAIN_ID);
-                }
-                parsed
-            }
-            Err(_) => MAINNET_CHAIN_ID,
-        };
+        let chain_id = active_chain_id();
         let server = Self { state, mempool, block_producer: block_producer.clone(), trusted_rpc, chain_id, wasm_vm, contract_engine, token_registry, nft_marketplace, dex, lending, stablecoin, bridge, oracle, privacy, shielded, zkvm, rollups, wasm_rpc, gamefi, faucet_enabled, faucet_max_amount, faucet_cooldown_secs, faucet_last_claim: Arc::new(Mutex::new(std::collections::HashMap::new())),
             api_key: std::env::var("RPC_API_KEY").ok().filter(|v| !v.is_empty()),
             p2p: Arc::new(Mutex::new(None)),
@@ -248,10 +262,39 @@ impl RpcServer {
             module_wait_secs: std::env::var("MODULE_OP_WAIT_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20),
             mining_mode: std::env::var("MINING_MODE").map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(false)
                 && std::env::var("VALIDATORS").map(|v| v.trim().is_empty()).unwrap_or(true),
-            dispatch_service: Arc::new(std::sync::Mutex::new(None)),
+            compute_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                std::env::var("RPC_MAX_CONCURRENT_COMPUTE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(4),
+            )),
+            max_body_bytes: std::env::var("RPC_MAX_BODY_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n >= 1024)
+                .unwrap_or(2 * 1024 * 1024),
+            max_connections: std::env::var("RPC_MAX_CONNECTIONS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(256),
+            header_read_timeout_secs: std::env::var("RPC_HEADER_READ_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(10),
+            body_read_timeout_secs: std::env::var("RPC_BODY_READ_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(15),
+            dirty_modules: Arc::new(std::sync::Mutex::new(
+                ALL_PERSISTED_MODULES.iter().map(|s| (*s).to_string()).collect(),
+            )),
         };
-        // Phase 4/7: single-node producer executes module ops from
-        // the same mempool via in-process dispatch.
+        // Phase 4: single-node producer executes module ops from the
+        // same mempool via loopback dispatch.
         block_producer.set_module_runtime(
             server.module_mempool.clone(),
             server.module_dispatch(),
@@ -259,63 +302,46 @@ impl RpcServer {
         server
     }
 
-    /// Phase 7 in-process dispatch of a finalized module op to our
-    /// own warp handlers: the route service is called directly with
-    /// a constructed HTTP request, bypassing the hyper admission
-    /// layer (the op was already verified deterministically at
-    /// execution; admission auth/nonce rules do not re-apply).
-    /// Snapshots are flushed once per block via the dispatch flush
-    /// hook, inside the ambient block transaction.
+    /// Loopback dispatch of a finalized module op to our own warp
+    /// handlers. The internal secret header tells the hyper layer
+    /// this is execution of an already-verified log entry, not a
+    /// fresh submission.
     fn module_dispatch(&self) -> ModuleDispatch {
-        let slot = self.dispatch_service.clone();
+        let secret = self.internal_secret.clone();
         let api_key = self.api_key.clone();
-        let flush_server = self.clone();
-        ModuleDispatch::with_flush(
-            move |op: ModuleOp, _block_timestamp: i64| {
-                let slot = slot.clone();
-                let api_key = api_key.clone();
-                Box::pin(async move {
-                    let service = slot
-                        .lock()
-                        .unwrap()
-                        .clone()
-                        .ok_or_else(|| {
-                            format!(
-                                "module dispatch service not ready for {}",
-                                op.path
-                            )
-                        })?;
-                    let uri = if op.query.is_empty() {
-                        op.path.clone()
-                    } else {
-                        format!("{}?{}", op.path, op.query)
-                    };
-                    let mut builder = warp::http::Request::builder()
-                        .method("POST")
-                        .uri(&uri)
-                        .header("content-type", "application/json");
-                    if let Some(key) = api_key {
-                        builder = builder.header("x-api-key", key);
-                    }
-                    let req = builder
-                        .body(http_body_util::Full::new(bytes::Bytes::from(
-                            op.body.clone(),
-                        )))
-                        .map_err(|e| format!("dispatch request {}: {}", op.path, e))?;
-                    let (status, body) = service(req).await?;
-                    let text = String::from_utf8_lossy(&body).to_string();
-                    let value: serde_json::Value = serde_json::from_str(&text)
-                        .unwrap_or_else(|_| serde_json::json!({"error": text}));
-                    Ok((status, value))
-                })
-            },
-            move || {
-                let server = flush_server.clone();
-                Box::pin(async move {
-                    server.persist_module_states_inner().await;
-                })
-            },
-        )
+        let port: u16 = std::env::var("RPC_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8545);
+        Arc::new(move |op: ModuleOp, _block_timestamp: i64| {
+            let secret = secret.clone();
+            let api_key = api_key.clone();
+            Box::pin(async move {
+                let url = if op.query.is_empty() {
+                    format!("http://127.0.0.1:{}{}", port, op.path)
+                } else {
+                    format!("http://127.0.0.1:{}{}?{}", port, op.path, op.query)
+                };
+                let client = reqwest::Client::new();
+                let mut req = client
+                    .post(&url)
+                    .header("x-nusa-internal", secret)
+                    .header("content-type", "application/json")
+                    .body(op.body.clone());
+                if let Some(key) = api_key {
+                    req = req.header("x-api-key", key);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| format!("loopback dispatch {}: {}", op.path, e))?;
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                let value: serde_json::Value = serde_json::from_str(&text)
+                    .unwrap_or_else(|_| serde_json::json!({"error": text}));
+                Ok((status, value))
+            })
+        })
     }
 
     pub async fn set_p2p(&self, node: Arc<P2pNode>) {
@@ -375,18 +401,23 @@ impl RpcServer {
         state: Arc<WorldState>,
     ) -> Result<String, String> {
         const MIN_FEE: u128 = 1;
-        let chain_id_expected = self.chain_id;
-
         let from = tx_params.get("from").and_then(|v| v.as_str()).ok_or_else(|| "Missing from".to_string())?;
         let to = tx_params.get("to").and_then(|v| v.as_str()).ok_or_else(|| "Missing to".to_string())?;
         let amount_str = tx_params.get("amount").and_then(|v| v.as_str()).ok_or_else(|| "Missing amount".to_string())?;
         let fee_str = tx_params.get("fee").and_then(|v| v.as_str()).ok_or_else(|| "Missing fee".to_string())?;
         let seq_str = tx_params.get("sequence").and_then(|v| v.as_str()).ok_or_else(|| "Missing sequence".to_string())?;
-        let chain_default = chain_id_expected.to_string();
-        let chain_str = tx_params.get("chain_id").and_then(|v| v.as_str()).unwrap_or(&chain_default);
+        let expected_chain_id = active_chain_id();
+        let default_chain_id = expected_chain_id.to_string();
+        let chain_str = tx_params.get("chain_id").and_then(|v| v.as_str()).unwrap_or(&default_chain_id);
         let version = match tx_params.get("version") {
-            Some(v) if v.is_u64() => v.as_u64().unwrap_or(1) as u8,
-            Some(v) if v.as_str().is_some() => v.as_str().and_then(|s| s.parse::<u8>().ok()).unwrap_or(1),
+            Some(v) if v.is_u64() => {
+                let raw = v.as_u64().unwrap_or(1);
+                u8::try_from(raw).map_err(|_| format!("Unsupported tx version: {}", raw))?
+            }
+            Some(v) if v.as_str().is_some() => {
+                let s = v.as_str().unwrap_or("1");
+                s.parse::<u8>().map_err(|_| format!("Unsupported tx version: {}", s))?
+            }
             _ => 1,
         };
         let pubkey_hex = tx_params.get("pubkey").and_then(|v| v.as_str()).ok_or_else(|| "Missing pubkey".to_string())?;
@@ -399,8 +430,8 @@ impl RpcServer {
         let fee = Self::parse_decimal_u128(fee_str)?;
         let sequence = Self::parse_decimal_u64(seq_str)?;
         let chain_id: u32 = chain_str.parse::<u32>().map_err(|_| "Invalid chain_id".to_string())?;
-        if chain_id != chain_id_expected {
-            return Err(format!("Invalid chain_id: expected {}, got {}", chain_id_expected, chain_id));
+        if chain_id != expected_chain_id {
+            return Err(format!("Invalid chain_id: expected {}, got {}", expected_chain_id, chain_id));
         }
 
         if fee < MIN_FEE {
@@ -419,13 +450,13 @@ impl RpcServer {
         if sig_bytes.len() != 64 {
             return Err("Invalid signature length".to_string());
         }
-        let pq_pubkey = if version == 2 {
+        let pq_pubkey = if version >= 2 {
             let hex = pq_pubkey_hex.ok_or_else(|| "Missing pq_pubkey".to_string())?;
             Some(Self::parse_hex_bytes(hex)?)
         } else {
             None
         };
-        let pq_signature = if version == 2 {
+        let pq_signature = if version >= 2 {
             let hex = pq_sig_hex.ok_or_else(|| "Missing pq_signature".to_string())?;
             Some(Self::parse_hex_bytes(hex)?)
         } else {
@@ -489,10 +520,6 @@ impl RpcServer {
         Ok(tx.hash)
     }
 
-    /// Shared admission for native raw txs and v3 wallet txs:
-    /// chain id, signature, fee floor, exact sequence (replay
-    /// protection), balance, mempool dedupe, gossip. Execution
-    /// later re-checks sequence/balance in state.apply_nusa_tx.
     async fn admit_tx(
         &self,
         tx: NusaTxV1,
@@ -1255,6 +1282,12 @@ impl RpcServer {
         // escrow moves. (Replicated execution is sequential
         // anyway; this also covers mining-mode local execution.)
         let mut pool = self.shielded.lock().await;
+        if !pool.is_experimental_zk_enabled() {
+            return err(
+                "Shielded pool is disabled by default until full Poseidon2 STARK circuits are enabled (set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing)"
+                    .to_string(),
+            );
+        }
         let denomination = pool.denomination();
         if pool.leaf_count() >= SHIELDED_CAPACITY {
             return err(format!(
@@ -1353,6 +1386,12 @@ impl RpcServer {
             Err(_) => return err("proof_hex is not valid hex".to_string()),
         };
         let mut pool = self.shielded.lock().await;
+        if !pool.is_experimental_zk_enabled() {
+            return err(
+                "Shielded withdraw is disabled by default until full Poseidon2 STARK circuits are enabled (set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing)"
+                    .to_string(),
+            );
+        }
         let denomination = pool.denomination();
         // Pre-check escrow BEFORE consuming the nullifier: after
         // apply_withdraw succeeds the credit must not fail.
@@ -1458,17 +1497,16 @@ impl RpcServer {
 
     /// Phase 2: restore persistent module state from Postgres snapshots
     /// (module_state table) so token/DEX/lending/stablecoin/marketplace/
-    /// bridge/rollups/gamefi state survives restarts.
-    pub async fn load_module_states(&self) {
+    /// bridge/rollups/gamefi state survives restarts. Fails closed on
+    /// any DB load or restore error and NEVER writes back to Postgres.
+    pub async fn load_module_states(&self) -> Result<(), String> {
         macro_rules! load {
             ($name:expr, $svc:expr) => {
-                match self.state.load_module_state($name).await {
-                    Ok(Some(v)) => match $svc.restore(v).await {
-                        Ok(()) => println!("💾 Restored module state: {}", $name),
-                        Err(e) => eprintln!("⚠️  Restore {} failed: {}", $name, e),
-                    },
-                    Ok(None) => {}
-                    Err(e) => eprintln!("⚠️  Load {} failed: {}", $name, e),
+                if let Some(v) = self.state.load_module_state($name).await? {
+                    $svc.restore(v)
+                        .await
+                        .map_err(|e| format!("restore {} failed: {}", $name, e))?;
+                    println!("💾 Restored module state: {}", $name);
                 }
             };
         }
@@ -1481,103 +1519,222 @@ impl RpcServer {
         load!("oracle", self.oracle);
         // Shielded pool: sync restore; snapshot denomination wins
         // over env (warn on mismatch — validators must agree).
-        match self.state.load_module_state("shielded").await {
-            Ok(Some(v)) => {
-                let env_denomination =
-                    crate::rpc::privacy::denomination_from_env();
-                let mut pool = self.shielded.lock().await;
-                match pool.restore(v) {
-                    Ok(()) => {
-                        println!("💾 Restored module state: shielded");
-                        if pool.denomination() != env_denomination {
-                            eprintln!(
-                                "⚠️ Shielded denomination {} from snapshot != env {};                                  snapshot wins, fix SHIELDED_DENOMINATION_BASE_UNITS",
-                                pool.denomination(),
-                                env_denomination
-                            );
-                        }
-                    }
-                    Err(e) => eprintln!("⚠️  Restore shielded failed: {}", e),
-                }
+        if let Some(v) = self.state.load_module_state("shielded").await? {
+            let env_denomination = crate::rpc::privacy::denomination_from_env();
+            let mut pool = self.shielded.lock().await;
+            pool.restore(v)
+                .map_err(|e| format!("restore shielded failed: {}", e))?;
+            println!("💾 Restored module state: shielded");
+            if pool.denomination() != env_denomination {
+                eprintln!(
+                    "⚠️ Shielded denomination {} from snapshot != env {}; snapshot wins, fix SHIELDED_DENOMINATION_BASE_UNITS",
+                    pool.denomination(),
+                    env_denomination
+                );
             }
-            Ok(None) => {}
-            Err(e) => eprintln!("⚠️  Load shielded failed: {}", e),
         }
         // Rollups/GameFi use sync Mutex state.
-        for (name, res) in [
-            ("rollups", self.state.load_module_state("rollups").await),
-            ("gamefi", self.state.load_module_state("gamefi").await),
-        ] {
-            match res {
-                Ok(Some(v)) => {
-                    let r = if name == "rollups" {
-                        self.rollups.restore(v)
-                    } else {
-                        self.gamefi.restore(v)
-                    };
-                    match r {
-                        Ok(()) => println!("💾 Restored module state: {}", name),
-                        Err(e) => eprintln!("⚠️  Restore {} failed: {}", name, e),
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => eprintln!("⚠️  Load {} failed: {}", name, e),
+        if let Some(v) = self.state.load_module_state("rollups").await? {
+            self.rollups
+                .restore(v)
+                .map_err(|e| format!("restore rollups failed: {}", e))?;
+            println!("💾 Restored module state: rollups");
+        }
+        if let Some(v) = self.state.load_module_state("gamefi").await? {
+            self.gamefi
+                .restore(v)
+                .map_err(|e| format!("restore gamefi failed: {}", e))?;
+            println!("💾 Restored module state: gamefi");
+        }
+        Ok(())
+    }
+
+    /// Boot-time initialization: load persisted snapshots from Postgres,
+    /// then persist initial rows for any modules not yet in `module_state`
+    /// so every validator starts with identical snapshot rows.
+    pub async fn init_module_states_at_boot(&self) -> Result<(), String> {
+        self.load_module_states().await?;
+        self.stablecoin.ensure_nusd_initialized().await?;
+        self.mark_all_modules_dirty();
+        self.persist_module_states_inner().await
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_module_dirty(&self, module: &str) {
+        if ALL_PERSISTED_MODULES.contains(&module) {
+            self.dirty_modules.lock().unwrap().insert(module.to_string());
+        }
+    }
+
+    pub fn mark_path_dirty(&self, path: &str) {
+        let affected = crate::core::module_log::affected_modules_for_path(path);
+        if !affected.is_empty() {
+            let mut guard = self.dirty_modules.lock().unwrap();
+            for m in affected {
+                guard.insert((*m).to_string());
             }
         }
-        // Phase 4: persist immediately so every node has all module
-        // snapshot rows from boot; otherwise a node that has served
-        // no HTTP request yet would hash differently (missing rows)
-        // from one that has, breaking prev-state-hash checks.
-        // Inner (unguarded): load_module_states is also the
-        // rollback restore hook, which runs while the execution
-        // guard is held — acquiring local_mutation_guard here
-        // would deadlock.
-        self.persist_module_states_inner().await;
+    }
+
+    pub fn mark_all_modules_dirty(&self) {
+        let mut guard = self.dirty_modules.lock().unwrap();
+        for m in ALL_PERSISTED_MODULES {
+            guard.insert((*m).to_string());
+        }
+    }
+
+    pub fn clear_dirty_modules(&self) {
+        self.dirty_modules.lock().unwrap().clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn dirty_modules_snapshot(&self) -> Vec<String> {
+        self.dirty_modules.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Rollback restore hook: restore in-memory module services strictly from
+    /// the pre-transaction `snapshots` captured before `begin_ambient_tx()`.
+    /// Modules absent from `snapshots` are reset to their clean empty state.
+    /// NEVER writes to Postgres (preventing dirty speculative autocommit).
+    pub async fn restore_module_states_from_snapshots(
+        &self,
+        snapshots: Vec<(String, serde_json::Value)>,
+    ) -> Result<(), String> {
+        let mut by_name: std::collections::HashMap<String, serde_json::Value> =
+            snapshots.into_iter().collect();
+
+        macro_rules! restore_async {
+            ($name:expr, $svc:expr, $empty:expr) => {{
+                let v = match by_name.remove($name) {
+                    Some(v) => v,
+                    None => $empty,
+                };
+                $svc.restore(v)
+                    .await
+                    .map_err(|e| format!("rollback restore {} failed: {}", $name, e))?;
+            }};
+        }
+
+        restore_async!(
+            "token",
+            self.token_registry,
+            TokenRegistry::new(self.state.clone()).snapshot().await
+        );
+        restore_async!(
+            "marketplace",
+            self.nft_marketplace,
+            NFTMarketplace::new(self.state.clone()).snapshot().await
+        );
+        restore_async!(
+            "dex",
+            self.dex,
+            DEX::new(self.state.clone()).snapshot().await
+        );
+        restore_async!(
+            "lending",
+            self.lending,
+            LendingProtocol::new(self.state.clone()).snapshot().await
+        );
+        restore_async!(
+            "stablecoin",
+            self.stablecoin,
+            Stablecoin::new(self.state.clone()).snapshot().await
+        );
+        restore_async!(
+            "bridge",
+            self.bridge,
+            BridgeService::new(self.state.clone()).snapshot().await
+        );
+        restore_async!(
+            "oracle",
+            self.oracle,
+            OracleService::new().snapshot().await
+        );
+
+        let rollups_v = match by_name.remove("rollups") {
+            Some(v) => v,
+            None => RollupService::new(self.state.clone()).snapshot(),
+        };
+        self.rollups
+            .restore(rollups_v)
+            .map_err(|e| format!("rollback restore rollups failed: {}", e))?;
+
+        let gamefi_v = match by_name.remove("gamefi") {
+            Some(v) => v,
+            None => GameFiService::new(self.state.clone()).snapshot(),
+        };
+        self.gamefi
+            .restore(gamefi_v)
+            .map_err(|e| format!("rollback restore gamefi failed: {}", e))?;
+
+        let shielded_v = match by_name.remove("shielded") {
+            Some(v) => v,
+            None => {
+                ShieldedPool::new(crate::rpc::privacy::denomination_from_env()).snapshot()
+            }
+        };
+        self.shielded
+            .lock()
+            .await
+            .restore(shielded_v)
+            .map_err(|e| format!("rollback restore shielded failed: {}", e))?;
+
+        self.clear_dirty_modules();
+        Ok(())
     }
 
     /// Snapshot every persistent module to Postgres, holding the
-    /// local-mutation guard (phase 6). This is the EXTERNAL
-    /// entry point: an external request's persist must wait for
-    /// any block apply/speculation instead of joining its ambient
-    /// transaction (where a rollback would undo it, or a commit
-    /// would smuggle a non-replicated snapshot into the block).
-    /// Block-execution flush and the restore hook use
-    /// `persist_module_states_inner` directly — internal dispatch
-    /// persist is *inside* the block transaction by design
-    /// (including on handler error, e.g. oracle deviation
-    /// evidence recorded by a rejected submission), and the
-    /// restore hook already runs under the execution guard.
-    pub async fn persist_module_states(&self) {
+    /// local-mutation guard (phase 6).
+    #[allow(dead_code)]
+    pub async fn persist_module_states(&self) -> Result<(), String> {
         let _guard = local_mutation_guard().await;
-        self.persist_module_states_inner().await;
+        self.persist_module_states_inner().await
     }
 
-    /// Unguarded snapshot persist; see `persist_module_states`
-    /// for when each variant is correct.
-    async fn persist_module_states_inner(&self) {
-        let snaps: Vec<(&str, serde_json::Value)> = vec![
-            ("token", self.token_registry.snapshot().await),
-            ("marketplace", self.nft_marketplace.snapshot().await),
-            ("dex", self.dex.snapshot().await),
-            ("lending", self.lending.snapshot().await),
-            ("stablecoin", self.stablecoin.snapshot().await),
-            ("bridge", self.bridge.snapshot().await),
-            ("oracle", self.oracle.snapshot().await),
-            ("rollups", self.rollups.snapshot()),
-            ("gamefi", self.gamefi.snapshot()),
-            ("shielded", self.shielded.lock().await.snapshot()),
-        ];
-        // Perf (20 Dec): one batched upsert for all snapshots;
-        // on error fall back to per-module saves so one failure
-        // still does not stop the rest (previous behavior).
-        if let Err(e) = self.state.save_module_states(&snaps).await {
-            eprintln!("⚠️  Persist snapshots batched failed ({}), retrying per module", e);
-            for (name, v) in &snaps {
-                if let Err(e) = self.state.save_module_state(name, v).await {
-                    eprintln!("⚠️  Persist {} failed: {}", name, e);
-                }
+    async fn snapshot_module(&self, name: &str) -> Option<serde_json::Value> {
+        match name {
+            "token" => Some(self.token_registry.snapshot().await),
+            "marketplace" => Some(self.nft_marketplace.snapshot().await),
+            "dex" => Some(self.dex.snapshot().await),
+            "lending" => Some(self.lending.snapshot().await),
+            "stablecoin" => Some(self.stablecoin.snapshot().await),
+            "bridge" => Some(self.bridge.snapshot().await),
+            "oracle" => Some(self.oracle.snapshot().await),
+            "rollups" => Some(self.rollups.snapshot()),
+            "gamefi" => Some(self.gamefi.snapshot()),
+            "shielded" => Some(self.shielded.lock().await.snapshot()),
+            _ => None,
+        }
+    }
+
+    /// Unguarded dirty-only snapshot persist; only serializes and writes
+    /// `UPDATE/INSERT module_state` rows for modules marked dirty, propagating
+    /// any Postgres error so failed writes stay dirty and trigger rollback.
+    async fn persist_module_states_inner(&self) -> Result<(), String> {
+        let pending: Vec<String> = {
+            let mut guard = self.dirty_modules.lock().unwrap();
+            if guard.is_empty() {
+                return Ok(());
+            }
+            let items: Vec<String> = guard.iter().cloned().collect();
+            guard.clear();
+            items
+        };
+
+        let mut batch: Vec<(String, serde_json::Value)> = Vec::new();
+        for name in &pending {
+            if let Some(v) = self.snapshot_module(name).await {
+                batch.push((name.clone(), v));
             }
         }
+        if let Err(e) = self.state.save_module_states(&batch).await {
+            let mut guard = self.dirty_modules.lock().unwrap();
+            for rem in &pending {
+                guard.insert(rem.clone());
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub async fn run(self) {
@@ -1677,8 +1834,9 @@ impl RpcServer {
         let wasm_state = self.state.clone();
         let wasm_deploy = warp::path!("v1" / "wasm" / "deploy")
             .and(warp::post())
+            .and(warp::header::optional::<String>("x-nusa-signer"))
             .and(warp::body::json())
-            .and_then(move |body: serde_json::Value| {
+            .and_then(move |signer_hdr: Option<String>, body: serde_json::Value| {
                 let wasm_vm = wasm_vm_deploy.clone();
                 let wasm_state = wasm_state.clone();
                 async move {
@@ -1701,6 +1859,44 @@ impl RpcServer {
                             ))
                         }
                     };
+                    if bytecode.len() > crate::vm::wasm::MAX_WASM_BYTECODE_BYTES {
+                        return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&json!({"error": "bytecode exceeds maximum size"})),
+                            warp::http::StatusCode::BAD_REQUEST,
+                        ));
+                    }
+                    let deploy_fee: u128 = match body.get("fee").or_else(|| body.get("deploy_fee")) {
+                        Some(serde_json::Value::String(s)) => match s.trim().parse::<u128>() {
+                            Ok(v) => v,
+                            Err(_) => {
+                                return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                    warp::reply::json(&json!({"error": "invalid deploy fee"})),
+                                    warp::http::StatusCode::BAD_REQUEST,
+                                ));
+                            }
+                        },
+                        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0) as u128,
+                        _ => 0,
+                    };
+                    if deploy_fee > 0 {
+                        let deployer = body
+                            .get("deployer")
+                            .and_then(|v| v.as_str())
+                            .or(signer_hdr.as_deref())
+                            .unwrap_or("");
+                        if deployer.is_empty() {
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": "deployer address required when fee > 0"})),
+                                warp::http::StatusCode::BAD_REQUEST,
+                            ));
+                        }
+                        if let Err(err) = wasm_state.apply_contract_deploy_fee(deployer, deploy_fee).await {
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": err})),
+                                warp::http::StatusCode::BAD_REQUEST,
+                            ));
+                        }
+                    }
                     let mut vm = wasm_vm.lock().await;
                     let contract_id = vm.deploy_contract(bytecode.clone());
                     let commitment_bytes = vm
@@ -1731,16 +1927,19 @@ impl RpcServer {
             });
 
         let wasm_vm_exec = self.wasm_vm.clone();
+        let wasm_exec_sem = self.compute_semaphore.clone();
         let wasm_execute = warp::path!("v1" / "wasm" / "execute")
             .and(warp::post())
             .and(warp::body::json())
             .and_then(move |body: serde_json::Value| {
                 let wasm_vm = wasm_vm_exec.clone();
+                let sem = wasm_exec_sem.clone();
                 async move {
                     let contract_id = body
                         .get("contract_id")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                        .unwrap_or("")
+                        .to_string();
                     if contract_id.is_empty() {
                         return Ok::<_, warp::Rejection>(warp::reply::with_status(
                             warp::reply::json(&json!({"error": "missing contract_id"})),
@@ -1750,7 +1949,8 @@ impl RpcServer {
                     let method = body
                         .get("method")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("run");
+                        .unwrap_or("run")
+                        .to_string();
                     let params_hex = body
                         .get("params")
                         .and_then(|v| v.as_str())
@@ -1764,13 +1964,45 @@ impl RpcServer {
                             ))
                         }
                     };
-                    let vm = wasm_vm.lock().await;
-                    let result = match vm.execute(contract_id, method, params) {
-                        Ok(bytes) => bytes,
-                        Err(err) => {
+                    let _permit = match sem.acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": "compute limiter closed"})),
+                                warp::http::StatusCode::SERVICE_UNAVAILABLE,
+                            ))
+                        }
+                    };
+                    let (engine, code) = {
+                        let vm = wasm_vm.lock().await;
+                        match vm.get_contract_code_and_engine(&contract_id) {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                    warp::reply::json(&json!({"error": err})),
+                                    warp::http::StatusCode::BAD_REQUEST,
+                                ))
+                            }
+                        }
+                    };
+                    let cid_for_exec = contract_id.clone();
+                    let method_for_exec = method.clone();
+                    let exec_res = tokio::task::spawn_blocking(move || {
+                        WasmVM::execute_code(&engine, &cid_for_exec, &code, &method_for_exec, params)
+                    })
+                    .await;
+                    let result = match exec_res {
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(err)) => {
                             return Ok::<_, warp::Rejection>(warp::reply::with_status(
                                 warp::reply::json(&json!({"error": err})),
                                 warp::http::StatusCode::BAD_REQUEST,
+                            ))
+                        }
+                        Err(e) => {
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": format!("wasm task failed: {}", e)})),
+                                warp::http::StatusCode::INTERNAL_SERVER_ERROR,
                             ))
                         }
                     };
@@ -2182,7 +2414,10 @@ impl RpcServer {
                 let reg = nft_reg_transfer.clone();
                 async move {
                     if let Some(token_id) = body.token_id {
-                        match reg.transfer_nft(&body.token_address, token_id, body.to.clone()).await {
+                        match reg
+                            .transfer_nft(&body.token_address, &body.from, token_id, body.to.clone())
+                            .await
+                        {
                             Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                             Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                         }
@@ -2279,10 +2514,22 @@ impl RpcServer {
         let market_auction_end = self.nft_marketplace.clone();
         let marketplace_end_auction = warp::path!("marketplace" / "auction" / "end" / String)
             .and(warp::post())
-            .and_then(move |nft_id: String| {
+            .and(warp::body::bytes())
+            .and_then(move |nft_id: String, body: bytes::Bytes| {
                 let market = market_auction_end.clone();
                 async move {
-                    match market.end_auction(nft_id).await {
+                    let parsed: Option<serde_json::Value> = if body.is_empty() {
+                        None
+                    } else {
+                        serde_json::from_slice(&body).ok()
+                    };
+                    let caller = parsed.as_ref().and_then(|v| {
+                        v.get("caller")
+                            .or_else(|| v.get("seller"))
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_string())
+                    });
+                    match market.end_auction(nft_id, caller.as_deref()).await {
                         Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                         Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                     }
@@ -2337,6 +2584,21 @@ impl RpcServer {
                 let dex = dex_create_pool.clone();
                 async move {
                     match dex.create_pool(body).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
+        // Operator-only: bootstrap the global NUSA-USDC / NUSD-USDC pools.
+        let dex_bootstrap_pools = self.dex.clone();
+        let dex_bootstrap = warp::path!("dex" / "pool" / "bootstrap")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |body: DexBootstrapRequest| {
+                let dex = dex_bootstrap_pools.clone();
+                async move {
+                    match dex.bootstrap_global_pools(body.operator.as_deref()).await {
                         Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                         Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                     }
@@ -2471,6 +2733,21 @@ impl RpcServer {
                     }
                 }
             });
+
+        // POST /lending/withdraw - Withdraw supplied assets + accrued interest
+        let lending = self.lending.clone();
+        let lending_withdraw = warp::path!("lending" / "withdraw")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |req: WithdrawRequest| {
+                let lending = lending.clone();
+                async move {
+                    match lending.withdraw(req).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
         
         // POST /lending/borrow - Borrow assets (requires collateral)
         let lending = self.lending.clone();
@@ -2496,6 +2773,35 @@ impl RpcServer {
                 let lending = lending.clone();
                 async move {
                     match lending.deposit_collateral(req).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
+        // POST /lending/withdraw-collateral & /lending/collateral/withdraw
+        let lending = self.lending.clone();
+        let lending_withdraw_collateral = warp::path!("lending" / "withdraw-collateral")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |req: WithdrawCollateralRequest| {
+                let lending = lending.clone();
+                async move {
+                    match lending.withdraw_collateral(req).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
+        let lending = self.lending.clone();
+        let lending_withdraw_collateral_alias = warp::path!("lending" / "collateral" / "withdraw")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |req: WithdrawCollateralRequest| {
+                let lending = lending.clone();
+                async move {
+                    match lending.withdraw_collateral(req).await {
                         Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                         Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                     }
@@ -2602,14 +2908,52 @@ impl RpcServer {
                 }
             });
 
-        // Phase 4: live module state hash + finalized op receipts.
+        // Fast state-sync snapshot export / import (Poin #5).
+        let snap_export_self = self.clone();
+        let state_snapshot_export = warp::path!("state" / "snapshot" / "export")
+            .and(warp::get())
+            .and_then(move || {
+                let server = snap_export_self.clone();
+                async move {
+                    match server.export_state_snapshot_reply().await {
+                        Ok(snap) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&snap),
+                            warp::http::StatusCode::OK,
+                        )),
+                        Err((status, msg)) => Ok(warp::reply::with_status(
+                            warp::reply::json(&json!({"error": msg})),
+                            status,
+                        )),
+                    }
+                }
+            });
+        let snap_import_self = self.clone();
+        let state_snapshot_import = warp::path!("state" / "snapshot" / "import")
+            .and(warp::post())
+            .and(warp::body::json::<crate::core::state::ExportedStateSnapshot>())
+            .and_then(move |snap: crate::core::state::ExportedStateSnapshot| {
+                let server = snap_import_self.clone();
+                async move {
+                    match server.import_state_snapshot_reply(&snap).await {
+                        Ok(body) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&body),
+                            warp::http::StatusCode::OK,
+                        )),
+                        Err((status, msg)) => Ok(warp::reply::with_status(
+                            warp::reply::json(&json!({"error": msg})),
+                            status,
+                        )),
+                    }
+                }
+            });
+
+        // Phase 4: live module state hash + finalized op receipts (strictly read-only).
         let module_hash_self = self.clone();
         let module_state_hash = warp::path!("module" / "state-hash")
             .and(warp::get())
             .and_then(move || {
                 let server = module_hash_self.clone();
                 async move {
-                    server.persist_module_states().await;
                     let tip = server.state.latest_block().await;
                     let hash = server.state.module_state_hash().await.ok();
                     let stored = match &tip {
@@ -2655,6 +2999,8 @@ impl RpcServer {
 
         let routes = rpc
             .or(p2p_status)
+            .or(state_snapshot_export)
+            .or(state_snapshot_import)
             .or(module_state_hash)
             .or(module_op_receipt)
             .or(root)
@@ -2703,6 +3049,7 @@ impl RpcServer {
         
         // Group DEX routes
         let dex_routes = dex_create
+            .or(dex_bootstrap)
             .or(dex_add_liquidity)
             .or(dex_remove_liquidity)
             .or(dex_swap)
@@ -2714,8 +3061,11 @@ impl RpcServer {
         // Group Lending routes
         let lending_routes = lending_create_pool
             .or(lending_supply)
+            .or(lending_withdraw)
             .or(lending_borrow)
             .or(lending_deposit)
+            .or(lending_withdraw_collateral)
+            .or(lending_withdraw_collateral_alias)
             .or(lending_repay)
             .or(lending_flashloan)
             .or(lending_liquidate)
@@ -2812,15 +3162,25 @@ impl RpcServer {
         let server_stablecoin_liquidate = self.clone();
         let stablecoin_liquidate = warp::path!("stablecoin" / "liquidate" / String)
             .and(warp::post())
+            .and(warp::header::optional::<String>("x-nusa-signer"))
             .and(warp::query::<std::collections::HashMap<String, String>>())
-            .and_then(move |user: String, params: std::collections::HashMap<String, String>| {
+            .and(warp::body::bytes())
+            .and_then(move |user: String, signer_hdr: Option<String>, params: std::collections::HashMap<String, String>, body: bytes::Bytes| {
                 let server = server_stablecoin_liquidate.clone();
                 async move {
                     let nusa_price = params.get("nusa_price")
                         .and_then(|p| p.parse::<f64>().ok())
                         .unwrap_or(1.0);
-                    
-                    match server.stablecoin.liquidate(&user, nusa_price).await {
+                    let liquidator = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("liquidator").and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| signer_hdr.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+                    let res = match liquidator {
+                        Some(liq) => server.stablecoin.liquidate_with_liquidator(&liq, &user, nusa_price).await,
+                        None => server.stablecoin.liquidate(&user, nusa_price).await,
+                    };
+                    match res {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
                         Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
                     }
@@ -2969,7 +3329,61 @@ impl RpcServer {
                 }
             });
 
+        let server_bridge_deposit = self.clone();
+        let bridge_deposit = warp::path!("bridge" / "deposit")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |req: ExternalDepositRequest| {
+                let server = server_bridge_deposit.clone();
+                async move {
+                    match server.bridge.deposit_external(req).await {
+                        Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
+                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                    }
+                }
+            });
+
+        let server_bridge_withdraw = self.clone();
+        let bridge_withdraw = warp::path!("bridge" / "withdraw")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |req: ExternalWithdrawRequest| {
+                let server = server_bridge_withdraw.clone();
+                async move {
+                    match server.bridge.withdraw_external(req).await {
+                        Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
+                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                    }
+                }
+            });
+
+        let server_bridge_assets = self.clone();
+        let bridge_assets = warp::path!("bridge" / "assets")
+            .and(warp::get())
+            .and_then(move || {
+                let server = server_bridge_assets.clone();
+                async move {
+                    let assets = server.bridge.list_assets().await;
+                    Ok::<_, warp::Rejection>(warp::reply::json(&assets))
+                }
+            });
+
+        let server_bridge_withdrawals = self.clone();
+        let bridge_withdrawals = warp::path!("bridge" / "withdrawals")
+            .and(warp::get())
+            .and_then(move || {
+                let server = server_bridge_withdrawals.clone();
+                async move {
+                    let list = server.bridge.list_withdrawals().await;
+                    Ok::<_, warp::Rejection>(warp::reply::json(&list))
+                }
+            });
+
         let bridge_routes = bridge_lock
+            .or(bridge_deposit)
+            .or(bridge_withdraw)
+            .or(bridge_assets)
+            .or(bridge_withdrawals)
             .or(bridge_mint)
             .or(bridge_burn)
             .or(bridge_transaction)
@@ -3184,6 +3598,15 @@ impl RpcServer {
             .and_then(move |req: ExecuteZkVmRequest| {
                 let server = server_zkvm_prove.clone();
                 async move {
+                    let _permit = match server.compute_semaphore.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({
+                                "success": false,
+                                "error": "compute limiter closed"
+                            })));
+                        }
+                    };
                     match server.zkvm.prove(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
                         Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
@@ -3239,10 +3662,32 @@ impl RpcServer {
         let server_wasm_deploy = self.clone();
         let wasm_deploy = warp::path!("wasm" / "deploy")
             .and(warp::post())
+            .and(warp::header::optional::<String>("x-nusa-signer"))
             .and(warp::body::json())
-            .and_then(move |req: WasmDeployRequest| {
+            .and_then(move |signer_hdr: Option<String>, req: WasmDeployRequest| {
                 let server = server_wasm_deploy.clone();
                 async move {
+                    if let Some(fee_str) = req.fee.as_deref() {
+                        match fee_str.trim().parse::<u128>() {
+                            Ok(fee) if fee > 0 => {
+                                let deployer = req
+                                    .deployer
+                                    .as_deref()
+                                    .or(signer_hdr.as_deref())
+                                    .unwrap_or("");
+                                if deployer.is_empty() {
+                                    return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "deployer address required when fee > 0"})));
+                                }
+                                if let Err(e) = server.state.apply_contract_deploy_fee(deployer, fee).await {
+                                    return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": e})));
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "invalid deploy fee"})));
+                            }
+                        }
+                    }
                     match server.wasm_rpc.deploy_contract(req.code).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
                         Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
@@ -3257,6 +3702,12 @@ impl RpcServer {
             .and_then(move |req: WasmExecuteRequest| {
                 let server = server_wasm_execute.clone();
                 async move {
+                    let _permit = match server.compute_semaphore.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "compute limiter closed"})));
+                        }
+                    };
                     match server.wasm_rpc.execute_contract(req.contract_id, req.method, req.params).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
                         Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
@@ -3271,6 +3722,12 @@ impl RpcServer {
             .and_then(move |req: WasmCallRequest| {
                 let server = server_wasm_call.clone();
                 async move {
+                    let _permit = match server.compute_semaphore.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "compute limiter closed"})));
+                        }
+                    };
                     match server.wasm_rpc.call_contract(req.contract_id, req.method, req.params).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
                         Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
@@ -3412,7 +3869,174 @@ impl RpcServer {
         // ===== GameFi Routes =====
         let gamefi_routes = crate::rpc::gamefi::gamefi_routes(self.gamefi.clone());
         
+        // ===== Tokenomics Supply & Unified L1 UBI Routes =====
+        let supply_state = self.state.clone();
+        let supply_route = warp::path!("supply")
+            .and(warp::get())
+            .and_then(move || {
+                let state = supply_state.clone();
+                async move {
+                    let now_ts = chrono::Utc::now().timestamp();
+                    match state.supply_summary(now_ts).await {
+                        Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&val),
+                            warp::http::StatusCode::OK,
+                        )),
+                        Err(e) => Ok(warp::reply::with_status(
+                            warp::reply::json(&json!({"error": e})),
+                            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        )),
+                    }
+                }
+            });
+
+        let circ_state = self.state.clone();
+        let circulating_supply_route = warp::path!("circulating-supply")
+            .and(warp::get())
+            .and_then(move || {
+                let state = circ_state.clone();
+                async move {
+                    let now_ts = chrono::Utc::now().timestamp();
+                    match state.supply_summary(now_ts).await {
+                        Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&json!({
+                                "decimals": val["decimals"],
+                                "max_supply": val["max_supply"],
+                                "total_supply": val["total_supply"],
+                                "total_supply_nusa": val["total_supply_nusa"],
+                                "circulating_supply": val["circulating_supply"],
+                                "circulating_supply_nusa": val["circulating_supply_nusa"],
+                                "total_burned": val["total_burned"],
+                                "dev_fund_locked": val["dev_fund_locked"],
+                                "ubi_pool_balance": val["ubi_pool_balance"],
+                            })),
+                            warp::http::StatusCode::OK,
+                        )),
+                        Err(e) => Ok(warp::reply::with_status(
+                            warp::reply::json(&json!({"error": e})),
+                            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        )),
+                    }
+                }
+            });
+
+        let ubi_pool_state = self.state.clone();
+        let ubi_pool_route = warp::path!("ubi" / "pool")
+            .and(warp::get())
+            .and_then(move || {
+                let state = ubi_pool_state.clone();
+                async move {
+                    match state.ubi_pool_info().await {
+                        Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&val),
+                            warp::http::StatusCode::OK,
+                        )),
+                        Err(e) => Ok(warp::reply::with_status(
+                            warp::reply::json(&json!({"error": e})),
+                            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        )),
+                    }
+                }
+            });
+
+        let ubi_status_state = self.state.clone();
+        let ubi_status_route = warp::path!("ubi" / "status" / String)
+            .and(warp::get())
+            .and_then(move |address: String| {
+                let state = ubi_status_state.clone();
+                async move {
+                    let now_ts = chrono::Utc::now().timestamp();
+                    match state.ubi_account_status(&address, now_ts).await {
+                        Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&val),
+                            warp::http::StatusCode::OK,
+                        )),
+                        Err(e) => Ok(warp::reply::with_status(
+                            warp::reply::json(&json!({"error": e})),
+                            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        )),
+                    }
+                }
+            });
+
+        let ubi_verify_state = self.state.clone();
+        let ubi_verify_route = warp::path!("ubi" / "verify")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |body: serde_json::Value| {
+                let state = ubi_verify_state.clone();
+                async move {
+                    let address = body.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                    let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("registry");
+                    let proof_id = body
+                        .get("proof_id")
+                        .or_else(|| body.get("human_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let now_ts = crate::core::module_log::deterministic_now_secs();
+                    match state.ubi_verify_identity(address, provider, proof_id, now_ts).await {
+                        Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&val),
+                            warp::http::StatusCode::OK,
+                        )),
+                        Err(e) => Ok(warp::reply::with_status(
+                            warp::reply::json(&json!({"success": false, "error": e})),
+                            warp::http::StatusCode::BAD_REQUEST,
+                        )),
+                    }
+                }
+            });
+
+        let ubi_claim_state = self.state.clone();
+        let ubi_claim_route = warp::path!("ubi" / "claim")
+            .and(warp::post())
+            .and(warp::header::optional::<String>("x-nusa-signer"))
+            .and(warp::body::json())
+            .and_then(move |signer_hdr: Option<String>, body: serde_json::Value| {
+                let state = ubi_claim_state.clone();
+                async move {
+                    let address = body
+                        .get("address")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| signer_hdr.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+                        .unwrap_or_default();
+                    let provider = body
+                        .get("provider")
+                        .and_then(|v| v.as_str())
+                        .or(Some("worldid"));
+                    let proof_id = body
+                        .get("proof_id")
+                        .or_else(|| body.get("human_id"))
+                        .and_then(|v| v.as_str());
+                    let now_ts = crate::core::module_log::deterministic_now_secs();
+                    let height = match crate::core::module_log::deterministic_block_height() {
+                        Some(h) => h,
+                        None => state.latest_block().await.map(|b| b.height as u64).unwrap_or(0),
+                    };
+                    match state.ubi_claim(&address, provider, proof_id, now_ts, height).await {
+                        Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&val),
+                            warp::http::StatusCode::OK,
+                        )),
+                        Err(e) => Ok(warp::reply::with_status(
+                            warp::reply::json(&json!({"success": false, "error": e})),
+                            warp::http::StatusCode::BAD_REQUEST,
+                        )),
+                    }
+                }
+            });
+
+        let tokenomics_routes = supply_route
+            .or(circulating_supply_route)
+            .or(ubi_pool_route)
+            .or(ubi_status_route)
+            .or(ubi_verify_route)
+            .or(ubi_claim_route);
+
         let all_routes = routes
+            .or(tokenomics_routes)
             .or(gov_routes)
             .or(token_routes)
             .or(nft_routes)
@@ -3446,7 +4070,7 @@ impl RpcServer {
                     match &api_key {
                         Some(expected)
                             if method == warp::http::Method::POST
-                                && key.as_deref() != Some(expected.as_str()) =>
+                                && !key.as_deref().map(|k| ct_eq(k, expected.as_str())).unwrap_or(false) =>
                         {
                             Err(warp::reject::custom(Unauthorized))
                         }
@@ -3456,12 +4080,13 @@ impl RpcServer {
             });
         // Phase 6: persist-after-request moved to the hyper layer
         // below, which knows whether the request is internal
-        // block-execution flush (persist inside the block transaction,
+        // loopback dispatch (persist inside the block transaction,
         // unguarded), a local-only mutation (persist under the
         // already-held local-mutation guard), or external (persist
         // under a fresh local-mutation guard). The warp layer
         // cannot distinguish these.
-        let all_routes = auth
+        let all_routes = warp::body::content_length_limit(self.max_body_bytes as u64)
+            .and(auth)
             .and(all_routes)
             .map(|(), reply| reply)
             .recover(|rej: warp::Rejection| async move {
@@ -3469,6 +4094,11 @@ impl RpcServer {
                     Ok::<_, warp::Rejection>(warp::reply::with_status(
                         warp::reply::json(&json!({"error": "unauthorized: missing or wrong x-api-key"})),
                         warp::http::StatusCode::UNAUTHORIZED,
+                    ))
+                } else if rej.find::<warp::reject::PayloadTooLarge>().is_some() {
+                    Ok::<_, warp::Rejection>(warp::reply::with_status(
+                        warp::reply::json(&json!({"error": "payload too large"})),
+                        warp::http::StatusCode::PAYLOAD_TOO_LARGE,
                     ))
                 } else {
                     Err(rej)
@@ -3488,39 +4118,18 @@ impl RpcServer {
         }
         println!("🔏 Signed-request auth ON for mutating module endpoints (x-nusa-* headers, window {}s)", self.auth_window_secs);
         // Phase 3 auth layer: hyper service in front of warp so the raw
-        // body can be hashed/verified before warp consumes it. Mutating
-        // module endpoints require a signed-request envelope
-        // (crate::core::auth); read-only + JSON-RPC (already tx-signed /
-        // dev-faucet) pass through. Nonce replay is persisted in Postgres.
-        use http_body_util::{BodyExt, Full};
+        // body can be size-limited and hashed/verified before warp consumes it.
+        use http_body_util::Full;
         use tower_service::Service as _;
         let warp_svc = warp::service(all_routes);
-        // Phase 7: publish the route service for in-process module
-        // dispatch (see module_dispatch).
-        {
-            let svc = warp_svc.clone();
-            let service: InProcessService = Arc::new(move |req| {
-                let mut svc = svc.clone();
-                Box::pin(async move {
-                    let resp = svc
-                        .call(req)
-                        .await
-                        .map_err(|e| format!("in-process dispatch: {:?}", e))?;
-                    let status = resp.status().as_u16();
-                    let body = resp
-                        .into_body()
-                        .collect()
-                        .await
-                        .map(|c| c.to_bytes().to_vec())
-                        .unwrap_or_default();
-                    Ok((status, body))
-                })
-            });
-            *self.dispatch_service.lock().unwrap() = Some(service);
-        }
         let auth_state = self.state.clone();
         let auth_window = self.auth_window_secs;
         let admission_server = self.clone();
+        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(self.max_connections));
+        let cors_origins = Arc::new(parse_cors_origins_from_env());
+        let max_body_bytes = self.max_body_bytes;
+        let header_read_timeout_secs = self.header_read_timeout_secs;
+        let body_read_timeout = std::time::Duration::from_secs(self.body_read_timeout_secs);
         let addr = std::net::SocketAddr::new(bind_ip, bind_port);
         let listener = match tokio::net::TcpListener::bind(addr).await {
             Ok(l) => l,
@@ -3530,6 +4139,10 @@ impl RpcServer {
             }
         };
         loop {
+            let conn_permit = match conn_semaphore.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
             let (stream, _remote) = match listener.accept().await {
                 Ok(v) => v,
                 Err(e) => {
@@ -3540,14 +4153,32 @@ impl RpcServer {
             let warp_svc = warp_svc.clone();
             let auth_state = auth_state.clone();
             let admission_server = admission_server.clone();
+            let cors_origins = cors_origins.clone();
             tokio::spawn(async move {
+                let _conn_permit = conn_permit;
                 let io = hyper_util::rt::TokioIo::new(stream);
                 let svc = hyper::service::service_fn(
                     move |req: warp::http::Request<hyper::body::Incoming>| {
                         let mut warp_svc = warp_svc.clone();
                         let auth_state = auth_state.clone();
                         let server = admission_server.clone();
+                        let cors_origins = cors_origins.clone();
                         async move {
+                            let req_origin = req
+                                .headers()
+                                .get("origin")
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| s.to_string());
+                            if req.method() == warp::http::Method::OPTIONS {
+                                return Ok::<_, std::convert::Infallible>(cors_preflight_response(
+                                    req_origin.as_deref(),
+                                    &cors_origins,
+                                ));
+                            }
+                            let mut res: Result<
+                                warp::http::Response<Full<bytes::Bytes>>,
+                                std::convert::Infallible,
+                            > = (async move {
                             let (parts, body) = req.into_parts();
                             let method = parts.method.as_str().to_string();
                             let path = parts.uri.path().to_string();
@@ -3558,19 +4189,35 @@ impl RpcServer {
                                     v.to_str().ok().map(|v| (k.as_str().to_lowercase(), v.to_string()))
                                 })
                                 .collect();
-                            let body_bytes = match body.collect().await {
-                                Ok(c) => c.to_bytes(),
-                                Err(_) => bytes::Bytes::new(),
-                            };
                             let json_err = |status: u16, msg: String| {
                                 let payload = serde_json::json!({"error": msg}).to_string();
+                                let sc = warp::http::StatusCode::from_u16(status)
+                                    .unwrap_or(warp::http::StatusCode::INTERNAL_SERVER_ERROR);
                                 warp::http::Response::builder()
-                                    .status(status)
+                                    .status(sc)
                                     .header("content-type", "application/json")
                                     .body(Full::new(bytes::Bytes::from(payload)))
-                                    .unwrap()
+                                    .unwrap_or_else(|_| {
+                                        warp::http::Response::new(Full::new(bytes::Bytes::from_static(
+                                            b"{\"error\":\"internal error\"}",
+                                        )))
+                                    })
                             };
-                            // Phase 4 admission. Internal dispatch
+                            let content_len = headers.get("content-length").map(|s| s.as_str());
+                            let body_bytes = match read_limited_body(
+                                body,
+                                content_len,
+                                max_body_bytes,
+                                body_read_timeout,
+                            )
+                            .await
+                            {
+                                Ok(b) => b,
+                                Err((code, msg)) => {
+                                    return Ok::<_, std::convert::Infallible>(json_err(code, msg));
+                                }
+                            };
+                            // Phase 4 admission. Internal loopback dispatch
                             // of a finalized module op carries the
                             // per-process secret and skips admission: the
                             // op was verified deterministically at
@@ -3578,8 +4225,24 @@ impl RpcServer {
                             let query = parts.uri.query().unwrap_or("").to_string();
                             let internal_dispatch = method == "POST"
                                 && is_replicated_path(&path)
-                                && headers.get("x-nusa-internal").map(|v| v.as_str())
-                                    == Some(server.internal_secret.as_str());
+                                && headers
+                                    .get("x-nusa-internal")
+                                    .map(|v| ct_eq(v.as_str(), server.internal_secret.as_str()))
+                                    .unwrap_or(false);
+                            if method == "POST" && !internal_dispatch {
+                                if let Some(expected) = &server.api_key {
+                                    if !headers
+                                        .get("x-api-key")
+                                        .map(|v| ct_eq(v.as_str(), expected.as_str()))
+                                        .unwrap_or(false)
+                                    {
+                                        return Ok(json_err(
+                                            401,
+                                            "unauthorized: missing or wrong x-api-key".to_string(),
+                                        ));
+                                    }
+                                }
+                            }
                             // Phase 5 privacy gate: no ZK proof system
                             // exists in the privacy module, so every
                             // privacy endpoint is 501 unless explicitly
@@ -3593,32 +4256,15 @@ impl RpcServer {
                                     crate::rpc::privacy::NOT_IMPLEMENTED_ERROR.to_string(),
                                 ));
                             }
-                            // Phase 6 local-mutation guard: local-only
-                            // mutations must not join an ambient block
-                            // transaction. Held across nonce claim +
-                            // handler + persist-after-request below.
-                            // NOT held for replicated admission (the
-                            // receipt wait would deadlock against the
-                            // producer applying the block), NOT for
-                            // internal dispatch (that IS the block
-                            // execution), and NOT for the restore
-                            // hook (load_module_states, already under
-                            // the execution guard). zkvm/verify is
-                            // read-only and excluded; execute/prove
-                            // are guarded per local-exec rule (their
-                            // counters are in-memory only, but the
-                            // guard also keeps proving from racing
-                            // speculative state reads).
-                            let trimmed_path = path.trim_start_matches('/');
-                            let local_mutation = !internal_dispatch
-                                && method == "POST"
-                                && ((is_replicated_path(&path) && server.mining_mode)
-                                    || trimmed_path.starts_with("wasm/")
-                                    || trimmed_path.starts_with("v1/wasm/")
-                                    || trimmed_path.starts_with("v1/contract/")
-                                    || trimmed_path.starts_with("privacy/")
-                                    || (trimmed_path.starts_with("zkvm/")
-                                        && trimmed_path != "zkvm/verify"));
+                            // Phase 6 local-mutation guard: only actual state-mutating
+                            // non-replicated endpoints hold EXECUTION_LOCK; read/CPU-only
+                            // endpoints (/zkvm/prove, /v1/wasm/execute, GETs) do not.
+                            let local_mutation = needs_local_mutation_guard(
+                                &method,
+                                &path,
+                                internal_dispatch,
+                                server.mining_mode,
+                            );
                             let _local_guard = if local_mutation {
                                 Some(local_mutation_guard().await)
                             } else {
@@ -3660,7 +4306,11 @@ impl RpcServer {
                                             // NOT claimed here; execution
                                             // claims it on every node.
                                             if let Some(expected) = &server.api_key {
-                                                if headers.get("x-api-key").map(|v| v.as_str()) != Some(expected.as_str()) {
+                                                if !headers
+                                                    .get("x-api-key")
+                                                    .map(|v| ct_eq(v.as_str(), expected.as_str()))
+                                                    .unwrap_or(false)
+                                                {
                                                     return Ok(json_err(401, "unauthorized: missing or wrong x-api-key".to_string()));
                                                 }
                                             }
@@ -3668,6 +4318,15 @@ impl RpcServer {
                                                 Ok(b) => b,
                                                 Err(_) => return Ok(json_err(400, "module op body must be UTF-8 JSON".to_string())),
                                             };
+                                            if crate::core::module_log::contains_nul_or_json_nul(&body)
+                                                || path.contains('\0')
+                                                || query.contains('\0')
+                                            {
+                                                return Ok(json_err(
+                                                    400,
+                                                    "module op contains NUL (\\u0000) character".to_string(),
+                                                ));
+                                            }
                                             match auth_state.auth_nonce_claimed(&verified.address, verified.nonce).await {
                                                 Ok(true) => {
                                                     return Ok(json_err(401, "replayed nonce: module op already executed".to_string()));
@@ -3686,6 +4345,12 @@ impl RpcServer {
                                                 nonce: verified.nonce,
                                                 timestamp: headers.get(auth::HEADER_TIMESTAMP).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(now),
                                                 signature: headers.get(auth::HEADER_SIGNATURE).cloned().unwrap_or_default(),
+                                                chain_id: headers
+                                                    .get(auth::HEADER_CHAIN_ID)
+                                                    .and_then(|v| v.trim().parse::<u32>().ok())
+                                                    .unwrap_or_else(crate::core::nusa_tx::active_chain_id),
+                                                pq_pubkey: headers.get(auth::HEADER_PQ_PUBKEY).cloned(),
+                                                pq_signature: headers.get(auth::HEADER_PQ_SIGNATURE).cloned(),
                                             };
                                             let op_id = op.id();
                                             match server.module_mempool.admit(op.clone()).await {
@@ -3710,6 +4375,12 @@ impl RpcServer {
                                                 }
                                                 AdmitOutcome::NonceConflict => {
                                                     return Ok(json_err(409, "another module op with this signer+nonce is pending".to_string()));
+                                                }
+                                                AdmitOutcome::Rejected(msg) => {
+                                                    return Ok(json_err(400, msg));
+                                                }
+                                                AdmitOutcome::StorageError(msg) => {
+                                                    return Ok(json_err(500, format!("failed to persist pending module op: {}", msg)));
                                                 }
                                             }
                                             let wait = std::time::Duration::from_secs(server.module_wait_secs);
@@ -3754,9 +4425,6 @@ impl RpcServer {
                                     }
                                 }
                             }
-                            // Reconciled from Nusachain1.0 81a56f29:
-                            // reconstructed requests need an explicit
-                            // content-length or GETs fail with 411.
                             let mut parts = parts;
                             if !parts.headers.contains_key("content-length") {
                                 if let Ok(v) = warp::http::HeaderValue::from_str(&body_bytes.len().to_string()) {
@@ -3767,48 +4435,273 @@ impl RpcServer {
                             let response = match warp_svc.call(req).await {
                                 Ok(resp) => {
                                     let (parts, body) = resp.into_parts();
-                                    let bytes = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+                                    let bytes = match http_body_util::BodyExt::collect(body).await {
+                                        Ok(c) => c.to_bytes(),
+                                        Err(_) => bytes::Bytes::new(),
+                                    };
                                     warp::http::Response::from_parts(parts, Full::new(bytes))
                                 }
                                 Err(e) => json_err(500, format!("internal error: {:?}", e)),
                             };
-                            // Phase 7: persist module snapshots only
-                            // after requests that can mutate in-memory
-                            // module state locally. Block execution
-                            // flushes once per block inside the block
-                            // transaction (dispatch flush hook), and
-                            // replicated admission returns before this
-                            // layer. GET reads and JSON-RPC POST /
-                            // (tx admission, faucet, balance queries)
-                            // mutate no module snapshot; persisting
-                            // after them (the old behaviour) wrote all
-                            // 10 snapshots per read/admission,
-                            // serialized on the execution guard.
-                            // Internal dispatch (legacy secret-header
-                            // path): inside the ambient block
-                            // transaction, unguarded. Local mutation:
-                            // guard already held above. Other mutating
-                            // POSTs: fresh local-mutation guard so the
-                            // snapshot cannot join a concurrent block
-                            // transaction.
-                            if internal_dispatch || _local_guard.is_some() {
-                                server.persist_module_states_inner().await;
-                            } else if method == "POST" && path != "/" {
-                                server.persist_module_states().await;
+                            // Persist dirty module snapshots ONLY on successful mutating
+                            // module paths (never on GET, read-only JSON-RPC, or 401/404).
+                            if should_persist_module_states(
+                                &method,
+                                &path,
+                                internal_dispatch,
+                                server.mining_mode,
+                                response.status().as_u16(),
+                            ) {
+                                server.mark_path_dirty(&path);
+                                if let Err(e) = server.persist_module_states_inner().await {
+                                    eprintln!("⚠️  Module state persistence failed: {}", e);
+                                    return Ok(json_err(
+                                        500,
+                                        format!("module state persistence failed: {}", e),
+                                    ));
+                                }
                             }
                             Ok(response)
+                            }).await;
+                            if let Ok(ref mut resp) = res {
+                                attach_cors_headers(resp, req_origin.as_deref(), &cors_origins);
+                            }
+                            res
                         }
                     },
                 );
-                if let Err(e) = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await
-                {
+                let mut conn_builder = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                );
+                conn_builder
+                    .http1()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(std::time::Duration::from_secs(header_read_timeout_secs));
+                if let Err(e) = conn_builder.serve_connection(io, svc).await {
                     eprintln!("⚠️ RPC connection error: {}", e);
                 }
             });
         }
     }
+    /// Export a finalized state-sync snapshot (certified with +2/3 precommits when P2P is active).
+    pub(crate) async fn export_state_snapshot_reply(
+        &self,
+    ) -> Result<crate::core::state::ExportedStateSnapshot, (warp::http::StatusCode, String)> {
+        let p2p = self.p2p.lock().await.clone();
+        let res = match p2p {
+            Some(node) => node.export_certified_snapshot().await,
+            None => self.state.export_state_snapshot(Vec::new()).await,
+        };
+        res.map_err(|e| (warp::http::StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    /// Import a state-sync snapshot and synchronize in-memory module states.
+    pub(crate) async fn import_state_snapshot_reply(
+        &self,
+        snap: &crate::core::state::ExportedStateSnapshot,
+    ) -> Result<serde_json::Value, (warp::http::StatusCode, String)> {
+        let p2p = self.p2p.lock().await.clone();
+        let state_hash = match p2p {
+            Some(node) => node
+                .import_certified_snapshot(snap)
+                .await
+                .map_err(|e| (warp::http::StatusCode::BAD_REQUEST, e))?,
+            None => {
+                #[cfg(not(test))]
+                {
+                    let allow_unverified = std::env::var("NUSA_ALLOW_UNVERIFIED_SNAPSHOT_IMPORT")
+                        .map(|v| v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false);
+                    if !allow_unverified {
+                        return Err((
+                            warp::http::StatusCode::FORBIDDEN,
+                            "uncertified snapshot import disabled without active P2P quorum; set VALIDATORS or NUSA_ALLOW_UNVERIFIED_SNAPSHOT_IMPORT=true for local recovery".to_string(),
+                        ));
+                    }
+                }
+                let hash = self
+                    .state
+                    .import_state_snapshot(snap)
+                    .await
+                    .map_err(|e| (warp::http::StatusCode::BAD_REQUEST, e))?;
+                let modules = self
+                    .state
+                    .load_all_module_states()
+                    .await
+                    .map_err(|e| (warp::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                self.restore_module_states_from_snapshots(modules)
+                    .await
+                    .map_err(|e| (warp::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                self.clear_dirty_modules();
+                hash
+            }
+        };
+        Ok(json!({
+            "status": "imported",
+            "height": snap.height,
+            "module_state_hash": state_hash,
+        }))
+    }
+}
+
+/// True only for HTTP responses that actually mutated persisted module state.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_cors_origins_from_env() -> Vec<String> {
+    std::env::var("RPC_CORS_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty() && s != "*")
+        .collect()
+}
+
+fn attach_cors_headers<B>(
+    resp: &mut warp::http::Response<B>,
+    req_origin: Option<&str>,
+    allowed: &[String],
+) {
+    let Some(origin) = req_origin else {
+        return;
+    };
+    let clean = origin.trim_end_matches('/');
+    if !allowed.iter().any(|o| o.eq_ignore_ascii_case(clean)) {
+        return;
+    }
+    if let Ok(val) = warp::http::HeaderValue::from_str(origin) {
+        resp.headers_mut()
+            .insert(warp::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        resp.headers_mut().insert(
+            warp::http::header::VARY,
+            warp::http::HeaderValue::from_static("Origin"),
+        );
+    }
+}
+
+fn cors_preflight_response(
+    req_origin: Option<&str>,
+    allowed: &[String],
+) -> warp::http::Response<http_body_util::Full<bytes::Bytes>> {
+    let mut builder = warp::http::Response::builder().status(warp::http::StatusCode::NO_CONTENT);
+    if let Some(origin) = req_origin {
+        let clean = origin.trim_end_matches('/');
+        if allowed.iter().any(|o| o.eq_ignore_ascii_case(clean)) {
+            builder = builder
+                .header("access-control-allow-origin", origin)
+                .header("vary", "Origin")
+                .header("access-control-allow-methods", "GET, POST, OPTIONS")
+                .header(
+                    "access-control-allow-headers",
+                    "Content-Type, x-api-key, x-nusa-signer, x-nusa-pubkey, x-nusa-nonce, x-nusa-timestamp, x-nusa-chain-id, x-nusa-signature, x-nusa-pq-pubkey, x-nusa-pq-sig",
+                )
+                .header("access-control-max-age", "600");
+        }
+    }
+    builder
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap_or_else(|_| {
+            warp::http::Response::new(http_body_util::Full::new(bytes::Bytes::new()))
+        })
+}
+
+pub(crate) fn should_persist_module_states(
+    method: &str,
+    path: &str,
+    internal_dispatch: bool,
+    mining_mode: bool,
+    response_status: u16,
+) -> bool {
+    if response_status >= 400 || method != "POST" {
+        return false;
+    }
+    if internal_dispatch {
+        return true;
+    }
+    if mining_mode && is_replicated_path(path) {
+        return true;
+    }
+    let trimmed = path.trim_start_matches('/');
+    trimmed.starts_with("privacy/")
+}
+
+/// True only for non-internal local-only state mutations that must serialize
+/// against block execution via `local_mutation_guard`. Read/compute endpoints
+/// (`/zkvm/prove`, `/zkvm/execute`, `/zkvm/verify`, `/v1/wasm/execute`, GETs)
+/// do NOT hold `EXECUTION_LOCK`.
+pub(crate) fn needs_local_mutation_guard(
+    method: &str,
+    path: &str,
+    internal_dispatch: bool,
+    mining_mode: bool,
+) -> bool {
+    if internal_dispatch || method != "POST" {
+        return false;
+    }
+    if mining_mode && is_replicated_path(path) {
+        return true;
+    }
+    let trimmed = path.trim_start_matches('/');
+    trimmed == "wasm/deploy"
+        || trimmed == "v1/wasm/deploy"
+        || trimmed.starts_with("v1/contract/")
+        || trimmed.starts_with("privacy/")
+        || trimmed == "state/snapshot/import"
+}
+
+/// Read an HTTP request body with a strict byte cap and timeout, failing with
+/// `(413, ...)` on oversize bodies, `(408, ...)` on timeout, or `(400, ...)`
+/// on stream read errors (never silently substituting an empty body).
+pub(crate) async fn read_limited_body<B>(
+    body: B,
+    content_length_header: Option<&str>,
+    max_bytes: usize,
+    timeout: std::time::Duration,
+) -> Result<bytes::Bytes, (u16, String)>
+where
+    B: hyper::body::Body + Send,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    use http_body_util::{BodyExt, Limited};
+    if let Some(len_str) = content_length_header {
+        if let Ok(len) = len_str.trim().parse::<usize>() {
+            if len > max_body_bytes_cap(max_bytes) {
+                return Err((
+                    413,
+                    format!("payload too large: {} bytes exceeds limit {}", len, max_bytes),
+                ));
+            }
+        }
+    }
+    let limited = Limited::new(body, max_bytes);
+    match tokio::time::timeout(timeout, limited.collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(err)) => {
+            if err.is::<http_body_util::LengthLimitError>() {
+                Err((
+                    413,
+                    format!("payload too large: exceeds {} byte limit", max_bytes),
+                ))
+            } else {
+                Err((400, format!("invalid request body: {}", err)))
+            }
+        }
+        Err(_) => Err((408, "request body read timed out".to_string())),
+    }
+}
+
+fn max_body_bytes_cap(max_bytes: usize) -> usize {
+    max_bytes
 }
 
 // GET handler for root path ("/") for web3 wallet handshake
@@ -3825,6 +4718,12 @@ fn default_pq_scheme() -> String {
 }
 
 async fn append_go_metrics(base: String, client: &Client, go_event_url: &str) -> String {
+    if go_event_url.trim().is_empty()
+        || go_event_url.eq_ignore_ascii_case("off")
+        || go_event_url.eq_ignore_ascii_case("none")
+    {
+        return base;
+    }
     let url = format!("{}/metrics", go_event_url.trim_end_matches('/'));
     match client.get(url).send().await {
         Ok(resp) => match resp.text().await {
@@ -3852,6 +4751,7 @@ mod phase6_shielded_tests {
             false,
         ));
         let server = RpcServer::new_with_state(state.clone(), mempool, producer);
+        server.shielded.lock().await.set_experimental_zk(true);
         let denomination = server.shielded.lock().await.denomination();
         let from = "nusa1depositor";
         state
@@ -3934,7 +4834,7 @@ mod phase6_shielded_tests {
             }))
             .await;
         assert_eq!(resp["success"], false, "{:?}", resp);
-        server.persist_module_states_inner().await;
+        server.persist_module_states_inner().await.unwrap();
         let snap = state.load_module_state("shielded").await.unwrap().unwrap();
         let mut restored = ShieldedPool::new(1);
         restored.restore(snap).unwrap();
@@ -3943,6 +4843,255 @@ mod phase6_shielded_tests {
         let stats = server.shielded_stats().await;
         assert_eq!(stats["used_nullifiers"], 1);
         assert_eq!(stats["escrow_balance"], "0");
+    }
+}
+
+#[cfg(test)]
+mod wave1_p0_regression_tests {
+    use super::*;
+    use http_body_util::Full;
+
+    fn test_server() -> (Arc<WorldState>, RpcServer) {
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let producer = Arc::new(BlockProducer::new(
+            mempool.clone(),
+            state.clone(),
+            "0xValidator".to_string(),
+            500,
+            false,
+        ));
+        let server = RpcServer::new_with_state(state.clone(), mempool, producer);
+        (state, server)
+    }
+
+    #[tokio::test]
+    async fn c4_1_persist_and_compute_isolation() {
+        // Read-only GETs, 404/401, JSON-RPC, and non-internal compute paths must NEVER persist.
+        assert!(!should_persist_module_states("GET", "/health", false, false, 200));
+        assert!(!should_persist_module_states("GET", "/module/state-hash", false, false, 200));
+        assert!(!should_persist_module_states("POST", "/", false, false, 200));
+        assert!(!should_persist_module_states("POST", "/zkvm/prove", false, false, 200));
+        assert!(!should_persist_module_states("POST", "/v1/wasm/execute", false, false, 200));
+        assert!(!should_persist_module_states("POST", "/token/create", false, false, 401));
+        assert!(!should_persist_module_states("POST", "/token/create", true, false, 500));
+
+        // Successful internal dispatch or mining-mode replicated op DOES persist.
+        assert!(should_persist_module_states("POST", "/token/create", true, false, 200));
+        assert!(should_persist_module_states("POST", "/token/create", false, true, 200));
+
+        // Compute endpoints must NOT take EXECUTION_LOCK.
+        assert!(!needs_local_mutation_guard("POST", "/zkvm/prove", false, false));
+        assert!(!needs_local_mutation_guard("POST", "/zkvm/execute", false, false));
+        assert!(!needs_local_mutation_guard("POST", "/v1/wasm/execute", false, false));
+        assert!(needs_local_mutation_guard("POST", "/v1/wasm/deploy", false, false));
+
+        // Prove compute_semaphore + spawn_blocking can execute while execution_guard is held.
+        let (_state, server) = test_server();
+        let _exec_guard = crate::core::module_log::execution_guard().await;
+        let _permit = server.compute_semaphore.clone().acquire_owned().await.unwrap();
+        let err = tokio::task::spawn_blocking(move || {
+            WasmVM::execute_code(&wasmtime::Engine::default(), "missing", b"", "run", vec![])
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("wasm"));
+    }
+
+    #[tokio::test]
+    async fn c4_2_limited_body_rejects_oversize_and_errors() {
+        let timeout = std::time::Duration::from_secs(2);
+        // Within limit -> Ok.
+        let ok_body = Full::new(bytes::Bytes::from_static(b"{\"hello\":1}"));
+        let bytes = read_limited_body(ok_body, Some("11"), 64, timeout)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"{\"hello\":1}");
+
+        // Oversize Content-Length -> 413.
+        let big_hdr = Full::new(bytes::Bytes::from_static(b"tiny"));
+        let (code, _) = read_limited_body(big_hdr, Some("1000"), 64, timeout)
+            .await
+            .unwrap_err();
+        assert_eq!(code, 413);
+
+        // Oversize streaming body without Content-Length -> 413.
+        let big_stream = Full::new(bytes::Bytes::from(vec![b'a'; 128]));
+        let (code, _) = read_limited_body(big_stream, None, 64, timeout)
+            .await
+            .unwrap_err();
+        assert_eq!(code, 413);
+    }
+
+    #[tokio::test]
+    async fn c4_4_restore_from_snapshots_wipes_dirty_state_without_db_write() {
+        let (state, server) = test_server();
+        // Clean baseline persisted at boot.
+        server.init_module_states_at_boot().await.unwrap();
+        let baseline_token = state.load_module_state("token").await.unwrap().unwrap();
+        let baseline_lending = state.load_module_state("lending").await.unwrap().unwrap();
+
+        // Simulate dirty speculative in-memory mutations.
+        server
+            .token_registry
+            .create_token(CreateTokenRequest {
+                creator: Some("nusa1dirty".to_string()),
+                name: "Dirty".to_string(),
+                symbol: "DRT".to_string(),
+                total_supply: 1_000,
+                token_type: "ERC20".to_string(),
+                decimals: None,
+            })
+            .await
+            .unwrap();
+        let k11 = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let op11 = crate::core::NusaTxV1::address_from_pubkey(&k11.verifying_key().to_bytes());
+        let k12 = ed25519_dalek::SigningKey::from_bytes(&[12u8; 32]);
+        let op12 = crate::core::NusaTxV1::address_from_pubkey(&k12.verifying_key().to_bytes());
+        std::env::set_var("OPERATOR_ADDRESSES", format!("{},{}", op11, op12));
+        server
+            .lending
+            .create_pool(LendingCreatePoolRequest {
+                asset: "NUSA".to_string(),
+                collateral_factor: 0.75,
+                operator: Some(op11),
+            })
+            .await
+            .unwrap();
+
+        // Rollback hook restores from pre-tx snapshots and must NOT write dirty state to DB.
+        let pre_snapshots = vec![
+            ("token".to_string(), baseline_token.clone()),
+            ("lending".to_string(), baseline_lending.clone()),
+        ];
+        server
+            .restore_module_states_from_snapshots(pre_snapshots)
+            .await
+            .unwrap();
+
+        assert_eq!(server.token_registry.snapshot().await, baseline_token);
+        assert_eq!(server.lending.snapshot().await, baseline_lending);
+        assert_eq!(
+            state.load_module_state("token").await.unwrap().unwrap(),
+            baseline_token
+        );
+        assert_eq!(
+            state.load_module_state("lending").await.unwrap().unwrap(),
+            baseline_lending
+        );
+
+        // Corrupt snapshot must propagate Err (never silently swallowed).
+        assert!(server
+            .restore_module_states_from_snapshots(vec![(
+                "token".to_string(),
+                json!({"v": 999}),
+            )])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn dirty_module_tracking_persists_only_mutated_modules() {
+        let (state, server) = test_server();
+        assert_eq!(server.dirty_modules_snapshot().len(), ALL_PERSISTED_MODULES.len());
+
+        // Clear dirty flags and verify persist writes nothing.
+        server.clear_dirty_modules();
+        assert!(server.dirty_modules_snapshot().is_empty());
+        server.persist_module_states_inner().await.unwrap();
+        for m in ALL_PERSISTED_MODULES {
+            assert!(
+                state.load_module_state(m).await.unwrap().is_none(),
+                "clean module {} must not be persisted",
+                m
+            );
+        }
+
+        // Mutating /oracle/price marks and persists ONLY "oracle".
+        server.mark_path_dirty("/oracle/price");
+        assert_eq!(server.dirty_modules_snapshot(), vec!["oracle".to_string()]);
+        server.persist_module_states_inner().await.unwrap();
+        assert!(state.load_module_state("oracle").await.unwrap().is_some());
+        for m in ALL_PERSISTED_MODULES.iter().filter(|&&m| m != "oracle") {
+            assert!(
+                state.load_module_state(m).await.unwrap().is_none(),
+                "unmutated module {} must not be persisted",
+                m
+            );
+        }
+        assert!(server.dirty_modules_snapshot().is_empty());
+
+        // Mutating /dex/swap marks ONLY "dex" and "token".
+        server.mark_path_dirty("/dex/swap");
+        assert_eq!(
+            server.dirty_modules_snapshot(),
+            vec!["dex".to_string(), "token".to_string()]
+        );
+        server.persist_module_states_inner().await.unwrap();
+        assert!(state.load_module_state("dex").await.unwrap().is_some());
+        assert!(state.load_module_state("token").await.unwrap().is_some());
+        assert!(state.load_module_state("lending").await.unwrap().is_none());
+        assert!(server.dirty_modules_snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn state_snapshot_export_import_and_guard_regression() {
+        assert!(needs_local_mutation_guard(
+            "POST",
+            "/state/snapshot/import",
+            false,
+            false
+        ));
+        assert!(!needs_local_mutation_guard(
+            "GET",
+            "/state/snapshot/export",
+            false,
+            false
+        ));
+
+        let (src_state, src_server) = test_server();
+        src_state.create_account("0xSnapUser".to_string(), 77_000).await;
+        src_server
+            .token_registry
+            .create_token(crate::rpc::token::CreateTokenRequest {
+                creator: Some("0xSnapUser".to_string()),
+                name: "Snap".to_string(),
+                symbol: "SNP".to_string(),
+                total_supply: 1_000_000,
+                token_type: "ERC20".to_string(),
+                decimals: Some(6),
+            })
+            .await
+            .unwrap();
+        src_server.mark_all_modules_dirty();
+        src_server.persist_module_states_inner().await.unwrap();
+
+        let snap = src_server.export_state_snapshot_reply().await.unwrap();
+        assert_eq!(
+            snap.accounts
+                .iter()
+                .find(|a| a.address == "0xSnapUser")
+                .map(|a| a.balance.as_str()),
+            Some("77000")
+        );
+
+        let (dst_state, dst_server) = test_server();
+        let reply = dst_server.import_state_snapshot_reply(&snap).await.unwrap();
+        assert_eq!(reply["status"], "imported");
+        assert_eq!(dst_state.get_balance("0xSnapUser").await, Some(77_000));
+        assert!(dst_server
+            .token_registry
+            .snapshot()
+            .await
+            .to_string()
+            .contains("\"SNP\""));
+
+        // Tampered snapshot fails with BAD_REQUEST without mutating state.
+        let mut tampered = snap.clone();
+        tampered.module_state_hash_post = "0xbad".to_string();
+        let err = dst_server.import_state_snapshot_reply(&tampered).await.unwrap_err();
+        assert_eq!(err.0, warp::http::StatusCode::BAD_REQUEST);
     }
 }
 

@@ -23,6 +23,17 @@ pub fn experimental_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether experimental ZK features (ShieldedPool and ZkRollup, whose
+/// arithmetization/Poseidon2 circuits remain partial) are enabled. Default OFF.
+pub fn experimental_zk_enabled() -> bool {
+    std::env::var("NUSA_ENABLE_EXPERIMENTAL_ZK")
+        .map(|v| {
+            let norm = v.trim().to_ascii_lowercase();
+            norm == "1" || norm == "true" || norm == "yes"
+        })
+        .unwrap_or(false)
+}
+
 pub const NOT_IMPLEMENTED_ERROR: &str =
     "not implemented: privacy module has no zero-knowledge proof system";
 
@@ -992,6 +1003,7 @@ pub struct ShieldedPool {
     leaves: Vec<u64>,
     roots: Vec<u64>, // roots[i] = root after deposit i
     nullifiers: BTreeSet<u64>,
+    experimental_zk: bool,
 }
 
 impl ShieldedPool {
@@ -1002,11 +1014,27 @@ impl ShieldedPool {
             leaves: Vec::new(),
             roots: Vec::new(),
             nullifiers: BTreeSet::new(),
+            experimental_zk: experimental_zk_enabled(),
         }
     }
 
     pub fn from_env() -> Self {
         Self::new(denomination_from_env())
+    }
+
+    pub fn is_experimental_zk_enabled(&self) -> bool {
+        self.experimental_zk
+    }
+
+    #[cfg(test)]
+    pub fn with_experimental_zk(mut self, enabled: bool) -> Self {
+        self.experimental_zk = enabled;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn set_experimental_zk(&mut self, enabled: bool) {
+        self.experimental_zk = enabled;
     }
 
     pub fn denomination(&self) -> u128 {
@@ -1046,6 +1074,12 @@ impl ShieldedPool {
     /// `denomination` into escrow in the same atomic step.
     /// Rejects zero/non-field/duplicate commitments and a full pool.
     pub fn deposit(&mut self, commitment: u64) -> Result<DepositReceipt, String> {
+        if !self.experimental_zk {
+            return Err(
+                "Shielded pool is disabled by default until full Poseidon2 STARK circuits are enabled (set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing)"
+                    .to_string(),
+            );
+        }
         if commitment == 0 || commitment >= zkvm_real::MODULUS {
             return Err("commitment must be a nonzero field element".to_string());
         }
@@ -1119,6 +1153,12 @@ impl ShieldedPool {
         nullifier: u64,
         recipient: &str,
     ) -> Result<u128, String> {
+        if !self.experimental_zk {
+            return Err(
+                "Shielded withdraw is disabled by default until full Poseidon2 STARK circuits are enabled (set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing)"
+                    .to_string(),
+            );
+        }
         if recipient.trim().is_empty() {
             return Err("recipient must not be empty".to_string());
         }
@@ -1274,7 +1314,7 @@ mod shielded_tests {
     use super::*;
 
     fn test_pool_with_secrets() -> (ShieldedPool, Vec<[u64; 2]>) {
-        let mut pool = ShieldedPool::new(DEFAULT_SHIELDED_DENOMINATION);
+        let mut pool = ShieldedPool::new(DEFAULT_SHIELDED_DENOMINATION).with_experimental_zk(true);
         let secrets: Vec<[u64; 2]> = (0..5)
             .map(|i| derive_secret(format!("test-secret-{}", i).as_bytes()))
             .collect();
@@ -1282,6 +1322,23 @@ mod shielded_tests {
             pool.deposit(commitment(*secret)).unwrap();
         }
         (pool, secrets)
+    }
+
+    #[test]
+    fn c3_13_shielded_pool_disabled_by_default() {
+        let mut pool = ShieldedPool {
+            denomination: DEFAULT_SHIELDED_DENOMINATION,
+            leaves: Vec::new(),
+            roots: Vec::new(),
+            nullifiers: BTreeSet::new(),
+            experimental_zk: false,
+        };
+        let secret = derive_secret(b"disabled-default");
+        assert!(pool.deposit(commitment(secret)).is_err());
+        assert!(pool
+            .verify_withdraw(&[], 1, 1, "nusa1alice")
+            .unwrap_err()
+            .contains("disabled"));
     }
 
     #[test]

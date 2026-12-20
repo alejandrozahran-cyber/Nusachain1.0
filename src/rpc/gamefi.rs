@@ -61,9 +61,23 @@ use sha2::{Digest, Sha256};
 /// Escrow funding `reward_player` and free-entry tournament prizes.
 pub const REWARDS_ESCROW: &str = "system:gamefi:rewards";
 
-/// Escrow holding a staking pool's staked principal (and reward funds).
+/// Maximum allowed GameFi staking pool APY (%).
+pub const MAX_GAMEFI_APY: u64 = 500;
+
+/// Escrow holding a staking pool's staked principal ONLY (never tapped for rewards).
+pub fn staking_principal_escrow(pool_id: &str) -> String {
+    format!("system:gamefi:stake:{}", pool_id)
+}
+
+/// Escrow holding a staking pool's reward funds ONLY (funded separately by operator).
+pub fn staking_reward_escrow(pool_id: &str) -> String {
+    format!("system:gamefi:reward:{}", pool_id)
+}
+
+/// Backwards-compatible alias for the principal staking escrow.
+#[allow(dead_code)]
 pub fn staking_escrow(pool_id: &str) -> String {
-    format!("system:gamefi:staking:{}", pool_id)
+    staking_principal_escrow(pool_id)
 }
 
 /// Escrow holding a tournament's collected entry fees.
@@ -266,6 +280,8 @@ pub struct StakerInfo {
     pub staked_at: u128,
     #[serde(with = "u128_flex")]
     pub rewards_claimed: u128,
+    #[serde(default, with = "u128_flex")]
+    pub pending_rewards: u128,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -731,9 +747,39 @@ impl GameFiService {
         Ok(token_id)
     }
 
-    pub fn upgrade_nft(&self, nft_id: String, experience: u64) -> Result<String, String> {
+    fn authorize_game_admin(&self, game_id: &str, caller: Option<&str>) -> Result<(), String> {
+        let games = self.games.lock().unwrap();
+        let game = games
+            .get(game_id)
+            .ok_or_else(|| format!("Game not found: {}", game_id))?;
+        match caller.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) if c == game.developer || auth::is_operator(c) => Ok(()),
+            Some(c) => Err(format!(
+                "403: caller {} is not developer ({}) or operator for game {}",
+                c, game.developer, game_id
+            )),
+            None => Err("403: developer or operator authorization required".to_string()),
+        }
+    }
+
+    pub fn upgrade_nft(
+        &self,
+        nft_id: String,
+        experience: u64,
+        caller: Option<&str>,
+    ) -> Result<String, String> {
         let mut nfts = self.nfts.lock().unwrap();
         let nft = nfts.get_mut(&nft_id).ok_or("NFT not found")?;
+        match caller.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) if c == nft.owner => {}
+            Some(c) => {
+                return Err(format!(
+                    "403: caller {} is not the owner ({}) of NFT {}",
+                    c, nft.owner, nft_id
+                ));
+            }
+            None => return Err("403: owner/caller authorization required".to_string()),
+        }
 
         nft.experience += experience;
         let new_level = ((nft.experience / 500) + 1) as u32;
@@ -778,7 +824,9 @@ impl GameFiService {
         prize_pool: u128,
         entry_fee: u128,
         max_players: u32,
+        caller: Option<&str>,
     ) -> Result<String, String> {
+        self.authorize_game_admin(&game_id, caller)?;
         let tournaments = self.tournaments.lock().unwrap();
         let tournament_id = format!("tour_{}_{}", game_id, tournaments.len() + 1);
         drop(tournaments);
@@ -1046,7 +1094,15 @@ impl GameFiService {
         game_id: String,
         token_symbol: String,
         apy: u64,
+        caller: Option<&str>,
     ) -> Result<String, String> {
+        self.authorize_game_admin(&game_id, caller)?;
+        if apy > MAX_GAMEFI_APY {
+            return Err(format!(
+                "APY {}% exceeds maximum allowed {}%",
+                apy, MAX_GAMEFI_APY
+            ));
+        }
         let pools = self.staking_pools.lock().unwrap();
         let pool_id = format!("pool_{}_{}", game_id, pools.len() + 1);
         drop(pools);
@@ -1072,11 +1128,17 @@ impl GameFiService {
         Ok(pool_id)
     }
 
-    /// Stake native NUSA: debits player -> `system:gamefi:staking:{pool_id}`,
-    /// then records the stake. Re-staking accumulates onto the existing
-    /// position (preserving `rewards_claimed`) and restarts the reward
-    /// timer, so claim first if accrued rewards matter. A failed debit
-    /// records nothing. There is no unstake method yet.
+    fn accrued_since(amount: u128, apy: u64, staked_at: u128, now: u128) -> u128 {
+        let hours_staked = now.saturating_sub(staked_at) / 3600;
+        amount
+            .saturating_mul(apy as u128)
+            .saturating_mul(hours_staked)
+            / (100 * 365 * 24)
+    }
+
+    /// Stake native NUSA: debits player -> `system:gamefi:stake:{pool_id}`.
+    /// Settles elapsed rewards into `pending_rewards` before increasing stake
+    /// so accrued rewards are never silently wiped.
     pub async fn stake(
         &self,
         pool_id: String,
@@ -1091,8 +1153,6 @@ impl GameFiService {
         }
         let _value_guard = self.value_lock.lock().await;
 
-        // Validate, including overflow of the accumulated position and
-        // pool total, before moving value (guard dropped before await).
         let (new_staker_amount, new_total_staked) = {
             let pools = self.staking_pools.lock().unwrap();
             let pool = pools.get(&pool_id).ok_or("Pool not found")?;
@@ -1109,24 +1169,31 @@ impl GameFiService {
             )
         };
 
-        // Real balance effect: player -> pool escrow.
+        // Real balance effect: player -> principal staking escrow.
         self.state
-            .transfer_balance(&player_address, &staking_escrow(&pool_id), amount)
+            .transfer_balance(&player_address, &staking_principal_escrow(&pool_id), amount)
             .await?;
 
-        // Mutate only after the debit succeeded.
+        // Mutate only after the debit succeeded; settle elapsed yield first.
+        let now = Self::current_timestamp();
         let mut pools = self.staking_pools.lock().unwrap();
         let pool = pools.get_mut(&pool_id).ok_or("Pool not found")?;
+        let pool_apy = pool.apy;
         let entry = pool
             .stakers
             .entry(player_address.clone())
             .or_insert(StakerInfo {
                 amount: 0,
-                staked_at: 0,
+                staked_at: now,
                 rewards_claimed: 0,
+                pending_rewards: 0,
             });
+        if entry.amount > 0 {
+            let newly = Self::accrued_since(entry.amount, pool_apy, entry.staked_at, now);
+            entry.pending_rewards = entry.pending_rewards.saturating_add(newly);
+        }
         entry.amount = new_staker_amount;
-        entry.staked_at = Self::current_timestamp();
+        entry.staked_at = now;
         pool.total_staked = new_total_staked;
 
         println!("💎 Player {} staked {} base units", player_address, amount);
@@ -1134,16 +1201,86 @@ impl GameFiService {
         Ok("Staked successfully".to_string())
     }
 
-    /// Claim staking rewards, paid from the pool escrow
-    /// (`system:gamefi:staking:{pool_id}`) — never minted. Returns the
-    /// amount actually paid, which is capped by the escrow balance:
-    /// - escrow covers the full reward: paid in full, timer resets;
-    /// - escrow partially covers it: the escrow balance is paid out and
-    ///   the timer advances proportionally, so the unpaid remainder keeps
-    ///   accruing from the un-advanced portion (shortfall is not lost,
-    ///   but the escrow — which also holds principal — is drained);
-    /// - escrow is empty and a reward is due: error, state unchanged, so
-    ///   the claim can be retried once the pool escrow is funded.
+    /// Unstake principal: pays out from `system:gamefi:stake:{pool_id}` -> player
+    /// while preserving any accrued yield inside `pending_rewards`.
+    pub async fn unstake(
+        &self,
+        pool_id: String,
+        player_address: String,
+        amount: u128,
+    ) -> Result<String, String> {
+        if amount == 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        if player_address.is_empty() || is_system_address(&player_address) {
+            return Err("Invalid player address".to_string());
+        }
+        let _value_guard = self.value_lock.lock().await;
+
+        {
+            let pools = self.staking_pools.lock().unwrap();
+            let pool = pools.get(&pool_id).ok_or("Pool not found")?;
+            let staker = pool
+                .stakers
+                .get(&player_address)
+                .ok_or("Not staking")?;
+            if staker.amount < amount {
+                return Err(format!(
+                    "Insufficient staked balance: has {}, requested {}",
+                    staker.amount, amount
+                ));
+            }
+        }
+
+        self.state
+            .transfer_balance(&staking_principal_escrow(&pool_id), &player_address, amount)
+            .await?;
+
+        let now = Self::current_timestamp();
+        let mut pools = self.staking_pools.lock().unwrap();
+        let pool = pools.get_mut(&pool_id).ok_or("Pool not found")?;
+        let pool_apy = pool.apy;
+        if let Some(staker) = pool.stakers.get_mut(&player_address) {
+            let newly = Self::accrued_since(staker.amount, pool_apy, staker.staked_at, now);
+            staker.pending_rewards = staker.pending_rewards.saturating_add(newly);
+            staker.amount = staker.amount.saturating_sub(amount);
+            staker.staked_at = now;
+        }
+        pool.total_staked = pool.total_staked.saturating_sub(amount);
+
+        Ok("Unstaked successfully".to_string())
+    }
+
+    /// Operator funds a pool's isolated reward escrow (`system:gamefi:reward:{pool_id}`).
+    pub async fn fund_staking_rewards(
+        &self,
+        pool_id: String,
+        funder: String,
+        amount: u128,
+        operator: Option<&str>,
+    ) -> Result<String, String> {
+        let op = auth::require_operator(operator)?;
+        if op != funder {
+            return Err("403: operator must equal funder".to_string());
+        }
+        if amount == 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        let _value_guard = self.value_lock.lock().await;
+        {
+            let pools = self.staking_pools.lock().unwrap();
+            if !pools.contains_key(&pool_id) {
+                return Err("Pool not found".to_string());
+            }
+        }
+        self.state
+            .transfer_balance(&funder, &staking_reward_escrow(&pool_id), amount)
+            .await?;
+        Ok("Staking rewards funded".to_string())
+    }
+
+    /// Claim staking rewards strictly from `system:gamefi:reward:{pool_id}`
+    /// (never drains staked user principal).
     pub async fn claim_staking_rewards(
         &self,
         pool_id: String,
@@ -1154,9 +1291,7 @@ impl GameFiService {
         }
         let _value_guard = self.value_lock.lock().await;
 
-        // Compute the accrued reward (guard dropped before awaits).
-        // Reward = principal * apy% * hours / (100 * 365 * 24), saturating.
-        let (rewards, staked_at, current_time) = {
+        let (rewards, current_time) = {
             let pools = self.staking_pools.lock().unwrap();
             let pool = pools.get(&pool_id).ok_or("Pool not found")?;
             let staker = pool
@@ -1164,29 +1299,25 @@ impl GameFiService {
                 .get(&player_address)
                 .ok_or("Not staking")?;
             let current_time = Self::current_timestamp();
-            let hours_staked = current_time.saturating_sub(staker.staked_at) / 3600;
-            let rewards = staker
-                .amount
-                .saturating_mul(pool.apy as u128)
-                .saturating_mul(hours_staked)
-                / (100 * 365 * 24);
-            (rewards, staker.staked_at, current_time)
+            let newly = Self::accrued_since(staker.amount, pool.apy, staker.staked_at, current_time);
+            let total_due = staker.pending_rewards.saturating_add(newly);
+            (total_due, current_time)
         };
 
         if rewards == 0 {
             return Ok(0);
         }
-        let escrow = staking_escrow(&pool_id);
+        let escrow = staking_reward_escrow(&pool_id);
         let available = self.state.get_balance(&escrow).await.unwrap_or(0);
         if available == 0 {
             return Err(format!(
-                "Staking pool escrow is empty; {} base units of rewards are due but unfunded",
+                "Staking reward escrow is empty; {} base units of rewards are due but unfunded",
                 rewards
             ));
         }
         let paid = rewards.min(available);
 
-        // Real balance effect: pool escrow -> player, capped above.
+        // Real balance effect: reward escrow -> player, capped above.
         self.state
             .transfer_balance(&escrow, &player_address, paid)
             .await?;
@@ -1197,13 +1328,8 @@ impl GameFiService {
             let pool = pools.get_mut(&pool_id).ok_or("Pool not found")?;
             if let Some(staker) = pool.stakers.get_mut(&player_address) {
                 staker.rewards_claimed = staker.rewards_claimed.saturating_add(paid);
-                staker.staked_at = if paid == rewards {
-                    current_time
-                } else {
-                    // Advance proportionally to the fraction paid.
-                    let elapsed = current_time.saturating_sub(staked_at);
-                    staked_at + elapsed.saturating_mul(paid) / rewards
-                };
+                staker.pending_rewards = rewards.saturating_sub(paid);
+                staker.staked_at = current_time;
             }
         }
         let mut players = self.players.lock().unwrap();
@@ -1228,7 +1354,9 @@ impl GameFiService {
         game_id: String,
         name: String,
         price: u128,
+        caller: Option<&str>,
     ) -> Result<String, String> {
+        self.authorize_game_admin(&game_id, caller)?;
         let lootboxes = self.lootboxes.lock().unwrap();
         let box_id = format!("box_{}_{}", game_id, lootboxes.len() + 1);
         drop(lootboxes);
@@ -1737,6 +1865,12 @@ pub struct CreateTournamentRequest {
     #[serde(with = "u128_flex")]
     pub entry_fee: u128,
     pub max_players: u32,
+    #[serde(default)]
+    pub developer: Option<String>,
+    #[serde(default)]
+    pub operator: Option<String>,
+    #[serde(default)]
+    pub creator: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1765,6 +1899,12 @@ pub struct CreateStakingPoolRequest {
     pub game_id: String,
     pub token_symbol: String,
     pub apy: u64,
+    #[serde(default)]
+    pub developer: Option<String>,
+    #[serde(default)]
+    pub operator: Option<String>,
+    #[serde(default)]
+    pub creator: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1776,11 +1916,27 @@ pub struct StakeRequest {
 }
 
 #[derive(Deserialize)]
+pub struct FundStakingRewardsRequest {
+    #[serde(default)]
+    pub operator: Option<String>,
+    pub funder: String,
+    pub pool_id: String,
+    #[serde(with = "u128_flex")]
+    pub amount: u128,
+}
+
+#[derive(Deserialize)]
 pub struct CreateLootboxRequest {
     pub game_id: String,
     pub name: String,
     #[serde(with = "u128_flex")]
     pub price: u128,
+    #[serde(default)]
+    pub developer: Option<String>,
+    #[serde(default)]
+    pub operator: Option<String>,
+    #[serde(default)]
+    pub creator: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1821,6 +1977,10 @@ pub struct BuyNFTRequest {
 pub struct UpgradeNFTRequest {
     pub nft_id: String,
     pub experience: u64,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1966,6 +2126,18 @@ pub fn gamefi_routes(
         .and(with_service(service.clone()))
         .and_then(handle_stake);
 
+    let unstake = warp::path!("gamefi" / "staking" / "unstake")
+        .and(warp::post())
+        .and(warp::body::json())
+        .and(with_service(service.clone()))
+        .and_then(handle_unstake);
+
+    let fund_staking = warp::path!("gamefi" / "staking" / "fund")
+        .and(warp::post())
+        .and(warp::body::json())
+        .and(with_service(service.clone()))
+        .and_then(handle_fund_staking_rewards);
+
     let claim_rewards = warp::path!("gamefi" / "staking" / "claim" / String / String)
         .and(warp::post())
         .and(with_service(service.clone()))
@@ -2037,6 +2209,8 @@ pub fn gamefi_routes(
         .or(list_guilds)
         .or(create_staking_pool)
         .or(stake)
+        .or(unstake)
+        .or(fund_staking)
         .or(claim_rewards)
         .or(create_lootbox)
         .or(open_lootbox)
@@ -2204,7 +2378,8 @@ async fn handle_upgrade_nft(
     req: UpgradeNFTRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.upgrade_nft(req.nft_id, req.experience) {
+    let caller = req.caller.or(req.owner);
+    match service.upgrade_nft(req.nft_id, req.experience, caller.as_deref()) {
         Ok(msg) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(msg),
@@ -2252,7 +2427,15 @@ async fn handle_create_tournament(
     req: CreateTournamentRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.create_tournament(req.game_id, req.name, req.prize_pool, req.entry_fee, req.max_players) {
+    let caller = req.operator.or(req.developer).or(req.creator);
+    match service.create_tournament(
+        req.game_id,
+        req.name,
+        req.prize_pool,
+        req.entry_fee,
+        req.max_players,
+        caller.as_deref(),
+    ) {
         Ok(tournament_id) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(tournament_id),
@@ -2396,7 +2579,8 @@ async fn handle_create_staking_pool(
     req: CreateStakingPoolRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.create_staking_pool(req.game_id, req.token_symbol, req.apy) {
+    let caller = req.operator.or(req.developer).or(req.creator);
+    match service.create_staking_pool(req.game_id, req.token_symbol, req.apy, caller.as_deref()) {
         Ok(pool_id) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(pool_id),
@@ -2415,6 +2599,45 @@ async fn handle_stake(
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
     match service.stake(req.pool_id, req.player_address, req.amount).await {
+        Ok(msg) => Ok(warp::reply::json(&ApiResponse {
+            success: true,
+            data: Some(msg),
+            error: None,
+        })),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<String> {
+            success: false,
+            data: None,
+            error: Some(e),
+        })),
+    }
+}
+
+async fn handle_unstake(
+    req: StakeRequest,
+    service: Arc<GameFiService>,
+) -> Result<impl Reply, Rejection> {
+    match service.unstake(req.pool_id, req.player_address, req.amount).await {
+        Ok(msg) => Ok(warp::reply::json(&ApiResponse {
+            success: true,
+            data: Some(msg),
+            error: None,
+        })),
+        Err(e) => Ok(warp::reply::json(&ApiResponse::<String> {
+            success: false,
+            data: None,
+            error: Some(e),
+        })),
+    }
+}
+
+async fn handle_fund_staking_rewards(
+    req: FundStakingRewardsRequest,
+    service: Arc<GameFiService>,
+) -> Result<impl Reply, Rejection> {
+    match service
+        .fund_staking_rewards(req.pool_id, req.funder, req.amount, req.operator.as_deref())
+        .await
+    {
         Ok(msg) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(msg),
@@ -2451,7 +2674,8 @@ async fn handle_create_lootbox(
     req: CreateLootboxRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.create_lootbox(req.game_id, req.name, req.price) {
+    let caller = req.operator.or(req.developer).or(req.creator);
+    match service.create_lootbox(req.game_id, req.name, req.price, caller.as_deref()) {
         Ok(box_id) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(box_id),
@@ -2591,13 +2815,15 @@ mod tests {
 
     #[tokio::test]
     async fn stake_debits_player_and_claim_is_capped_by_escrow() {
+        let operator = operator_addr();
         let state = Arc::new(WorldState::new_in_memory());
         state.set_balance("alice", 20_000).await;
+        state.set_balance(&operator, 20_000).await;
         let (svc, game_id) = service_with_game(state.clone());
         svc.register_player("alice".to_string(), "alice".to_string())
             .unwrap();
         let pool_id = svc
-            .create_staking_pool(game_id, "TOK".to_string(), 100)
+            .create_staking_pool(game_id, "TOK".to_string(), 100, Some("dev"))
             .unwrap();
 
         // Insufficient funds: nothing recorded, balance untouched.
@@ -2606,17 +2832,25 @@ mod tests {
             .await
             .is_err());
         assert_eq!(state.get_balance("alice").await, Some(20_000));
-        assert_eq!(state.get_balance(&staking_escrow(&pool_id)).await, None);
+        assert_eq!(state.get_balance(&staking_principal_escrow(&pool_id)).await, None);
 
         svc.stake(pool_id.clone(), "alice".to_string(), 10_000)
             .await
             .unwrap();
         assert_eq!(state.get_balance("alice").await, Some(10_000));
-        assert_eq!(state.get_balance(&staking_escrow(&pool_id)).await, Some(10_000));
+        assert_eq!(
+            state.get_balance(&staking_principal_escrow(&pool_id)).await,
+            Some(10_000)
+        );
 
-        // Backdate the stake by 2 years via snapshot/restore so the due
-        // reward (20_000 at 100% APY) exceeds the escrow (10_000):
-        // claim must pay only the escrow balance, never mint.
+        // Fund isolated reward escrow with 5_000: claim must pull from reward escrow ONLY
+        // and NEVER touch alice's 10_000 principal escrow.
+        svc.fund_staking_rewards(pool_id.clone(), operator.clone(), 5_000, Some(&operator))
+            .await
+            .unwrap();
+
+        // Backdate the stake by 2 years via snapshot/restore so due reward (20_000)
+        // exceeds the 5_000 reward escrow: claim pays only 5_000, leaving principal intact.
         let mut snap = svc.snapshot();
         let two_years_ago = GameFiService::current_timestamp() - 2 * 365 * 24 * 3600;
         snap["staking_pools"][&pool_id]["stakers"]["alice"]["staked_at"] =
@@ -2627,9 +2861,13 @@ mod tests {
             .claim_staking_rewards(pool_id.clone(), "alice".to_string())
             .await
             .unwrap();
-        assert_eq!(paid, 10_000);
-        assert_eq!(state.get_balance("alice").await, Some(20_000));
-        assert_eq!(state.get_balance(&staking_escrow(&pool_id)).await, Some(0));
+        assert_eq!(paid, 5_000);
+        assert_eq!(state.get_balance("alice").await, Some(15_000));
+        assert_eq!(state.get_balance(&staking_reward_escrow(&pool_id)).await, Some(0));
+        assert_eq!(
+            state.get_balance(&staking_principal_escrow(&pool_id)).await,
+            Some(10_000)
+        );
     }
 
     #[tokio::test]
@@ -2731,7 +2969,7 @@ mod tests {
         svc.register_player("bob".to_string(), "bob".to_string())
             .unwrap();
         let tid = svc
-            .create_tournament(game_id, "cup".to_string(), 10_000, 200, 8)
+            .create_tournament(game_id, "cup".to_string(), 10_000, 200, 8, Some("dev"))
             .unwrap();
 
         svc.join_tournament(tid.clone(), "alice".to_string()).await.unwrap();
@@ -2774,7 +3012,7 @@ mod tests {
         svc.register_player("alice".to_string(), "alice".to_string())
             .unwrap();
         let pool_id = svc
-            .create_staking_pool(game_id.clone(), "TOK".to_string(), 50)
+            .create_staking_pool(game_id.clone(), "TOK".to_string(), 50, Some("dev"))
             .unwrap();
         svc.stake(pool_id.clone(), "alice".to_string(), 400).await.unwrap();
 
@@ -2807,7 +3045,7 @@ mod tests {
         state.set_balance("alice", 1_000).await; // phase 6: price charged
         let (svc, game_id) = service_with_game(state.clone());
         let box_id = svc
-            .create_lootbox(game_id, "box".to_string(), 100)
+            .create_lootbox(game_id, "box".to_string(), 100, Some("dev"))
             .unwrap();
         let secret = "correct horse battery staple";
         let commitment = hex::encode(Sha256::digest(secret.as_bytes()));
@@ -2877,7 +3115,7 @@ mod tests {
         state.set_balance("broke", 50).await;
         let (svc, game_id) = service_with_game(state.clone());
         let box_id = svc
-            .create_lootbox(game_id, "box".to_string(), 100)
+            .create_lootbox(game_id, "box".to_string(), 100, Some("dev"))
             .unwrap();
         let pool = lootbox_escrow(&box_id);
 
@@ -2926,5 +3164,66 @@ mod tests {
         assert_eq!(purchase.prize_paid, 100);
         assert_eq!(state.get_balance("alice").await, Some(1_000));
         assert_eq!(state.get_balance(&pool).await, Some(0));
+    }
+
+    #[tokio::test]
+    async fn c3_12_unstake_principal_isolation_reward_settlement_and_auth() {
+        let operator = operator_addr();
+        let state = Arc::new(WorldState::new_in_memory());
+        state.set_balance("alice", 20_000).await;
+        state.set_balance(&operator, 20_000).await;
+        let (svc, game_id) = service_with_game(state.clone());
+        svc.register_player("alice".into(), "alice".into()).unwrap();
+
+        // Unauthorized callers rejected on create_staking_pool / create_tournament / create_lootbox,
+        // and APY > MAX_GAMEFI_APY rejected even for dev/operator.
+        assert!(svc
+            .create_staking_pool(game_id.clone(), "TOK".into(), 100, Some("attacker"))
+            .is_err());
+        assert!(svc
+            .create_staking_pool(game_id.clone(), "TOK".into(), MAX_GAMEFI_APY + 1, Some("dev"))
+            .is_err());
+        assert!(svc
+            .create_tournament(game_id.clone(), "cup".into(), 100, 10, 4, Some("attacker"))
+            .is_err());
+        assert!(svc
+            .create_lootbox(game_id.clone(), "box".into(), 10, Some("attacker"))
+            .is_err());
+
+        // NFT upgrade checks ownership.
+        let nft_id = svc
+            .mint_game_nft(game_id.clone(), "weapon".into(), "blade".into(), Rarity::Epic, "alice".into())
+            .unwrap();
+        assert!(svc.upgrade_nft(nft_id.clone(), 500, Some("attacker")).is_err());
+        assert!(svc.upgrade_nft(nft_id, 500, Some("alice")).is_ok());
+
+        // Staking + unstake + pending reward preservation across top-up & unstake.
+        let pool_id = svc
+            .create_staking_pool(game_id, "TOK".into(), 100, Some("dev"))
+            .unwrap();
+        svc.stake(pool_id.clone(), "alice".into(), 10_000).await.unwrap();
+        svc.fund_staking_rewards(pool_id.clone(), operator.clone(), 10_000, Some(&operator))
+            .await
+            .unwrap();
+
+        // Simulate 1 year elapsed -> 10_000 accrued.
+        let mut snap = svc.snapshot();
+        let one_year_ago = GameFiService::current_timestamp() - 365 * 24 * 3600;
+        snap["staking_pools"][&pool_id]["stakers"]["alice"]["staked_at"] =
+            serde_json::json!(one_year_ago as u64);
+        svc.restore(snap).unwrap();
+
+        // Top-up stake settles elapsed yield into pending_rewards before resetting staked_at.
+        svc.stake(pool_id.clone(), "alice".into(), 2_000).await.unwrap();
+        // Unstake 12_000 returns full principal from principal escrow without failing on reward escrow.
+        svc.unstake(pool_id.clone(), "alice".into(), 12_000).await.unwrap();
+        assert_eq!(state.get_balance(&staking_principal_escrow(&pool_id)).await, Some(0));
+        assert_eq!(state.get_balance("alice").await, Some(20_000));
+
+        // Claiming afterward STILL pays the settled 10_000 pending rewards from reward escrow!
+        let claimed = svc.claim_staking_rewards(pool_id.clone(), "alice".into()).await.unwrap();
+        assert_eq!(claimed, 10_000);
+        assert_eq!(state.get_balance(&staking_reward_escrow(&pool_id)).await, Some(0));
+        assert_eq!(state.get_balance("alice").await, Some(30_000));
     }
 }

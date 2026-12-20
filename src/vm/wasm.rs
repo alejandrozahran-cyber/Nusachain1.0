@@ -10,24 +10,40 @@ use ark_serialize::CanonicalSerialize;
 use ark_std::borrow::Cow;
 use ark_std::rand::rngs::StdRng;
 use ark_std::rand::SeedableRng;
-use wasmtime::{Engine, Func, Instance, Module, Store, Val};
+use wasmtime::{Config, Engine, Func, Instance, Module, Store, StoreLimits, StoreLimitsBuilder, Val};
+
+pub const MAX_WASM_BYTECODE_BYTES: usize = 512 * 1024;
+pub const MAX_WASM_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_WASM_OUTPUT_BYTES: usize = 64 * 1024;
+pub const DEFAULT_WASM_FUEL: u64 = 1_000_000;
+
+struct WasmStoreState {
+    limits: StoreLimits,
+}
 
 pub struct WasmVM {
     engine: Engine,
     instances: HashMap<String, Vec<u8>>,
     commitments: HashMap<String, Vec<u8>>,
-    #[allow(dead_code)]
     gas_limit: u64,
 }
 
 impl WasmVM {
     pub fn new(gas_limit: u64) -> Self {
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        config.cranelift_nan_canonicalization(true);
+        let engine = Engine::new(&config).expect("failed to initialize sandboxed WasmVM engine");
         WasmVM {
-            engine: Engine::default(),
+            engine,
             instances: HashMap::new(),
             commitments: HashMap::new(),
-            gas_limit,
+            gas_limit: if gas_limit == 0 { DEFAULT_WASM_FUEL } else { gas_limit },
         }
+    }
+
+    pub fn gas_limit(&self) -> u64 {
+        self.gas_limit
     }
 
     pub fn deploy_contract(&mut self, code: Vec<u8>) -> String {
@@ -55,21 +71,59 @@ impl WasmVM {
         self.commitments.insert(contract_id.clone(), commit);
     }
 
-    pub fn execute(&self, contract_id: &str, method: &str, _params: Vec<u8>) -> Result<Vec<u8>, String> {
-        if !self.instances.contains_key(contract_id) {
-            return Err("Contract not found".to_string());
-        }
-
-        println!("⚡ Executing WASM: {}::{}", contract_id, method);
-
+    pub fn get_contract_code_and_engine(
+        &self,
+        contract_id: &str,
+    ) -> Result<(Engine, Vec<u8>), String> {
         let code = self
             .instances
             .get(contract_id)
+            .cloned()
             .ok_or_else(|| "Contract not found".to_string())?;
+        Ok((self.engine.clone(), code))
+    }
 
-        let module = Module::from_binary(&self.engine, code)
+    pub fn execute_code(
+        engine: &Engine,
+        contract_id: &str,
+        code: &[u8],
+        method: &str,
+        params: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        Self::execute_code_with_fuel(engine, contract_id, code, method, params, DEFAULT_WASM_FUEL)
+    }
+
+    pub fn execute_code_with_fuel(
+        engine: &Engine,
+        contract_id: &str,
+        code: &[u8],
+        method: &str,
+        _params: Vec<u8>,
+        fuel_limit: u64,
+    ) -> Result<Vec<u8>, String> {
+        if code.len() > MAX_WASM_BYTECODE_BYTES {
+            return Err(format!(
+                "WASM bytecode exceeds maximum size ({} > {} bytes)",
+                code.len(),
+                MAX_WASM_BYTECODE_BYTES
+            ));
+        }
+        println!("⚡ Executing WASM: {}::{} (fuel={})", contract_id, method, fuel_limit);
+
+        let module = Module::from_binary(engine, code)
             .map_err(|err| format!("wasm module error: {err}"))?;
-        let mut store = Store::new(&self.engine, ());
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(MAX_WASM_MEMORY_BYTES)
+            .memories(1)
+            .tables(4)
+            .table_elements(10_000)
+            .instances(10)
+            .build();
+        let mut store = Store::new(engine, WasmStoreState { limits });
+        store.limiter(|state| &mut state.limits);
+        store
+            .add_fuel(fuel_limit)
+            .map_err(|err| format!("wasm fuel setup error: {err}"))?;
         let instance = Instance::new(&mut store, &module, &[])
             .map_err(|err| format!("wasm instantiate error: {err}"))?;
 
@@ -90,6 +144,14 @@ impl WasmVM {
         Err("No entrypoint found (expected nusa_execute, run, or _start)".to_string())
     }
 
+    pub fn execute(&self, contract_id: &str, method: &str, params: Vec<u8>) -> Result<Vec<u8>, String> {
+        let code = self
+            .instances
+            .get(contract_id)
+            .ok_or_else(|| "Contract not found".to_string())?;
+        Self::execute_code_with_fuel(&self.engine, contract_id, code, method, params, self.gas_limit)
+    }
+
     pub fn get_contract_count(&self) -> usize {
         self.instances.len()
     }
@@ -100,7 +162,7 @@ impl WasmVM {
 }
 
 fn execute_entry(
-    store: &mut Store<()>,
+    store: &mut Store<WasmStoreState>,
     instance: &Instance,
     func: Func,
 ) -> Result<Vec<u8>, String> {
@@ -117,12 +179,18 @@ fn execute_entry(
         [] => Ok(b"ok".to_vec()),
         [Val::I32(code)] => Ok(format!("ok:{code}").into_bytes()),
         [Val::I32(ptr), Val::I32(len)] => {
+            if *ptr < 0 || *len < 0 {
+                return Err("Negative result pointer or length".to_string());
+            }
             let memory = instance
                 .get_memory(&mut *store, "memory")
                 .ok_or_else(|| "Missing exported memory".to_string())?;
             let data = memory.data(&*store);
             let ptr = *ptr as usize;
             let len = *len as usize;
+            if len > MAX_WASM_OUTPUT_BYTES {
+                return Err(format!("Result output exceeds max {} bytes", MAX_WASM_OUTPUT_BYTES));
+            }
             if ptr.checked_add(len).map_or(true, |end| end > data.len()) {
                 return Err("Result pointer out of bounds".to_string());
             }
@@ -246,5 +314,26 @@ mod tests {
 
         let result = vm.execute(&contract_id, "test", vec![]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn sandbox_enforces_bytecode_limit_and_fuel_metering() {
+        let mut vm = WasmVM::new(1_000);
+        // Infinite loop module: (module (func (export "run") (loop br 0)))
+        let inf_loop_wasm = vec![
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00,
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
+        ];
+        let cid = vm.deploy_contract(inf_loop_wasm);
+        let err = vm.execute(&cid, "run", vec![]).unwrap_err();
+        assert!(err.contains("wasm call error"), "expected fuel trap, got: {}", err);
+
+        // Oversized bytecode rejected cleanly.
+        let oversized = vec![0x00u8; MAX_WASM_BYTECODE_BYTES + 1];
+        let size_err = WasmVM::execute_code_with_fuel(&vm.engine, "oversized", &oversized, "run", vec![], 1_000).unwrap_err();
+        assert!(size_err.contains("exceeds maximum size"));
     }
 }

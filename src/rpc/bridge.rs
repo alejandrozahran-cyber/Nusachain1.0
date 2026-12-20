@@ -51,6 +51,30 @@
 // BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT, BRIDGE_EXTERNAL_CHECKPOINT_HASH,
 // BRIDGE_EXTERNAL_VALIDATORS (comma-separated 0x Ed25519 pubkeys),
 // BRIDGE_EXTERNAL_THRESHOLD (default 2), BRIDGE_REQUIRE_LIGHT_CLIENT.
+//
+// Phase 7 EVM light-client commitments + verified assets:
+// - `ExternalHeader` may carry `state_root` + `receipts_root` (both or
+//   neither). Such headers hash under the domain-separated
+//   `nusa-ext-header:v2` format so the committee signature binds both
+//   roots; v1 headers are unchanged. This is a COMMITTEE-ATTESTED
+//   header model: the authorized relayer committee signs the EVM
+//   header commitments and the deposit-events Merkle root. Raw
+//   Ethereum Merkle-Patricia (keccak/RLP) receipt proofs are NOT
+//   verified on-chain; sync-committee BLS verification is out of scope.
+// - `MAX_CHECKPOINT_AGE_BLOCKS` (env `BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS`)
+//   bounds how far past the trusted checkpoint a proof may reach and
+//   how many headers it may carry, so a stale checkpoint must be
+//   rotated instead of being replayed forever.
+// - Canonical wrapped assets USDC/USDT (6 decimals) and WETH (18) are
+//   minted ONLY through `deposit_external` (operator + threshold
+//   claim + light-client proof bound to the asset symbol). The claim
+//   id is chain-qualified (`{external_chain_id}:{event_id}`), so an
+//   event can never be replayed and equal event ids on different
+//   chains never collide. Those symbols are reserved in
+//   `TokenRegistry` so nobody can front-run a counterfeit token.
+// - Outflow (native unlock + wrapped withdrawal) is capped per asset
+//   per UTC day by `MAX_DAILY_BRIDGE_OUTFLOW` (whole tokens, default
+//   1_000_000, scaled by each asset's decimals).
 // - The calculated bridge fee is informational only; it is not charged.
 // - Internal state can be persisted via `snapshot`/`restore` (versioned
 //   JSON, `{"v":1,...}`; restore fully replaces current state). Escrow
@@ -63,9 +87,69 @@ use tokio::sync::RwLock;
 
 use crate::core::auth::{self, ClaimSignature};
 use crate::core::WorldState;
+use crate::rpc::token::{CreateTokenRequest, TokenRegistry, NATIVE_DECIMALS};
 
 /// Native-balance escrow holding assets locked through the bridge.
 pub const BRIDGE_ESCROW: &str = "system:bridge:locked";
+
+/// Max blocks a light-client proof may reach past the trusted
+/// checkpoint (also bounds the number of headers per proof).
+pub const MAX_CHECKPOINT_AGE_BLOCKS: u64 = 1024;
+/// Max Merkle inclusion proof depth accepted.
+const MAX_MERKLE_PROOF_STEPS: usize = 64;
+/// Default daily outflow cap in WHOLE tokens per asset.
+pub const DEFAULT_MAX_DAILY_BRIDGE_OUTFLOW: u128 = 1_000_000;
+/// Seconds per outflow accounting window (UTC day).
+const OUTFLOW_WINDOW_SECS: u64 = 86_400;
+/// Wrapped-asset supply cap in whole tokens (held by the reserve).
+const WRAPPED_SUPPLY_CAP_WHOLE: u128 = 1_000_000_000;
+
+/// A verified cross-chain asset with canonical decimals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanonicalAsset {
+    pub symbol: &'static str,
+    pub name: &'static str,
+    pub decimals: u8,
+}
+
+/// Registry of verified cross-chain assets.
+pub const CANONICAL_ASSETS: [CanonicalAsset; 3] = [
+    CanonicalAsset { symbol: "USDC", name: "USD Coin (bridged)", decimals: 6 },
+    CanonicalAsset { symbol: "USDT", name: "Tether USD (bridged)", decimals: 6 },
+    CanonicalAsset { symbol: "WETH", name: "Wrapped Ether (bridged)", decimals: 18 },
+];
+
+/// Look up a canonical asset by symbol (case-insensitive; also accepts
+/// the `0xTOKEN_{SYMBOL}` token address form).
+pub fn canonical_asset(symbol: &str) -> Option<&'static CanonicalAsset> {
+    let s = symbol.trim();
+    let s = s.strip_prefix("0xTOKEN_").unwrap_or(s);
+    CANONICAL_ASSETS
+        .iter()
+        .find(|a| a.symbol.eq_ignore_ascii_case(s))
+}
+
+/// True when `symbol` is reserved for the bridge (front-run guard used
+/// by `TokenRegistry::create_token`).
+pub fn is_canonical_bridge_symbol(symbol: &str) -> bool {
+    CANONICAL_ASSETS
+        .iter()
+        .any(|a| a.symbol.eq_ignore_ascii_case(symbol.trim()))
+}
+
+/// Reserve holder of a wrapped asset's supply (mint = reserve -> user,
+/// withdraw = user -> reserve).
+pub fn wrapped_reserve_account(symbol: &str) -> String {
+    format!("system:bridge:reserve:{}", symbol)
+}
+
+/// Whole-token daily outflow cap (`MAX_DAILY_BRIDGE_OUTFLOW`).
+pub fn max_daily_bridge_outflow_whole() -> u128 {
+    std::env::var("MAX_DAILY_BRIDGE_OUTFLOW")
+        .ok()
+        .and_then(|v| v.trim().parse::<u128>().ok())
+        .unwrap_or(DEFAULT_MAX_DAILY_BRIDGE_OUTFLOW)
+}
 
 /// System escrow accounts must never be usable as a user-side source or
 /// destination, otherwise bookkeeping could be created against other
@@ -153,6 +237,13 @@ pub struct ExternalHeader {
     pub prev_hash: String,
     pub events_root: String,
     pub timestamp: i64,
+    /// EVM state root commitment (`0x` + 32 bytes hex). Must be set
+    /// together with `receipts_root`; selects the v2 header hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_root: Option<String>,
+    /// EVM receipts root commitment (`0x` + 32 bytes hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipts_root: Option<String>,
     #[serde(default)]
     pub signatures: Vec<ExternalSignature>,
 }
@@ -165,6 +256,10 @@ pub struct ExternalLockEvent {
     /// Base-unit amount as decimal string.
     pub amount: String,
     pub source_chain: String,
+    /// Cross-chain asset symbol (USDC/USDT/WETH). `None` = native
+    /// NUSA lock event (legacy v1 leaf format).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
 }
 
 /// One Merkle proof step; `side` is the sibling's position.
@@ -200,6 +295,13 @@ pub struct ExternalCheckpoint {
     /// Validator Ed25519 pubkeys, `0x` hex.
     pub validators: Vec<String>,
     pub threshold: usize,
+    /// Max blocks a proof may reach past this checkpoint (0 = default
+    /// `MAX_CHECKPOINT_AGE_BLOCKS`).
+    #[serde(default)]
+    pub max_age_blocks: u64,
+    /// Require every header to carry EVM `state_root`/`receipts_root`.
+    #[serde(default)]
+    pub require_evm_roots: bool,
 }
 
 fn sha256_hex(material: &str) -> String {
@@ -207,20 +309,47 @@ fn sha256_hex(material: &str) -> String {
     format!("0x{}", hex::encode(Sha256::digest(material.as_bytes())))
 }
 
-/// Canonical external header hash (module doc).
+/// Canonical external header hash (module doc). Headers without EVM
+/// roots use the original v1 format; headers with both roots use the
+/// domain-separated v2 format binding `state_root` and `receipts_root`.
 pub fn external_header_hash(chain_id: &str, header: &ExternalHeader) -> String {
-    sha256_hex(&format!(
-        "nusa-ext-header:v1\n{}\n{}\n{}\n{}\n{}",
-        chain_id, header.height, header.prev_hash, header.events_root, header.timestamp
-    ))
+    match (&header.state_root, &header.receipts_root) {
+        (Some(state_root), Some(receipts_root)) => sha256_hex(&format!(
+            "nusa-ext-header:v2\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            chain_id,
+            header.height,
+            header.prev_hash,
+            header.events_root,
+            state_root,
+            receipts_root,
+            header.timestamp
+        )),
+        _ => sha256_hex(&format!(
+            "nusa-ext-header:v1\n{}\n{}\n{}\n{}\n{}",
+            chain_id, header.height, header.prev_hash, header.events_root, header.timestamp
+        )),
+    }
 }
 
-/// Canonical lock-event leaf hash (module doc).
+/// Canonical lock-event leaf hash (module doc). Asset-bearing events
+/// use the v2 leaf so a proof for one asset can never be replayed as
+/// another asset (or as a native NUSA event).
 pub fn external_event_leaf(chain_id: &str, event: &ExternalLockEvent) -> String {
-    sha256_hex(&format!(
-        "nusa-ext-leaf:v1\nnusa-ext-lock:v1:{}:{}:{}:{}:{}",
-        chain_id, event.event_id, event.recipient, event.amount, event.source_chain
-    ))
+    match &event.asset {
+        Some(asset) => sha256_hex(&format!(
+            "nusa-ext-leaf:v1\nnusa-ext-lock:v2:{}:{}:{}:{}:{}:{}",
+            chain_id, event.event_id, event.recipient, event.amount, event.source_chain, asset
+        )),
+        None => sha256_hex(&format!(
+            "nusa-ext-leaf:v1\nnusa-ext-lock:v1:{}:{}:{}:{}:{}",
+            chain_id, event.event_id, event.recipient, event.amount, event.source_chain
+        )),
+    }
+}
+
+/// `0x` + 64 hex chars.
+fn is_root_hex(v: &str) -> bool {
+    v.len() == 66 && v.starts_with("0x") && v[2..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn merkle_node(left: &str, right: &str) -> String {
@@ -341,6 +470,54 @@ pub fn build_test_external_chain(
     events_per_header: &[Vec<ExternalLockEvent>],
     start_timestamp: i64,
 ) -> (ExternalCheckpoint, Vec<ExternalHeader>) {
+    build_test_chain_inner(
+        chain_id,
+        checkpoint_height,
+        checkpoint_hash,
+        validator_keys,
+        threshold,
+        events_per_header,
+        start_timestamp,
+        false,
+    )
+}
+
+/// Like [`build_test_external_chain`] but every header carries EVM
+/// `state_root` / `receipts_root` commitments (v2 header hash) and the
+/// checkpoint requires them. Acceptance/test helper.
+#[allow(dead_code)]
+pub fn build_test_evm_chain(
+    chain_id: &str,
+    checkpoint_height: u64,
+    checkpoint_hash: &str,
+    validator_keys: &[ed25519_dalek::SigningKey],
+    threshold: usize,
+    events_per_header: &[Vec<ExternalLockEvent>],
+    start_timestamp: i64,
+) -> (ExternalCheckpoint, Vec<ExternalHeader>) {
+    build_test_chain_inner(
+        chain_id,
+        checkpoint_height,
+        checkpoint_hash,
+        validator_keys,
+        threshold,
+        events_per_header,
+        start_timestamp,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_test_chain_inner(
+    chain_id: &str,
+    checkpoint_height: u64,
+    checkpoint_hash: &str,
+    validator_keys: &[ed25519_dalek::SigningKey],
+    threshold: usize,
+    events_per_header: &[Vec<ExternalLockEvent>],
+    start_timestamp: i64,
+    evm: bool,
+) -> (ExternalCheckpoint, Vec<ExternalHeader>) {
     let checkpoint = ExternalCheckpoint {
         chain_id: chain_id.to_string(),
         height: checkpoint_height,
@@ -350,15 +527,28 @@ pub fn build_test_external_chain(
             .map(|k| format!("0x{}", hex::encode(k.verifying_key().to_bytes())))
             .collect(),
         threshold,
+        max_age_blocks: 0,
+        require_evm_roots: evm,
     };
     let mut headers = Vec::new();
     let mut prev_hash = checkpoint_hash.to_string();
     for (i, events) in events_per_header.iter().enumerate() {
+        let height = checkpoint_height + 1 + i as u64;
         let mut header = ExternalHeader {
-            height: checkpoint_height + 1 + i as u64,
+            height,
             prev_hash: prev_hash.clone(),
             events_root: external_events_root(chain_id, events),
             timestamp: start_timestamp + i as i64,
+            state_root: if evm {
+                Some(sha256_hex(&format!("evm-state-root:{}:{}", chain_id, height)))
+            } else {
+                None
+            },
+            receipts_root: if evm {
+                Some(sha256_hex(&format!("evm-receipts-root:{}:{}", chain_id, height)))
+            } else {
+                None
+            },
             signatures: Vec::new(),
         };
         header.signatures = validator_keys
@@ -411,14 +601,42 @@ impl ExternalCheckpoint {
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|n| *n > 0)
                 .unwrap_or(2),
+            max_age_blocks: get("BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS")
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(MAX_CHECKPOINT_AGE_BLOCKS),
+            require_evm_roots: get("BRIDGE_EXTERNAL_EVM")
+                .map(|v| v == "1")
+                .unwrap_or(false),
         }))
+    }
+
+    /// Effective max proof span past the checkpoint, in blocks.
+    fn effective_max_age(&self) -> u64 {
+        if self.max_age_blocks == 0 {
+            MAX_CHECKPOINT_AGE_BLOCKS
+        } else {
+            self.max_age_blocks
+        }
     }
 
     /// Verify a proof bundle against this checkpoint: header-chain
     /// continuity from the checkpoint, threshold validator
     /// signatures per header, and Merkle inclusion of the event in
-    /// the event header. Returns the event header height.
+    /// the event header. Returns the event header height. EVM header
+    /// roots are required iff the checkpoint is configured with
+    /// `require_evm_roots`.
     pub fn verify_proof(&self, proof: &LightClientProof) -> Result<u64, String> {
+        self.verify_proof_with(proof, self.require_evm_roots)
+    }
+
+    /// [`Self::verify_proof`] with an explicit EVM-roots requirement
+    /// (cross-chain asset deposits always require them).
+    pub fn verify_proof_with(
+        &self,
+        proof: &LightClientProof,
+        require_evm_roots: bool,
+    ) -> Result<u64, String> {
         use ed25519_dalek::{Signature, VerifyingKey};
         if proof.headers.is_empty() {
             return Err("light client proof has no headers".to_string());
@@ -426,13 +644,38 @@ impl ExternalCheckpoint {
         if self.validators.is_empty() || self.threshold == 0 {
             return Err("external checkpoint has no validators/threshold".to_string());
         }
+        // Bound proof size/age before any signature work (DoS + stale
+        // checkpoint guard).
+        let max_age = self.effective_max_age();
+        if proof.headers.len() as u64 > max_age.saturating_add(1) {
+            return Err(format!(
+                "light client proof carries {} headers, MAX_CHECKPOINT_AGE_BLOCKS is {}",
+                proof.headers.len(),
+                max_age
+            ));
+        }
+        if proof.merkle_proof.len() > MAX_MERKLE_PROOF_STEPS {
+            return Err(format!(
+                "merkle proof has {} steps, max is {}",
+                proof.merkle_proof.len(),
+                MAX_MERKLE_PROOF_STEPS
+            ));
+        }
+        let last_height = proof.headers.last().map(|h| h.height).unwrap_or(self.height);
+        if last_height.saturating_sub(self.height) > max_age {
+            return Err(format!(
+                "checkpoint too old: proof reaches height {} but checkpoint {} is more than \
+                 MAX_CHECKPOINT_AGE_BLOCKS ({}) behind; rotate the trusted checkpoint",
+                last_height, self.height, max_age
+            ));
+        }
         // Continuity from checkpoint.
         let first = &proof.headers[0];
         let first_hash = external_header_hash(&self.chain_id, first);
         let starts_at_checkpoint =
             first.height == self.height && first_hash == self.hash;
         let starts_after_checkpoint =
-            first.height == self.height + 1 && first.prev_hash == self.hash;
+            Some(first.height) == self.height.checked_add(1) && first.prev_hash == self.hash;
         if !starts_at_checkpoint && !starts_after_checkpoint {
             return Err(format!(
                 "header chain does not continue from checkpoint (height {} hash {}):                  first header height {} prev_hash {} hash {}",
@@ -441,9 +684,35 @@ impl ExternalCheckpoint {
         }
         let mut prev: Option<(u64, String)> = None;
         for header in &proof.headers {
+            // EVM header commitments: both roots or neither; required
+            // roots must be well-formed 32-byte hex.
+            match (&header.state_root, &header.receipts_root) {
+                (Some(s), Some(r)) => {
+                    if !is_root_hex(s) || !is_root_hex(r) {
+                        return Err(format!(
+                            "external header {} has malformed state_root/receipts_root",
+                            header.height
+                        ));
+                    }
+                }
+                (None, None) => {
+                    if require_evm_roots {
+                        return Err(format!(
+                            "external header {} lacks EVM state_root/receipts_root commitments",
+                            header.height
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "external header {} must commit both state_root and receipts_root",
+                        header.height
+                    ))
+                }
+            }
             let hash = external_header_hash(&self.chain_id, header);
             if let Some((prev_height, prev_hash)) = &prev {
-                if header.height != prev_height + 1 || header.prev_hash != *prev_hash {
+                if Some(header.height) != prev_height.checked_add(1) || header.prev_hash != *prev_hash {
                     return Err(format!(
                         "header chain discontinuity at height {} (prev height {} hash {})",
                         header.height, prev_height, prev_hash
@@ -560,6 +829,10 @@ pub struct BurnUnlockRequest {
     /// message (recipient = `to_address`).
     #[serde(default)]
     pub signatures: Vec<ClaimSignatureInput>,
+    /// External chain proof of the burn event (required when a
+    /// checkpoint is configured via `resolve_checkpoint()`).
+    #[serde(default)]
+    pub light_client: Option<LightClientProof>,
 }
 
 #[derive(Debug, Serialize)]
@@ -594,6 +867,8 @@ pub struct BurnUnlockResponse {
     pub amount_unlocked: String,
     pub to_address: String,
     pub status: BridgeStatus,
+    pub light_client_verified: bool,
+    pub external_height: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -618,6 +893,111 @@ pub struct FeeEstimate {
 
 // ===== Internal Structures =====
 
+/// One day-window of outflow for an asset (base units).
+#[derive(Debug, Clone, Default)]
+struct OutflowWindow {
+    day: u64,
+    amount: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OutflowEntry {
+    day: u64,
+    amount: String,
+}
+
+/// A Nusa -> EVM withdrawal of a wrapped asset awaiting relayer
+/// release on the external chain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalWithdrawal {
+    pub id: String,
+    pub from_address: String,
+    pub asset: String,
+    pub amount: String,
+    pub evm_recipient: String,
+    pub destination_chain: String,
+    pub timestamp: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExternalDepositRequest {
+    /// Unique Nusa-side bridge tx id for this deposit.
+    pub tx_id: String,
+    /// Canonical asset symbol (USDC/USDT/WETH).
+    pub asset: String,
+    pub to_address: String,
+    /// Base units in the asset's canonical decimals.
+    pub amount: String,
+    /// Operator submitting the deposit (signer; OPERATOR_ADDRESSES).
+    #[serde(default)]
+    pub operator: Option<String>,
+    /// Defaults to "Ethereum".
+    #[serde(default)]
+    pub source_chain: Option<String>,
+    /// >= BRIDGE_THRESHOLD distinct co-signatures over the claim
+    /// (`action=mint`, claim_id=`{chain_id}:{event_id}`,
+    /// source=`{source_chain}#{ASSET}`).
+    #[serde(default)]
+    pub signatures: Vec<ClaimSignatureInput>,
+    /// Committee-attested EVM header chain + asset-bound event proof.
+    #[serde(default)]
+    pub light_client: Option<LightClientProof>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExternalDepositResponse {
+    pub success: bool,
+    pub tx_id: String,
+    pub asset: String,
+    pub amount: String,
+    pub to_address: String,
+    pub claim_id: String,
+    pub token_address: String,
+    pub validators_count: usize,
+    pub external_height: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExternalWithdrawRequest {
+    pub withdrawal_id: String,
+    pub from_address: String,
+    pub asset: String,
+    pub amount: String,
+    /// `0x` + 40 hex EVM recipient.
+    pub evm_recipient: String,
+    #[serde(default)]
+    pub destination_chain: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExternalWithdrawResponse {
+    pub success: bool,
+    pub withdrawal_id: String,
+    pub asset: String,
+    pub amount: String,
+    pub evm_recipient: String,
+    pub outflow_today: String,
+    pub daily_limit: String,
+}
+
+fn parse_source_chain(name: &str) -> Chain {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "bitcoin" => Chain::Bitcoin,
+        "solana" => Chain::Solana,
+        "polygon" => Chain::Polygon,
+        "bsc" => Chain::BSC,
+        "avalanche" => Chain::Avalanche,
+        "nusa" => Chain::NUSA,
+        _ => Chain::Ethereum,
+    }
+}
+
+/// `0x` + 40 hex chars.
+fn is_evm_address(v: &str) -> bool {
+    v.len() == 42 && v.starts_with("0x") && v[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Debug, Clone)]
 struct BridgeData {
     transactions: HashMap<String, BridgeTransaction>,
@@ -628,6 +1008,10 @@ struct BridgeData {
     validators: Vec<String>,
     min_validators: usize,
     total_volume: u128,
+    /// Per-asset outflow in the current UTC-day window.
+    outflow: HashMap<String, OutflowWindow>,
+    /// Nusa -> EVM wrapped-asset withdrawals.
+    withdrawals: HashMap<String, ExternalWithdrawal>,
 }
 
 impl BridgeData {
@@ -644,6 +1028,8 @@ impl BridgeData {
             ],
             min_validators: 2, // 2/3 consensus
             total_volume: 0,
+            outflow: HashMap::new(),
+            withdrawals: HashMap::new(),
         }
     }
 }
@@ -653,6 +1039,11 @@ impl BridgeData {
 pub struct BridgeService {
     data: Arc<RwLock<BridgeData>>,
     state: Arc<WorldState>,
+    /// Shared token registry holding wrapped cross-chain assets.
+    tokens: TokenRegistry,
+    /// Optional per-instance override for `MAX_DAILY_BRIDGE_OUTFLOW`
+    /// in whole tokens (avoids global env-var races across tests).
+    daily_outflow_override: Arc<std::sync::Mutex<Option<u128>>>,
     /// Phase 6 checkpoint override: `None` = resolve from env on
     /// each mint; `Some(None)` = explicitly no checkpoint (legacy);
     /// `Some(Some(cp))` = use `cp`. Tests/coordinator injection.
@@ -664,6 +1055,8 @@ impl Clone for BridgeService {
         Self {
             data: self.data.clone(),
             state: self.state.clone(),
+            tokens: self.tokens.clone(),
+            daily_outflow_override: self.daily_outflow_override.clone(),
             checkpoint: self.checkpoint.clone(),
         }
     }
@@ -683,19 +1076,29 @@ struct BridgeSnapshot {
     validators: Vec<String>,
     min_validators: usize,
     total_volume: String,
+    /// Daily outflow windows per asset (absent in pre-phase-7 snapshots).
+    #[serde(default)]
+    outflow: HashMap<String, OutflowEntry>,
+    /// Wrapped-asset withdrawals (absent in pre-phase-7 snapshots).
+    #[serde(default)]
+    withdrawals: HashMap<String, ExternalWithdrawal>,
 }
 
 impl BridgeService {
     pub fn new(state: Arc<WorldState>) -> Self {
+        let tokens = TokenRegistry::new(state.clone());
         Self {
             data: Arc::new(RwLock::new(BridgeData::new())),
             state,
+            tokens,
+            daily_outflow_override: Arc::new(std::sync::Mutex::new(None)),
             checkpoint: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
     /// Phase 6: bridge with an explicit external checkpoint
     /// (overrides env). `None` forces the legacy threshold-only path.
+    #[allow(dead_code)]
     pub fn with_checkpoint(
         state: Arc<WorldState>,
         checkpoint: Option<ExternalCheckpoint>,
@@ -703,6 +1106,43 @@ impl BridgeService {
         let svc = Self::new(state);
         *svc.checkpoint.lock().unwrap() = Some(checkpoint);
         svc
+    }
+
+    /// Phase 7: bridge sharing the node's `TokenRegistry` (wrapped
+    /// USDC/USDT/WETH live there) with an explicit checkpoint.
+    pub fn with_deps(
+        state: Arc<WorldState>,
+        tokens: TokenRegistry,
+        checkpoint: Option<ExternalCheckpoint>,
+    ) -> Self {
+        let svc = Self {
+            data: Arc::new(RwLock::new(BridgeData::new())),
+            state,
+            tokens,
+            daily_outflow_override: Arc::new(std::sync::Mutex::new(None)),
+            checkpoint: Arc::new(std::sync::Mutex::new(None)),
+        };
+        *svc.checkpoint.lock().unwrap() = Some(checkpoint);
+        svc
+    }
+
+    /// Override `MAX_DAILY_BRIDGE_OUTFLOW` (whole tokens) for this
+    /// instance without mutating process-wide env vars.
+    #[allow(dead_code)]
+    pub fn set_daily_outflow_limit_whole(&self, whole: Option<u128>) {
+        *self.daily_outflow_override.lock().unwrap() = whole;
+    }
+
+    fn effective_daily_outflow_whole(&self) -> u128 {
+        match *self.daily_outflow_override.lock().unwrap() {
+            Some(v) => v,
+            None => max_daily_bridge_outflow_whole(),
+        }
+    }
+
+    fn effective_daily_limit_units(&self, decimals: u8) -> u128 {
+        self.effective_daily_outflow_whole()
+            .saturating_mul(10u128.pow(decimals as u32))
     }
 
     fn resolve_checkpoint(&self) -> Result<Option<ExternalCheckpoint>, String> {
@@ -733,6 +1173,17 @@ impl BridgeService {
             validators: data.validators.clone(),
             min_validators: data.min_validators,
             total_volume: data.total_volume.to_string(),
+            outflow: data
+                .outflow
+                .iter()
+                .map(|(k, w)| {
+                    (
+                        k.clone(),
+                        OutflowEntry { day: w.day, amount: w.amount.to_string() },
+                    )
+                })
+                .collect(),
+            withdrawals: data.withdrawals.clone(),
         };
         // Infallible: every field is a string, small integer, or map/vec
         // thereof (u128s were string-encoded above).
@@ -759,6 +1210,14 @@ impl BridgeService {
             .total_volume
             .parse()
             .map_err(|_| "Invalid total_volume in bridge snapshot".to_string())?;
+        let mut outflow = HashMap::with_capacity(snap.outflow.len());
+        for (asset, entry) in snap.outflow {
+            let amount: u128 = entry
+                .amount
+                .parse()
+                .map_err(|_| format!("Invalid outflow amount for asset {}", asset))?;
+            outflow.insert(asset, OutflowWindow { day: entry.day, amount });
+        }
 
         let mut data = self.data.write().await;
         *data = BridgeData {
@@ -769,6 +1228,8 @@ impl BridgeService {
             validators: snap.validators,
             min_validators: snap.min_validators,
             total_volume,
+            outflow,
+            withdrawals: snap.withdrawals,
         };
         Ok(())
     }
@@ -791,6 +1252,8 @@ impl BridgeService {
     /// `processed_claims` only after the operation succeeds.
     fn verify_claim(
         data: &BridgeData,
+        action: &str,
+        tx_id: &str,
         claim_id: &str,
         recipient: &str,
         amount: u128,
@@ -812,13 +1275,16 @@ impl BridgeService {
                 ClaimSignatureInput::Signed(sig) => signed.push(sig.clone()),
                 ClaimSignatureInput::Legacy(_) => {
                     return Err(
-                        "legacy string signatures are not accepted: provide                          {signer,pubkey,signature} Ed25519 co-signatures"
+                        "legacy string signatures are not accepted: provide \
+                         {signer,pubkey,signature} Ed25519 co-signatures"
                             .to_string(),
                     )
                 }
             }
         }
         auth::verify_bridge_claim(
+            action,
+            tx_id,
             claim_id,
             recipient,
             amount,
@@ -826,6 +1292,351 @@ impl BridgeService {
             &signed,
             auth::bridge_threshold(),
         )
+    }
+
+    fn verify_light_client_checkpoint(
+        &self,
+        light_client: Option<&LightClientProof>,
+        event_id: &str,
+        recipient: &str,
+        amount: u128,
+        source_chain: &str,
+    ) -> Result<(bool, Option<u64>), String> {
+        match self.resolve_checkpoint()? {
+            Some(checkpoint) => {
+                let proof = light_client.ok_or(
+                    "light_client proof required: external checkpoint configured, \
+                     operator/threshold signatures alone cannot finalize bridge claim",
+                )?;
+                if proof.event.event_id != event_id
+                    || proof.event.recipient != recipient
+                    || proof.event.amount != amount.to_string()
+                    || proof.event.source_chain != source_chain
+                    // Native flows never accept an asset-bound event
+                    // (USDC/WETH deposit proofs cannot unlock NUSA).
+                    || proof.event.asset.is_some()
+                {
+                    return Err(format!(
+                        "light client event does not match claim (event_id/recipient/amount/source_chain, native asset): \
+                         event {:?} vs claim {} / {} / {} / {}",
+                        proof.event, event_id, recipient, amount, source_chain
+                    ));
+                }
+                let height = checkpoint.verify_proof(proof)?;
+                Ok((true, Some(height)))
+            }
+            None => Ok((false, None)),
+        }
+    }
+
+    // ===== Phase 7: verified cross-chain assets (USDC / USDT / WETH) =====
+
+    /// Make sure the canonical wrapped token exists with canonical
+    /// decimals. The full supply cap is held by the bridge reserve
+    /// account; deposits move reserve -> user and withdrawals the
+    /// reverse, so circulating supply = cap - reserve balance.
+    async fn ensure_wrapped_token(&self, asset: &CanonicalAsset) -> Result<(), String> {
+        if self.tokens.resolve_erc20(asset.symbol).await.is_ok() {
+            let dec = self.tokens.token_decimals(asset.symbol).await?;
+            if dec != asset.decimals {
+                return Err(format!(
+                    "token {} exists with decimals {} but canonical bridge decimals are {}",
+                    asset.symbol, dec, asset.decimals
+                ));
+            }
+            return Ok(());
+        }
+        let cap = WRAPPED_SUPPLY_CAP_WHOLE
+            .checked_mul(10u128.pow(asset.decimals as u32))
+            .ok_or("wrapped supply cap overflow")?;
+        self.tokens
+            .create_system_token(CreateTokenRequest {
+                creator: Some(wrapped_reserve_account(asset.symbol)),
+                name: asset.name.to_string(),
+                symbol: asset.symbol.to_string(),
+                total_supply: cap,
+                token_type: "ERC20".to_string(),
+                decimals: Some(asset.decimals),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("creating canonical {} token failed: {}", asset.symbol, e))
+    }
+
+    /// New outflow window state after spending `amount` of `asset`, or
+    /// an error when the daily cap would be exceeded. Pure: callers
+    /// commit the returned window only after the payout succeeded.
+    fn outflow_after(
+        outflow: &HashMap<String, OutflowWindow>,
+        asset: &str,
+        amount: u128,
+        limit: u128,
+        now_secs: u64,
+    ) -> Result<OutflowWindow, String> {
+        let day = now_secs / OUTFLOW_WINDOW_SECS;
+        let used = match outflow.get(asset) {
+            Some(w) if w.day == day => w.amount,
+            _ => 0,
+        };
+        let total = used
+            .checked_add(amount)
+            .ok_or("bridge outflow accounting overflow")?;
+        if total > limit {
+            return Err(format!(
+                "daily bridge outflow limit exceeded for {}: used {} + {} > limit {} (MAX_DAILY_BRIDGE_OUTFLOW)",
+                asset, used, amount, limit
+            ));
+        }
+        Ok(OutflowWindow { day, amount: total })
+    }
+
+    /// EVM -> Nusa: mint a canonical wrapped asset against a verified
+    /// deposit. Requires (1) a submitting operator, (2) >= threshold
+    /// distinct claim co-signatures bound to the asset, and (3) a
+    /// light-client proof from the configured checkpoint whose header
+    /// chain carries EVM `state_root`/`receipts_root` commitments and
+    /// whose event leaf is bound to the asset symbol. Fails closed when
+    /// no checkpoint is configured. The claim id is chain-qualified
+    /// (`{external_chain_id}:{event_id}`), so an event can never be
+    /// replayed and identical ids on distinct chains do not collide.
+    pub async fn deposit_external(
+        &self,
+        req: ExternalDepositRequest,
+    ) -> Result<ExternalDepositResponse, String> {
+        auth::require_operator(req.operator.as_deref())?;
+        let asset = canonical_asset(&req.asset)
+            .ok_or_else(|| format!("unsupported bridge asset {:?} (USDC/USDT/WETH)", req.asset))?;
+        let amount: u128 = req.amount.parse().map_err(|_| "Invalid amount")?;
+        if amount == 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        if req.tx_id.trim().is_empty() || req.tx_id.len() > 128 {
+            return Err("tx_id must be 1..=128 chars".to_string());
+        }
+        if req.to_address.is_empty() || is_system_address(&req.to_address) {
+            return Err("Invalid to_address".to_string());
+        }
+        let source_chain = req
+            .source_chain
+            .clone()
+            .unwrap_or_else(|| "Ethereum".to_string());
+
+        let checkpoint = self.resolve_checkpoint()?.ok_or(
+            "external asset deposits require a configured light-client checkpoint (BRIDGE_EXTERNAL_*)",
+        )?;
+        let proof = req
+            .light_client
+            .as_ref()
+            .ok_or("light_client proof required for external asset deposits")?;
+        let ev = &proof.event;
+        if ev.event_id.trim().is_empty() || ev.event_id.len() > 128 {
+            return Err("light client event_id must be 1..=128 chars".to_string());
+        }
+        let event_asset_ok = ev
+            .asset
+            .as_deref()
+            .map(|a| a.eq_ignore_ascii_case(asset.symbol))
+            .unwrap_or(false);
+        if !event_asset_ok
+            || ev.recipient != req.to_address
+            || ev.amount != amount.to_string()
+            || ev.source_chain != source_chain
+        {
+            return Err(format!(
+                "light client event does not match deposit (asset/recipient/amount/source_chain): \
+                 event {:?} vs {} / {} / {} / {}",
+                ev, asset.symbol, req.to_address, amount, source_chain
+            ));
+        }
+        // Chain-qualified claim id: cross-chain replay detection.
+        let claim_id = format!("{}:{}", checkpoint.chain_id, ev.event_id);
+        let external_height = checkpoint.verify_proof_with(proof, true)?;
+
+        let mut data = self.data.write().await;
+        if data.transactions.contains_key(&req.tx_id) {
+            return Err("Transaction ID already exists".to_string());
+        }
+        // The claim message binds the asset through the source field.
+        let claim_source = format!("{}#{}", source_chain, asset.symbol);
+        let signers = Self::verify_claim(
+            &data,
+            "mint",
+            &req.tx_id,
+            &claim_id,
+            &req.to_address,
+            amount,
+            &claim_source,
+            &req.signatures,
+        )?;
+
+        self.ensure_wrapped_token(asset).await?;
+        // Reserve -> user; fails (state unchanged) when the reserve
+        // cannot cover the supply cap.
+        self.tokens
+            .transfer_asset(
+                asset.symbol,
+                &wrapped_reserve_account(asset.symbol),
+                &req.to_address,
+                amount,
+            )
+            .await
+            .map_err(|e| format!("wrapped {} mint failed: {}", asset.symbol, e))?;
+
+        data.processed_claims.insert(claim_id.clone());
+        data.transactions.insert(
+            req.tx_id.clone(),
+            BridgeTransaction {
+                id: req.tx_id.clone(),
+                from_chain: parse_source_chain(&source_chain),
+                to_chain: Chain::NUSA,
+                from_address: ev.event_id.clone(),
+                to_address: req.to_address.clone(),
+                amount: amount.to_string(),
+                token: asset.symbol.to_string(),
+                status: BridgeStatus::Completed,
+                timestamp: crate::core::module_log::deterministic_now_secs() as u64,
+                fee: "0".to_string(),
+                validators: signers.clone(),
+            },
+        );
+
+        Ok(ExternalDepositResponse {
+            success: true,
+            tx_id: req.tx_id,
+            asset: asset.symbol.to_string(),
+            amount: amount.to_string(),
+            to_address: req.to_address,
+            claim_id,
+            token_address: format!("0xTOKEN_{}", asset.symbol),
+            validators_count: signers.len(),
+            external_height,
+        })
+    }
+
+    /// Nusa -> EVM: burn a canonical wrapped asset (user -> reserve)
+    /// and queue a withdrawal for the relayers to release. Subject to
+    /// the per-asset daily outflow cap (`MAX_DAILY_BRIDGE_OUTFLOW`).
+    pub async fn withdraw_external(
+        &self,
+        req: ExternalWithdrawRequest,
+    ) -> Result<ExternalWithdrawResponse, String> {
+        let asset = canonical_asset(&req.asset)
+            .ok_or_else(|| format!("unsupported bridge asset {:?} (USDC/USDT/WETH)", req.asset))?;
+        let amount: u128 = req.amount.parse().map_err(|_| "Invalid amount")?;
+        if amount == 0 {
+            return Err("Amount must be greater than zero".to_string());
+        }
+        if req.withdrawal_id.trim().is_empty() || req.withdrawal_id.len() > 128 {
+            return Err("withdrawal_id must be 1..=128 chars".to_string());
+        }
+        if req.from_address.is_empty() || is_system_address(&req.from_address) {
+            return Err("Invalid from_address".to_string());
+        }
+        if !is_evm_address(&req.evm_recipient) {
+            return Err("evm_recipient must be 0x + 40 hex chars".to_string());
+        }
+        let mut data = self.data.write().await;
+        if data.withdrawals.contains_key(&req.withdrawal_id) {
+            return Err("withdrawal_id already exists".to_string());
+        }
+        let now = crate::core::module_log::deterministic_now_secs() as u64;
+        let limit = self.effective_daily_limit_units(asset.decimals);
+        let window = Self::outflow_after(&data.outflow, asset.symbol, amount, limit, now)?;
+
+        self.tokens
+            .transfer_asset(
+                asset.symbol,
+                &req.from_address,
+                &wrapped_reserve_account(asset.symbol),
+                amount,
+            )
+            .await
+            .map_err(|e| format!("wrapped {} burn failed: {}", asset.symbol, e))?;
+
+        let outflow_today = window.amount;
+        data.outflow.insert(asset.symbol.to_string(), window);
+        data.withdrawals.insert(
+            req.withdrawal_id.clone(),
+            ExternalWithdrawal {
+                id: req.withdrawal_id.clone(),
+                from_address: req.from_address,
+                asset: asset.symbol.to_string(),
+                amount: amount.to_string(),
+                evm_recipient: req.evm_recipient.clone(),
+                destination_chain: req
+                    .destination_chain
+                    .unwrap_or_else(|| "Ethereum".to_string()),
+                timestamp: now,
+                status: "pending".to_string(),
+            },
+        );
+        Ok(ExternalWithdrawResponse {
+            success: true,
+            withdrawal_id: req.withdrawal_id,
+            asset: asset.symbol.to_string(),
+            amount: amount.to_string(),
+            evm_recipient: req.evm_recipient,
+            outflow_today: outflow_today.to_string(),
+            daily_limit: limit.to_string(),
+        })
+    }
+
+    /// Pending/processed wrapped-asset withdrawals (for relayers).
+    pub async fn list_withdrawals(&self) -> Vec<ExternalWithdrawal> {
+        let data = self.data.read().await;
+        let mut v: Vec<ExternalWithdrawal> = data.withdrawals.values().cloned().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+
+    /// Registry of verified bridge assets with live outflow usage.
+    pub async fn list_assets(&self) -> serde_json::Value {
+        let data = self.data.read().await;
+        let now = crate::core::module_log::deterministic_now_secs() as u64;
+        let day = now / OUTFLOW_WINDOW_SECS;
+        let mut assets = Vec::new();
+        for a in CANONICAL_ASSETS.iter() {
+            let used = match data.outflow.get(a.symbol) {
+                Some(w) if w.day == day => w.amount,
+                _ => 0,
+            };
+            let created = self.tokens.resolve_erc20(a.symbol).await.is_ok();
+            let reserve_balance = if created {
+                self.tokens
+                    .erc20_balance_amount(&format!("0xTOKEN_{}", a.symbol), &wrapped_reserve_account(a.symbol))
+                    .await
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let cap = WRAPPED_SUPPLY_CAP_WHOLE.saturating_mul(10u128.pow(a.decimals as u32));
+            assets.push(serde_json::json!({
+                "symbol": a.symbol,
+                "name": a.name,
+                "decimals": a.decimals,
+                "token_address": format!("0xTOKEN_{}", a.symbol),
+                "created": created,
+                "reserve_account": wrapped_reserve_account(a.symbol),
+                "circulating": if created { cap.saturating_sub(reserve_balance).to_string() } else { "0".to_string() },
+                "daily_outflow_limit": self.effective_daily_limit_units(a.decimals).to_string(),
+                "outflow_today": used.to_string(),
+            }));
+        }
+        let native_used = match data.outflow.get("NUSA") {
+            Some(w) if w.day == day => w.amount,
+            _ => 0,
+        };
+        serde_json::json!({
+            "assets": assets,
+            "native": {
+                "symbol": "NUSA",
+                "decimals": NATIVE_DECIMALS,
+                "daily_outflow_limit": self.effective_daily_limit_units(NATIVE_DECIMALS).to_string(),
+                "outflow_today": native_used.to_string(),
+            },
+            "max_daily_bridge_outflow_whole": self.effective_daily_outflow_whole().to_string(),
+            "max_checkpoint_age_blocks": MAX_CHECKPOINT_AGE_BLOCKS,
+        })
     }
 
     // Lock native NUSA: debit `from_address` into the bridge escrow
@@ -943,6 +1754,8 @@ impl BridgeService {
         let source_chain = req.source_chain.clone().unwrap_or(from_chain);
         let signers = Self::verify_claim(
             &data,
+            "mint",
+            &req.tx_id,
             &claim_id,
             &req.to_address,
             amount,
@@ -950,30 +1763,13 @@ impl BridgeService {
             &req.signatures,
         )?;
 
-        // Phase 6 light client: when a checkpoint is configured the
-        // threshold claim alone is insufficient — require continuity
-        // from the checkpoint + Merkle inclusion of a lock event
-        // matching this claim exactly.
-        let (light_client_verified, external_height) = match self.resolve_checkpoint()? {
-            Some(checkpoint) => {
-                let proof = req.light_client.as_ref().ok_or(
-                    "light_client proof required: external checkpoint configured,                      operator/threshold signatures alone cannot mint",
-                )?;
-                if proof.event.event_id != claim_id
-                    || proof.event.recipient != req.to_address
-                    || proof.event.amount != amount.to_string()
-                    || proof.event.source_chain != source_chain
-                {
-                    return Err(format!(
-                        "light client lock event does not match claim                          (event_id/recipient/amount/source_chain): event {:?} vs                          claim {} / {} / {} / {}",
-                        proof.event, claim_id, req.to_address, amount, source_chain
-                    ));
-                }
-                let height = checkpoint.verify_proof(proof)?;
-                (true, Some(height))
-            }
-            None => (false, None),
-        };
+        let (light_client_verified, external_height) = self.verify_light_client_checkpoint(
+            req.light_client.as_ref(),
+            &claim_id,
+            &req.to_address,
+            amount,
+            &source_chain,
+        )?;
 
         // Generate wrapped token ID and consume the claim.
         let wrapped_token_id = format!("w{:?}-{}", req.to_chain, req.tx_id);
@@ -1048,11 +1844,31 @@ impl BridgeService {
         let source_chain = req.source_chain.clone().unwrap_or(default_source);
         Self::verify_claim(
             &data,
+            "unlock",
+            &req.tx_id,
             &claim_id,
             &req.to_address,
             amount,
             &source_chain,
             &req.signatures,
+        )?;
+
+        let (light_client_verified, external_height) = self.verify_light_client_checkpoint(
+            req.light_client.as_ref(),
+            &claim_id,
+            &req.to_address,
+            amount,
+            &source_chain,
+        )?;
+
+        // Daily outflow cap (native NUSA leaving the escrow).
+        let now = crate::core::module_log::deterministic_now_secs() as u64;
+        let outflow_window = Self::outflow_after(
+            &data.outflow,
+            "NUSA",
+            amount,
+            self.effective_daily_limit_units(NATIVE_DECIMALS),
+            now,
         )?;
 
         // Real balance effect: escrow -> user. Bookkeeping below only runs
@@ -1061,6 +1877,7 @@ impl BridgeService {
             .transfer_balance(BRIDGE_ESCROW, &req.to_address, amount)
             .await?;
 
+        data.outflow.insert("NUSA".to_string(), outflow_window);
         data.processed_claims.insert(claim_id);
         let remaining = locked_amount - amount;
         let status = if remaining == 0 {
@@ -1083,6 +1900,8 @@ impl BridgeService {
             amount_unlocked: amount.to_string(),
             to_address: req.to_address,
             status,
+            light_client_verified,
+            external_height,
         })
     }
 
@@ -1190,8 +2009,15 @@ mod tests {
         );
         std::env::set_var("BRIDGE_THRESHOLD", "2");
     }
-    fn claim_sigs(claim_id: &str, recipient: &str, amount: u128, source: &str) -> Vec<ClaimSignatureInput> {
-        let msg = auth::bridge_claim_message(claim_id, recipient, amount, source);
+    fn claim_sigs(
+        action: &str,
+        tx_id: &str,
+        claim_id: &str,
+        recipient: &str,
+        amount: u128,
+        source: &str,
+    ) -> Vec<ClaimSignatureInput> {
+        let msg = auth::bridge_claim_message(action, tx_id, claim_id, recipient, amount, source);
         [11u8, 12]
             .iter()
             .map(|seed| {
@@ -1250,7 +2076,7 @@ mod tests {
             .await
             .is_err());
         // Single-operator signature set rejected (threshold 2).
-        let mut one = claim_sigs("claim-mint-1", "0xdest", 400, "NUSA");
+        let mut one = claim_sigs("mint", "tx1", "claim-mint-1", "0xdest", 400, "NUSA");
         one.truncate(1);
         assert!(bridge
             .mint_wrapped(MintWrappedRequest {
@@ -1276,7 +2102,7 @@ mod tests {
                 operator: Some(addr(99)),
                 claim_id: Some("claim-mint-1".to_string()),
                 source_chain: Some("NUSA".to_string()),
-                signatures: claim_sigs("claim-mint-1", "0xdest", 400, "NUSA"),
+                signatures: claim_sigs("mint", "tx1", "claim-mint-1", "0xdest", 400, "NUSA"),
                 light_client: None,
             })
             .await
@@ -1291,7 +2117,7 @@ mod tests {
                 operator: Some(addr(11)),
                 claim_id: Some("claim-mint-1".to_string()),
                 source_chain: Some("NUSA".to_string()),
-                signatures: claim_sigs("claim-mint-1", "0xdest", 400, "NUSA"),
+                signatures: claim_sigs("mint", "tx1", "claim-mint-1", "0xdest", 400, "NUSA"),
                 light_client: None,
             })
             .await
@@ -1309,7 +2135,8 @@ mod tests {
                 operator: Some(addr(11)),
                 claim_id: Some("claim-unlock-big".to_string()),
                 source_chain: Some("Ethereum".to_string()),
-                signatures: claim_sigs("claim-unlock-big", "alice", 401, "Ethereum"),
+                signatures: claim_sigs("unlock", "tx1", "claim-unlock-big", "alice", 401, "Ethereum"),
+                light_client: None,
             })
             .await
             .is_err());
@@ -1327,7 +2154,8 @@ mod tests {
                 operator: Some(addr(12)),
                 claim_id: Some("claim-unlock-1".to_string()),
                 source_chain: Some("Ethereum".to_string()),
-                signatures: claim_sigs("claim-unlock-1", "alice", 150, "Ethereum"),
+                signatures: claim_sigs("unlock", "tx1", "claim-unlock-1", "alice", 150, "Ethereum"),
+                light_client: None,
             })
             .await
             .unwrap();
@@ -1342,7 +2170,8 @@ mod tests {
                 operator: Some(addr(12)),
                 claim_id: Some("claim-unlock-1".to_string()),
                 source_chain: Some("Ethereum".to_string()),
-                signatures: claim_sigs("claim-unlock-1", "alice", 150, "Ethereum"),
+                signatures: claim_sigs("unlock", "tx1", "claim-unlock-1", "alice", 150, "Ethereum"),
+                light_client: None,
             })
             .await
             .unwrap_err();
@@ -1359,7 +2188,8 @@ mod tests {
                 operator: Some(addr(11)),
                 claim_id: Some("claim-unlock-2".to_string()),
                 source_chain: Some("Ethereum".to_string()),
-                signatures: claim_sigs("claim-unlock-2", "alice", 250, "Ethereum"),
+                signatures: claim_sigs("unlock", "tx1", "claim-unlock-2", "alice", 250, "Ethereum"),
+                light_client: None,
             })
             .await
             .unwrap();
@@ -1399,7 +2229,7 @@ mod tests {
                 operator: Some(addr(11)),
                 claim_id: Some("claim-snap".to_string()),
                 source_chain: Some("NUSA".to_string()),
-                signatures: claim_sigs("claim-snap", "0xdest", 400, "NUSA"),
+                signatures: claim_sigs("mint", "tx1", "claim-snap", "0xdest", 400, "NUSA"),
                 light_client: None,
             })
             .await
@@ -1447,12 +2277,14 @@ mod tests {
             recipient: "0xdest".to_string(),
             amount: "400".to_string(),
             source_chain: "Ethereum".to_string(),
+            asset: None,
         };
         let other_event = ExternalLockEvent {
             event_id: "claim-other".to_string(),
             recipient: "0xelse".to_string(),
             amount: "7".to_string(),
             source_chain: "Ethereum".to_string(),
+            asset: None,
         };
         // Checkpoint at height 10; lock event in header 13 (3rd header),
         // alongside another event so the Merkle proof is non-trivial.
@@ -1506,7 +2338,7 @@ mod tests {
         assert!(checkpoint.verify_proof(&bad).is_err());
 
         // Mint flow with checkpoint configured.
-        let bridge = BridgeService::with_checkpoint(state.clone(), Some(checkpoint));
+        let bridge = BridgeService::with_checkpoint(state.clone(), Some(checkpoint.clone()));
         bridge.lock_assets(lock_req("tx-lc", "alice", 400)).await.unwrap();
         let mint_req = |light_client: Option<LightClientProof>| MintWrappedRequest {
             tx_id: "tx-lc".to_string(),
@@ -1516,7 +2348,7 @@ mod tests {
             operator: Some(addr(11)),
             claim_id: Some("claim-lc-1".to_string()),
             source_chain: Some("Ethereum".to_string()),
-            signatures: claim_sigs("claim-lc-1", "0xdest", 400, "Ethereum"),
+            signatures: claim_sigs("mint", "tx-lc", "claim-lc-1", "0xdest", 400, "Ethereum"),
             light_client,
         };
         // Operator + threshold claim alone: NOT sufficient anymore.
@@ -1526,5 +2358,475 @@ mod tests {
         let minted = bridge.mint_wrapped(mint_req(Some(proof))).await.unwrap();
         assert!(minted.light_client_verified);
         assert_eq!(minted.external_height, Some(13));
+
+        // C3-10 & C3-11: Unlock with checkpoint ALSO requires light_client proof,
+        // and rejects signatures created for "mint".
+        let unlock_event = ExternalLockEvent {
+            event_id: "claim-lc-unlock".to_string(),
+            recipient: "alice".to_string(),
+            amount: "400".to_string(),
+            source_chain: "Ethereum".to_string(),
+            asset: None,
+        };
+        let (cp2, unlock_headers) = build_test_external_chain(
+            "ext-test",
+            10,
+            &checkpoint_hash,
+            &ext_keys,
+            2,
+            &[vec![], vec![unlock_event.clone()]],
+            1_700_000_100,
+        );
+        let unlock_proof = LightClientProof {
+            headers: unlock_headers,
+            event: unlock_event.clone(),
+            merkle_proof: external_merkle_proof("ext-test", &[unlock_event], 0).unwrap(),
+            event_height: Some(12),
+        };
+        let bridge_unlock = BridgeService::with_checkpoint(state.clone(), Some(cp2));
+        bridge_unlock.restore(bridge.snapshot().await).await.unwrap();
+
+        // Cross-action signature ("mint" instead of "unlock") must fail.
+        let cross_err = bridge_unlock
+            .burn_and_unlock(BurnUnlockRequest {
+                tx_id: "tx-lc".to_string(),
+                from_address: "0xdest".to_string(),
+                to_address: "alice".to_string(),
+                amount: "400".to_string(),
+                wrapped_token_id: minted.wrapped_token_id.clone(),
+                operator: Some(addr(11)),
+                claim_id: Some("claim-lc-unlock".to_string()),
+                source_chain: Some("Ethereum".to_string()),
+                signatures: claim_sigs("mint", "tx-lc", "claim-lc-unlock", "alice", 400, "Ethereum"),
+                light_client: Some(unlock_proof.clone()),
+            })
+            .await
+            .unwrap_err();
+        assert!(cross_err.contains("signature"), "unexpected: {}", cross_err);
+
+        // Missing light_client proof must fail on unlock too.
+        let lc_err = bridge_unlock
+            .burn_and_unlock(BurnUnlockRequest {
+                tx_id: "tx-lc".to_string(),
+                from_address: "0xdest".to_string(),
+                to_address: "alice".to_string(),
+                amount: "400".to_string(),
+                wrapped_token_id: minted.wrapped_token_id.clone(),
+                operator: Some(addr(11)),
+                claim_id: Some("claim-lc-unlock".to_string()),
+                source_chain: Some("Ethereum".to_string()),
+                signatures: claim_sigs("unlock", "tx-lc", "claim-lc-unlock", "alice", 400, "Ethereum"),
+                light_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(lc_err.contains("light_client"), "unexpected: {}", lc_err);
+
+        // Valid unlock signature + proof succeeds and returns light_client_verified = true.
+        let unlocked = bridge_unlock
+            .burn_and_unlock(BurnUnlockRequest {
+                tx_id: "tx-lc".to_string(),
+                from_address: "0xdest".to_string(),
+                to_address: "alice".to_string(),
+                amount: "400".to_string(),
+                wrapped_token_id: minted.wrapped_token_id,
+                operator: Some(addr(11)),
+                claim_id: Some("claim-lc-unlock".to_string()),
+                source_chain: Some("Ethereum".to_string()),
+                signatures: claim_sigs("unlock", "tx-lc", "claim-lc-unlock", "alice", 400, "Ethereum"),
+                light_client: Some(unlock_proof),
+            })
+            .await
+            .unwrap();
+        assert!(unlocked.light_client_verified);
+        assert_eq!(unlocked.external_height, Some(12));
+    }
+
+    #[tokio::test]
+    async fn evm_light_client_roots_checkpoint_age_and_cross_chain_replay() {
+        setup_env();
+        let state = Arc::new(WorldState::new_in_memory());
+        let tokens = TokenRegistry::new(state.clone());
+        let ext_keys = [key(21), key(22), key(23)];
+
+        let usdc_event = ExternalLockEvent {
+            event_id: "evm-ev-1".to_string(),
+            recipient: "nusa1alice".to_string(),
+            amount: "250000000".to_string(), // 250 USDC (6 decimals)
+            source_chain: "Ethereum".to_string(),
+            asset: Some("USDC".to_string()),
+        };
+        let other_event = ExternalLockEvent {
+            event_id: "evm-ev-0".to_string(),
+            recipient: "nusa1other".to_string(),
+            amount: "1000000".to_string(),
+            source_chain: "Ethereum".to_string(),
+            asset: Some("USDC".to_string()),
+        };
+
+        let cp_hash = sha256_hex("evm-sepolia-cp-100");
+        let (mut cp, headers) = build_test_evm_chain(
+            "eth-sepolia",
+            100,
+            &cp_hash,
+            &ext_keys,
+            2,
+            &[vec![other_event.clone(), usdc_event.clone()], vec![]],
+            1_700_000_000,
+        );
+        assert!(cp.require_evm_roots);
+        let proof = LightClientProof {
+            headers: headers.clone(),
+            event: usdc_event.clone(),
+            merkle_proof: external_merkle_proof(
+                "eth-sepolia",
+                &[other_event.clone(), usdc_event.clone()],
+                1,
+            )
+            .unwrap(),
+            event_height: Some(101),
+        };
+        assert_eq!(cp.verify_proof(&proof).unwrap(), 101);
+
+        // 1. Tampering EVM state_root or receipts_root invalidates header signatures.
+        let mut tampered_state_root = proof.clone();
+        tampered_state_root.headers[0].state_root = Some(sha256_hex("forged-state-root"));
+        assert!(cp.verify_proof(&tampered_state_root).is_err());
+
+        let mut tampered_receipts = proof.clone();
+        tampered_receipts.headers[0].receipts_root = Some(sha256_hex("forged-receipts"));
+        assert!(cp.verify_proof(&tampered_receipts).is_err());
+
+        // 2. Partial/missing/malformed EVM roots are rejected when require_evm_roots=true.
+        let mut partial_root = proof.clone();
+        partial_root.headers[0].receipts_root = None;
+        assert!(cp
+            .verify_proof(&partial_root)
+            .unwrap_err()
+            .contains("must commit both"));
+
+        let mut bad_hex_root = proof.clone();
+        bad_hex_root.headers[0].state_root = Some("0xdeadbeef".to_string());
+        assert!(cp
+            .verify_proof(&bad_hex_root)
+            .unwrap_err()
+            .contains("malformed"));
+
+        let mut missing_roots = proof.clone();
+        missing_roots.headers[0].state_root = None;
+        missing_roots.headers[0].receipts_root = None;
+        assert!(cp
+            .verify_proof(&missing_roots)
+            .unwrap_err()
+            .contains("lacks EVM"));
+
+        // 3. MAX_CHECKPOINT_AGE_BLOCKS enforcement: max_age_blocks = 1 rejects height 102 (age 2).
+        cp.max_age_blocks = 1;
+        let age_err = cp.verify_proof(&proof).unwrap_err();
+        assert!(age_err.contains("checkpoint too old"), "unexpected: {}", age_err);
+        cp.max_age_blocks = 10;
+        assert_eq!(cp.verify_proof(&proof).unwrap(), 101);
+
+        // 4. Deposit mints real 0xTOKEN_USDC via BridgeService::deposit_external.
+        let bridge = BridgeService::with_deps(state.clone(), tokens.clone(), Some(cp.clone()));
+        let claim_id = "eth-sepolia:evm-ev-1";
+        let resp = bridge
+            .deposit_external(ExternalDepositRequest {
+                tx_id: "dep-1".to_string(),
+                asset: "USDC".to_string(),
+                to_address: "nusa1alice".to_string(),
+                amount: "250000000".to_string(),
+                operator: Some(addr(11)),
+                source_chain: Some("Ethereum".to_string()),
+                signatures: claim_sigs(
+                    "mint",
+                    "dep-1",
+                    claim_id,
+                    "nusa1alice",
+                    250_000_000,
+                    "Ethereum#USDC",
+                ),
+                light_client: Some(proof.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.asset, "USDC");
+        assert_eq!(resp.external_height, 101);
+        assert_eq!(
+            tokens
+                .erc20_balance_amount("0xTOKEN_USDC", "nusa1alice")
+                .await
+                .unwrap(),
+            250_000_000
+        );
+
+        // 5. Same event_id replayed with new tx_id on same external chain is rejected.
+        let replay_err = bridge
+            .deposit_external(ExternalDepositRequest {
+                tx_id: "dep-1-replay".to_string(),
+                asset: "USDC".to_string(),
+                to_address: "nusa1alice".to_string(),
+                amount: "250000000".to_string(),
+                operator: Some(addr(11)),
+                source_chain: Some("Ethereum".to_string()),
+                signatures: claim_sigs(
+                    "mint",
+                    "dep-1-replay",
+                    claim_id,
+                    "nusa1alice",
+                    250_000_000,
+                    "Ethereum#USDC",
+                ),
+                light_client: Some(proof.clone()),
+            })
+            .await
+            .unwrap_err();
+        assert!(replay_err.contains("already processed"), "unexpected: {}", replay_err);
+
+        // 6. Asset mismatch (using USDC event proof to mint USDT) is rejected.
+        assert!(bridge
+            .deposit_external(ExternalDepositRequest {
+                tx_id: "dep-usdt-mismatch".to_string(),
+                asset: "USDT".to_string(),
+                to_address: "nusa1alice".to_string(),
+                amount: "250000000".to_string(),
+                operator: Some(addr(11)),
+                source_chain: Some("Ethereum".to_string()),
+                signatures: claim_sigs(
+                    "mint",
+                    "dep-usdt-mismatch",
+                    claim_id,
+                    "nusa1alice",
+                    250_000_000,
+                    "Ethereum#USDT",
+                ),
+                light_client: Some(proof.clone()),
+            })
+            .await
+            .is_err());
+
+        // 7. Same event_id on a DIFFERENT external chain_id ("arb-one") does NOT collide.
+        let (arb_cp, arb_headers) = build_test_evm_chain(
+            "arb-one",
+            200,
+            &sha256_hex("arb-cp-200"),
+            &ext_keys,
+            2,
+            &[vec![ExternalLockEvent {
+                source_chain: "Polygon".to_string(),
+                ..usdc_event.clone()
+            }]],
+            1_700_000_500,
+        );
+        let arb_proof = LightClientProof {
+            headers: arb_headers,
+            event: ExternalLockEvent {
+                source_chain: "Polygon".to_string(),
+                ..usdc_event.clone()
+            },
+            merkle_proof: Vec::new(),
+            event_height: Some(201),
+        };
+        let arb_bridge =
+            BridgeService::with_deps(state.clone(), tokens.clone(), Some(arb_cp));
+        arb_bridge.restore(bridge.snapshot().await).await.unwrap();
+        let arb_resp = arb_bridge
+            .deposit_external(ExternalDepositRequest {
+                tx_id: "dep-arb-1".to_string(),
+                asset: "USDC".to_string(),
+                to_address: "nusa1alice".to_string(),
+                amount: "250000000".to_string(),
+                operator: Some(addr(11)),
+                source_chain: Some("Polygon".to_string()),
+                signatures: claim_sigs(
+                    "mint",
+                    "dep-arb-1",
+                    "arb-one:evm-ev-1",
+                    "nusa1alice",
+                    250_000_000,
+                    "Polygon#USDC",
+                ),
+                light_client: Some(arb_proof),
+            })
+            .await
+            .unwrap();
+        assert_eq!(arb_resp.claim_id, "arb-one:evm-ev-1");
+        assert_eq!(
+            tokens
+                .erc20_balance_amount("0xTOKEN_USDC", "nusa1alice")
+                .await
+                .unwrap(),
+            500_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_assets_decimals_and_daily_outflow_rate_limit() {
+        setup_env();
+        let state = Arc::new(WorldState::new_in_memory());
+        let tokens = TokenRegistry::new(state.clone());
+        let ext_keys = [key(21), key(22)];
+        let usdc_unit: u128 = 1_000_000; // 6 dec
+        let weth_unit: u128 = 1_000_000_000_000_000_000; // 18 dec
+
+        let ev_usdc = ExternalLockEvent {
+            event_id: "ev-usdc-1".to_string(),
+            recipient: "nusa1bob".to_string(),
+            amount: (1_000 * usdc_unit).to_string(),
+            source_chain: "Ethereum".to_string(),
+            asset: Some("USDC".to_string()),
+        };
+        let ev_usdt = ExternalLockEvent {
+            event_id: "ev-usdt-1".to_string(),
+            recipient: "nusa1bob".to_string(),
+            amount: (200 * usdc_unit).to_string(),
+            source_chain: "Ethereum".to_string(),
+            asset: Some("USDT".to_string()),
+        };
+        let ev_weth = ExternalLockEvent {
+            event_id: "ev-weth-1".to_string(),
+            recipient: "nusa1bob".to_string(),
+            amount: (2 * weth_unit).to_string(),
+            source_chain: "Ethereum".to_string(),
+            asset: Some("WETH".to_string()),
+        };
+        let batch = vec![ev_usdc.clone(), ev_usdt.clone(), ev_weth.clone()];
+        let (cp, headers) = build_test_evm_chain(
+            "eth-mainnet",
+            1,
+            &sha256_hex("eth-1"),
+            &ext_keys,
+            2,
+            &[batch.clone()],
+            1_700_000_000,
+        );
+        let bridge = BridgeService::with_deps(state.clone(), tokens.clone(), Some(cp));
+        bridge.set_daily_outflow_limit_whole(Some(500));
+
+        // Unsupported asset rejected.
+        assert!(bridge
+            .deposit_external(ExternalDepositRequest {
+                tx_id: "tx-doge".to_string(),
+                asset: "DOGE".to_string(),
+                to_address: "nusa1bob".to_string(),
+                amount: "100".to_string(),
+                operator: Some(addr(11)),
+                source_chain: Some("Ethereum".to_string()),
+                signatures: Vec::new(),
+                light_client: None,
+            })
+            .await
+            .unwrap_err()
+            .contains("unsupported bridge asset"));
+
+        for (idx, (tx_id, ev, asset, amt)) in [
+            ("tx-u", &ev_usdc, "USDC", 1_000 * usdc_unit),
+            ("tx-t", &ev_usdt, "USDT", 200 * usdc_unit),
+            ("tx-w", &ev_weth, "WETH", 2 * weth_unit),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let claim_id = format!("eth-mainnet:{}", ev.event_id);
+            let proof = LightClientProof {
+                headers: headers.clone(),
+                event: (*ev).clone(),
+                merkle_proof: external_merkle_proof("eth-mainnet", &batch, idx).unwrap(),
+                event_height: Some(2),
+            };
+            bridge
+                .deposit_external(ExternalDepositRequest {
+                    tx_id: (*tx_id).to_string(),
+                    asset: (*asset).to_string(),
+                    to_address: "nusa1bob".to_string(),
+                    amount: amt.to_string(),
+                    operator: Some(addr(11)),
+                    source_chain: Some("Ethereum".to_string()),
+                    signatures: claim_sigs(
+                        "mint",
+                        tx_id,
+                        &claim_id,
+                        "nusa1bob",
+                        *amt,
+                        &format!("Ethereum#{}", asset),
+                    ),
+                    light_client: Some(proof),
+                })
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(tokens.token_decimals("USDC").await.unwrap(), 6);
+        assert_eq!(tokens.token_decimals("USDT").await.unwrap(), 6);
+        assert_eq!(tokens.token_decimals("WETH").await.unwrap(), 18);
+
+        // Withdraw 300 + 200 = 500 USDC (at daily cap of 500 USDC).
+        bridge
+            .withdraw_external(ExternalWithdrawRequest {
+                withdrawal_id: "wd-1".to_string(),
+                from_address: "nusa1bob".to_string(),
+                asset: "USDC".to_string(),
+                amount: (300 * usdc_unit).to_string(),
+                evm_recipient: "0x1111111111111111111111111111111111111111".to_string(),
+                destination_chain: None,
+            })
+            .await
+            .unwrap();
+        let w2 = bridge
+            .withdraw_external(ExternalWithdrawRequest {
+                withdrawal_id: "wd-2".to_string(),
+                from_address: "nusa1bob".to_string(),
+                asset: "USDC".to_string(),
+                amount: (200 * usdc_unit).to_string(),
+                evm_recipient: "0x1111111111111111111111111111111111111111".to_string(),
+                destination_chain: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(w2.outflow_today, (500 * usdc_unit).to_string());
+
+        // Even 1 base unit more exceeds the daily outflow limit; state stays unchanged.
+        let cap_err = bridge
+            .withdraw_external(ExternalWithdrawRequest {
+                withdrawal_id: "wd-3-over".to_string(),
+                from_address: "nusa1bob".to_string(),
+                asset: "USDC".to_string(),
+                amount: "1".to_string(),
+                evm_recipient: "0x1111111111111111111111111111111111111111".to_string(),
+                destination_chain: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(cap_err.contains("daily bridge outflow limit"), "unexpected: {}", cap_err);
+        assert_eq!(
+            tokens.erc20_balance_amount("0xTOKEN_USDC", "nusa1bob").await.unwrap(),
+            500 * usdc_unit
+        );
+        assert_eq!(bridge.list_withdrawals().await.len(), 2);
+
+        // Snapshot preserves outflow & withdrawals; rolling window into previous UTC day resets capacity.
+        let mut snap = bridge.snapshot().await;
+        let prev_day = snap["outflow"]["USDC"]["day"].as_u64().unwrap().saturating_sub(1);
+        snap["outflow"]["USDC"]["day"] = serde_json::json!(prev_day);
+        let bridge2 = BridgeService::with_deps(state.clone(), tokens.clone(), None);
+        bridge2.set_daily_outflow_limit_whole(Some(500));
+        bridge2.restore(snap).await.unwrap();
+        assert_eq!(bridge2.list_withdrawals().await.len(), 2);
+
+        let w3 = bridge2
+            .withdraw_external(ExternalWithdrawRequest {
+                withdrawal_id: "wd-3-nextday".to_string(),
+                from_address: "nusa1bob".to_string(),
+                asset: "USDC".to_string(),
+                amount: (100 * usdc_unit).to_string(),
+                evm_recipient: "0x1111111111111111111111111111111111111111".to_string(),
+                destination_chain: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(w3.outflow_today, (100 * usdc_unit).to_string());
+
+        let assets_info = bridge.list_assets().await;
+        assert_eq!(assets_info["assets"].as_array().unwrap().len(), 3);
     }
 }

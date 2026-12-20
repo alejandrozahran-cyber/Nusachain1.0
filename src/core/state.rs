@@ -6,11 +6,31 @@ use bigdecimal::BigDecimal;
 use num_traits::ToPrimitive;
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub const DEFAULT_LIVENESS_WINDOW_BLOCKS: u64 = 100;
+pub const DEFAULT_LIVENESS_MAX_MISSED_PCT: u64 = 50;
+pub const DEFAULT_UNJAIL_COOLDOWN_BLOCKS: u64 = 50;
+
+pub fn liveness_window_blocks() -> u64 {
+    std::env::var("LIVENESS_WINDOW_BLOCKS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_LIVENESS_WINDOW_BLOCKS)
+}
+
+pub fn liveness_max_missed_pct() -> u64 {
+    std::env::var("LIVENESS_MAX_MISSED_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(1, 99))
+        .unwrap_or(DEFAULT_LIVENESS_MAX_MISSED_PCT)
+}
 
 /// prev_hash of the genesis block (height 0).
 pub const GENESIS_PREV_HASH: &str =
@@ -32,6 +52,289 @@ pub fn genesis_block_hash() -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"nusa-chain genesis block v1");
     format!("0x{:x}", hasher.finalize())
+}
+
+// ===== Canonical NUSA Chain Tokenomics & Sustainable UBI Constants =====
+pub const NUSA_DECIMALS: u8 = 12;
+pub const NUSA_UNIT: u128 = 1_000_000_000_000;
+pub const MAX_SUPPLY: u128 = 19_000_000 * NUSA_UNIT;
+pub const DEV_FUND_ACCOUNT: &str = "system:dev-fund";
+pub const UBI_POOL_ACCOUNT: &str = "system:ubi-pool";
+pub const TREASURY_ACCOUNT: &str = "system:treasury";
+pub const DEV_FUND_GENESIS_ALLOCATION: u128 = 950_000 * NUSA_UNIT;
+pub const DEV_FUND_IMMEDIATE_UNLOCK: u128 = 95_000 * NUSA_UNIT;
+pub const DEV_FUND_MONTHLY_UNLOCK: u128 = 47_500 * NUSA_UNIT;
+pub const DEV_FUND_VESTING_MONTHS: u64 = 18;
+pub const DEV_FUND_MONTH_SECS: i64 = 30 * 86_400;
+pub const INITIAL_BLOCK_REWARD: u128 = 50 * NUSA_UNIT;
+pub const HALVING_INTERVAL_BLOCKS: u64 = 190_000;
+pub const DEFLATION_THRESHOLD_SUPPLY: u128 = 9_500_000 * NUSA_UNIT;
+pub const BLOCK_REWARD_UBI_PCT: u128 = 2;
+pub const TX_FEE_UBI_PCT: u128 = 30;
+pub const TX_FEE_BURN_PCT_DEFLATION: u128 = 50;
+pub const CONTRACT_DEPLOY_UBI_PCT: u128 = 1;
+pub const UBI_CLAIM_AMOUNT: u128 = 5 * NUSA_UNIT;
+pub const UBI_COOLDOWN_SECS: i64 = 86_400;
+pub const TOKENOMICS_STATE_KEY: &str = "system:tokenomics";
+pub const UBI_STATE_KEY: &str = "system:ubi";
+
+/// Overflow-safe percentage `(amount * pct) / 100`.
+pub fn pct_of(amount: u128, pct: u128) -> u128 {
+    (amount / 100)
+        .saturating_mul(pct)
+        .saturating_add((amount % 100).saturating_mul(pct) / 100)
+}
+
+/// Deterministic halving schedule: 50 NUSA for blocks 1..=190_000, halving every 190_000 blocks.
+pub fn block_reward_for_height(height: u64) -> u128 {
+    if height == 0 {
+        return 0;
+    }
+    let halvings = (height - 1) / HALVING_INTERVAL_BLOCKS;
+    if halvings >= 64 {
+        0
+    } else {
+        INITIAL_BLOCK_REWARD >> halvings
+    }
+}
+
+/// Block reward capped so `total_minted` never exceeds `MAX_SUPPLY` (19,000,000 NUSA).
+pub fn capped_block_reward(height: u64, total_minted: u128) -> u128 {
+    block_reward_for_height(height).min(MAX_SUPPLY.saturating_sub(total_minted))
+}
+
+/// Split block reward: `(98% validator, 2% system:ubi-pool)`.
+pub fn split_block_reward(reward: u128) -> (u128, u128) {
+    let ubi = pct_of(reward, BLOCK_REWARD_UBI_PCT);
+    (reward.saturating_sub(ubi), ubi)
+}
+
+/// Split transaction gas fee:
+/// - Before 50% supply (`< 9,500,000 NUSA` minted): `(70% validator, 30% UBI, 0% burn)`
+/// - At/after 50% supply (`>= 9,500,000 NUSA` minted): `(20% validator, 30% UBI, 50% burn)`
+pub fn split_tx_fee(fee: u128, total_minted: u128) -> (u128, u128, u128) {
+    let ubi = pct_of(fee, TX_FEE_UBI_PCT);
+    if total_minted >= DEFLATION_THRESHOLD_SUPPLY {
+        let burn = pct_of(fee, TX_FEE_BURN_PCT_DEFLATION);
+        let validator = fee.saturating_sub(ubi).saturating_sub(burn);
+        (validator, ubi, burn)
+    } else {
+        (fee.saturating_sub(ubi), ubi, 0)
+    }
+}
+
+/// 1% of smart contract deployment fee goes to `system:ubi-pool`.
+pub fn contract_deploy_ubi_fee(deploy_fee: u128) -> u128 {
+    pct_of(deploy_fee, CONTRACT_DEPLOY_UBI_PCT)
+}
+
+/// Dev-fund vesting: 10% (`95,000 NUSA`) unlocked at genesis + 5% (`47,500 NUSA`) per 30-day month for 18 months.
+/// Returns `(unlocked_balance, locked_balance)`.
+pub fn dev_fund_vesting(genesis_ts: i64, now_ts: i64, dev_fund_balance: u128) -> (u128, u128) {
+    let elapsed = now_ts.saturating_sub(genesis_ts).max(0);
+    let months = ((elapsed / DEV_FUND_MONTH_SECS) as u64).min(DEV_FUND_VESTING_MONTHS);
+    let total_vested = DEV_FUND_IMMEDIATE_UNLOCK
+        .saturating_add((months as u128).saturating_mul(DEV_FUND_MONTHLY_UNLOCK))
+        .min(DEV_FUND_GENESIS_ALLOCATION);
+    let locked = DEV_FUND_GENESIS_ALLOCATION
+        .saturating_sub(total_vested)
+        .min(dev_fund_balance);
+    (dev_fund_balance.saturating_sub(locked), locked)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenomicsState {
+    pub genesis_timestamp: i64,
+    pub total_minted: u128,
+    pub total_burned: u128,
+    pub total_block_rewards: u128,
+    pub total_ubi_funded: u128,
+    pub total_validator_fees: u128,
+    pub last_reward_height: u64,
+}
+
+impl Default for TokenomicsState {
+    fn default() -> Self {
+        Self {
+            genesis_timestamp: 0,
+            total_minted: DEV_FUND_GENESIS_ALLOCATION,
+            total_burned: 0,
+            total_block_rewards: 0,
+            total_ubi_funded: 0,
+            total_validator_fees: 0,
+            last_reward_height: 0,
+        }
+    }
+}
+
+impl TokenomicsState {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "v": 1,
+            "genesis_timestamp": self.genesis_timestamp,
+            "total_minted": self.total_minted.to_string(),
+            "total_burned": self.total_burned.to_string(),
+            "total_block_rewards": self.total_block_rewards.to_string(),
+            "total_ubi_funded": self.total_ubi_funded.to_string(),
+            "total_validator_fees": self.total_validator_fees.to_string(),
+            "last_reward_height": self.last_reward_height,
+        })
+    }
+
+    pub fn from_json(v: &serde_json::Value) -> Result<Self, String> {
+        let parse_u128 = |key: &str, default_val: u128| -> Result<u128, String> {
+            match v.get(key) {
+                Some(serde_json::Value::String(s)) => {
+                    s.parse::<u128>().map_err(|_| format!("invalid tokenomics field {}", key))
+                }
+                Some(serde_json::Value::Number(n)) => n
+                    .as_u64()
+                    .map(|x| x as u128)
+                    .ok_or_else(|| format!("invalid tokenomics numeric field {}", key)),
+                None => Ok(default_val),
+                _ => Err(format!("invalid tokenomics field {}", key)),
+            }
+        };
+        Ok(Self {
+            genesis_timestamp: v.get("genesis_timestamp").and_then(|x| x.as_i64()).unwrap_or(0),
+            total_minted: parse_u128("total_minted", DEV_FUND_GENESIS_ALLOCATION)?,
+            total_burned: parse_u128("total_burned", 0)?,
+            total_block_rewards: parse_u128("total_block_rewards", 0)?,
+            total_ubi_funded: parse_u128("total_ubi_funded", 0)?,
+            total_validator_fees: parse_u128("total_validator_fees", 0)?,
+            last_reward_height: v.get("last_reward_height").and_then(|x| x.as_u64()).unwrap_or(0),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockEconomicsReceipt {
+    pub height: u64,
+    pub block_reward: u128,
+    pub validator_reward: u128,
+    pub ubi_reward: u128,
+    pub validator_fees: u128,
+    pub ubi_fees: u128,
+    pub burned_fees: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UbiIdentityRecord {
+    pub provider: String,
+    pub proof_id: String,
+    pub verified_at: i64,
+    pub last_claim_ts: Option<i64>,
+    pub last_claim_height: Option<u64>,
+    pub total_claimed: u128,
+    pub claim_count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UbiState {
+    pub verified_identities: BTreeMap<String, UbiIdentityRecord>,
+    pub used_proof_ids: BTreeMap<String, String>,
+    pub total_distributed: u128,
+    pub total_claims: u64,
+}
+
+impl UbiState {
+    pub fn to_json(&self) -> serde_json::Value {
+        let identities: serde_json::Map<String, serde_json::Value> = self
+            .verified_identities
+            .iter()
+            .map(|(addr, rec)| {
+                (
+                    addr.clone(),
+                    serde_json::json!({
+                        "provider": rec.provider,
+                        "proof_id": rec.proof_id,
+                        "verified_at": rec.verified_at,
+                        "last_claim_ts": rec.last_claim_ts,
+                        "last_claim_height": rec.last_claim_height,
+                        "total_claimed": rec.total_claimed.to_string(),
+                        "claim_count": rec.claim_count,
+                    }),
+                )
+            })
+            .collect();
+        let proofs: serde_json::Map<String, serde_json::Value> = self
+            .used_proof_ids
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+            .collect();
+        serde_json::json!({
+            "v": 1,
+            "verified_identities": identities,
+            "used_proof_ids": proofs,
+            "total_distributed": self.total_distributed.to_string(),
+            "total_claims": self.total_claims,
+        })
+    }
+
+    pub fn from_json(v: &serde_json::Value) -> Result<Self, String> {
+        let mut verified_identities = BTreeMap::new();
+        if let Some(obj) = v.get("verified_identities").and_then(|x| x.as_object()) {
+            for (addr, rec_val) in obj {
+                let provider = rec_val
+                    .get("provider")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("registry")
+                    .to_string();
+                let proof_id = rec_val
+                    .get("proof_id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let verified_at = rec_val
+                    .get("verified_at")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
+                let last_claim_ts = rec_val.get("last_claim_ts").and_then(|x| x.as_i64());
+                let last_claim_height = rec_val.get("last_claim_height").and_then(|x| x.as_u64());
+                let total_claimed = rec_val
+                    .get("total_claimed")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.parse::<u128>().ok())
+                    .unwrap_or(0);
+                let claim_count = rec_val
+                    .get("claim_count")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                verified_identities.insert(
+                    addr.clone(),
+                    UbiIdentityRecord {
+                        provider,
+                        proof_id,
+                        verified_at,
+                        last_claim_ts,
+                        last_claim_height,
+                        total_claimed,
+                        claim_count,
+                    },
+                );
+            }
+        }
+        let mut used_proof_ids = BTreeMap::new();
+        if let Some(obj) = v.get("used_proof_ids").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let Some(s) = val.as_str() {
+                    used_proof_ids.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        let total_distributed = v
+            .get("total_distributed")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse::<u128>().ok())
+            .unwrap_or(0);
+        let total_claims = v.get("total_claims").and_then(|x| x.as_u64()).unwrap_or(0);
+        Ok(Self {
+            verified_identities,
+            used_proof_ids,
+            total_distributed,
+            total_claims,
+        })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -57,6 +360,7 @@ struct MemoryDb {
     unbonding: Vec<UnbondingEntry>,
     slashed_evidence: HashSet<String>,
     validator_epochs: HashMap<u64, ValidatorEpochRecord>,
+    consensus_wal: HashMap<String, serde_json::Value>,
 }
 
 /// Phase 5: locked validator stake. `status` is "active" or
@@ -76,6 +380,10 @@ pub struct ValidatorStake {
     pub status: String,
     pub updated_height: u64,
     pub suspended_at_height: Option<u64>,
+    pub jailed: bool,
+    pub jailed_at_height: Option<u64>,
+    pub signed_blocks_window: u64,
+    pub missed_blocks_window: u64,
 }
 
 /// Phase 6: epoch validator-set snapshot recorded deterministically
@@ -105,6 +413,7 @@ pub struct UnbondingEntry {
     pub validator: String,
     pub amount: u128,
     pub release_height: u64,
+    pub slashed: bool,
 }
 
 #[derive(Clone)]
@@ -160,11 +469,66 @@ pub struct WorldState {
 }
 
 
+pub struct AmbientTxGuard {
+    state: WorldState,
+    disarmed: bool,
+}
+
+impl AmbientTxGuard {
+    pub async fn commit(mut self) -> Result<(), String> {
+        self.disarmed = true;
+        self.state.commit_ambient_tx().await
+    }
+
+    pub async fn rollback(mut self) -> Result<(), String> {
+        self.disarmed = true;
+        self.state.rollback_ambient_tx().await
+    }
+}
+
+impl Drop for AmbientTxGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.state.tx_ctx.active.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.state.tx_ctx.inner.try_lock() {
+            if let Some(ambient) = guard.take() {
+                if let AmbientTx::Memory(snapshot) = ambient {
+                    if let Backend::Memory(db) = &self.state.backend {
+                        let mut live = db.lock().unwrap_or_else(|e| e.into_inner());
+                        *live = *snapshot;
+                    }
+                }
+                // AmbientTx::Pg(tx): dropping sqlx::Transaction schedules
+                // rollback on connection return/drop.
+            }
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = self.state.clone();
+            handle.spawn(async move {
+                let _ = state.rollback_ambient_tx().await;
+            });
+        }
+    }
+}
+
 impl WorldState {
     /// Whether an ambient block transaction is currently open on
     /// this state (shared across clones).
     pub fn ambient_tx_active(&self) -> bool {
         self.tx_ctx.active.load(Ordering::SeqCst)
+    }
+
+    /// Open an ambient block transaction protected by an RAII guard:
+    /// if dropped without `commit()` or `rollback()` (e.g. panic or
+    /// future cancellation), `Drop` clears the active flag and rolls
+    /// back the transaction automatically.
+    pub async fn begin_ambient_tx_guard(&self) -> Result<AmbientTxGuard, String> {
+        self.begin_ambient_tx().await?;
+        Ok(AmbientTxGuard {
+            state: self.clone(),
+            disarmed: false,
+        })
     }
 
     /// Open the ambient block transaction. Caller must hold
@@ -199,19 +563,18 @@ impl WorldState {
                     .begin()
                     .await
                     .map_err(|e| format!("begin ambient tx: {}", e))?;
-                // Perf (20 Dec): one round-trip for all three sequence
-                // resets instead of three; identical setval semantics.
+                // Perf (20 Dec): one combined query instead of three.
                 sqlx::query(
                     "SELECT \
                      setval(pg_get_serial_sequence('governance_proposals', 'id'), \
-                            COALESCE((SELECT MAX(id) FROM governance_proposals), 1), \
-                            EXISTS(SELECT 1 FROM governance_proposals)), \
+                       COALESCE((SELECT MAX(id) FROM governance_proposals), 1), \
+                       EXISTS(SELECT 1 FROM governance_proposals)), \
                      setval(pg_get_serial_sequence('governance_votes', 'id'), \
-                            COALESCE((SELECT MAX(id) FROM governance_votes), 1), \
-                            EXISTS(SELECT 1 FROM governance_votes)), \
+                       COALESCE((SELECT MAX(id) FROM governance_votes), 1), \
+                       EXISTS(SELECT 1 FROM governance_votes)), \
                      setval(pg_get_serial_sequence('validator_unbonding', 'id'), \
-                            COALESCE((SELECT MAX(id) FROM validator_unbonding), 1), \
-                            EXISTS(SELECT 1 FROM validator_unbonding))",
+                       COALESCE((SELECT MAX(id) FROM validator_unbonding), 1), \
+                       EXISTS(SELECT 1 FROM validator_unbonding))",
                 )
                 .execute(&mut *tx)
                 .await
@@ -383,25 +746,6 @@ where
     }
 }
 
-trait FetchOneOn<'q, T> {
-    async fn fetch_one_on(self, state: &WorldState) -> Result<T, sqlx::Error>;
-}
-impl<'q, T> FetchOneOn<'q, T> for sqlx::query::QueryAs<'q, Postgres, T, PgArguments>
-where
-    T: for<'r> sqlx::FromRow<'r, PgRow> + Send + Unpin,
-{
-    async fn fetch_one_on(self, state: &WorldState) -> Result<T, sqlx::Error> {
-        if state.ambient_tx_active() {
-            let mut guard = state.tx_ctx.inner.lock().await;
-            if let Some(AmbientTx::Pg(tx)) = guard.as_mut() {
-                return self.fetch_one(&mut **tx).await;
-            }
-        }
-        self.fetch_one(state.pg().expect("fetch_one_on on memory backend"))
-            .await
-    }
-}
-
 trait FetchAllOn<'q, T> {
     async fn fetch_all_on(self, state: &WorldState) -> Result<Vec<T>, sqlx::Error>;
 }
@@ -473,12 +817,6 @@ async fn transfer_balance_pg(conn: &mut PgConnection, from: String, to: String, 
 
     let new_from = BigDecimal::from(from_balance - amount);
     if from != to {
-        // Perf (20 Dec): debit + credit in one statement (was UPDATE +
-        // SELECT FOR UPDATE + upsert). Distinct rows only; the
-        // self-transfer path below keeps the sequential form, since
-        // data-modifying CTEs must not touch the same row twice.
-        // Credit is an atomic increment, equivalent to the previous
-        // locked read + absolute set.
         sqlx::query(
             r#"WITH debit AS (
                    UPDATE accounts SET balance=$1, nonce = nonce + 1
@@ -489,50 +827,13 @@ async fn transfer_balance_pg(conn: &mut PgConnection, from: String, to: String, 
                ON CONFLICT (address) DO UPDATE
                SET balance = accounts.balance + EXCLUDED.balance"#
         )
-        .bind(new_from)
-        .bind(&from)
-        .bind(&to)
-        .bind(BigDecimal::from(amount))
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| e.to_string())?;
+        .bind(new_from).bind(&from).bind(&to).bind(BigDecimal::from(amount))
+        .execute(&mut *conn).await.map_err(|e| e.to_string())?;
         return Ok(());
     }
-    sqlx::query(
-        r#"UPDATE accounts SET balance=$1, nonce = nonce + 1 WHERE address=$2"#
-    )
-    .bind(new_from)
-    .bind(&from)
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let to_balance: Option<u128> = sqlx::query_as::<_, BalanceRow>(
-        r#"SELECT balance FROM accounts WHERE address=$1 FOR UPDATE"#
-    )
-    .bind(&to)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| e.to_string())?
-    .map(|r| r.balance.to_u128().unwrap_or(0));
-
-    let to_balance = to_balance.unwrap_or(0);
-    let new_to = BigDecimal::from(to_balance + amount);
-
-    sqlx::query(
-        r#"
-        INSERT INTO accounts (address, balance)
-        VALUES ($1, $2)
-        ON CONFLICT (address) DO UPDATE
-        SET balance = EXCLUDED.balance
-        "#
-    )
-    .bind(&to)
-    .bind(new_to)
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| e.to_string())?;
-
+    sqlx::query(r#"UPDATE accounts SET balance=$1, nonce = nonce + 1 WHERE address=$2"#)
+        .bind(BigDecimal::from(from_balance)).bind(&from)
+        .execute(&mut *conn).await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -566,10 +867,7 @@ async fn apply_transaction_with_fee_pg(conn: &mut PgConnection, from: String, to
     }
 
     let remaining = sender_balance - total_cost;
-
     if from != to {
-        // Perf (20 Dec): debit + credit in one statement; distinct
-        // rows only (see transfer_balance_pg).
         sqlx::query(
             r#"WITH debit AS (
                    UPDATE accounts SET balance = $1, nonce = $2
@@ -582,38 +880,14 @@ async fn apply_transaction_with_fee_pg(conn: &mut PgConnection, from: String, to
         )
         .bind(BigDecimal::from(remaining))
         .bind(BigDecimal::from(sender_nonce + 1))
-        .bind(&from)
-        .bind(&to)
-        .bind(BigDecimal::from(value))
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| e.to_string())?;
+        .bind(&from).bind(&to).bind(BigDecimal::from(value))
+        .execute(&mut *conn).await.map_err(|e| e.to_string())?;
         return Ok(());
     }
-    sqlx::query(
-        r#"UPDATE accounts SET balance = $1, nonce = $2 WHERE address = $3"#
-    )
-    .bind(BigDecimal::from(remaining))
-    .bind(BigDecimal::from(sender_nonce + 1))
-    .bind(&from)
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| e.to_string())?;
-
-    sqlx::query(
-        r#"
-        INSERT INTO accounts (address, balance, nonce, sequence)
-        VALUES ($1, $2, 0, 0)
-        ON CONFLICT (address) DO UPDATE
-        SET balance = accounts.balance + EXCLUDED.balance
-        "#
-    )
-    .bind(&to)
-    .bind(BigDecimal::from(value))
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| e.to_string())?;
-
+    sqlx::query(r#"UPDATE accounts SET balance = $1, nonce = $2 WHERE address = $3"#)
+        .bind(BigDecimal::from(sender_balance - fee))
+        .bind(BigDecimal::from(sender_nonce + 1)).bind(&from)
+        .execute(&mut *conn).await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -646,48 +920,33 @@ async fn apply_nusa_tx_pg(conn: &mut PgConnection, from: String, to: String, seq
     }
 
     let remaining = sender_balance - total_cost;
-    if from != to {
-        // Perf (20 Dec): debit + credit in one statement; distinct
-        // rows only (see transfer_balance_pg). Self-transfer keeps
-        // the sequential form below (net effect: -fee, sequence+1).
-        sqlx::query(
-            r#"WITH debit AS (
-                   UPDATE accounts SET balance = $1, sequence = $2
-                   WHERE address = $3 RETURNING address
-               )
-               INSERT INTO accounts (address, balance, nonce, sequence)
-               VALUES ($4, $5, 0, 0)
-               ON CONFLICT (address) DO UPDATE
-               SET balance = accounts.balance + EXCLUDED.balance"#
-        )
-        .bind(BigDecimal::from(remaining))
-        .bind((sender_seq + 1) as i64)
-        .bind(&from)
-        .bind(&to)
-        .bind(BigDecimal::from(amount))
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| e.to_string())?;
+    if from == to {
+        // Self-transfer: sequential form (CTE must not touch same row twice).
+        sqlx::query(r#"UPDATE accounts SET balance = $1, sequence = $2 WHERE address = $3"#)
+            .bind(BigDecimal::from(sender_balance - fee))
+            .bind((sender_seq + 1) as i64)
+            .bind(&from)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| e.to_string())?;
         return Ok(());
     }
-    sqlx::query(
-        r#"UPDATE accounts SET balance = $1, sequence = $2 WHERE address = $3"#
-    )
-    .bind(BigDecimal::from(remaining))
-    .bind((sender_seq + 1) as i64)
-    .bind(&from)
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| e.to_string())?;
-
+    // Perf (20 Dec): debit + credit in one CTE query (distinct rows).
     sqlx::query(
         r#"
+        WITH debit AS (
+            UPDATE accounts SET balance = $1, sequence = $2 WHERE address = $3
+            RETURNING address
+        )
         INSERT INTO accounts (address, balance, nonce, sequence)
-        VALUES ($1, $2, 0, 0)
+        SELECT $4, $5, 0, 0 FROM debit
         ON CONFLICT (address) DO UPDATE
         SET balance = accounts.balance + EXCLUDED.balance
         "#
     )
+    .bind(BigDecimal::from(remaining))
+    .bind((sender_seq + 1) as i64)
+    .bind(&from)
     .bind(&to)
     .bind(BigDecimal::from(amount))
     .execute(&mut *conn)
@@ -698,43 +957,35 @@ async fn apply_nusa_tx_pg(conn: &mut PgConnection, from: String, to: String, seq
 }
 
 async fn persist_receipts_pg(conn: &mut PgConnection, ops: Vec<crate::core::module_log::ModuleOp>, receipts: Vec<crate::core::module_log::ModuleReceipt>, retention: i64) -> Result<(), String> {
-    // Perf (20 Dec): one batched upsert per chunk instead of one
-    // INSERT per receipt, and op ids hashed once into a map instead
-    // of an O(n^2) linear find that re-hashed every op id per
-    // receipt. Duplicate op_ids keep the LAST receipt, matching the
-    // previous sequential upsert semantics (a single multi-row
-    // ON CONFLICT DO UPDATE must not touch the same row twice).
-    let op_by_id: HashMap<String, &crate::core::module_log::ModuleOp> =
-        ops.iter().map(|o| (o.id(), o)).collect();
-    let mut deduped: Vec<&crate::core::module_log::ModuleReceipt> = Vec::with_capacity(receipts.len());
-    let mut seen: HashSet<&str> = HashSet::with_capacity(receipts.len());
-    for receipt in receipts.iter().rev() {
-        if seen.insert(receipt.op_id.as_str()) {
-            deduped.push(receipt);
+    if !receipts.is_empty() {
+        let mut op_meta: HashMap<String, (&str, &str)> = HashMap::with_capacity(ops.len());
+        for op in &ops {
+            op_meta.insert(op.id(), (op.signer.as_str(), op.path.as_str()));
         }
-    }
-    deduped.reverse();
-    for chunk in deduped.chunks(500) {
-        let op_ids: Vec<String> = chunk.iter().map(|r| r.op_id.clone()).collect();
-        let heights: Vec<i64> = chunk.iter().map(|r| r.height as i64).collect();
-        let idxs: Vec<i64> = chunk.iter().map(|r| r.index as i64).collect();
-        let successes: Vec<bool> = chunk.iter().map(|r| r.success).collect();
-        let statuses: Vec<i32> = chunk.iter().map(|r| r.http_status as i32).collect();
-        let responses: Vec<String> = chunk.iter().map(|r| r.response.to_string()).collect();
-        let signers: Vec<String> = chunk.iter()
-            .map(|r| op_by_id.get(&r.op_id).map(|o| o.signer.clone()).unwrap_or_default())
-            .collect();
-        let paths: Vec<String> = chunk.iter()
-            .map(|r| op_by_id.get(&r.op_id).map(|o| o.path.clone()).unwrap_or_default())
-            .collect();
+        let mut op_ids = Vec::with_capacity(receipts.len());
+        let mut heights = Vec::with_capacity(receipts.len());
+        let mut idxs = Vec::with_capacity(receipts.len());
+        let mut successes = Vec::with_capacity(receipts.len());
+        let mut http_statuses = Vec::with_capacity(receipts.len());
+        let mut responses = Vec::with_capacity(receipts.len());
+        let mut signers = Vec::with_capacity(receipts.len());
+        let mut paths = Vec::with_capacity(receipts.len());
+        for receipt in &receipts {
+            let (signer, path) = op_meta.get(&receipt.op_id).copied().unwrap_or(("", ""));
+            op_ids.push(receipt.op_id.clone());
+            heights.push(receipt.height as i64);
+            idxs.push(receipt.index as i64);
+            successes.push(receipt.success);
+            http_statuses.push(receipt.http_status as i32);
+            responses.push(receipt.response.to_string());
+            signers.push(signer.to_string());
+            paths.push(path.to_string());
+        }
         sqlx::query(
-            "INSERT INTO module_receipts (op_id, height, idx, success, \
-             http_status, response, signer, path) \
-             SELECT r.op_id, r.height, r.idx, r.success, r.http_status, \
-             r.response::jsonb, r.signer, r.path \
-             FROM UNNEST($1::text[], $2::bigint[], $3::bigint[], \
-             $4::bool[], $5::int[], $6::text[], $7::text[], $8::text[]) \
-             AS r(op_id, height, idx, success, http_status, response, signer, path) \
+            "INSERT INTO module_receipts (op_id, height, idx, success, http_status, response, signer, path) \
+             SELECT u.op_id, u.height, u.idx, u.success, u.http_status, u.response::jsonb, u.signer, u.path \
+             FROM UNNEST($1::text[], $2::bigint[], $3::bigint[], $4::boolean[], $5::int[], $6::text[], $7::text[], $8::text[]) \
+             AS u(op_id, height, idx, success, http_status, response, signer, path) \
              ON CONFLICT (op_id) DO UPDATE SET height = EXCLUDED.height, \
              idx = EXCLUDED.idx, success = EXCLUDED.success, \
              http_status = EXCLUDED.http_status, response = EXCLUDED.response, \
@@ -744,7 +995,7 @@ async fn persist_receipts_pg(conn: &mut PgConnection, ops: Vec<crate::core::modu
         .bind(&heights)
         .bind(&idxs)
         .bind(&successes)
-        .bind(&statuses)
+        .bind(&http_statuses)
         .bind(&responses)
         .bind(&signers)
         .bind(&paths)
@@ -753,12 +1004,14 @@ async fn persist_receipts_pg(conn: &mut PgConnection, ops: Vec<crate::core::modu
         .map_err(|e| format!("persist_receipts: {}", e))?;
     }
     let mut ids: Vec<String> = receipts.iter().map(|r| r.op_id.clone()).collect();
-    ids.extend(op_by_id.into_keys());
-    sqlx::query("DELETE FROM module_ops_pending WHERE op_id = ANY($1)")
-        .bind(&ids)
-        .execute(&mut *conn)
-        .await
-        .map_err(|e| format!("persist_receipts delete pending: {}", e))?;
+    ids.extend(ops.iter().map(|o| o.id()));
+    if !ids.is_empty() {
+        sqlx::query("DELETE FROM module_ops_pending WHERE op_id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("persist_receipts delete pending: {}", e))?;
+    }
     if retention > 0 {
         sqlx::query(
             "DELETE FROM module_receipts WHERE height < \
@@ -892,31 +1145,73 @@ async fn validator_slash_pg(conn: &mut PgConnection, validator: String, percent:
     .await
     .map_err(|e| e.to_string())?;
     let stake: u128 = stake.parse().unwrap_or(0);
-    let slashed = stake * (percent.min(100) as u128) / 100;
+    let pct = percent.min(100) as u128;
+    let stake_slashed = (stake / 100)
+        .saturating_mul(pct)
+        .saturating_add((stake % 100) * pct / 100);
     sqlx::query(
         "UPDATE validator_stakes SET stake = stake - $2::numeric, \
          status = 'suspended', updated_height = $3, \
          suspended_at_height = $3 WHERE validator = $1",
     )
     .bind(&validator)
-    .bind(slashed.to_string())
+    .bind(stake_slashed.to_string())
     .bind(height as i64)
     .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
-    if slashed > 0 {
+
+    // C1-8: also slash any active unbonding entries belonging to this
+    // validator so unstaking before equivocation is detected cannot
+    // shield funds from penalty.
+    let unbonding_rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, amount::text FROM validator_unbonding \
+         WHERE validator = $1 ORDER BY id ASC FOR UPDATE",
+    )
+    .bind(&validator)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut unbonding_slashed: u128 = 0;
+    for (uid, amt_str) in unbonding_rows {
+        let amt: u128 = amt_str.parse().unwrap_or(0);
+        let cut = (amt / 100)
+            .saturating_mul(pct)
+            .saturating_add((amt % 100) * pct / 100);
+        let rem = amt.saturating_sub(cut);
+        unbonding_slashed = unbonding_slashed.saturating_add(cut);
+        if rem == 0 {
+            sqlx::query("DELETE FROM validator_unbonding WHERE id = $1")
+                .bind(uid)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else {
+            sqlx::query(
+                "UPDATE validator_unbonding SET amount = $2::numeric, slashed = TRUE WHERE id = $1",
+            )
+            .bind(uid)
+            .bind(rem.to_string())
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let total_slashed = stake_slashed.saturating_add(unbonding_slashed);
+    if total_slashed > 0 {
         sqlx::query(
             "INSERT INTO accounts (address, balance, nonce, sequence) \
              VALUES ('system:treasury', $1::numeric, 0, 0) \
              ON CONFLICT (address) DO UPDATE \
              SET balance = accounts.balance + EXCLUDED.balance",
         )
-        .bind(slashed.to_string())
+        .bind(total_slashed.to_string())
         .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
     }
-    Ok((slashed, stake - slashed))
+    Ok((total_slashed, stake - stake_slashed))
 }
 
 /// Shared unsuspend rule check (memory + Postgres paths): the
@@ -1007,6 +1302,167 @@ async fn validator_unsuspend_pg(
     Ok((stake, suspended_at))
 }
 
+fn check_unjail(
+    validator: &str,
+    status: &str,
+    jailed: bool,
+    stake: u128,
+    jailed_at_height: Option<u64>,
+    updated_height: u64,
+    height: u64,
+    cooldown_blocks: u64,
+    min_stake: u128,
+) -> Result<u64, String> {
+    if status == "suspended" {
+        return Err(format!(
+            "validator {} is slashed/suspended; operator /validator/unsuspend required",
+            validator
+        ));
+    }
+    if !jailed {
+        return Err(format!("validator {} is not jailed", validator));
+    }
+    let jailed_at = jailed_at_height.unwrap_or(updated_height);
+    let eligible_at = jailed_at.saturating_add(cooldown_blocks);
+    if height < eligible_at {
+        return Err(format!(
+            "validator {} jailed at height {}; unjail cooldown {} blocks not passed at height {} (eligible at height {})",
+            validator, jailed_at, cooldown_blocks, height, eligible_at
+        ));
+    }
+    if stake < min_stake {
+        return Err(format!(
+            "validator {} stake {} below minimum {} required to unjail; top up stake first",
+            validator, stake, min_stake
+        ));
+    }
+    Ok(jailed_at)
+}
+
+async fn validator_unjail_pg(
+    conn: &mut PgConnection,
+    validator: String,
+    height: u64,
+    cooldown_blocks: u64,
+    min_stake: u128,
+) -> Result<(u128, u64), String> {
+    let row: Option<(String, String, bool, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT stake::text, status, jailed, updated_height, jailed_at_height \
+         FROM validator_stakes WHERE validator = $1 FOR UPDATE",
+    )
+    .bind(&validator)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    let (stake, status, jailed, updated_height, jailed_at) = match row {
+        Some((s, status, jailed, updated, jailed_at)) => (
+            s.parse::<u128>().unwrap_or(0),
+            status,
+            jailed,
+            updated.max(0) as u64,
+            jailed_at.map(|h| h.max(0) as u64),
+        ),
+        None => return Err(format!("no stake record for validator {}", validator)),
+    };
+    let jailed_at = check_unjail(
+        &validator,
+        &status,
+        jailed,
+        stake,
+        jailed_at,
+        updated_height,
+        height,
+        cooldown_blocks,
+        min_stake,
+    )?;
+    sqlx::query(
+        "UPDATE validator_stakes SET jailed = FALSE, jailed_at_height = NULL, \
+         signed_blocks_window = 0, missed_blocks_window = 0, updated_height = $2 \
+         WHERE validator = $1",
+    )
+    .bind(&validator)
+    .bind(height as i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok((stake, jailed_at))
+}
+
+async fn record_block_liveness_pg(
+    conn: &mut PgConnection,
+    active_validators: Vec<String>,
+    signers: HashSet<String>,
+    height: u64,
+    window_blocks: u64,
+    max_missed_pct: u64,
+) -> Result<Vec<String>, String> {
+    let window = window_blocks.max(1);
+    let max_missed_pct = max_missed_pct.clamp(1, 99);
+    let mut newly_jailed = Vec::new();
+    for validator in active_validators {
+        let row: Option<(String, bool, i64, i64)> = sqlx::query_as(
+            "SELECT status, jailed, signed_blocks_window, missed_blocks_window \
+             FROM validator_stakes WHERE validator = $1 FOR UPDATE",
+        )
+        .bind(&validator)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some((status, jailed, signed_raw, missed_raw)) = row else {
+            continue;
+        };
+        if status != "active" || jailed {
+            continue;
+        }
+        let mut signed = signed_raw.max(0) as u64;
+        let mut missed = missed_raw.max(0) as u64;
+        if signers.contains(&validator) {
+            signed = signed.saturating_add(1);
+        } else {
+            missed = missed.saturating_add(1);
+        }
+        let total = signed.saturating_add(missed);
+        if total >= window {
+            let should_jail =
+                (missed as u128) * 100 > (total as u128) * (max_missed_pct as u128);
+            if should_jail {
+                newly_jailed.push(validator.clone());
+                sqlx::query(
+                    "UPDATE validator_stakes SET jailed = TRUE, jailed_at_height = $2, \
+                     signed_blocks_window = 0, missed_blocks_window = 0, updated_height = $2 \
+                     WHERE validator = $1",
+                )
+                .bind(&validator)
+                .bind(height as i64)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| e.to_string())?;
+            } else {
+                sqlx::query(
+                    "UPDATE validator_stakes SET signed_blocks_window = 0, \
+                     missed_blocks_window = 0 WHERE validator = $1",
+                )
+                .bind(&validator)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+        } else {
+            sqlx::query(
+                "UPDATE validator_stakes SET signed_blocks_window = $2, \
+                 missed_blocks_window = $3 WHERE validator = $1",
+            )
+            .bind(&validator)
+            .bind(signed as i64)
+            .bind(missed as i64)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(newly_jailed)
+}
+
 async fn process_unbonding_pg(conn: &mut PgConnection, height: u64) -> Result<Vec<(String, u128)>, String> {
     let rows: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT id, validator, amount::text FROM validator_unbonding \
@@ -1016,41 +1472,26 @@ async fn process_unbonding_pg(conn: &mut PgConnection, height: u64) -> Result<Ve
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Perf (20 Dec): aggregate per validator, then one batched
-    // credit + one batched delete instead of two queries per entry.
-    // Released list keeps the original row order.
-    let mut totals: HashMap<&str, BigDecimal> = HashMap::new();
-    let mut released = Vec::with_capacity(rows.len());
-    for (_, validator, amount) in &rows {
-        // Credit the exact numeric amount (as before); the released
-        // list keeps the previous u128 parse for reporting.
-        let dec: BigDecimal = amount.parse().unwrap_or_default();
-        *totals.entry(validator.as_str()).or_default() += dec;
-        released.push((validator.clone(), amount.parse().unwrap_or(0)));
-    }
-    let validators: Vec<String> = totals.keys().map(|v| v.to_string()).collect();
-    let amounts: Vec<String> = validators.iter().map(|v| totals[v.as_str()].to_string()).collect();
-    sqlx::query(
-        "INSERT INTO accounts (address, balance, nonce, sequence) \
-         SELECT r.address, r.amount::numeric, 0, 0 \
-         FROM UNNEST($1::text[], $2::text[]) AS r(address, amount) \
-         ON CONFLICT (address) DO UPDATE \
-         SET balance = accounts.balance + EXCLUDED.balance",
-    )
-    .bind(&validators)
-    .bind(&amounts)
-    .execute(&mut *conn)
-    .await
-    .map_err(|e| e.to_string())?;
-    let ids: Vec<i64> = rows.iter().map(|(id, _, _)| *id).collect();
-    sqlx::query("DELETE FROM validator_unbonding WHERE id = ANY($1)")
-        .bind(&ids)
+    let mut released = Vec::new();
+    for (id, validator, amount) in &rows {
+        sqlx::query(
+            "INSERT INTO accounts (address, balance, nonce, sequence) \
+             VALUES ($1, $2::numeric, 0, 0) \
+             ON CONFLICT (address) DO UPDATE \
+             SET balance = accounts.balance + EXCLUDED.balance",
+        )
+        .bind(validator)
+        .bind(amount)
         .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM validator_unbonding WHERE id = $1")
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        released.push((validator.clone(), amount.parse().unwrap_or(0)));
+    }
     Ok(released)
 }
 
@@ -1291,7 +1732,8 @@ impl WorldState {
               id BIGSERIAL PRIMARY KEY,
               validator TEXT NOT NULL,
               amount NUMERIC(78,0) NOT NULL,
-              release_height BIGINT NOT NULL
+              release_height BIGINT NOT NULL,
+              slashed BOOLEAN NOT NULL DEFAULT FALSE
             )"#,
             r#"CREATE TABLE IF NOT EXISTS slashed_evidence (
               evidence_hash TEXT PRIMARY KEY,
@@ -1303,6 +1745,13 @@ impl WorldState {
               validators JSONB NOT NULL,
               effective_height BIGINT NOT NULL,
               weights JSONB NOT NULL DEFAULT '{}'::jsonb
+            )"#,
+            r#"CREATE TABLE IF NOT EXISTS consensus_wal (
+              node_id TEXT PRIMARY KEY,
+              height BIGINT NOT NULL DEFAULT 0,
+              round BIGINT NOT NULL DEFAULT 0,
+              wal_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+              updated_at BIGINT NOT NULL DEFAULT 0
             )"#,
         ] {
             sqlx::query(ddl)
@@ -1319,8 +1768,18 @@ impl WorldState {
         for ddl in [
             "ALTER TABLE validator_stakes \
              ADD COLUMN IF NOT EXISTS suspended_at_height BIGINT",
+            "ALTER TABLE validator_stakes \
+             ADD COLUMN IF NOT EXISTS jailed BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE validator_stakes \
+             ADD COLUMN IF NOT EXISTS jailed_at_height BIGINT",
+            "ALTER TABLE validator_stakes \
+             ADD COLUMN IF NOT EXISTS signed_blocks_window BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE validator_stakes \
+             ADD COLUMN IF NOT EXISTS missed_blocks_window BIGINT NOT NULL DEFAULT 0",
             "ALTER TABLE validator_epochs \
              ADD COLUMN IF NOT EXISTS weights JSONB NOT NULL DEFAULT '{}'::jsonb",
+            "ALTER TABLE validator_unbonding \
+             ADD COLUMN IF NOT EXISTS slashed BOOLEAN NOT NULL DEFAULT FALSE",
         ] {
             sqlx::query(ddl)
                 .execute(&db)
@@ -1398,37 +1857,26 @@ impl WorldState {
         Ok(())
     }
 
-    /// Perf (20 Dec): persist many module snapshots in one batched
-    /// upsert instead of one query per module (the per-block flush
-    /// writes 10 snapshots on every execution, speculative + apply,
-    /// on every node). On batch error the caller may fall back to
-    /// per-module `save_module_state` to preserve the previous
-    /// one-failure-does-not-stop-the-rest behavior.
     pub async fn save_module_states(
         &self,
-        snaps: &[(&str, serde_json::Value)],
+        states: &[(String, serde_json::Value)],
     ) -> Result<(), String> {
-        if snaps.is_empty() {
-            return Ok(());
-        }
+        if states.is_empty() { return Ok(()); }
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
-            for (module, state) in snaps {
-                db.module_state.insert(module.to_string(), state.clone());
-            }
+            for (m, v) in states { db.module_state.insert(m.clone(), v.clone()); }
             return Ok(());
         }
-        let modules: Vec<String> = snaps.iter().map(|(m, _)| m.to_string()).collect();
-        let states: Vec<String> = snaps.iter().map(|(_, v)| v.to_string()).collect();
+        let modules: Vec<String> = states.iter().map(|(m, _)| m.clone()).collect();
+        let values: Vec<serde_json::Value> = states.iter().map(|(_, v)| v.clone()).collect();
         sqlx::query(
             r#"INSERT INTO module_state (module, state, updated_at)
-               SELECT r.module, r.state::jsonb, NOW()
-               FROM UNNEST($1::text[], $2::text[]) AS r(module, state)
+               SELECT m, s, NOW() FROM UNNEST($1::text[], $2::jsonb[]) AS t(m, s)
                ON CONFLICT (module) DO UPDATE
                SET state = EXCLUDED.state, updated_at = NOW()"#,
         )
         .bind(&modules)
-        .bind(&states)
+        .bind(&values)
         .exec_on(self)
         .await
         .map_err(|e| format!("save_module_states: {}", e))?;
@@ -1450,6 +1898,414 @@ impl WorldState {
                 .await
                 .map_err(|e| format!("load_module_state({}): {}", module, e))?;
         Ok(row.map(|r| r.0))
+    }
+
+    pub async fn load_tokenomics_state(&self) -> Result<TokenomicsState, String> {
+        match self.load_module_state(TOKENOMICS_STATE_KEY).await? {
+            Some(v) => TokenomicsState::from_json(&v),
+            None => Ok(TokenomicsState::default()),
+        }
+    }
+
+    pub async fn save_tokenomics_state(&self, s: &TokenomicsState) -> Result<(), String> {
+        self.save_module_state(TOKENOMICS_STATE_KEY, &s.to_json())
+            .await
+    }
+
+    /// Deterministically mint capped halving block rewards (98% proposer, 2% UBI pool)
+    /// and distribute transaction gas fees (30% UBI pool, 70% proposer; or after 50%
+    /// supply minted: 50% burn, 30% UBI pool, 20% proposer).
+    pub async fn apply_block_economics(
+        &self,
+        height: u64,
+        block_ts: i64,
+        proposer: &str,
+        total_tx_fees: u128,
+    ) -> Result<BlockEconomicsReceipt, String> {
+        if height == 0 {
+            return Ok(BlockEconomicsReceipt::default());
+        }
+        let mut tok = self.load_tokenomics_state().await?;
+        if height <= tok.last_reward_height {
+            return Ok(BlockEconomicsReceipt {
+                height,
+                ..BlockEconomicsReceipt::default()
+            });
+        }
+        if tok.genesis_timestamp == 0 {
+            tok.genesis_timestamp = block_ts;
+        }
+        let block_reward = capped_block_reward(height, tok.total_minted);
+        let (validator_reward, ubi_reward) = split_block_reward(block_reward);
+        tok.total_minted = tok.total_minted.saturating_add(block_reward);
+        tok.total_block_rewards = tok.total_block_rewards.saturating_add(block_reward);
+
+        let (validator_fees, ubi_fees, burned_fees) =
+            split_tx_fee(total_tx_fees, tok.total_minted);
+        tok.total_burned = tok.total_burned.saturating_add(burned_fees);
+        tok.total_ubi_funded = tok
+            .total_ubi_funded
+            .saturating_add(ubi_reward)
+            .saturating_add(ubi_fees);
+        tok.total_validator_fees = tok.total_validator_fees.saturating_add(validator_fees);
+        tok.last_reward_height = height;
+
+        let validator_credit = validator_reward.saturating_add(validator_fees);
+        if validator_credit > 0 && !proposer.trim().is_empty() {
+            self.add_balance(proposer, validator_credit).await?;
+        }
+        let ubi_credit = ubi_reward.saturating_add(ubi_fees);
+        if ubi_credit > 0 {
+            self.add_balance(UBI_POOL_ACCOUNT, ubi_credit).await?;
+        }
+        self.save_tokenomics_state(&tok).await?;
+
+        Ok(BlockEconomicsReceipt {
+            height,
+            block_reward,
+            validator_reward,
+            ubi_reward,
+            validator_fees,
+            ubi_fees,
+            burned_fees,
+        })
+    }
+
+    /// Route 1% of a smart contract deployment fee into `system:ubi-pool` (and 99% to `system:treasury`).
+    pub async fn apply_contract_deploy_fee(
+        &self,
+        deployer: &str,
+        deploy_fee: u128,
+    ) -> Result<(u128, u128), String> {
+        if deploy_fee == 0 {
+            return Ok((0, 0));
+        }
+        let ubi_cut = contract_deploy_ubi_fee(deploy_fee);
+        let treasury_cut = deploy_fee.saturating_sub(ubi_cut);
+        if ubi_cut > 0 {
+            self.transfer_balance(deployer, UBI_POOL_ACCOUNT, ubi_cut)
+                .await?;
+        }
+        if treasury_cut > 0 {
+            if let Err(e) = self
+                .transfer_balance(deployer, TREASURY_ACCOUNT, treasury_cut)
+                .await
+            {
+                if ubi_cut > 0 {
+                    let _ = self
+                        .transfer_balance(UBI_POOL_ACCOUNT, deployer, ubi_cut)
+                        .await;
+                }
+                return Err(e);
+            }
+        }
+        if ubi_cut > 0 {
+            let mut tok = self.load_tokenomics_state().await?;
+            tok.total_ubi_funded = tok.total_ubi_funded.saturating_add(ubi_cut);
+            self.save_tokenomics_state(&tok).await?;
+        }
+        Ok((ubi_cut, treasury_cut))
+    }
+
+    /// Public supply & emission metrics computed deterministically from `WorldState`.
+    pub async fn supply_summary(&self, now_ts: i64) -> Result<serde_json::Value, String> {
+        let tok = self.load_tokenomics_state().await?;
+        let tip = self.latest_block().await;
+        let tip_height = tip.as_ref().map(|b| b.height as u64).unwrap_or(0);
+        let genesis_ts = if tok.genesis_timestamp > 0 {
+            tok.genesis_timestamp
+        } else {
+            tip.as_ref().map(|b| b.ts).unwrap_or(now_ts)
+        };
+        let dev_fund_bal = self.get_balance(DEV_FUND_ACCOUNT).await.unwrap_or(0);
+        let ubi_pool_bal = self.get_balance(UBI_POOL_ACCOUNT).await.unwrap_or(0);
+        let (dev_unlocked, dev_locked) = dev_fund_vesting(genesis_ts, now_ts, dev_fund_bal);
+        let total_supply = tok.total_minted.saturating_sub(tok.total_burned);
+        let circulating_supply = total_supply
+            .saturating_sub(dev_locked)
+            .saturating_sub(ubi_pool_bal);
+        let next_height = tip_height.saturating_add(1);
+        let current_block_reward = capped_block_reward(next_height, tok.total_minted);
+        let halving_epoch = next_height.saturating_sub(1) / HALVING_INTERVAL_BLOCKS;
+        let deflation_active = tok.total_minted >= DEFLATION_THRESHOLD_SUPPLY;
+
+        Ok(serde_json::json!({
+            "decimals": NUSA_DECIMALS,
+            "unit": NUSA_UNIT.to_string(),
+            "max_supply": MAX_SUPPLY.to_string(),
+            "max_supply_nusa": (MAX_SUPPLY as f64) / (NUSA_UNIT as f64),
+            "total_minted": tok.total_minted.to_string(),
+            "total_burned": tok.total_burned.to_string(),
+            "total_supply": total_supply.to_string(),
+            "total_supply_nusa": (total_supply as f64) / (NUSA_UNIT as f64),
+            "circulating_supply": circulating_supply.to_string(),
+            "circulating_supply_nusa": (circulating_supply as f64) / (NUSA_UNIT as f64),
+            "dev_fund_balance": dev_fund_bal.to_string(),
+            "dev_fund_unlocked": dev_unlocked.to_string(),
+            "dev_fund_locked": dev_locked.to_string(),
+            "ubi_pool_balance": ubi_pool_bal.to_string(),
+            "ubi_pool_balance_nusa": (ubi_pool_bal as f64) / (NUSA_UNIT as f64),
+            "total_block_rewards": tok.total_block_rewards.to_string(),
+            "total_ubi_funded": tok.total_ubi_funded.to_string(),
+            "total_validator_fees": tok.total_validator_fees.to_string(),
+            "tip_height": tip_height,
+            "halving_interval_blocks": HALVING_INTERVAL_BLOCKS,
+            "halving_epoch": halving_epoch,
+            "current_block_reward": current_block_reward.to_string(),
+            "current_block_reward_nusa": (current_block_reward as f64) / (NUSA_UNIT as f64),
+            "deflation_threshold": DEFLATION_THRESHOLD_SUPPLY.to_string(),
+            "deflation_active": deflation_active,
+        }))
+    }
+
+    pub async fn load_ubi_state(&self) -> Result<UbiState, String> {
+        match self.load_module_state(UBI_STATE_KEY).await? {
+            Some(v) => UbiState::from_json(&v),
+            None => Ok(UbiState::default()),
+        }
+    }
+
+    pub async fn save_ubi_state(&self, s: &UbiState) -> Result<(), String> {
+        self.save_module_state(UBI_STATE_KEY, &s.to_json()).await
+    }
+
+    fn normalize_ubi_provider(raw: &str) -> Result<String, String> {
+        let p = raw.trim().to_ascii_lowercase();
+        match p.as_str() {
+            "worldid" | "world_id" | "world-id" => Ok("worldid".to_string()),
+            "gitcoin" | "gitcoin_passport" | "gitcoin-passport" => {
+                Ok("gitcoin_passport".to_string())
+            }
+            "registry" => Ok("registry".to_string()),
+            _ => Err(format!(
+                "Unsupported UBI verification provider '{}' (expected worldid, gitcoin_passport, or registry)",
+                raw
+            )),
+        }
+    }
+
+    /// Register or update a sybil-resistant UBI identity proof (`WorldID`, `Gitcoin Passport`, or `registry`).
+    pub async fn ubi_verify_identity(
+        &self,
+        address: &str,
+        provider: &str,
+        proof_id: &str,
+        now_ts: i64,
+    ) -> Result<serde_json::Value, String> {
+        let addr = address.trim();
+        if addr.is_empty() {
+            return Err("address is required".to_string());
+        }
+        let norm_provider = Self::normalize_ubi_provider(provider)?;
+        let clean_proof = proof_id.trim();
+        if clean_proof.is_empty() || clean_proof.len() > 128 {
+            return Err("proof_id must be 1..=128 characters".to_string());
+        }
+        let proof_key = format!("{}:{}", norm_provider, clean_proof);
+
+        let mut ubi = self.load_ubi_state().await?;
+        if let Some(existing_addr) = ubi.used_proof_ids.get(&proof_key) {
+            if existing_addr != addr {
+                return Err(format!(
+                    "Sybil check failed: proof '{}' is already bound to another address",
+                    proof_key
+                ));
+            }
+        }
+        ubi.used_proof_ids.insert(proof_key.clone(), addr.to_string());
+        let entry = ubi
+            .verified_identities
+            .entry(addr.to_string())
+            .or_insert_with(|| UbiIdentityRecord {
+                provider: norm_provider.clone(),
+                proof_id: clean_proof.to_string(),
+                verified_at: now_ts,
+                last_claim_ts: None,
+                last_claim_height: None,
+                total_claimed: 0,
+                claim_count: 0,
+            });
+        entry.provider = norm_provider.clone();
+        entry.proof_id = clean_proof.to_string();
+        if entry.verified_at == 0 {
+            entry.verified_at = now_ts;
+        }
+        self.save_ubi_state(&ubi).await?;
+        Ok(serde_json::json!({
+            "success": true,
+            "address": addr,
+            "provider": norm_provider,
+            "proof_id": clean_proof,
+            "verified_at": now_ts,
+        }))
+    }
+
+    /// Claim 5 NUSA from `system:ubi-pool` (1 claim per 24h per verified account, never overdrawing pool).
+    pub async fn ubi_claim(
+        &self,
+        address: &str,
+        provider: Option<&str>,
+        proof_id: Option<&str>,
+        now_ts: i64,
+        height: u64,
+    ) -> Result<serde_json::Value, String> {
+        let addr = address.trim();
+        if addr.is_empty() {
+            return Err("address is required".to_string());
+        }
+        let mut ubi = self.load_ubi_state().await?;
+        if !ubi.verified_identities.contains_key(addr) {
+            let require_op = std::env::var("UBI_REQUIRE_OPERATOR_VERIFY")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if require_op {
+                return Err(
+                    "Account is not verified in UBI registry (operator verification required)"
+                        .to_string(),
+                );
+            }
+            let raw_provider = provider.unwrap_or("").trim();
+            let raw_proof = proof_id.unwrap_or("").trim();
+            if raw_provider.is_empty() || raw_proof.len() < 6 || raw_proof.len() > 128 {
+                return Err(
+                    "Account not verified for UBI; provide WorldID/Gitcoin Passport proof_id (>= 6 chars) or register via /ubi/verify"
+                        .to_string(),
+                );
+            }
+            let norm_provider = Self::normalize_ubi_provider(raw_provider)?;
+            if norm_provider == "registry" {
+                return Err("registry provider requires /ubi/verify by operator".to_string());
+            }
+            let proof_key = format!("{}:{}", norm_provider, raw_proof);
+            if let Some(existing_addr) = ubi.used_proof_ids.get(&proof_key) {
+                if existing_addr != addr {
+                    return Err(format!(
+                        "Sybil check failed: proof '{}' is already bound to another address",
+                        proof_key
+                    ));
+                }
+            }
+            ubi.used_proof_ids.insert(proof_key, addr.to_string());
+            ubi.verified_identities.insert(
+                addr.to_string(),
+                UbiIdentityRecord {
+                    provider: norm_provider,
+                    proof_id: raw_proof.to_string(),
+                    verified_at: now_ts,
+                    last_claim_ts: None,
+                    last_claim_height: None,
+                    total_claimed: 0,
+                    claim_count: 0,
+                },
+            );
+        }
+
+        if let Some(rec) = ubi.verified_identities.get(addr) {
+            if let Some(last_ts) = rec.last_claim_ts {
+                let elapsed = now_ts.saturating_sub(last_ts);
+                if elapsed < UBI_COOLDOWN_SECS {
+                    let remaining = UBI_COOLDOWN_SECS - elapsed;
+                    return Err(format!(
+                        "UBI cooldown active: next claim available in {}s (at {})",
+                        remaining,
+                        last_ts + UBI_COOLDOWN_SECS
+                    ));
+                }
+            }
+        }
+
+        let pool_bal = self.get_balance(UBI_POOL_ACCOUNT).await.unwrap_or(0);
+        if pool_bal < UBI_CLAIM_AMOUNT {
+            return Err(format!(
+                "Insufficient UBI pool balance: has {}, needs {}",
+                pool_bal, UBI_CLAIM_AMOUNT
+            ));
+        }
+
+        let tx_hash = self
+            .transfer_balance(UBI_POOL_ACCOUNT, addr, UBI_CLAIM_AMOUNT)
+            .await?;
+
+        let (claim_count, total_user_claimed) = {
+            let rec = ubi
+                .verified_identities
+                .get_mut(addr)
+                .ok_or_else(|| "verified identity missing".to_string())?;
+            rec.last_claim_ts = Some(now_ts);
+            rec.last_claim_height = Some(height);
+            rec.total_claimed = rec.total_claimed.saturating_add(UBI_CLAIM_AMOUNT);
+            rec.claim_count = rec.claim_count.saturating_add(1);
+            (rec.claim_count, rec.total_claimed)
+        };
+        ubi.total_distributed = ubi.total_distributed.saturating_add(UBI_CLAIM_AMOUNT);
+        ubi.total_claims = ubi.total_claims.saturating_add(1);
+        self.save_ubi_state(&ubi).await?;
+
+        let remaining_pool = pool_bal.saturating_sub(UBI_CLAIM_AMOUNT);
+        Ok(serde_json::json!({
+            "success": true,
+            "address": addr,
+            "amount": UBI_CLAIM_AMOUNT.to_string(),
+            "amount_nusa": (UBI_CLAIM_AMOUNT as f64) / (NUSA_UNIT as f64),
+            "claim_count": claim_count,
+            "claim_streak": claim_count,
+            "user_total_claimed": total_user_claimed.to_string(),
+            "next_claim_ts": now_ts + UBI_COOLDOWN_SECS,
+            "cooldown_secs": UBI_COOLDOWN_SECS,
+            "pool_remaining": remaining_pool.to_string(),
+            "pool_remaining_nusa": (remaining_pool as f64) / (NUSA_UNIT as f64),
+            "transaction_hash": tx_hash,
+        }))
+    }
+
+    pub async fn ubi_pool_info(&self) -> Result<serde_json::Value, String> {
+        let ubi = self.load_ubi_state().await?;
+        let tok = self.load_tokenomics_state().await?;
+        let pool_bal = self.get_balance(UBI_POOL_ACCOUNT).await.unwrap_or(0);
+        Ok(serde_json::json!({
+            "pool_account": UBI_POOL_ACCOUNT,
+            "pool_balance": pool_bal.to_string(),
+            "pool_balance_nusa": (pool_bal as f64) / (NUSA_UNIT as f64),
+            "pool_remaining": pool_bal.to_string(),
+            "pool_remaining_nusa": (pool_bal as f64) / (NUSA_UNIT as f64),
+            "daily_claim_amount": UBI_CLAIM_AMOUNT.to_string(),
+            "daily_claim_amount_nusa": (UBI_CLAIM_AMOUNT as f64) / (NUSA_UNIT as f64),
+            "cooldown_secs": UBI_COOLDOWN_SECS,
+            "verified_accounts": ubi.verified_identities.len(),
+            "total_claims": ubi.total_claims,
+            "total_distributed": ubi.total_distributed.to_string(),
+            "total_distributed_nusa": (ubi.total_distributed as f64) / (NUSA_UNIT as f64),
+            "total_ubi_funded": tok.total_ubi_funded.to_string(),
+            "can_fund_claims": pool_bal / UBI_CLAIM_AMOUNT,
+        }))
+    }
+
+    pub async fn ubi_account_status(&self, address: &str, now_ts: i64) -> Result<serde_json::Value, String> {
+        let ubi = self.load_ubi_state().await?;
+        let pool_bal = self.get_balance(UBI_POOL_ACCOUNT).await.unwrap_or(0);
+        if let Some(rec) = ubi.verified_identities.get(address) {
+            let next_ts = rec.last_claim_ts.map(|t| t + UBI_COOLDOWN_SECS).unwrap_or(0);
+            let cooldown_remaining = if next_ts > now_ts { next_ts - now_ts } else { 0 };
+            Ok(serde_json::json!({
+                "address": address,
+                "verified": true,
+                "provider": rec.provider,
+                "verified_at": rec.verified_at,
+                "claim_count": rec.claim_count,
+                "total_claimed": rec.total_claimed.to_string(),
+                "last_claim_ts": rec.last_claim_ts,
+                "last_claim_height": rec.last_claim_height,
+                "next_claim_ts": next_ts,
+                "cooldown_remaining_secs": cooldown_remaining,
+                "eligible_now": cooldown_remaining == 0 && pool_bal >= UBI_CLAIM_AMOUNT,
+            }))
+        } else {
+            Ok(serde_json::json!({
+                "address": address,
+                "verified": false,
+                "eligible_now": false,
+            }))
+        }
     }
 
     /// Claim a signed-request nonce for `address` (phase 3 replay
@@ -1523,7 +2379,7 @@ impl WorldState {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            snapshots.sort_by(|a, b| a.0.cmp(&b.0));
+            snapshots.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             let mut accounts: Vec<(String, String, String, i64)> = db
                 .accounts
                 .iter()
@@ -1536,7 +2392,7 @@ impl WorldState {
                     )
                 })
                 .collect();
-            accounts.sort();
+            accounts.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             let validators = validators_hash_json(
                 &db.validator_stakes.values().cloned().collect::<Vec<_>>(),
                 &db.unbonding,
@@ -1549,88 +2405,91 @@ impl WorldState {
                 &validators,
             ));
         }
-        let snapshots: Vec<(String, serde_json::Value)> = sqlx::query_as(
-            "SELECT module, state FROM module_state ORDER BY module ASC",
+        let mut snapshots: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT module, state FROM module_state ORDER BY module COLLATE \"C\" ASC",
         )
         .fetch_all_on(self)
         .await
         .map_err(|e| format!("module_state_hash snapshots: {}", e))?;
-        // Perf (20 Dec): governance proposals/votes + validator
-        // stakes/unbonding/evidence in ONE query instead of five
-        // sequential ones (this runs on every block execution,
-        // speculative + apply, on every node). The structures fed
-        // to compute_module_state_hash are rebuilt identically:
-        // same fields, same ordering, same parsing (stake/amount
-        // text -> u128 unwrap_or(0), heights clamped at 0), so the
-        // resulting hash is unchanged.
+        snapshots.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         // Timestamps as epoch seconds: canonical regardless of the DB
         // session timezone (created/ends/executed are pinned to the
         // block timestamp at execution, phase 4).
-        let combined: (serde_json::Value,) = sqlx::query_as(
-            "SELECT jsonb_build_object(\
-             'proposals', COALESCE((SELECT jsonb_agg(row_to_json(p) ORDER BY p.id) FROM (\
-                 SELECT id, title, description, proposer, amount::text AS amount,\
-                        recipient, votes_for, votes_against, status,\
-                        EXTRACT(EPOCH FROM created_at)::bigint AS created_epoch,\
-                        EXTRACT(EPOCH FROM voting_ends_at)::bigint AS ends_epoch,\
-                        EXTRACT(EPOCH FROM executed_at)::bigint AS executed_epoch \
-                 FROM governance_proposals) p), '[]'::jsonb),\
-             'votes', COALESCE((SELECT jsonb_agg(row_to_json(v) ORDER BY v.proposal_id, v.voter) FROM (\
-                 SELECT proposal_id, voter, vote_for FROM governance_votes) v), '[]'::jsonb),\
-             'stakes', COALESCE((SELECT jsonb_agg(row_to_json(st) ORDER BY st.validator) FROM (\
-                 SELECT validator, stake::text AS stake, status, updated_height,\
-                        suspended_at_height FROM validator_stakes) st), '[]'::jsonb),\
-             'unbonding', COALESCE((SELECT jsonb_agg(row_to_json(u) ORDER BY u.validator, u.release_height, u.id) FROM (\
-                 SELECT id, validator, amount::text AS amount, release_height \
-                 FROM validator_unbonding) u), '[]'::jsonb),\
-             'evidence', COALESCE((SELECT jsonb_agg(evidence_hash ORDER BY evidence_hash)\
-                 FROM slashed_evidence), '[]'::jsonb))",
+        #[derive(FromRow)]
+        struct ProposalHashRow {
+            id: i64,
+            title: String,
+            description: String,
+            proposer: String,
+            amount: String,
+            recipient: Option<String>,
+            votes_for: i64,
+            votes_against: i64,
+            status: String,
+            created_epoch: i64,
+            ends_epoch: i64,
+            executed_epoch: Option<i64>,
+        }
+        let mut proposals: Vec<ProposalHashRow> = sqlx::query_as(
+            "SELECT id, title, description, proposer, amount::text AS amount, \
+             recipient, votes_for, votes_against, status, \
+             EXTRACT(EPOCH FROM created_at)::bigint AS created_epoch, \
+             EXTRACT(EPOCH FROM voting_ends_at)::bigint AS ends_epoch, \
+             EXTRACT(EPOCH FROM executed_at)::bigint AS executed_epoch \
+             FROM governance_proposals ORDER BY id ASC",
         )
-        .fetch_one_on(self)
+        .fetch_all_on(self)
         .await
-        .map_err(|e| format!("module_state_hash combined: {}", e))?;
-        let combined = combined.0;
-        let arr = |key: &str| -> Vec<serde_json::Value> {
-            combined.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default()
-        };
+        .map_err(|e| format!("module_state_hash proposals: {}", e))?;
+        proposals.sort_by_key(|p| p.id);
+        let mut votes: Vec<(i64, String, bool)> = sqlx::query_as(
+            "SELECT proposal_id, voter, vote_for FROM governance_votes \
+             ORDER BY proposal_id ASC, voter COLLATE \"C\" ASC",
+        )
+        .fetch_all_on(self)
+        .await
+        .map_err(|e| format!("module_state_hash votes: {}", e))?;
+        votes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_bytes().cmp(b.1.as_bytes())));
         let governance = serde_json::json!({
-            "proposals": arr("proposals").iter().map(|p| serde_json::json!({
-                "id": p["id"], "title": p["title"], "description": p["description"],
-                "proposer": p["proposer"], "amount": p["amount"],
-                "recipient": p["recipient"], "votes_for": p["votes_for"],
-                "votes_against": p["votes_against"], "status": p["status"],
-                "created_at": p["created_epoch"], "voting_ends_at": p["ends_epoch"],
-                "executed_at": p["executed_epoch"],
+            "proposals": proposals.iter().map(|p| serde_json::json!({
+                "id": p.id, "title": p.title, "description": p.description,
+                "proposer": p.proposer, "amount": p.amount,
+                "recipient": p.recipient, "votes_for": p.votes_for,
+                "votes_against": p.votes_against, "status": p.status,
+                "created_at": p.created_epoch, "voting_ends_at": p.ends_epoch,
+                "executed_at": p.executed_epoch,
             })).collect::<Vec<_>>(),
-            "votes": arr("votes").iter().map(|v| serde_json::json!({
-                "proposal_id": v["proposal_id"], "voter": v["voter"],
-                "vote_for": v["vote_for"],
+            "votes": votes.iter().map(|(pid, voter, vote_for)| serde_json::json!({
+                "proposal_id": pid, "voter": voter, "vote_for": vote_for,
             })).collect::<Vec<_>>(),
         });
-        let accounts: Vec<(String, String, String, i64)> = sqlx::query_as(
+        let mut accounts: Vec<(String, String, String, i64)> = sqlx::query_as(
             "SELECT address, balance::text, nonce::text, sequence \
-             FROM accounts ORDER BY address ASC",
+             FROM accounts ORDER BY address COLLATE \"C\" ASC",
         )
         .fetch_all_on(self)
         .await
         .map_err(|e| format!("module_state_hash accounts: {}", e))?;
+        accounts.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         // Phase 5: validator stakes/unbonding/slashed-evidence are
         // replicated state and part of the committed hash.
-        let stakes: Vec<ValidatorStake> = arr("stakes").iter().map(|st| ValidatorStake {
-            validator: st["validator"].as_str().unwrap_or_default().to_string(),
-            stake: st["stake"].as_str().unwrap_or_default().parse().unwrap_or(0),
-            status: st["status"].as_str().unwrap_or_default().to_string(),
-            updated_height: st["updated_height"].as_i64().unwrap_or(0).max(0) as u64,
-            suspended_at_height: st["suspended_at_height"].as_i64().map(|h| h.max(0) as u64),
-        }).collect();
-        let unbonding: Vec<UnbondingEntry> = arr("unbonding").iter().map(|u| UnbondingEntry {
-            validator: u["validator"].as_str().unwrap_or_default().to_string(),
-            amount: u["amount"].as_str().unwrap_or_default().parse().unwrap_or(0),
-            release_height: u["release_height"].as_i64().unwrap_or(0).max(0) as u64,
-        }).collect();
-        let evidence: Vec<String> = arr("evidence").iter()
-            .filter_map(|e| e.as_str().map(|s| s.to_string()))
-            .collect();
+        let mut stakes = self.list_validator_stakes().await?;
+        stakes.sort_by(|a, b| a.validator.as_bytes().cmp(b.validator.as_bytes()));
+        let mut unbonding = self.list_unbonding().await?;
+        unbonding.sort_by(|a, b| {
+            a.validator
+                .as_bytes()
+                .cmp(b.validator.as_bytes())
+                .then_with(|| a.release_height.cmp(&b.release_height))
+                .then_with(|| a.amount.cmp(&b.amount))
+        });
+        let mut evidence: Vec<String> = sqlx::query_scalar(
+            "SELECT evidence_hash FROM slashed_evidence ORDER BY evidence_hash COLLATE \"C\" ASC",
+        )
+        .fetch_all_on(self)
+        .await
+        .map_err(|e| format!("module_state_hash evidence: {}", e))?;
+        evidence.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         let validators = validators_hash_json(&stakes, &unbonding, &evidence);
         Ok(crate::core::module_log::compute_module_state_hash(
             &snapshots,
@@ -1910,6 +2769,45 @@ impl WorldState {
         row.balance.to_u128()
     }
 
+    pub async fn get_balance_and_sequence(
+        &self,
+        address: &str,
+    ) -> Option<(Option<u128>, u64)> {
+        if let Some(db) = self.mem() {
+            let db = db.lock().unwrap();
+            return db.accounts.get(address).map(|a| (Some(a.balance), a.sequence));
+        }
+        let row = sqlx::query_as::<_, AccountRow>(
+            r#"SELECT balance, nonce, sequence FROM accounts WHERE address = $1"#,
+        )
+        .bind(address)
+        .fetch_optional_on(self)
+        .await
+        .ok()??;
+        Some((row.balance.to_u128(), row.sequence.max(0) as u64))
+    }
+
+    pub async fn get_block_by_hash(&self, hash: &str) -> Option<BlockInfo> {
+        if let Some(db) = self.mem() {
+            let db = db.lock().unwrap();
+            return db.blocks.iter().find(|b| b.hash == hash).cloned();
+        }
+        let row = sqlx::query_as::<_, BlockRow>(
+            r#"SELECT height, hash, prev_hash, ts, tx_count FROM blocks WHERE hash = $1"#
+        )
+        .bind(hash)
+        .fetch_optional_on(self)
+        .await
+        .ok()??;
+        Some(BlockInfo {
+            height: row.height.max(0) as u128,
+            hash: row.hash,
+            prev_hash: row.prev_hash,
+            ts: row.ts,
+            tx_count: row.tx_count,
+        })
+    }
+
     /// Add balance to account (mining rewards, dev faucet).
     /// Creates the account if it does not exist yet.
     pub async fn add_balance(&self, address: &str, amount: u128) -> Result<(), String> {
@@ -1970,27 +2868,6 @@ impl WorldState {
         .ok()??;
 
         Some(row.sequence.max(0) as u64)
-    }
-
-    /// Perf (20 Dec): balance + sequence in one query (admission
-    /// previously issued two). Returns None if the account does not
-    /// exist, matching get_balance/get_sequence.
-    pub async fn get_balance_and_sequence(
-        &self,
-        address: &str,
-    ) -> Option<(Option<u128>, u64)> {
-        if let Some(db) = self.mem() {
-            let db = db.lock().unwrap();
-            return db.accounts.get(address).map(|a| (Some(a.balance), a.sequence));
-        }
-        let row = sqlx::query_as::<_, AccountRow>(
-            r#"SELECT balance, nonce, sequence FROM accounts WHERE address = $1"#,
-        )
-        .bind(address)
-        .fetch_optional_on(self)
-        .await
-        .ok()??;
-        Some((row.balance.to_u128(), row.sequence.max(0) as u64))
     }
 
     pub async fn transfer_balance(&self, from: &str, to: &str, amount: u128) -> Result<String, String> {
@@ -2210,49 +3087,55 @@ impl WorldState {
             }
             return Ok(());
         }
-        // Perf (20 Dec): one batched INSERT per chunk instead of one
-        // query per tx. ON CONFLICT DO NOTHING semantics unchanged
-        // (duplicate hashes, in-batch or pre-existing, are skipped).
-        let pairs: Vec<_> = txs.iter().zip(receipts.iter()).collect();
-        for chunk in pairs.chunks(500) {
-            let hashes: Vec<String> = chunk.iter().map(|(tx, _)| tx.hash.clone()).collect();
-            let heights: Vec<i64> = chunk.iter().map(|_| height as i64).collect();
-            let froms: Vec<String> = chunk.iter().map(|(tx, _)| tx.from.clone()).collect();
-            let tos: Vec<String> = chunk.iter().map(|(tx, _)| tx.to.clone()).collect();
-            let amounts: Vec<String> = chunk.iter().map(|(tx, _)| tx.amount.to_string()).collect();
-            let fees: Vec<String> = chunk.iter().map(|(tx, _)| tx.fee.to_string()).collect();
-            let sequences: Vec<i64> = chunk.iter().map(|(tx, _)| tx.sequence as i64).collect();
-            let statuses: Vec<String> = chunk.iter()
-                .map(|(_, r)| if r.status { "success".to_string() } else { "failed".to_string() })
-                .collect();
-            let tss: Vec<i64> = chunk.iter().map(|(_, r)| r.ts).collect();
-            sqlx::query(
-                r#"
-                INSERT INTO transactions
-                  (hash, height, from_addr, to_addr, amount, fee, sequence, status, ts)
-                SELECT r.hash, r.height, r.from_addr, r.to_addr,
-                       r.amount::numeric, r.fee::numeric, r.sequence, r.status, r.ts
-                FROM UNNEST($1::text[], $2::bigint[], $3::text[], $4::text[],
-                            $5::text[], $6::text[], $7::bigint[], $8::text[],
-                            $9::bigint[])
-                     AS r(hash, height, from_addr, to_addr, amount, fee,
-                          sequence, status, ts)
-                ON CONFLICT (hash) DO NOTHING
-                "#
-            )
-            .bind(&hashes)
-            .bind(&heights)
-            .bind(&froms)
-            .bind(&tos)
-            .bind(&amounts)
-            .bind(&fees)
-            .bind(&sequences)
-            .bind(&statuses)
-            .bind(&tss)
-            .exec_on(self)
-            .await
-            .map_err(|e| e.to_string())?;
+        if txs.is_empty() || receipts.is_empty() {
+            return Ok(());
         }
+        let n = txs.len().min(receipts.len());
+        let mut hashes = Vec::with_capacity(n);
+        let mut heights = Vec::with_capacity(n);
+        let mut from_addrs = Vec::with_capacity(n);
+        let mut to_addrs = Vec::with_capacity(n);
+        let mut amounts = Vec::with_capacity(n);
+        let mut fees = Vec::with_capacity(n);
+        let mut sequences = Vec::with_capacity(n);
+        let mut statuses = Vec::with_capacity(n);
+        let mut timestamps = Vec::with_capacity(n);
+        for (tx, receipt) in txs.iter().zip(receipts.iter()) {
+            hashes.push(tx.hash.clone());
+            heights.push(height as i64);
+            from_addrs.push(tx.from.clone());
+            to_addrs.push(tx.to.clone());
+            amounts.push(tx.amount.to_string());
+            fees.push(tx.fee.to_string());
+            sequences.push(tx.sequence as i64);
+            statuses.push(if receipt.status { "success" } else { "failed" }.to_string());
+            timestamps.push(receipt.ts);
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO transactions
+              (hash, height, from_addr, to_addr, amount, fee, sequence, status, ts)
+            SELECT u.hash, u.height, u.from_addr, u.to_addr,
+                   u.amount::numeric, u.fee::numeric, u.sequence, u.status, u.ts
+            FROM UNNEST(
+              $1::text[], $2::bigint[], $3::text[], $4::text[],
+              $5::text[], $6::text[], $7::bigint[], $8::text[], $9::bigint[]
+            ) AS u(hash, height, from_addr, to_addr, amount, fee, sequence, status, ts)
+            ON CONFLICT (hash) DO NOTHING
+            "#,
+        )
+        .bind(&hashes)
+        .bind(&heights)
+        .bind(&from_addrs)
+        .bind(&to_addrs)
+        .bind(&amounts)
+        .bind(&fees)
+        .bind(&sequences)
+        .bind(&statuses)
+        .bind(&timestamps)
+        .exec_on(self)
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -2265,29 +3148,6 @@ impl WorldState {
             r#"SELECT height, hash, prev_hash, ts, tx_count FROM blocks WHERE height = $1"#
         )
         .bind(height as i64)
-        .fetch_optional_on(self)
-        .await
-        .ok()??;
-        Some(BlockInfo {
-            height: row.height.max(0) as u128,
-            hash: row.hash,
-            prev_hash: row.prev_hash,
-            ts: row.ts,
-            tx_count: row.tx_count,
-        })
-    }
-
-    /// Additive lookup for the Ethereum RPC adapter
-    /// (eth_getBlockByHash); read-only.
-    pub async fn get_block_by_hash(&self, hash: &str) -> Option<BlockInfo> {
-        if let Some(db) = self.mem() {
-            let db = db.lock().unwrap();
-            return db.blocks.iter().find(|b| b.hash == hash).cloned();
-        }
-        let row = sqlx::query_as::<_, BlockRow>(
-            r#"SELECT height, hash, prev_hash, ts, tx_count FROM blocks WHERE hash = $1"#
-        )
-        .bind(hash)
         .fetch_optional_on(self)
         .await
         .ok()??;
@@ -2560,8 +3420,9 @@ struct PgSnapshot {
     pending: Vec<(String, serde_json::Value, String)>,
     // op_id,height,idx,success,http_status,response,signer,path
     receipts: Vec<(String, i64, i64, bool, i32, serde_json::Value, String, String)>,
-    stakes: Vec<(String, String, String, i64, Option<i64>)>,
-    unbonding: Vec<(i64, String, String, i64)>,
+    // validator,stake,status,updated_height,suspended_at_height,jailed,jailed_at_height,signed_w,missed_w
+    stakes: Vec<(String, String, String, i64, Option<i64>, bool, Option<i64>, i64, i64)>,
+    unbonding: Vec<(i64, String, String, i64, bool)>,
     evidence: Vec<(String, String, i64)>,
     epochs: Vec<(i64, serde_json::Value, i64, serde_json::Value)>,
 }
@@ -2578,10 +3439,11 @@ fn validators_hash_json(
     stakes.sort_by(|a, b| a.validator.cmp(&b.validator));
     let mut unbonding: Vec<&UnbondingEntry> = unbonding.iter().collect();
     unbonding.sort_by(|a, b| {
-        (&a.validator, a.release_height, a.amount).cmp(&(
+        (&a.validator, a.release_height, a.amount, a.slashed).cmp(&(
             &b.validator,
             b.release_height,
             b.amount,
+            b.slashed,
         ))
     });
     let mut evidence: Vec<&String> = evidence.iter().collect();
@@ -2591,10 +3453,14 @@ fn validators_hash_json(
             "validator": s.validator, "stake": s.stake.to_string(),
             "status": s.status, "updated_height": s.updated_height,
             "suspended_at_height": s.suspended_at_height,
+            "jailed": s.jailed,
+            "jailed_at_height": s.jailed_at_height,
+            "signed_blocks_window": s.signed_blocks_window,
+            "missed_blocks_window": s.missed_blocks_window,
         })).collect::<Vec<_>>(),
         "unbonding": unbonding.iter().map(|u| serde_json::json!({
             "validator": u.validator, "amount": u.amount.to_string(),
-            "release_height": u.release_height,
+            "release_height": u.release_height, "slashed": u.slashed,
         })).collect::<Vec<_>>(),
         "slashed_evidence": evidence,
     })
@@ -2667,10 +3533,10 @@ impl WorldState {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             return Ok(out);
         }
-        sqlx::query_as("SELECT module, state FROM module_state ORDER BY module ASC")
+        sqlx::query_as("SELECT module, state FROM module_state ORDER BY module COLLATE \"C\" ASC")
             .fetch_all_on(self)
             .await
             .map_err(|e| format!("load_all_module_states: {}", e))
@@ -2727,10 +3593,11 @@ impl WorldState {
             ),
             stakes: q!(
                 "SELECT validator, stake::text, status, updated_height, \
-                 suspended_at_height FROM validator_stakes"
+                 suspended_at_height, jailed, jailed_at_height, \
+                 signed_blocks_window, missed_blocks_window FROM validator_stakes"
             ),
             unbonding: q!(
-                "SELECT id, validator, amount::text, release_height FROM validator_unbonding"
+                "SELECT id, validator, amount::text, release_height, slashed FROM validator_unbonding"
             ),
             evidence: q!("SELECT evidence_hash, validator, height FROM slashed_evidence"),
             epochs: q!(
@@ -2855,21 +3722,34 @@ impl WorldState {
                     .bind(b.3)
                     .bind(b.4));
                 }
-                for t in &s.transactions {
+                if !s.transactions.is_empty() {
+                    let hashes: Vec<&str> = s.transactions.iter().map(|t| t.0.as_str()).collect();
+                    let heights: Vec<i64> = s.transactions.iter().map(|t| t.1).collect();
+                    let froms: Vec<&str> = s.transactions.iter().map(|t| t.2.as_str()).collect();
+                    let tos: Vec<&str> = s.transactions.iter().map(|t| t.3.as_str()).collect();
+                    let amounts: Vec<&str> = s.transactions.iter().map(|t| t.4.as_str()).collect();
+                    let fees: Vec<&str> = s.transactions.iter().map(|t| t.5.as_str()).collect();
+                    let seqs: Vec<i64> = s.transactions.iter().map(|t| t.6).collect();
+                    let statuses: Vec<&str> = s.transactions.iter().map(|t| t.7.as_str()).collect();
+                    let tss: Vec<i64> = s.transactions.iter().map(|t| t.8).collect();
                     exec!(sqlx::query(
                         "INSERT INTO transactions (hash, height, from_addr, to_addr, \
-                         amount, fee, sequence, status, ts) VALUES \
-                         ($1,$2,$3,$4,$5::numeric,$6::numeric,$7,$8,$9)"
+                         amount, fee, sequence, status, ts) \
+                         SELECT u.hash, u.height, u.from_addr, u.to_addr, \
+                         u.amount::numeric, u.fee::numeric, u.sequence, u.status, u.ts \
+                         FROM UNNEST($1::text[], $2::bigint[], $3::text[], $4::text[], \
+                         $5::text[], $6::text[], $7::bigint[], $8::text[], $9::bigint[]) \
+                         AS u(hash, height, from_addr, to_addr, amount, fee, sequence, status, ts)"
                     )
-                    .bind(&t.0)
-                    .bind(t.1)
-                    .bind(&t.2)
-                    .bind(&t.3)
-                    .bind(&t.4)
-                    .bind(&t.5)
-                    .bind(t.6)
-                    .bind(&t.7)
-                    .bind(t.8));
+                    .bind(&hashes)
+                    .bind(&heights)
+                    .bind(&froms)
+                    .bind(&tos)
+                    .bind(&amounts)
+                    .bind(&fees)
+                    .bind(&seqs)
+                    .bind(&statuses)
+                    .bind(&tss));
                 }
                 for (height, payload) in &s.block_data {
                     exec!(sqlx::query(
@@ -2887,42 +3767,61 @@ impl WorldState {
                     .bind(payload)
                     .bind(status));
                 }
-                for r in &s.receipts {
+                if !s.receipts.is_empty() {
+                    let op_ids: Vec<&str> = s.receipts.iter().map(|r| r.0.as_str()).collect();
+                    let heights: Vec<i64> = s.receipts.iter().map(|r| r.1).collect();
+                    let idxs: Vec<i64> = s.receipts.iter().map(|r| r.2).collect();
+                    let successes: Vec<bool> = s.receipts.iter().map(|r| r.3).collect();
+                    let statuses: Vec<i32> = s.receipts.iter().map(|r| r.4).collect();
+                    let responses: Vec<String> =
+                        s.receipts.iter().map(|r| r.5.to_string()).collect();
+                    let signers: Vec<&str> = s.receipts.iter().map(|r| r.6.as_str()).collect();
+                    let paths: Vec<&str> = s.receipts.iter().map(|r| r.7.as_str()).collect();
                     exec!(sqlx::query(
                         "INSERT INTO module_receipts (op_id, height, idx, success, \
-                         http_status, response, signer, path) VALUES \
-                         ($1,$2,$3,$4,$5,$6,$7,$8)"
+                         http_status, response, signer, path) \
+                         SELECT u.op_id, u.height, u.idx, u.success, u.http_status, \
+                         u.response::jsonb, u.signer, u.path \
+                         FROM UNNEST($1::text[], $2::bigint[], $3::bigint[], $4::boolean[], \
+                         $5::int[], $6::text[], $7::text[], $8::text[]) \
+                         AS u(op_id, height, idx, success, http_status, response, signer, path)"
                     )
-                    .bind(&r.0)
-                    .bind(r.1)
-                    .bind(r.2)
-                    .bind(r.3)
-                    .bind(r.4)
-                    .bind(&r.5)
-                    .bind(&r.6)
-                    .bind(&r.7));
+                    .bind(&op_ids)
+                    .bind(&heights)
+                    .bind(&idxs)
+                    .bind(&successes)
+                    .bind(&statuses)
+                    .bind(&responses)
+                    .bind(&signers)
+                    .bind(&paths));
                 }
                 for st in &s.stakes {
                     exec!(sqlx::query(
                         "INSERT INTO validator_stakes (validator, stake, status, \
-                         updated_height, suspended_at_height) \
-                         VALUES ($1,$2::numeric,$3,$4,$5)"
+                         updated_height, suspended_at_height, jailed, jailed_at_height, \
+                         signed_blocks_window, missed_blocks_window) \
+                         VALUES ($1,$2::numeric,$3,$4,$5,$6,$7,$8,$9)"
                     )
                     .bind(&st.0)
                     .bind(&st.1)
                     .bind(&st.2)
                     .bind(st.3)
-                    .bind(st.4));
+                    .bind(st.4)
+                    .bind(st.5)
+                    .bind(st.6)
+                    .bind(st.7)
+                    .bind(st.8));
                 }
                 for u in &s.unbonding {
                     exec!(sqlx::query(
                         "INSERT INTO validator_unbonding (id, validator, amount, \
-                         release_height) VALUES ($1,$2,$3::numeric,$4)"
+                         release_height, slashed) VALUES ($1,$2,$3::numeric,$4,$5)"
                     )
                     .bind(u.0)
                     .bind(&u.1)
                     .bind(&u.2)
-                    .bind(u.3));
+                    .bind(u.3)
+                    .bind(u.4));
                 }
                 for e in &s.evidence {
                     exec!(sqlx::query(
@@ -2963,25 +3862,679 @@ impl WorldState {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ExportedAccount {
+    pub address: String,
+    pub balance: String,
+    pub nonce: String,
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ExportedValidatorStake {
+    pub validator: String,
+    pub stake: String,
+    pub status: String,
+    pub updated_height: u64,
+    pub suspended_at_height: Option<u64>,
+    #[serde(default)]
+    pub jailed: bool,
+    #[serde(default)]
+    pub jailed_at_height: Option<u64>,
+    #[serde(default)]
+    pub signed_blocks_window: u64,
+    #[serde(default)]
+    pub missed_blocks_window: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ExportedUnbondingEntry {
+    pub validator: String,
+    pub amount: String,
+    pub release_height: u64,
+    #[serde(default)]
+    pub slashed: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ExportedValidatorEpoch {
+    pub epoch: u64,
+    pub validators: Vec<String>,
+    pub weights: BTreeMap<String, String>,
+    pub suspended: Vec<String>,
+    pub effective_height: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ExportedGovernanceProposal {
+    pub id: i64,
+    pub title: String,
+    pub description: String,
+    pub proposer: String,
+    pub amount: String,
+    pub recipient: Option<String>,
+    pub votes_for: i64,
+    pub votes_against: i64,
+    pub status: String,
+    pub created_at: String,
+    pub voting_ends_at: String,
+    pub executed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ExportedGovernanceVote {
+    pub id: i64,
+    pub proposal_id: i64,
+    pub voter: String,
+    pub vote_for: bool,
+    pub created_at: String,
+}
+
+/// Self-contained finalized state snapshot used for Fast State-Sync across peers
+/// and `/state/snapshot/export` + `/state/snapshot/import`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExportedStateSnapshot {
+    pub version: u32,
+    pub chain_id: u32,
+    pub height: u64,
+    pub block_hash: String,
+    pub prev_hash: String,
+    pub timestamp: i64,
+    pub module_state_hash_post: String,
+    pub accounts: Vec<ExportedAccount>,
+    pub module_states: Vec<(String, serde_json::Value)>,
+    pub auth_nonces: Vec<(String, u64)>,
+    pub validator_stakes: Vec<ExportedValidatorStake>,
+    pub unbonding: Vec<ExportedUnbondingEntry>,
+    pub slashed_evidence: Vec<String>,
+    pub validator_epochs: Vec<ExportedValidatorEpoch>,
+    #[serde(default)]
+    pub governance_proposals: Vec<ExportedGovernanceProposal>,
+    #[serde(default)]
+    pub governance_votes: Vec<ExportedGovernanceVote>,
+    /// Certified `+2/3` precommit votes authorizing `(height, block_hash)`.
+    #[serde(default)]
+    pub precommits: Vec<serde_json::Value>,
+    /// Block header fields required to recompute `block_hash` during certified snapshot verification.
+    #[serde(default)]
+    pub proposer: String,
+    #[serde(default)]
+    pub module_state_hash_prev: String,
+    #[serde(default)]
+    pub tx_hashes: Vec<String>,
+    #[serde(default)]
+    pub module_op_ids: Vec<String>,
+    #[serde(default)]
+    pub last_commit_signers: Vec<String>,
+}
+
 impl WorldState {
-    // ---- Phase 5: persisted pending module ops + receipts ----
+    /// Export a canonical, deterministic finalized snapshot of replicated chain state
+    /// at the current tip, bound to `module_state_hash()` and `precommits`.
+    pub async fn export_state_snapshot(
+        &self,
+        precommits: Vec<serde_json::Value>,
+    ) -> Result<ExportedStateSnapshot, String> {
+        if self.ambient_tx_active() {
+            return Err("export_state_snapshot refused inside ambient block tx".to_string());
+        }
+        let tip = self
+            .latest_block()
+            .await
+            .ok_or_else(|| "no tip block available to export snapshot".to_string())?;
+        let state_hash = self.module_state_hash().await?;
+        let chain_id = crate::core::nusa_tx::active_chain_id();
+
+        if let Some(db) = self.mem() {
+            let db = db.lock().unwrap();
+            let mut accounts: Vec<ExportedAccount> = db
+                .accounts
+                .iter()
+                .map(|(addr, a)| ExportedAccount {
+                    address: addr.clone(),
+                    balance: a.balance.to_string(),
+                    nonce: a.nonce.to_string(),
+                    sequence: a.sequence,
+                })
+                .collect();
+            accounts.sort_by(|a, b| a.address.as_bytes().cmp(b.address.as_bytes()));
+
+            let mut module_states: Vec<(String, serde_json::Value)> = db
+                .module_state
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            module_states.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+            let mut auth_nonces: Vec<(String, u64)> = db.auth_nonces.iter().cloned().collect();
+            auth_nonces.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()).then(a.1.cmp(&b.1)));
+
+            let mut validator_stakes: Vec<ExportedValidatorStake> = db
+                .validator_stakes
+                .values()
+                .map(|s| ExportedValidatorStake {
+                    validator: s.validator.clone(),
+                    stake: s.stake.to_string(),
+                    status: s.status.clone(),
+                    updated_height: s.updated_height,
+                    suspended_at_height: s.suspended_at_height,
+                    jailed: s.jailed,
+                    jailed_at_height: s.jailed_at_height,
+                    signed_blocks_window: s.signed_blocks_window,
+                    missed_blocks_window: s.missed_blocks_window,
+                })
+                .collect();
+            validator_stakes.sort_by(|a, b| a.validator.as_bytes().cmp(b.validator.as_bytes()));
+
+            let mut unbonding: Vec<ExportedUnbondingEntry> = db
+                .unbonding
+                .iter()
+                .map(|u| ExportedUnbondingEntry {
+                    validator: u.validator.clone(),
+                    amount: u.amount.to_string(),
+                    release_height: u.release_height,
+                    slashed: u.slashed,
+                })
+                .collect();
+            unbonding.sort_by(|a, b| {
+                a.validator
+                    .as_bytes()
+                    .cmp(b.validator.as_bytes())
+                    .then(a.release_height.cmp(&b.release_height))
+            });
+
+            let mut slashed_evidence: Vec<String> = db.slashed_evidence.iter().cloned().collect();
+            slashed_evidence.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+
+            let mut validator_epochs: Vec<ExportedValidatorEpoch> = db
+                .validator_epochs
+                .values()
+                .map(|e| ExportedValidatorEpoch {
+                    epoch: e.epoch,
+                    validators: e.validators.clone(),
+                    weights: e
+                        .weights
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.to_string()))
+                        .collect(),
+                    suspended: e.suspended.clone(),
+                    effective_height: e.effective_height,
+                })
+                .collect();
+            validator_epochs.sort_by_key(|e| e.epoch);
+
+            return Ok(ExportedStateSnapshot {
+                version: 1,
+                chain_id,
+                height: tip.height as u64,
+                block_hash: tip.hash,
+                prev_hash: tip.prev_hash,
+                timestamp: tip.ts,
+                module_state_hash_post: state_hash,
+                accounts,
+                module_states,
+                auth_nonces,
+                validator_stakes,
+                unbonding,
+                slashed_evidence,
+                validator_epochs,
+                governance_proposals: Vec::new(),
+                governance_votes: Vec::new(),
+                precommits,
+                proposer: String::new(),
+                module_state_hash_prev: String::new(),
+                tx_hashes: Vec::new(),
+                module_op_ids: Vec::new(),
+                last_commit_signers: Vec::new(),
+            });
+        }
+
+        let snap = match self.snapshot_state().await?.inner {
+            SnapshotInner::Pg(pg) => *pg,
+            SnapshotInner::Memory(_) => return Err("unexpected snapshot backend".to_string()),
+        };
+
+        let mut accounts: Vec<ExportedAccount> = snap
+            .accounts
+            .into_iter()
+            .map(|(address, balance, nonce, sequence)| ExportedAccount {
+                address,
+                balance,
+                nonce,
+                sequence: sequence.max(0) as u64,
+            })
+            .collect();
+        accounts.sort_by(|a, b| a.address.as_bytes().cmp(b.address.as_bytes()));
+
+        let mut module_states = snap.module_state;
+        module_states.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+        let mut auth_nonces: Vec<(String, u64)> = snap
+            .auth_nonces
+            .into_iter()
+            .map(|(a, n)| (a, n.max(0) as u64))
+            .collect();
+        auth_nonces.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()).then(a.1.cmp(&b.1)));
+
+        let mut validator_stakes: Vec<ExportedValidatorStake> = snap
+            .stakes
+            .into_iter()
+            .map(|s| ExportedValidatorStake {
+                validator: s.0,
+                stake: s.1,
+                status: s.2,
+                updated_height: s.3.max(0) as u64,
+                suspended_at_height: s.4.map(|h| h.max(0) as u64),
+                jailed: s.5,
+                jailed_at_height: s.6.map(|h| h.max(0) as u64),
+                signed_blocks_window: s.7.max(0) as u64,
+                missed_blocks_window: s.8.max(0) as u64,
+            })
+            .collect();
+        validator_stakes.sort_by(|a, b| a.validator.as_bytes().cmp(b.validator.as_bytes()));
+
+        let mut unbonding: Vec<ExportedUnbondingEntry> = snap
+            .unbonding
+            .into_iter()
+            .map(|u| ExportedUnbondingEntry {
+                validator: u.1,
+                amount: u.2,
+                release_height: u.3.max(0) as u64,
+                slashed: u.4,
+            })
+            .collect();
+        unbonding.sort_by(|a, b| {
+            a.validator
+                .as_bytes()
+                .cmp(b.validator.as_bytes())
+                .then(a.release_height.cmp(&b.release_height))
+        });
+
+        let mut slashed_evidence: Vec<String> =
+            snap.evidence.into_iter().map(|e| e.0).collect();
+        slashed_evidence.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+
+        let mut validator_epochs: Vec<ExportedValidatorEpoch> = snap
+            .epochs
+            .into_iter()
+            .map(|(epoch, vals_json, eff_h, weights_json)| {
+                let validators: Vec<String> =
+                    serde_json::from_value(vals_json).unwrap_or_default();
+                let (weights_map, suspended) = parse_epoch_weights_json(&weights_json);
+                let weights = weights_map
+                    .into_iter()
+                    .map(|(k, v)| (k, v.to_string()))
+                    .collect();
+                ExportedValidatorEpoch {
+                    epoch: epoch.max(0) as u64,
+                    validators,
+                    weights,
+                    suspended,
+                    effective_height: eff_h.max(0) as u64,
+                }
+            })
+            .collect();
+        validator_epochs.sort_by_key(|e| e.epoch);
+
+        let governance_proposals = snap
+            .proposals
+            .into_iter()
+            .map(|p| ExportedGovernanceProposal {
+                id: p.0,
+                title: p.1,
+                description: p.2,
+                proposer: p.3,
+                amount: p.4,
+                recipient: p.5,
+                votes_for: p.6,
+                votes_against: p.7,
+                status: p.8,
+                created_at: p.9,
+                voting_ends_at: p.10,
+                executed_at: p.11,
+            })
+            .collect();
+        let governance_votes = snap
+            .votes
+            .into_iter()
+            .map(|v| ExportedGovernanceVote {
+                id: v.0,
+                proposal_id: v.1,
+                voter: v.2,
+                vote_for: v.3,
+                created_at: v.4,
+            })
+            .collect();
+
+        Ok(ExportedStateSnapshot {
+            version: 1,
+            chain_id,
+            height: tip.height as u64,
+            block_hash: tip.hash,
+            prev_hash: tip.prev_hash,
+            timestamp: tip.ts,
+            module_state_hash_post: state_hash,
+            accounts,
+            module_states,
+            auth_nonces,
+            validator_stakes,
+            unbonding,
+            slashed_evidence,
+            validator_epochs,
+            governance_proposals,
+            governance_votes,
+            precommits,
+            proposer: String::new(),
+            module_state_hash_prev: String::new(),
+            tx_hashes: Vec::new(),
+            module_op_ids: Vec::new(),
+            last_commit_signers: Vec::new(),
+        })
+    }
+
+    /// Atomically import an [`ExportedStateSnapshot`] and verify that the
+    /// resulting `module_state_hash()` exactly matches `snap.module_state_hash_post`.
+    /// Rolls back cleanly on any validation error or state-hash mismatch.
+    pub async fn import_state_snapshot(
+        &self,
+        snap: &ExportedStateSnapshot,
+    ) -> Result<String, String> {
+        if self.ambient_tx_active() {
+            return Err("import_state_snapshot refused inside ambient block tx".to_string());
+        }
+        if snap.version != 1 {
+            return Err(format!("unsupported state snapshot version {}", snap.version));
+        }
+        let expected_chain = crate::core::nusa_tx::active_chain_id();
+        if snap.chain_id != expected_chain {
+            return Err(format!(
+                "snapshot chain_id mismatch: expected {}, got {}",
+                expected_chain, snap.chain_id
+            ));
+        }
+        if snap.block_hash.trim().is_empty() || snap.module_state_hash_post.trim().is_empty() {
+            return Err("snapshot missing block_hash or module_state_hash_post".to_string());
+        }
+
+        let mut parsed_accounts = HashMap::with_capacity(snap.accounts.len());
+        for a in &snap.accounts {
+            let balance = a
+                .balance
+                .parse::<u128>()
+                .map_err(|_| format!("invalid snapshot balance for {}", a.address))?;
+            let nonce = a
+                .nonce
+                .parse::<u128>()
+                .map_err(|_| format!("invalid snapshot nonce for {}", a.address))?;
+            parsed_accounts.insert(
+                a.address.clone(),
+                MemAccount {
+                    balance,
+                    nonce,
+                    sequence: a.sequence,
+                },
+            );
+        }
+
+        let mut parsed_stakes = HashMap::with_capacity(snap.validator_stakes.len());
+        for s in &snap.validator_stakes {
+            let stake = s
+                .stake
+                .parse::<u128>()
+                .map_err(|_| format!("invalid snapshot stake for {}", s.validator))?;
+            parsed_stakes.insert(
+                s.validator.clone(),
+                ValidatorStake {
+                    validator: s.validator.clone(),
+                    stake,
+                    status: s.status.clone(),
+                    updated_height: s.updated_height,
+                    suspended_at_height: s.suspended_at_height,
+                    jailed: s.jailed,
+                    jailed_at_height: s.jailed_at_height,
+                    signed_blocks_window: s.signed_blocks_window,
+                    missed_blocks_window: s.missed_blocks_window,
+                },
+            );
+        }
+
+        let mut parsed_unbonding = Vec::with_capacity(snap.unbonding.len());
+        for u in &snap.unbonding {
+            let amount = u
+                .amount
+                .parse::<u128>()
+                .map_err(|_| format!("invalid snapshot unbonding for {}", u.validator))?;
+            parsed_unbonding.push(UnbondingEntry {
+                validator: u.validator.clone(),
+                amount,
+                release_height: u.release_height,
+                slashed: u.slashed,
+            });
+        }
+
+        let mut parsed_epochs = HashMap::with_capacity(snap.validator_epochs.len());
+        for e in &snap.validator_epochs {
+            let mut weights = HashMap::with_capacity(e.weights.len());
+            for (k, v) in &e.weights {
+                let w = v
+                    .parse::<u128>()
+                    .map_err(|_| format!("invalid snapshot epoch weight for {}", k))?;
+                weights.insert(k.clone(), w);
+            }
+            parsed_epochs.insert(
+                e.epoch,
+                ValidatorEpochRecord {
+                    epoch: e.epoch,
+                    validators: e.validators.clone(),
+                    weights,
+                    suspended: e.suspended.clone(),
+                    effective_height: e.effective_height,
+                },
+            );
+        }
+
+        let backup = self.snapshot_state().await?;
+
+        if let Some(db) = self.mem() {
+            {
+                let mut guard = db.lock().unwrap();
+                guard.accounts = parsed_accounts;
+                guard.module_state = snap.module_states.iter().cloned().collect();
+                guard.auth_nonces = snap.auth_nonces.iter().cloned().collect();
+                guard.validator_stakes = parsed_stakes;
+                guard.unbonding = parsed_unbonding;
+                guard.slashed_evidence = snap.slashed_evidence.iter().cloned().collect();
+                guard.validator_epochs = parsed_epochs;
+                guard.blocks = vec![BlockInfo {
+                    height: snap.height as u128,
+                    hash: snap.block_hash.clone(),
+                    prev_hash: snap.prev_hash.clone(),
+                    ts: snap.timestamp,
+                    tx_count: 0,
+                }];
+                guard.transactions.clear();
+                guard.block_data.clear();
+                guard.pending_ops.clear();
+                guard.module_receipts.clear();
+            }
+            let recomputed = self.module_state_hash().await?;
+            if recomputed != snap.module_state_hash_post {
+                let _ = self.restore_state(&backup).await;
+                return Err(format!(
+                    "snapshot state hash mismatch: expected {}, got {}",
+                    snap.module_state_hash_post, recomputed
+                ));
+            }
+            return Ok(recomputed);
+        }
+
+        let pg_snap = PgSnapshot {
+            accounts: snap
+                .accounts
+                .iter()
+                .map(|a| {
+                    (
+                        a.address.clone(),
+                        a.balance.clone(),
+                        a.nonce.clone(),
+                        a.sequence as i64,
+                    )
+                })
+                .collect(),
+            module_state: snap.module_states.clone(),
+            proposals: snap
+                .governance_proposals
+                .iter()
+                .map(|p| {
+                    (
+                        p.id,
+                        p.title.clone(),
+                        p.description.clone(),
+                        p.proposer.clone(),
+                        p.amount.clone(),
+                        p.recipient.clone(),
+                        p.votes_for,
+                        p.votes_against,
+                        p.status.clone(),
+                        p.created_at.clone(),
+                        p.voting_ends_at.clone(),
+                        p.executed_at.clone(),
+                    )
+                })
+                .collect(),
+            votes: snap
+                .governance_votes
+                .iter()
+                .map(|v| {
+                    (
+                        v.id,
+                        v.proposal_id,
+                        v.voter.clone(),
+                        v.vote_for,
+                        v.created_at.clone(),
+                    )
+                })
+                .collect(),
+            auth_nonces: snap
+                .auth_nonces
+                .iter()
+                .map(|(a, n)| (a.clone(), *n as i64))
+                .collect(),
+            blocks: vec![(
+                snap.height as i64,
+                snap.block_hash.clone(),
+                snap.prev_hash.clone(),
+                snap.timestamp,
+                0,
+            )],
+            transactions: Vec::new(),
+            block_data: Vec::new(),
+            pending: Vec::new(),
+            receipts: Vec::new(),
+            stakes: snap
+                .validator_stakes
+                .iter()
+                .map(|s| {
+                    (
+                        s.validator.clone(),
+                        s.stake.clone(),
+                        s.status.clone(),
+                        s.updated_height as i64,
+                        s.suspended_at_height.map(|h| h as i64),
+                        s.jailed,
+                        s.jailed_at_height.map(|h| h as i64),
+                        s.signed_blocks_window as i64,
+                        s.missed_blocks_window as i64,
+                    )
+                })
+                .collect(),
+            unbonding: snap
+                .unbonding
+                .iter()
+                .enumerate()
+                .map(|(idx, u)| {
+                    (
+                        (idx + 1) as i64,
+                        u.validator.clone(),
+                        u.amount.clone(),
+                        u.release_height as i64,
+                        u.slashed,
+                    )
+                })
+                .collect(),
+            evidence: snap
+                .slashed_evidence
+                .iter()
+                .map(|h| (h.clone(), String::new(), snap.height as i64))
+                .collect(),
+            epochs: snap
+                .validator_epochs
+                .iter()
+                .map(|e| {
+                    let w_map: HashMap<String, u128> = e
+                        .weights
+                        .iter()
+                        .filter_map(|(k, v)| v.parse::<u128>().ok().map(|n| (k.clone(), n)))
+                        .collect();
+                    (
+                        e.epoch as i64,
+                        serde_json::json!(e.validators),
+                        e.effective_height as i64,
+                        epoch_weights_json(&w_map, &e.suspended),
+                    )
+                })
+                .collect(),
+        };
+        let state_snap = StateSnapshot {
+            inner: SnapshotInner::Pg(Box::new(pg_snap)),
+        };
+        self.restore_state(&state_snap).await?;
+        let recomputed = self.module_state_hash().await?;
+        if recomputed != snap.module_state_hash_post {
+            let _ = self.restore_state(&backup).await;
+            return Err(format!(
+                "snapshot state hash mismatch: expected {}, got {}",
+                snap.module_state_hash_post, recomputed
+            ));
+        }
+        Ok(recomputed)
+    }
 
     /// Persist a pending module op before admission is acknowledged /
-    /// gossiped. Returns true if newly inserted, false if the same
-    /// op id was already pending.
+    /// gossiped. Executes directly on `PgPool` (outside any ambient
+    /// block transaction) so speculative rollbacks never undo newly
+    /// admitted ops and DB errors never poison an active block tx.
+    /// Rejects NUL (`\0` / `\u0000`) bytes before touching Postgres JSONB.
     pub async fn persist_pending_op(
         &self,
         op: &crate::core::module_log::ModuleOp,
     ) -> Result<bool, String> {
+        if op.contains_nul() {
+            return Err("persist_pending_op: module op contains NUL (\\u0000) character".to_string());
+        }
         let op_id = op.id();
         if let Some(db) = self.mem() {
-            let mut db = db.lock().unwrap();
-            if db.pending_ops.contains_key(&op_id) {
-                return Ok(false);
+            let mut inserted = false;
+            {
+                let mut db = db.lock().unwrap();
+                if !db.pending_ops.contains_key(&op_id) {
+                    db.pending_ops.insert(op_id.clone(), op.clone());
+                    inserted = true;
+                }
             }
-            db.pending_ops.insert(op_id, op.clone());
-            return Ok(true);
+            // Mirror Postgres pool behavior: if a memory ambient tx is
+            // active, also record into its pre-tx snapshot so rollback
+            // does not delete newly admitted pending ops.
+            if let Ok(mut tx_guard) = self.tx_ctx.inner.try_lock() {
+                if let Some(AmbientTx::Memory(snapshot)) = tx_guard.as_mut() {
+                    snapshot.pending_ops.entry(op_id).or_insert_with(|| op.clone());
+                }
+            }
+            return Ok(inserted);
         }
+        let pool = self
+            .pg()
+            .ok_or_else(|| "persist_pending_op requires Postgres or Memory backend".to_string())?;
         let payload = serde_json::to_value(op).map_err(|e| e.to_string())?;
         let res = sqlx::query(
             "INSERT INTO module_ops_pending (op_id, payload, status) \
@@ -2989,13 +4542,14 @@ impl WorldState {
         )
         .bind(&op_id)
         .bind(payload)
-        .exec_on(self)
+        .execute(pool)
         .await
         .map_err(|e| format!("persist_pending_op: {}", e))?;
         Ok(res.rows_affected() == 1)
     }
 
     /// All persisted pending ops, oldest first (restart recovery).
+    /// Reads directly from `PgPool` outside any ambient block transaction.
     pub async fn load_pending_ops(
         &self,
     ) -> Result<Vec<crate::core::module_log::ModuleOp>, String> {
@@ -3005,11 +4559,14 @@ impl WorldState {
             ops.sort_by_key(|op| (op.timestamp, op.id()));
             return Ok(ops);
         }
+        let pool = self
+            .pg()
+            .ok_or_else(|| "load_pending_ops requires Postgres or Memory backend".to_string())?;
         let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
             "SELECT payload FROM module_ops_pending WHERE status = 'pending' \
-             ORDER BY received_at ASC, op_id ASC",
+             ORDER BY received_at ASC, op_id COLLATE \"C\" ASC",
         )
-        .fetch_all_on(self)
+        .fetch_all(pool)
         .await
         .map_err(|e| format!("load_pending_ops: {}", e))?;
         Ok(rows
@@ -3020,20 +4577,33 @@ impl WorldState {
 
     /// Drop pending rows without receipts (expired ops pruned by the
     /// proposer; clients may resubmit with a fresh nonce/timestamp).
+    /// Executes directly on `PgPool` outside any ambient block transaction.
     pub async fn delete_pending_ops(&self, op_ids: &[String]) -> Result<(), String> {
         if op_ids.is_empty() {
             return Ok(());
         }
         if let Some(db) = self.mem() {
-            let mut db = db.lock().unwrap();
-            for id in op_ids {
-                db.pending_ops.remove(id);
+            {
+                let mut db = db.lock().unwrap();
+                for id in op_ids {
+                    db.pending_ops.remove(id);
+                }
+            }
+            if let Ok(mut tx_guard) = self.tx_ctx.inner.try_lock() {
+                if let Some(AmbientTx::Memory(snapshot)) = tx_guard.as_mut() {
+                    for id in op_ids {
+                        snapshot.pending_ops.remove(id);
+                    }
+                }
             }
             return Ok(());
         }
+        let pool = self
+            .pg()
+            .ok_or_else(|| "delete_pending_ops requires Postgres or Memory backend".to_string())?;
         sqlx::query("DELETE FROM module_ops_pending WHERE op_id = ANY($1)")
             .bind(op_ids)
-            .exec_on(self)
+            .execute(pool)
             .await
             .map_err(|e| format!("delete_pending_ops: {}", e))?;
         Ok(())
@@ -3120,18 +4690,30 @@ impl WorldState {
             out.sort_by(|a, b| a.validator.cmp(&b.validator));
             return Ok(out);
         }
-        let rows: Vec<(String, String, String, i64, Option<i64>)> = sqlx::query_as(
-            "SELECT validator, stake::text, status, updated_height, \
-             suspended_at_height \
-             FROM validator_stakes ORDER BY validator ASC",
-        )
-        .fetch_all_on(self)
-        .await
-        .map_err(|e| format!("list_validator_stakes: {}", e))?;
+        let rows: Vec<(String, String, String, i64, Option<i64>, bool, Option<i64>, i64, i64)> =
+            sqlx::query_as(
+                "SELECT validator, stake::text, status, updated_height, \
+                 suspended_at_height, jailed, jailed_at_height, \
+                 signed_blocks_window, missed_blocks_window \
+                 FROM validator_stakes ORDER BY validator COLLATE \"C\" ASC",
+            )
+            .fetch_all_on(self)
+            .await
+            .map_err(|e| format!("list_validator_stakes: {}", e))?;
         Ok(rows
             .into_iter()
             .map(
-                |(validator, stake, status, updated_height, suspended_at_height)| {
+                |(
+                    validator,
+                    stake,
+                    status,
+                    updated_height,
+                    suspended_at_height,
+                    jailed,
+                    jailed_at_height,
+                    signed_blocks_window,
+                    missed_blocks_window,
+                )| {
                     ValidatorStake {
                         validator,
                         stake: stake.parse().unwrap_or(0),
@@ -3139,6 +4721,10 @@ impl WorldState {
                         updated_height: updated_height.max(0) as u64,
                         suspended_at_height: suspended_at_height
                             .map(|h| h.max(0) as u64),
+                        jailed,
+                        jailed_at_height: jailed_at_height.map(|h| h.max(0) as u64),
+                        signed_blocks_window: signed_blocks_window.max(0) as u64,
+                        missed_blocks_window: missed_blocks_window.max(0) as u64,
                     }
                 },
             )
@@ -3161,19 +4747,20 @@ impl WorldState {
             let db = db.lock().unwrap();
             return Ok(db.unbonding.clone());
         }
-        let rows: Vec<(String, String, i64)> = sqlx::query_as(
-            "SELECT validator, amount::text, release_height FROM validator_unbonding \
-             ORDER BY validator ASC, release_height ASC, id ASC",
+        let rows: Vec<(String, String, i64, bool)> = sqlx::query_as(
+            "SELECT validator, amount::text, release_height, slashed FROM validator_unbonding \
+             ORDER BY validator COLLATE \"C\" ASC, release_height ASC, id ASC",
         )
         .fetch_all_on(self)
         .await
         .map_err(|e| format!("list_unbonding: {}", e))?;
         Ok(rows
             .into_iter()
-            .map(|(validator, amount, release_height)| UnbondingEntry {
+            .map(|(validator, amount, release_height, slashed)| UnbondingEntry {
                 validator,
                 amount: amount.parse().unwrap_or(0),
                 release_height: release_height.max(0) as u64,
+                slashed,
             })
             .collect())
     }
@@ -3209,6 +4796,10 @@ impl WorldState {
                     status: "active".to_string(),
                     updated_height: height,
                     suspended_at_height: None,
+                    jailed: false,
+                    jailed_at_height: None,
+                    signed_blocks_window: 0,
+                    missed_blocks_window: 0,
                 });
             entry.stake += amount;
             entry.updated_height = height;
@@ -3262,6 +4853,7 @@ impl WorldState {
                 validator: validator.to_string(),
                 amount,
                 release_height,
+                slashed: false,
             });
             return Ok((remaining, release_height));
         }
@@ -3289,29 +4881,52 @@ impl WorldState {
             if !db.slashed_evidence.insert(evidence_hash.to_string()) {
                 return Err("evidence already slashed".to_string());
             }
-            let entry = db
-                .validator_stakes
-                .entry(validator.to_string())
-                .or_insert(ValidatorStake {
-                    validator: validator.to_string(),
-                    stake: 0,
-                    status: "active".to_string(),
-                    updated_height: height,
-                    suspended_at_height: None,
-                });
-            let slashed = entry.stake * (percent.min(100) as u128) / 100;
-            entry.stake -= slashed;
-            entry.status = "suspended".to_string();
-            entry.updated_height = height;
-            entry.suspended_at_height = Some(height);
-            let remaining = entry.stake;
-            if slashed > 0 {
-                db.accounts
-                    .entry("system:treasury".to_string())
-                    .or_default()
-                    .balance += slashed;
+            let pct = percent.min(100) as u128;
+            let (stake_slashed, remaining) = {
+                let entry = db
+                    .validator_stakes
+                    .entry(validator.to_string())
+                    .or_insert(ValidatorStake {
+                        validator: validator.to_string(),
+                        stake: 0,
+                        status: "active".to_string(),
+                        updated_height: height,
+                        suspended_at_height: None,
+                        jailed: false,
+                        jailed_at_height: None,
+                        signed_blocks_window: 0,
+                        missed_blocks_window: 0,
+                    });
+                let stake_slashed = (entry.stake / 100)
+                    .saturating_mul(pct)
+                    .saturating_add((entry.stake % 100) * pct / 100);
+                entry.stake = entry.stake.saturating_sub(stake_slashed);
+                entry.status = "suspended".to_string();
+                entry.updated_height = height;
+                entry.suspended_at_height = Some(height);
+                (stake_slashed, entry.stake)
+            };
+            let mut unbonding_slashed: u128 = 0;
+            for u in db.unbonding.iter_mut() {
+                if u.validator == validator {
+                    let cut = (u.amount / 100)
+                        .saturating_mul(pct)
+                        .saturating_add((u.amount % 100) * pct / 100);
+                    u.amount = u.amount.saturating_sub(cut);
+                    u.slashed = true;
+                    unbonding_slashed = unbonding_slashed.saturating_add(cut);
+                }
             }
-            return Ok((slashed, remaining));
+            db.unbonding.retain(|u| u.amount > 0);
+            let total_slashed = stake_slashed.saturating_add(unbonding_slashed);
+            if total_slashed > 0 {
+                let acc = db
+                    .accounts
+                    .entry("system:treasury".to_string())
+                    .or_default();
+                acc.balance = acc.balance.saturating_add(total_slashed);
+            }
+            return Ok((total_slashed, remaining));
         }
         let validator = validator.to_string();
         let evidence_hash = evidence_hash.to_string();
@@ -3369,6 +4984,114 @@ impl WorldState {
         .await
     }
 
+    /// Record block liveness for active staked validators and auto-jail any validator
+    /// missing more than `max_missed_pct`% over a `window_blocks` window without
+    /// confiscating its stake. Returns newly jailed validator addresses.
+    pub async fn record_block_liveness(
+        &self,
+        active_validators: &[String],
+        signers: &HashSet<String>,
+        height: u64,
+        window_blocks: u64,
+        max_missed_pct: u64,
+    ) -> Result<Vec<String>, String> {
+        let window = window_blocks.max(1);
+        let max_missed_pct = max_missed_pct.clamp(1, 99);
+        if let Some(db) = self.mem() {
+            let mut db = db.lock().unwrap();
+            let mut newly_jailed = Vec::new();
+            for validator in active_validators {
+                let Some(entry) = db.validator_stakes.get_mut(validator) else {
+                    continue;
+                };
+                if entry.status != "active" || entry.jailed {
+                    continue;
+                }
+                if signers.contains(validator) {
+                    entry.signed_blocks_window = entry.signed_blocks_window.saturating_add(1);
+                } else {
+                    entry.missed_blocks_window = entry.missed_blocks_window.saturating_add(1);
+                }
+                let total = entry
+                    .signed_blocks_window
+                    .saturating_add(entry.missed_blocks_window);
+                if total >= window {
+                    let should_jail = (entry.missed_blocks_window as u128) * 100
+                        > (total as u128) * (max_missed_pct as u128);
+                    if should_jail {
+                        entry.jailed = true;
+                        entry.jailed_at_height = Some(height);
+                        entry.updated_height = height;
+                        newly_jailed.push(validator.clone());
+                    }
+                    entry.signed_blocks_window = 0;
+                    entry.missed_blocks_window = 0;
+                }
+            }
+            return Ok(newly_jailed);
+        }
+        let active_owned = active_validators.to_vec();
+        let signers_owned = signers.clone();
+        self.with_db_unit(move |conn| {
+            Box::pin(record_block_liveness_pg(
+                conn,
+                active_owned,
+                signers_owned,
+                height,
+                window,
+                max_missed_pct,
+            ))
+        })
+        .await
+    }
+
+    /// Unjail a validator that was auto-jailed for downtime once `cooldown_blocks`
+    /// have elapsed and remaining stake meets `min_stake`. Takes effect at the next
+    /// epoch boundary derivation.
+    pub async fn validator_unjail_apply(
+        &self,
+        validator: &str,
+        height: u64,
+        cooldown_blocks: u64,
+        min_stake: u128,
+    ) -> Result<(u128, u64), String> {
+        if let Some(db) = self.mem() {
+            let mut db = db.lock().unwrap();
+            let entry = db
+                .validator_stakes
+                .get_mut(validator)
+                .ok_or_else(|| format!("no stake record for validator {}", validator))?;
+            let jailed_at = check_unjail(
+                validator,
+                &entry.status,
+                entry.jailed,
+                entry.stake,
+                entry.jailed_at_height,
+                entry.updated_height,
+                height,
+                cooldown_blocks,
+                min_stake,
+            )?;
+            entry.jailed = false;
+            entry.jailed_at_height = None;
+            entry.signed_blocks_window = 0;
+            entry.missed_blocks_window = 0;
+            entry.updated_height = height;
+            return Ok((entry.stake, jailed_at));
+        }
+        let validator = validator.to_string();
+        self.with_db_unit(move |conn| {
+            Box::pin(validator_unjail_pg(
+                conn,
+                validator,
+                height,
+                cooldown_blocks,
+                min_stake,
+            ))
+        })
+        .await
+    }
+
     /// Credit unbonding entries maturing at or before `height` back
     /// to their accounts. Called deterministically at the start of
     /// every block execution (speculative and real) for that height.
@@ -3397,6 +5120,72 @@ impl WorldState {
         }
         self.with_db_unit(move |conn| Box::pin(process_unbonding_pg(conn, height)))
             .await
+    }
+
+    /// C1-2: Persist consensus WAL outside any ambient block transaction
+    /// (survives speculative rollbacks on both PgPool and Memory backends).
+    pub async fn save_consensus_wal(
+        &self,
+        node_id: &str,
+        height: u64,
+        round: u64,
+        wal_json: &serde_json::Value,
+    ) -> Result<(), String> {
+        if let Some(db) = self.mem() {
+            {
+                let mut db = db.lock().unwrap();
+                db.consensus_wal
+                    .insert(node_id.to_string(), wal_json.clone());
+            }
+            if let Ok(mut tx_guard) = self.tx_ctx.inner.try_lock() {
+                if let Some(AmbientTx::Memory(snapshot)) = tx_guard.as_mut() {
+                    snapshot
+                        .consensus_wal
+                        .insert(node_id.to_string(), wal_json.clone());
+                }
+            }
+            return Ok(());
+        }
+        let pool = self
+            .pg()
+            .ok_or_else(|| "save_consensus_wal requires Postgres or Memory backend".to_string())?;
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO consensus_wal (node_id, height, round, wal_json, updated_at) \
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (node_id) DO UPDATE \
+             SET height = EXCLUDED.height, round = EXCLUDED.round, \
+             wal_json = EXCLUDED.wal_json, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(node_id)
+        .bind(height as i64)
+        .bind(round as i64)
+        .bind(wal_json)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("save_consensus_wal: {}", e))?;
+        Ok(())
+    }
+
+    pub async fn load_consensus_wal(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<serde_json::Value>, String> {
+        if let Some(db) = self.mem() {
+            let db = db.lock().unwrap();
+            return Ok(db.consensus_wal.get(node_id).cloned());
+        }
+        let pool = self
+            .pg()
+            .ok_or_else(|| "load_consensus_wal requires Postgres or Memory backend".to_string())?;
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(
+            "SELECT wal_json FROM consensus_wal WHERE node_id = $1",
+        )
+        .bind(node_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("load_consensus_wal: {}", e))?;
+        Ok(row.map(|(v,)| v))
     }
 
     // ---- Phase 5/6: epoch validator sets + weights ----
@@ -3749,6 +5538,9 @@ mod phase5_state_tests {
             nonce,
             timestamp: 100,
             signature: "0x00".to_string(),
+            chain_id: crate::core::nusa_tx::active_chain_id(),
+            pq_pubkey: None,
+            pq_signature: None,
         }
     }
 
@@ -3903,6 +5695,8 @@ mod phase5_state_tests {
             .await
             .unwrap();
         state.validator_stake_apply("nusa1alice", 1, 1).await.unwrap();
+        // Pending ops persist outside the ambient block transaction (C4-3),
+        // so rollback must NOT wipe a pending op admitted concurrently.
         let o = op(3);
         state.persist_pending_op(&o).await.unwrap();
         // Snapshot/restore refuse inside the ambient tx.
@@ -3917,6 +5711,8 @@ mod phase5_state_tests {
         assert!(state.claim_auth_nonce("nusa1alice", 7).await.unwrap());
         assert_eq!(state.latest_block().await.unwrap().height, 0);
         assert!(state.list_validator_stakes().await.unwrap().is_empty());
+        assert_eq!(state.load_pending_ops().await.unwrap().len(), 1);
+        state.delete_pending_ops(&[o.id()]).await.unwrap();
         assert!(state.load_pending_ops().await.unwrap().is_empty());
         assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
         // Commit: writes persist. (Nonce 7 was claimed above, after
@@ -4186,6 +5982,61 @@ mod phase5_state_tests {
             .all(|p| p.id() != o.id()));
         assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
     }
+
+    #[tokio::test]
+    async fn pending_ops_survive_speculative_rollback_and_reject_nul() {
+        let state = WorldState::new_in_memory();
+        let o_valid = op(10);
+        let mut o_nul = op(11);
+        o_nul.body = "{\"note\":\"bad\\u0000\"}".to_string();
+
+        // NUL characters must be rejected before touching storage.
+        let err = state.persist_pending_op(&o_nul).await.unwrap_err();
+        assert!(err.contains("NUL"), "unexpected error: {}", err);
+
+        // Pending op admitted during an active ambient tx survives rollback.
+        let guard = state.begin_ambient_tx_guard().await.unwrap();
+        state.set_balance("nusa1temp", 999).await;
+        assert!(state.persist_pending_op(&o_valid).await.unwrap());
+        guard.rollback().await.unwrap();
+
+        assert_eq!(state.get_balance("nusa1temp").await, None);
+        let loaded = state.load_pending_ops().await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id(), o_valid.id());
+    }
+
+    #[tokio::test]
+    async fn ambient_tx_guard_cleans_up_on_drop_and_panic() {
+        let state = WorldState::new_in_memory();
+        state.set_balance("nusa1alice", 500).await;
+
+        // Dropping guard without commit/rollback rolls back and clears active flag.
+        {
+            let _guard = state.begin_ambient_tx_guard().await.unwrap();
+            assert!(state.ambient_tx_active());
+            state.set_balance("nusa1alice", 1).await;
+        }
+        assert!(!state.ambient_tx_active());
+        assert_eq!(state.get_balance("nusa1alice").await, Some(500));
+
+        // Subsequent ambient tx works cleanly (node is not wedged).
+        let state_for_panic = state.clone();
+        let res = tokio::spawn(async move {
+            let _guard = state_for_panic.begin_ambient_tx_guard().await.unwrap();
+            state_for_panic.set_balance("nusa1alice", 42).await;
+            panic!("simulated handler panic inside ambient tx");
+        })
+        .await;
+        assert!(res.is_err());
+        assert!(!state.ambient_tx_active());
+        assert_eq!(state.get_balance("nusa1alice").await, Some(500));
+
+        let guard2 = state.begin_ambient_tx_guard().await.unwrap();
+        state.set_balance("nusa1alice", 750).await;
+        guard2.commit().await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(750));
+    }
 }
 
 #[cfg(test)]
@@ -4282,5 +6133,320 @@ mod phase6_state_tests {
         assert_eq!(suspended, record.suspended);
         let (empty, none) = parse_epoch_weights_json(&serde_json::json!({}));
         assert!(empty.is_empty() && none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn c1_2_consensus_wal_persists_outside_speculative_rollback() {
+        let state = WorldState::new_in_memory();
+        let wal = serde_json::json!({
+            "height": 5,
+            "round": 2,
+            "sent_prevote_for": "0xblockA"
+        });
+        state.begin_ambient_tx().await.unwrap();
+        state
+            .save_consensus_wal("node-1", 5, 2, &wal)
+            .await
+            .unwrap();
+        state.rollback_ambient_tx().await.unwrap();
+        let loaded = state.load_consensus_wal("node-1").await.unwrap().unwrap();
+        assert_eq!(loaded, wal);
+    }
+
+    #[tokio::test]
+    async fn c1_8_slashing_also_slashes_active_unbonding_entries() {
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1val".to_string(), 10_000).await;
+        state
+            .validator_stake_apply("nusa1val", 5_000, 1)
+            .await
+            .unwrap();
+        // Validator unstakes 2_000 at h=5 (unbonding release at h=205); 3_000 remains active.
+        state
+            .validator_unstake_apply("nusa1val", 2_000, 5, 200)
+            .await
+            .unwrap();
+        // Slashed 50% at h=10: must slash 50% of 3_000 (1_500) AND 50% of unbonding 2_000 (1_000) = 2_500!
+        let (slashed, remaining_stake) = state
+            .validator_slash_apply("nusa1val", 50, 10, "0xev-unbond")
+            .await
+            .unwrap();
+        assert_eq!(slashed, 2_500);
+        assert_eq!(remaining_stake, 1_500);
+        assert_eq!(state.get_balance("system:treasury").await, Some(2_500));
+
+        let unbonding = state.list_unbonding().await.unwrap();
+        assert_eq!(unbonding.len(), 1);
+        assert_eq!(unbonding[0].amount, 1_000);
+        assert!(unbonding[0].slashed);
+
+        // Maturity only releases post-slash remainder (1_000), not original 2_000.
+        let released = state.process_unbonding(205).await.unwrap();
+        assert_eq!(released, vec![("nusa1val".to_string(), 1_000)]);
+        assert_eq!(state.get_balance("nusa1val").await, Some(6_000));
+    }
+
+    #[tokio::test]
+    async fn batch_insert_transactions_and_receipts_1000_entries() {
+        let state = WorldState::new_in_memory();
+        let mut txs = Vec::with_capacity(1_000);
+        let mut receipts = Vec::with_capacity(1_000);
+        for i in 0..1_000u64 {
+            let mut tx = crate::core::NusaTxV1 {
+                version: 1,
+                from: "nusa1sender".to_string(),
+                to: "nusa1recip".to_string(),
+                amount: 100 + i as u128,
+                fee: 1,
+                sequence: i,
+                memo: Vec::new(),
+                chain_id: crate::core::nusa_tx::NUSA_CHAIN_ID,
+                pubkey: [0u8; 32],
+                signature: [0u8; 64],
+                pq_pubkey: None,
+                pq_signature: None,
+                eth_tx_type: None,
+                eth_gas_limit: None,
+                eth_gas_price: None,
+                eth_max_priority_fee_per_gas: None,
+                eth_max_fee_per_gas: None,
+                secp256k1_signature: None,
+                hash: format!("0xtx{:04}", i),
+            };
+            tx.hash = format!("0xtx{:04}", i);
+            receipts.push(crate::core::NusaTxReceipt {
+                tx_hash: tx.hash.clone(),
+                height: 1,
+                status: true,
+                error: None,
+                ts: 1_700_000_001,
+            });
+            txs.push(tx);
+        }
+        state.insert_transactions(1, &txs, &receipts).await.unwrap();
+        // Idempotent re-insert of existing hashes must succeed without duplicating.
+        state.insert_transactions(1, &txs[..10], &receipts[..10]).await.unwrap();
+        assert_eq!(state.get_tx("0xtx0000").await.unwrap().amount, "100");
+        assert_eq!(state.get_tx("0xtx0999").await.unwrap().amount, "1099");
+
+        let mod_receipts: Vec<crate::core::module_log::ModuleReceipt> = (0..250usize)
+            .map(|idx| crate::core::module_log::ModuleReceipt {
+                op_id: format!("0xop{:03}", idx),
+                height: 1,
+                index: idx,
+                success: true,
+                http_status: 200,
+                response: serde_json::json!({"ok": idx}),
+            })
+            .collect();
+        state.persist_receipts(&[], &mod_receipts).await.unwrap();
+        assert!(state.load_receipt("0xop000").await.unwrap().is_some());
+        assert!(state.load_receipt("0xop249").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn liveness_auto_jail_preserves_stake_and_unjail_respects_cooldown() {
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1v1".to_string(), 10_000).await;
+        state.create_account("nusa1v2".to_string(), 10_000).await;
+        state.validator_stake_apply("nusa1v1", 5_000, 1).await.unwrap();
+        state.validator_stake_apply("nusa1v2", 5_000, 1).await.unwrap();
+
+        let active = vec!["nusa1v1".to_string(), "nusa1v2".to_string()];
+        // Over a 4-block window (max missed 50% => >2 missed jails):
+        // v1 signs all 4 blocks; v2 signs 1 and misses 3 (75% missed > 50%).
+        for h in 2..=5u64 {
+            let mut signers = HashSet::new();
+            signers.insert("nusa1v1".to_string());
+            if h == 2 {
+                signers.insert("nusa1v2".to_string());
+            }
+            let jailed = state
+                .record_block_liveness(&active, &signers, h, 4, 50)
+                .await
+                .unwrap();
+            if h < 5 {
+                assert!(jailed.is_empty());
+            } else {
+                assert_eq!(jailed, vec!["nusa1v2".to_string()]);
+            }
+        }
+
+        let v2 = state.get_validator_stake("nusa1v2").await.unwrap().unwrap();
+        assert!(v2.jailed);
+        assert_eq!(v2.jailed_at_height, Some(5));
+        assert_eq!(v2.stake, 5_000, "jailing must not confiscate validator stake");
+        assert!(!state.get_validator_stake("nusa1v1").await.unwrap().unwrap().jailed);
+
+        // Unjail before cooldown (5 + 10 = 15) fails; at 15 succeeds.
+        assert!(state.validator_unjail_apply("nusa1v2", 14, 10, 1_000).await.is_err());
+        let (stake, jailed_at) = state
+            .validator_unjail_apply("nusa1v2", 15, 10, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(stake, 5_000);
+        assert_eq!(jailed_at, 5);
+        assert!(!state.get_validator_stake("nusa1v2").await.unwrap().unwrap().jailed);
+    }
+
+    #[tokio::test]
+    async fn fast_sync_snapshot_roundtrip_and_tamper_rejection() {
+        let src = WorldState::new_in_memory();
+        src.create_account("nusa1alice".to_string(), 9_000).await;
+        src.validator_stake_apply("nusa1alice", 2_000, 1).await.unwrap();
+        src.save_module_state("token", &serde_json::json!({"supply": "123"}))
+            .await
+            .unwrap();
+        let tip = src.latest_block().await.unwrap();
+        src.insert_block(1, "0xblk1", &tip.hash, 1_700_000_001, 2)
+            .await
+            .unwrap();
+
+        let snap = src.export_state_snapshot(vec![]).await.unwrap();
+        assert_eq!(snap.height, 1);
+        assert_eq!(snap.block_hash, "0xblk1");
+
+        let dst = WorldState::new_in_memory();
+        let imported_hash = dst.import_state_snapshot(&snap).await.unwrap();
+        assert_eq!(imported_hash, snap.module_state_hash_post);
+        assert_eq!(dst.get_balance("nusa1alice").await, Some(7_000));
+        assert_eq!(dst.latest_block().await.unwrap().height, 1);
+        assert_eq!(
+            dst.load_module_state("token").await.unwrap(),
+            Some(serde_json::json!({"supply": "123"}))
+        );
+
+        // Tampered module_state_hash_post must fail and roll back dst cleanly.
+        let dst2 = WorldState::new_in_memory();
+        dst2.create_account("nusa1original".to_string(), 555).await;
+        let mut tampered = snap.clone();
+        tampered.accounts[0].balance = "999999999".to_string();
+        assert!(dst2.import_state_snapshot(&tampered).await.is_err());
+        assert_eq!(dst2.get_balance("nusa1original").await, Some(555));
+        assert!(dst2.get_balance("nusa1alice").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn tokenomics_halving_reward_split_fee_burn_vesting_and_deploy_tax() {
+        assert_eq!(NUSA_DECIMALS, 12);
+        assert_eq!(NUSA_UNIT, 1_000_000_000_000);
+        assert_eq!(MAX_SUPPLY, 19_000_000 * NUSA_UNIT);
+
+        // Halving schedule every 190_000 blocks: 50 -> 25 -> 12.5 -> 6.25 NUSA
+        assert_eq!(block_reward_for_height(0), 0);
+        assert_eq!(block_reward_for_height(1), 50 * NUSA_UNIT);
+        assert_eq!(block_reward_for_height(190_000), 50 * NUSA_UNIT);
+        assert_eq!(block_reward_for_height(190_001), 25 * NUSA_UNIT);
+        assert_eq!(block_reward_for_height(380_001), 12_500_000_000_000);
+        assert_eq!(block_reward_for_height(570_001), 6_250_000_000_000);
+
+        // Cap at MAX_SUPPLY
+        assert_eq!(capped_block_reward(1, MAX_SUPPLY - 10 * NUSA_UNIT), 10 * NUSA_UNIT);
+        assert_eq!(capped_block_reward(1, MAX_SUPPLY), 0);
+
+        // 98% validator / 2% UBI block reward split
+        assert_eq!(split_block_reward(50 * NUSA_UNIT), (49 * NUSA_UNIT, 1 * NUSA_UNIT));
+
+        // Tx fee split: pre-50% (70% validator, 30% UBI, 0% burn) vs post-50% (20% validator, 30% UBI, 50% burn)
+        assert_eq!(split_tx_fee(1_000, 1_000_000 * NUSA_UNIT), (700, 300, 0));
+        assert_eq!(split_tx_fee(1_000, DEFLATION_THRESHOLD_SUPPLY), (200, 300, 500));
+
+        // Dev fund vesting: 10% immediate (95k) + 5%/month (47.5k) over 18 months
+        assert_eq!(
+            dev_fund_vesting(1_000, 1_000, DEV_FUND_GENESIS_ALLOCATION),
+            (95_000 * NUSA_UNIT, 855_000 * NUSA_UNIT)
+        );
+        assert_eq!(
+            dev_fund_vesting(1_000, 1_000 + DEV_FUND_MONTH_SECS, DEV_FUND_GENESIS_ALLOCATION),
+            (142_500 * NUSA_UNIT, 807_500 * NUSA_UNIT)
+        );
+        assert_eq!(
+            dev_fund_vesting(1_000, 1_000 + 18 * DEV_FUND_MONTH_SECS, DEV_FUND_GENESIS_ALLOCATION),
+            (950_000 * NUSA_UNIT, 0)
+        );
+
+        // End-to-end WorldState economics + deflation + contract deploy 1% UBI fee
+        let state = WorldState::new_in_memory();
+        state.create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION).await;
+        state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
+        state.create_account("nusa1deployer".to_string(), 1_000 * NUSA_UNIT).await;
+
+        let r1 = state.apply_block_economics(1, 1_700_000_000, "nusa1val1", 10 * NUSA_UNIT).await.unwrap();
+        assert_eq!(r1.validator_reward, 49 * NUSA_UNIT);
+        assert_eq!(r1.ubi_reward, 1 * NUSA_UNIT);
+        assert_eq!(r1.validator_fees, 7 * NUSA_UNIT);
+        assert_eq!(r1.ubi_fees, 3 * NUSA_UNIT);
+        assert_eq!(r1.burned_fees, 0);
+        assert_eq!(state.get_balance("nusa1val1").await, Some(56 * NUSA_UNIT));
+        assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(4 * NUSA_UNIT));
+
+        // 1% of 100 NUSA deploy fee goes to UBI pool
+        let (ubi_cut, treasury_cut) = state.apply_contract_deploy_fee("nusa1deployer", 100 * NUSA_UNIT).await.unwrap();
+        assert_eq!(ubi_cut, 1 * NUSA_UNIT);
+        assert_eq!(treasury_cut, 99 * NUSA_UNIT);
+        assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(5 * NUSA_UNIT));
+
+        // Trigger deflation threshold (9.5M minted) and verify 50% burn reduces total_supply
+        let mut tok = state.load_tokenomics_state().await.unwrap();
+        tok.total_minted = DEFLATION_THRESHOLD_SUPPLY;
+        state.save_tokenomics_state(&tok).await.unwrap();
+        let r2 = state.apply_block_economics(2, 1_700_000_010, "nusa1val1", 10 * NUSA_UNIT).await.unwrap();
+        assert_eq!(r2.validator_fees, 2 * NUSA_UNIT);
+        assert_eq!(r2.ubi_fees, 3 * NUSA_UNIT);
+        assert_eq!(r2.burned_fees, 5 * NUSA_UNIT);
+
+        let sum = state.supply_summary(1_700_000_010).await.unwrap();
+        assert_eq!(sum["deflation_active"], serde_json::json!(true));
+        assert_eq!(sum["total_burned"], serde_json::json!((5 * NUSA_UNIT).to_string()));
+    }
+
+    #[tokio::test]
+    async fn unified_rust_l1_ubi_claim_cooldown_sybil_and_pool_guard() {
+        let state = WorldState::new_in_memory();
+        state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
+
+        // Sybil protection: proof bound to alice cannot be reused by bob.
+        state
+            .ubi_verify_identity("nusa1alice", "worldid", "wid-proof-001", 1_700_000_000)
+            .await
+            .unwrap();
+        assert!(state
+            .ubi_verify_identity("nusa1bob", "worldid", "wid-proof-001", 1_700_000_001)
+            .await
+            .is_err());
+
+        // Pool empty (< 5 NUSA): claim rejected safely, pool stays 0.
+        assert!(state
+            .ubi_claim("nusa1alice", None, None, 1_700_000_010, 1)
+            .await
+            .is_err());
+        assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(0));
+
+        // Fund pool with 7 NUSA: first claim succeeds with 5 NUSA, 2 NUSA remains.
+        state.add_balance(UBI_POOL_ACCOUNT, 7 * NUSA_UNIT).await.unwrap();
+        let res = state
+            .ubi_claim("nusa1alice", None, None, 1_700_000_100, 2)
+            .await
+            .unwrap();
+        assert_eq!(res["amount"], serde_json::json!((5 * NUSA_UNIT).to_string()));
+        assert_eq!(res["pool_remaining"], serde_json::json!((2 * NUSA_UNIT).to_string()));
+        assert_eq!(state.get_balance("nusa1alice").await, Some(5 * NUSA_UNIT));
+        assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(2 * NUSA_UNIT));
+
+        // Second claim within 24h (< 86_400s) rejected by cooldown even if pool topped up.
+        state.add_balance(UBI_POOL_ACCOUNT, 10 * NUSA_UNIT).await.unwrap();
+        let err = state
+            .ubi_claim("nusa1alice", None, None, 1_700_000_100 + 3_600, 3)
+            .await
+            .unwrap_err();
+        assert!(err.contains("cooldown"), "unexpected: {}", err);
+
+        // After 24h (>= 86_400s), second claim succeeds.
+        let res2 = state
+            .ubi_claim("nusa1alice", None, None, 1_700_000_100 + UBI_COOLDOWN_SECS, 4)
+            .await
+            .unwrap();
+        assert_eq!(res2["claim_count"], serde_json::json!(2));
+        assert_eq!(state.get_balance("nusa1alice").await, Some(10 * NUSA_UNIT));
     }
 }

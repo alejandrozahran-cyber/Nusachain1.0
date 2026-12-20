@@ -24,7 +24,16 @@ impl TransactionExecutor {
 
     // ✅ FIX: IMPLEMENTASI NYATA, BUKAN KOMENTAR!
     pub async fn execute(&self, tx: &NusaTxV1, block_number: u64) -> NusaTxReceipt {
-        let now_ts = Utc::now().timestamp();
+        self.execute_at_timestamp(tx, block_number, Utc::now().timestamp())
+            .await
+    }
+
+    pub async fn execute_at_timestamp(
+        &self,
+        tx: &NusaTxV1,
+        block_number: u64,
+        block_ts: i64,
+    ) -> NusaTxReceipt {
         match self
             .state
             .apply_nusa_tx(&tx.from, &tx.to, tx.sequence, tx.amount, tx.fee)
@@ -35,21 +44,21 @@ impl TransactionExecutor {
                 height: block_number as u128,
                 status: true,
                 error: None,
-                ts: now_ts,
+                ts: block_ts,
             },
             Err(e) => NusaTxReceipt {
                 tx_hash: tx.hash.clone(),
                 height: block_number as u128,
                 status: false,
                 error: Some(format!("Execution failed: {}", e)),
-                ts: now_ts,
+                ts: block_ts,
             },
         }
     }
 
     // ✅ FIX: IMPLEMENTASI NYATA, BUKAN KOMENTAR!
     pub async fn execute_batch(&self, transactions: Vec<NusaTxV1>, block_number: u64) -> Vec<NusaTxReceipt> {
-        let mut receipts = Vec::with_capacity(transactions.len());
+        let mut receipts = Vec::new();
         
         for tx in transactions {
             let receipt = self.execute(&tx, block_number).await;

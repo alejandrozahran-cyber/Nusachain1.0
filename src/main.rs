@@ -5,7 +5,6 @@ mod core;
 mod consensus;
 mod vm;
 mod crypto;
-mod state;
 
 
 use std::sync::Arc;
@@ -195,21 +194,20 @@ async fn async_main() {
         producer.clone(),
     );
 
-    server.load_module_states().await;
+    if let Err(e) = server.init_module_states_at_boot().await {
+        eprintln!("❌ Failed to initialize module states at boot: {}", e);
+        std::process::exit(1);
+    }
 
-    // Phase 5: in-memory module-state restore hook for speculative
-    // execution / atomic-apply rollback. The DB snapshot is restored
-    // first (module_log::restore_snapshot_and_hook), so reloading
-    // module states from the DB rebuilds every in-memory service
-    // (token/marketplace/dex/lending/stablecoin/bridge/oracle/
-    // rollups/gamefi/shielded) to the pre-execution state.
+    // Phase 5/6: in-memory module-state restore hook for speculative
+    // execution / atomic-apply rollback. Restores directly from the
+    // pre-execution snapshots without writing to the DB.
     let restore_hook: core::module_log::ModuleRestoreHook = {
         let server = server.clone();
-        Arc::new(move |_snapshots| {
+        Arc::new(move |snapshots| {
             let server = server.clone();
             Box::pin(async move {
-                server.load_module_states().await;
-                Ok(())
+                server.restore_module_states_from_snapshots(snapshots).await
             })
         })
     };

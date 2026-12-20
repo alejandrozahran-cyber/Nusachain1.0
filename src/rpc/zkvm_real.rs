@@ -803,6 +803,46 @@ pub fn prove(
     })
 }
 
+pub const MAX_STARK_PROOF_BYTES: usize = 512 * 1024;
+pub const MAX_STARK_TRACE_LEN: usize = 1 << 16;
+
+fn validate_stark_proof_bounds(
+    proof_bytes: &[u8],
+    expected_width: usize,
+    max_trace_len: usize,
+) -> Result<Proof, String> {
+    if proof_bytes.len() > MAX_STARK_PROOF_BYTES {
+        return Err(format!(
+            "invalid proof: {} bytes exceeds maximum {} bytes",
+            proof_bytes.len(), MAX_STARK_PROOF_BYTES
+        ));
+    }
+    if proof_bytes.len() < 1024 || proof_bytes.iter().all(|b| *b == 0) || proof_bytes == [1, 2, 3] {
+        return Err("invalid proof: too short/placeholder bytes are not a STARK proof".to_string());
+    }
+    let proof = guarded("proof decoding", || {
+        Proof::from_bytes(proof_bytes).map_err(|e| format!("invalid proof encoding: {:?}", e))
+    })?;
+    let info = proof.trace_info();
+    if info.is_multi_segment() {
+        return Err("invalid proof: multi-segment traces are not supported".to_string());
+    }
+    if info.width() != expected_width {
+        return Err(format!(
+            "invalid proof trace width: expected {}, got {}",
+            expected_width, info.width()
+        ));
+    }
+    let trace_len = info.length();
+    if trace_len < 8 || trace_len > max_trace_len || !trace_len.is_power_of_two() {
+        return Err(format!(
+            "invalid proof trace length {}: must be power of two in 8..={}",
+            trace_len, max_trace_len
+        ));
+    }
+    Ok(proof)
+}
+
 /// Verify a proof in-node. Rejects fake/short proofs, tampered
 /// bytes, proofs for a different program (program_id mismatch or
 /// AIR assertion mismatch), and mismatched public inputs/output.
@@ -836,18 +876,7 @@ pub fn verify_proof(
     if let Some(v) = initial_acc {
         validate_field_value("initial_acc", v)?;
     }
-    if proof_bytes.len() < 1024
-        || proof_bytes.iter().all(|b| *b == 0)
-        || proof_bytes == [1, 2, 3]
-    {
-        return Err(
-            "invalid proof: too short/placeholder bytes are not a STARK proof".to_string(),
-        );
-    }
-    let proof = guarded("proof decoding", || {
-        Proof::from_bytes(proof_bytes)
-            .map_err(|e| format!("invalid proof encoding: {:?}", e))
-    })?;
+    let proof = validate_stark_proof_bounds(proof_bytes, TRACE_WIDTH, MAX_STARK_TRACE_LEN)?;
     let pub_inputs = VmPublicInputs {
         program: program.to_vec(),
         initial_acc,
@@ -1739,18 +1768,7 @@ pub fn verify_proof_v2(
             validate_field_value(&format!("initial_mem[{}]", i), initial_mem[i])?;
         }
     }
-    if proof_bytes.len() < 1024
-        || proof_bytes.iter().all(|b| *b == 0)
-        || proof_bytes == [1, 2, 3]
-    {
-        return Err(
-            "invalid proof: too short/placeholder bytes are not a STARK proof".to_string(),
-        );
-    }
-    let proof = guarded("proof decoding", || {
-        Proof::from_bytes(proof_bytes)
-            .map_err(|e| format!("invalid proof encoding: {:?}", e))
-    })?;
+    let proof = validate_stark_proof_bounds(proof_bytes, if program.len() <= LEGACY_V2_PROGRAM_LEN { 59 } else { 61 }, MAX_STARK_TRACE_LEN)?;
     let pub_inputs = VmPublicInputsV2 {
         program: program.to_vec(),
         initial_acc,
@@ -2215,5 +2233,23 @@ mod tests {
         // 256-instruction program not ending in HALT is rejected.
         let no_halt = vec![Instruction { opcode: OP_ADDI, operand: 1 }; 256];
         assert!(validate_program_v2(&no_halt).is_err());
+    }
+
+    #[test]
+    fn c3_14_malformed_proof_width_and_size_return_err_without_panic() {
+        let p_v1 = vec![Instruction { opcode: OP_ADDI, operand: 1 }];
+        let out_v1 = prove(&p_v1, 2, false, [0; 4]).unwrap();
+        let p_v2 = fib_program();
+        let mut mem = [0u64; MEM_CELLS];
+        mem[1] = 1;
+        mem[2] = 5;
+        let mask = [true; MEM_CELLS];
+        let out_v2 = prove_v2(&p_v2, 1, false, [0; 4], mem, mask).unwrap();
+        let err1 = verify_proof(&p_v1, None, None, [0; 4], 3, &out_v2.proof_bytes).unwrap_err();
+        assert!(err1.contains("trace width"), "unexpected: {}", err1);
+        let err2 = verify_proof_v2(&p_v2, None, None, [0; 4], out_v2.output, mem, mask, &out_v1.proof_bytes).unwrap_err();
+        assert!(err2.contains("trace width"), "unexpected: {}", err2);
+        let huge = vec![0xabu8; MAX_STARK_PROOF_BYTES + 1];
+        assert!(verify_proof(&p_v1, None, None, [0; 4], 3, &huge).is_err());
     }
 }

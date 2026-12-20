@@ -21,12 +21,13 @@ impl Mempool {
     }
 
     pub async fn add_transaction(&self, tx: NusaTxV1) -> Result<(), String> {
-        let mut pending = self.pending.write().await;
-        let mut by_hash = self.by_hash.write().await;
-
+        tx.validate_chain_id()?;
         if tx.verify_signature().is_err() {
             return Err("Invalid signature".to_string());
         }
+
+        let mut pending = self.pending.write().await;
+        let mut by_hash = self.by_hash.write().await;
 
         if pending.len() >= self.max_size {
             return Err("Mempool full".to_string());
@@ -80,5 +81,42 @@ impl Mempool {
     pub async fn remove_transaction(&self, hash: &str) {
         let mut by_hash = self.by_hash.write(). await;
         by_hash. remove(hash);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::nusa_tx::{sign_nusa_tx, NUSA_CHAIN_ID};
+    use ed25519_dalek::SigningKey;
+
+    fn signed_tx(chain_id: u32) -> NusaTxV1 {
+        let sender = SigningKey::from_bytes(&[1; 32]);
+        let recipient = SigningKey::from_bytes(&[2; 32]);
+        let to = NusaTxV1::address_from_pubkey(&recipient.verifying_key().to_bytes());
+        sign_nusa_tx(&sender, to, 1, 1, 0, Vec::new(), chain_id)
+    }
+
+    #[tokio::test]
+    async fn rejects_transaction_from_another_chain() {
+        let mempool = Mempool::new(10);
+        let err = mempool
+            .add_transaction(signed_tx(NUSA_CHAIN_ID + 1))
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("Invalid chain_id"));
+        assert_eq!(mempool.size().await, 0);
+    }
+
+    #[tokio::test]
+    async fn accepts_transaction_for_nusa_chain() {
+        let mempool = Mempool::new(10);
+        mempool
+            .add_transaction(signed_tx(NUSA_CHAIN_ID))
+            .await
+            .unwrap();
+
+        assert_eq!(mempool.size().await, 1);
     }
 }
