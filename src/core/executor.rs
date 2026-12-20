@@ -182,10 +182,8 @@ impl TransactionExecutor {
     
     /// Verify multiple signatures in parallel (CPU-intensive)
     pub fn verify_signatures_parallel(&self, transactions: &[NusaTxV1]) -> Vec<bool> {
-        transactions
-            .par_iter()
-            .map(|tx| tx.verify_signature().is_ok())
-            .collect()
+        super::gpu_verify::ParallelSignatureVerifier::new()
+            .verify_transactions(transactions)
     }
     
     // ================================

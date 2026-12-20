@@ -11,13 +11,20 @@ pub mod block_stm_optimized;
 pub mod state_cache;
 pub mod ultra_cache;
 
-// Quarantined 2026-12-20 (Wave 1): benchmark, executor_batched,
-// executor_mega, executor_fast, executor_extreme, state_batched,
-// redis_state and gpu_verify moved to archive/rust-core/ — fake
-// optimistic-receipt executors / simulated state / theoretical
-// benchmark, never wired into the production execution path
-// (executor::TransactionExecutor above is the real one).
-// See archive/README.md. Do not re-add without a real implementation.
+// De-quarantined 2026-12-20 (batch 2) with real implementations:
+// batched/fast/mega/extreme executors apply real state with
+// sequential-equivalent receipts (tested), state_batched loads and
+// persists real accounts, redis_state is an honestly-named in-memory
+// cache, gpu_verify is parallel CPU verification, benchmark only
+// reports measured in-memory execution.
+pub mod benchmark;
+pub mod executor_batched;
+pub mod executor_extreme;
+pub mod executor_fast;
+pub mod executor_mega;
+pub mod gpu_verify;
+pub mod redis_state;
+pub mod state_batched;
 
 #[cfg(test)]
 mod parallel_tests;

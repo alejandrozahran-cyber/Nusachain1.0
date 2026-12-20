@@ -21,8 +21,9 @@ a production path with tests, not by moving the file back. Each entry
 states what that requires. Per Zahran's direction (2026-12-20 evening),
 quarantine is a fix-and-restore queue, not a permanent home: every item
 below is to be fixed, wired, and tested back into the tree in daily
-batches, until no unused code remains. Revived so far: `web3-client/`,
-`monitoring/`, `pq-ffi/` (de-quarantine batch 1, same evening).
+batches, until no unused code remains. Revived so far: `web3-client/`, `monitoring/`, `pq-ffi/` (batch 1) and
+executor variants + benchmarks (batch 2), same evening. Remaining:
+`kms/`, `l1-core-pkg/` (16 Go orphan packages), `scripts/`.
 
 ---
 
@@ -92,7 +93,7 @@ for the current RPC surface, with Ed25519 signing via `wallet-app/`
 primitives, secp256k1 v3 transfer signing, examples, and offline tests
 (`web3-client/README.md`). The legacy scripts were not restored.
 
-## 5. `rust-core/` — fake executor variants + simulated state (audit D5–D8)
+## 5. `rust-core/` — fake executor variants + simulated state (audit D5–D8) — REVIVED 2026-12-20
 
 Formerly in `src/core/`, declared in `src/core/mod.rs` but called by no
 production path (verified by grep: only `mod.rs` and each other
@@ -120,7 +121,7 @@ receipts that match committed state, and is benchmarked with
 `scripts/benchmark_tps.py` (finalized TPS), not in-memory simulation.
 Names must say what the code does (no "redis"/"gpu" without Redis/GPU).
 
-## 6. `rust-core/benchmark.rs` + `examples/benchmark_*` — theoretical TPS (audit D9)
+## 6. `rust-core/benchmark.rs` + `examples/benchmark_*` — theoretical TPS (audit D9) — REVIVED 2026-12-20
 
 Formerly `src/core/benchmark.rs`, `examples/benchmark_comparison.rs`,
 `examples/benchmark_theoretical.rs`, and `examples/test_batched_simple.rs`
@@ -202,3 +203,14 @@ paths, so the old quarantined paths on the remote were overwritten with
 non-functional tombstone stubs in the same snapshot commit. Physical
 deletion of those stubs awaits a regular git push. The canonical local
 tree contains only this archive.
+
+
+Revival note (batch 2, 2026-12-20): items 5 and 6 returned as real
+implementations in `src/core/` + `examples/` — batched/fast/mega/
+extreme executors apply real state with sequential-equivalent
+receipts (equivalence-tested), `state_batched` loads/persists real
+accounts, `redis_state` is an honestly-named in-memory cache,
+`gpu_verify` is parallel CPU verification wired into the executor,
+and benchmarks only report measured in-memory execution, labelled
+not-finalized. Archived copies were removed; see
+`CHANGES-DEQUARANTINE2-20DES.md`.

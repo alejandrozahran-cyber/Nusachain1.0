@@ -12,9 +12,11 @@ berbahaya/yatim ke `archive/`. Arahan Zahran 20 Des malam: karantina
 adalah antrean fix-and-restore — semua terimplementasi dan terintegrasi,
 tidak ada kode tidak terpakai. De-karantina batch 1 (selesai, lihat
 `CHANGES-DEQUARANTINE1-20DES.md`): web3-client, monitoring, pq-ffi
-hidup lagi dengan fix + tes. Antrean de-karantina berikutnya: kms
-tulis ulang aman, executor variants eksekusi nyata, benchmark
-pengukuran nyata, 16 package Go orphan di-wire satu-satu.
+hidup lagi dengan fix + tes. De-karantina batch 2 (selesai, lihat
+`CHANGES-DEQUARANTINE2-20DES.md`): executor variants eksekusi nyata
++ benchmark pengukuran nyata hidup lagi. Antrean de-karantina
+berikutnya: kms tulis ulang aman, 16 package Go orphan di-wire
+satu-satu.
 
 Ukuran: S = kecil (jam), M = menengah (hari), L = besar (minggu+).
 Kolom "Butuh Zahran" = keputusan/kredensial/dependensi eksternal yang
@@ -69,8 +71,9 @@ tidak boleh diputuskan sepihak.
   Jangan dihidupkan lagi tanpa penulisan ulang total + audit.
 - **Benchmark TPS teoretis / 50K** — angka in-memory, bukan throughput
   chain. Ukuran resmi: finalized TPS `scripts/benchmark_tps.py`.
-- **Executor fake variants** — receipt optimistis tanpa apply state;
-  tetap di `archive/`. Paralelisme nyata lewat 2.11 dengan verifikasi.
+- **Executor variants** — SELESAI de-karantina batch 2: receipt dari
+  apply nyata, ekuivalen sequential (teruji). Paralelisme produksi
+  tetap lewat 2.11 dengan verifikasi.
 - **Mainnet bernilai riil** — tidak sebelum 3.5 + 3.8 selesai, apa pun
   label config-nya.
 
