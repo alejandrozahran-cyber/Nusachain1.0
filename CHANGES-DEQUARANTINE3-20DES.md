@@ -49,7 +49,9 @@ ProofOfHumanity fails closed, pool starts empty), validators.
 ## Tests
 - Go: `go test ./...` in `l1-core` (cmd + blockchain, compliance,
   consensus, gas, lightclient, state, ubi) and `kms` (8 tests) green;
-  `go vet` clean. CI gained go-l1-core and go-kms jobs.
+  `go vet` clean. CI go-l1-core/go-kms jobs are prepared locally but
+  the workflow-file push was rejected (403, integration lacks
+  workflows permission) — pending a push with that permission.
 - Rust: `cargo test --workspace --locked` 382 passed / 0 failed /
   7 ignored (lib 101, node bin 247, zkvm_prove 17, pq-ffi 10,
   nusa-vm 7) — unchanged from batch 2 baseline, no Rust code touched.
