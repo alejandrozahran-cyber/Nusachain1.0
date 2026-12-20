@@ -43,6 +43,10 @@ def main():
         "BRIDGE_EXTERNAL_VALIDATORS": f"{pubkey_of('alice')},{pubkey_of('bob')}",
         "BRIDGE_EXTERNAL_THRESHOLD": "2",
         "BRIDGE_REQUIRE_LIGHT_CLIENT": "1",
+        # Phase 7: slash-oracle corroboration grace; this script
+        # slashes seconds after the deviant submission, so disable
+        # the grace window here (production default is 120s).
+        "ORACLE_CRASH_CORROBORATION_SECS": "0",
     }
     nodes = []
     def start(i, extra=None, name=None):
@@ -133,6 +137,9 @@ def main():
     _, dep_resp, _, _, _ = op(ports[0], "alice", "/shielded/deposit",
        {"from": ADDR["alice"], "commitment": dep["commitment"]}, "shielded/deposit")
     leaf = dep_resp.get("leaf_index")
+    # Phase 7 faster finalization exposed an apply-lag race here:
+    # wait for val2/val3 to converge before querying the path.
+    h.wait_converged(ports, h.latest(ports[0])["height"], timeout=60)
     code, path, _ = http(ports[1], "GET", f"/shielded/path/{leaf}")
     check("shielded merkle path served by val2", code == 200 and "root" in path,
           str(path)[:200])

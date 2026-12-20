@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""Phase 7 finalized-TPS benchmark (honest measurement, local sandbox).
+
+Boots the node binary (release by default) against the portable
+Postgres cluster from the acceptance harness, in two topologies:
+
+  single  one dev node (BlockProducer interval path, no BFT)
+  3val    three BFT validators, separate DBs, P2P gossip
+
+and drives two kinds of load, each pre-signed BEFORE the timed window
+(client signing cost is excluded and stated as such; submission,
+admission, gossip, consensus, execution, persistence and finalization
+are all inside the timed window):
+
+  module  signed POST /token/transfer (alice -> bob, 1 DEMO unit).
+          The HTTP response returns only after the op's block
+          finalizes on the receiving node (or 202 after
+          MODULE_OP_WAIT_SECS), so per-op latency is exact.
+  native  signed raw tx via JSON-RPC nusa_sendRawTx (sender -> bob,
+          1 unit + 1 fee). Admission rejects sequence != on-chain
+          sequence, so parallel load uses a pool of funded senders,
+          one in-flight tx per sender. Finalization is observed by
+          polling bob's balance; per-tx latency is therefore
+          approximate (cumulative-finalized crossing times).
+
+A scenario only counts ops that are FINALIZED: after submission the
+script waits until every node reports the same height, block hash and
+module state hash and identical alice/bob balances (native + DEMO),
+and checks submitted == finalized_success + finalized_failed +
+admission_rejected + unresolved, with bob's balance delta exactly
+equal to finalized_success (no double-execute, no lost op).
+
+Usage:
+  python3 scripts/benchmark_tps.py [--profile release|debug]
+      [--skip-build] [--quick] [--topologies single,3val]
+      [--kinds module,native] [--concurrencies 1,10,50,100,200]
+      [--label baseline] [--out results.json] [--tamper-check]
+
+--tamper-check instead boots 3 validators with val1 proposing a wrong
+post-state hash (NUSA_TAMPER_POST_STATE_HASH=1) and submits a batch of
+module ops concurrently: they must still finalize exactly once via
+honest proposers, with mismatch rejections in the honest logs.
+"""
+import argparse, concurrent.futures, json, os, subprocess, sys, time
+import urllib.request, urllib.error
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import acceptance_phase4 as h
+
+ROOT = h.ROOT
+NUSA = 1_000_000_000_000
+SENDER_POOL = 200
+
+
+def pct(values, q):
+    if not values:
+        return None
+    s = sorted(values)
+    idx = min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))
+    return s[idx]
+
+
+def http_raw(port, method, path, body=None, headers=None, timeout=90):
+    data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
+                                 method=method, headers=headers or {})
+    if data:
+        req.add_header("content-type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"null"), {k.lower(): v for k, v in r.headers.items()}
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw or b"null"), {k.lower(): v for k, v in e.headers.items()}
+        except Exception:
+            return e.code, raw.decode(errors="replace"), {k.lower(): v for k, v in e.headers.items()}
+
+
+class Bench:
+    def __init__(self, args):
+        self.args = args
+        self.bin = os.path.join(ROOT, "target", args.profile)
+        h.BIN = self.bin
+        self.results = []
+        self.nonce = 5000
+        self.sender_keys = []
+        self.sender_addrs = []
+        self.sender_seq = {}
+
+    # ---------- signing (pre-timing) ----------
+    def helper(self, name, env):
+        e = dict(os.environ); e.update(env)
+        out = subprocess.run([os.path.join(self.bin, name)], env=e,
+                             capture_output=True, text=True, timeout=60)
+        if out.returncode != 0:
+            raise RuntimeError(f"{name} failed: {out.stdout} {out.stderr}")
+        return out.stdout
+
+    def address_of(self, key_hex):
+        out = self.helper("gen_nusa_tx", {"NUSA_PRIVKEY": key_hex})
+        for line in out.splitlines():
+            if line.startswith("From address:"):
+                return line.split(":", 1)[1].strip()
+        raise RuntimeError("no address: " + out)
+
+    def presign_module_ops(self, count):
+        """count signed /token/transfer alice->bob amount=1, parallel."""
+        body = json.dumps({"token_address": "0xTOKEN_DEMO",
+                           "from": h.ADDR["alice"], "to": h.ADDR["bob"],
+                           "amount": 1}).encode()
+        nonces = list(range(self.nonce + 1, self.nonce + 1 + count))
+        self.nonce += count
+        ts = int(time.time())
+
+        def one(nonce):
+            out = self.helper("sign_module_request", {
+                "NUSA_PRIVKEY": h.KEYS["alice"], "NUSA_METHOD": "POST",
+                "NUSA_PATH": "/token/transfer", "NUSA_BODY": body.decode(),
+                "NUSA_NONCE": str(nonce), "NUSA_TIMESTAMP": str(ts)})
+            headers = {}
+            for line in out.splitlines():
+                if line.startswith("x-nusa-") and ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip()] = v.strip()
+            return body, headers
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+            return list(ex.map(one, nonces))
+
+    def presign_native_txs(self, count, same_sender=False):
+        """count raw txs, sender i%pool -> bob amount=1 fee=1.
+        same_sender: all from sender 0 with consecutive sequences
+        (sequential-finalized scenario; admission of tx k+1 only
+        succeeds after tx k finalizes and bumps the sequence)."""
+        jobs = []
+        seq0 = self.sender_seq.get(0, 0)
+        for i in range(count):
+            if same_sender:
+                jobs.append((0, seq0 + i))
+            else:
+                idx = i % SENDER_POOL
+                jobs.append((idx, self.sender_seq.get(idx, 0)))
+        # advance local seq view; corrected after scenario by outcome
+        for idx, _ in jobs:
+            self.sender_seq[idx] = self.sender_seq.get(idx, 0) + 1
+
+        def one(job):
+            idx, seq = job
+            out = self.helper("gen_nusa_tx", {
+                "NUSA_PRIVKEY": self.sender_keys[idx],
+                "NUSA_TO": h.ADDR["bob"], "NUSA_AMOUNT": "1",
+                "NUSA_FEE": "1", "NUSA_SEQUENCE": str(seq)})
+            for line in out.splitlines():
+                if line.startswith("0x") and len(line.strip()) > 100:
+                    return idx, line.strip()
+            raise RuntimeError("no raw tx: " + out)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+            return list(ex.map(one, jobs))
+
+    # ---------- chain views ----------
+    def demo_balance(self, port, addr):
+        code, body, _ = http_raw(port, "GET", f"/token/balance/0xTOKEN_DEMO/{addr}")
+        if isinstance(body, dict):
+            for k in ("balance", "amount"):
+                if k in body:
+                    return int(body[k])
+        raise RuntimeError(f"demo balance shape {body}")
+
+    def snapshot(self, ports):
+        tips = [h.latest(p) for p in ports]
+        hashes = [h.state_hash(p)["module_state_hash"] for p in ports]
+        native = [(h.balance(p, h.ADDR["alice"]), h.balance(p, h.ADDR["bob"])) for p in ports]
+        demo = [(self.demo_balance(p, h.ADDR["alice"]),
+                 self.demo_balance(p, h.ADDR["bob"])) for p in ports]
+        return {"tips": tips, "state_hashes": hashes, "native": native, "demo": demo}
+
+    def wait_converged(self, ports, min_height, timeout=120):
+        """Poll tip heights (50ms) until all >= min_height and equal,
+        then one full snapshot check. Returns (snapshot, ok, secs)."""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                heights = [h.latest(p)["height"] for p in ports]
+                if min(heights) >= min_height and len(set(heights)) == 1:
+                    snap = self.snapshot(ports)
+                    ok = (len({t["hash"] for t in snap["tips"]}) == 1
+                          and len(set(snap["state_hashes"])) == 1
+                          and snap["state_hashes"][0]
+                          and len(set(snap["native"])) == 1
+                          and len(set(snap["demo"])) == 1)
+                    if ok:
+                        return snap, True, time.time() - t0
+            except Exception:
+                pass
+            time.sleep(0.05)
+        return self.snapshot(ports), False, time.time() - t0
+
+    # ---------- scenarios ----------
+    def run_module(self, topo, ports, conc, count):
+        presigned = self.presign_module_ops(count)
+        before = self.snapshot(ports)
+        h0 = before["tips"][0]["height"]
+        bob0 = before["demo"][0][1]
+        results = [None] * count
+
+        def submit(i):
+            body, headers = presigned[i]
+            port = ports[i % len(ports)]
+            t0 = time.time()
+            try:
+                code, resp, hdrs = http_raw(port, "POST", "/token/transfer", body, headers)
+                err = resp.get("error") if isinstance(resp, dict) else str(resp)
+                results[i] = {"t0": t0, "t1": time.time(), "code": code,
+                              "error": err,
+                              "height": int(hdrs["x-nusa-block-height"]) if hdrs.get("x-nusa-block-height") else None}
+            except Exception as e:
+                results[i] = {"t0": t0, "t1": time.time(), "code": 0, "error": str(e), "height": None}
+
+        t_start = time.time()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
+            list(ex.map(submit, range(count)))
+        t_submitted = time.time()
+        target_h = max([r["height"] or h0 for r in results] + [h0])
+        snap, converged, conv_secs = self.wait_converged(ports, target_h)
+        t_end = time.time()
+        bob1 = snap["demo"][0][1]
+        finalized_success = bob1 - bob0
+        resp_ok = sum(1 for r in results if r["code"] == 200 and not r["error"])
+        resp_failed_receipt = sum(1 for r in results if r["code"] == 200 and r["error"])
+        resp_pending = sum(1 for r in results if r["code"] == 202)
+        rejected = count - resp_ok - resp_failed_receipt - resp_pending
+        unresolved = count - finalized_success - resp_failed_receipt - rejected
+        lat = [(r["t1"] - r["t0"]) * 1000 for r in results if r["code"] == 200]
+        return self.record(topo, "module", conc, count, finalized_success,
+                           resp_failed_receipt, rejected, unresolved,
+                           t_start, t_end, h0, snap["tips"][0]["height"],
+                           lat, converged, resp_pending,
+                           submit_secs=t_submitted - t_start)
+
+    def run_native(self, topo, ports, conc, count):
+        presigned = self.presign_native_txs(count, same_sender=(conc == 1))
+        before = self.snapshot(ports)
+        h0 = before["tips"][0]["height"]
+        bob0 = before["native"][0][1]
+        results = [None] * count
+        admitted = [0]
+        lock = __import__("threading").Lock()
+
+        def submit(i):
+            idx, raw = presigned[i]
+            # Sequential scenario submits to one node: admission checks
+            # sequence against that node's applied state, and a lagging
+            # peer would reject a valid next-sequence tx.
+            port = ports[0] if conc == 1 else ports[i % len(ports)]
+            t0 = time.time()
+            try:
+                body = h.rpc(port, "nusa_sendRawTx", [raw])
+                ok = bool(body.get("result")) and not body.get("error")
+                results[i] = {"t0": t0, "t1": time.time(), "ok": ok,
+                              "error": body.get("error"), "sender": idx}
+                if ok:
+                    with lock:
+                        admitted[0] += 1
+            except Exception as e:
+                results[i] = {"t0": t0, "t1": time.time(), "ok": False,
+                              "error": str(e), "sender": idx}
+
+        # Finalization monitor: bob balance crossing times (50ms poll).
+        crossings = []
+        stop = __import__("threading").Event()
+
+        def monitor():
+            last = 0
+            while not stop.is_set():
+                try:
+                    delta = h.balance(ports[0], h.ADDR["bob"]) - bob0
+                    if delta > last:
+                        crossings.append((time.time(), delta))
+                        last = delta
+                except Exception:
+                    pass
+                time.sleep(0.05)
+
+        mon = __import__("threading").Thread(target=monitor, daemon=True)
+        t_start = time.time()
+        mon.start()
+        if conc == 1:
+            # Sequential-finalized: submit one, wait until bob's
+            # balance shows it finalized, then submit the next
+            # (same sender, consecutive sequences).
+            for i in range(count):
+                # Balance reads on the receiving node can observe an
+                # in-progress speculative/apply transaction, so the
+                # wait below can return before the sequence bump is
+                # committed and the next tx is admission-rejected
+                # for sequence mismatch. A real sequential client
+                # retries the same signed tx; do that (elapsed
+                # includes retries). Baseline finalization was slow
+                # enough that this never triggered there.
+                for _attempt in range(200):
+                    before_admitted = admitted[0]
+                    submit(i)
+                    if admitted[0] > before_admitted:
+                        break
+                    time.sleep(0.05)
+                deadline = time.time() + 60
+                while time.time() < deadline:
+                    if h.balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
+                        break
+                    time.sleep(0.02)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
+                list(ex.map(submit, range(count)))
+        t_submitted = time.time()
+        # Wait until bob delta == admitted (all admitted finalized) or timeout.
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            if h.balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
+                break
+            time.sleep(0.05)
+        snap, converged, conv_secs = self.wait_converged(
+            ports, h.latest(ports[0])["height"])
+        t_end = time.time()
+        stop.set()
+        finalized_success = snap["native"][0][1] - bob0
+        if not crossings or crossings[-1][1] < finalized_success:
+            crossings.append((t_end, finalized_success))
+        rejected = count - admitted[0]
+        unresolved = admitted[0] - finalized_success
+        # Correct local sender seq view for rejected/unresolved txs.
+        for r in results:
+            if not r["ok"]:
+                self.sender_seq[r["sender"]] -= 1
+        # Approx latency: k-th admitted (by submit start) finalizes at
+        # the crossing where cumulative delta first exceeds k.
+        lat = []
+        ok_sorted = sorted([r for r in results if r["ok"]], key=lambda r: r["t0"])
+        for k, r in enumerate(ok_sorted):
+            for tc, delta in crossings:
+                if delta > k:
+                    lat.append((tc - r["t0"]) * 1000)
+                    break
+        return self.record(topo, "native", conc, count, finalized_success,
+                           0, rejected, unresolved, t_start, t_end, h0,
+                           snap["tips"][0]["height"], lat, converged, 0,
+                           submit_secs=t_submitted - t_start)
+
+    def record(self, topo, kind, conc, submitted, finalized, failed_receipt,
+               rejected, unresolved, t_start, t_end, h0, h1, lat_ms,
+               converged, resp_pending, submit_secs):
+        elapsed = t_end - t_start
+        blocks = max(0, h1 - h0)
+        rec = {
+            "topology": topo, "kind": kind, "concurrency": conc,
+            "submitted": submitted, "finalized": finalized,
+            "finalized_failed_receipt": failed_receipt,
+            "admission_rejected": rejected, "unresolved": unresolved,
+            "pending_202": resp_pending,
+            "elapsed_s": round(elapsed, 3),
+            "submit_phase_s": round(submit_secs, 3),
+            "finalized_tps": round(finalized / elapsed, 2) if elapsed else None,
+            "blocks": blocks,
+            "ops_per_block": round(finalized / blocks, 2) if blocks else None,
+            "block_interval_s": round(elapsed / blocks, 3) if blocks else None,
+            "latency_p50_ms": round(pct(lat_ms, 0.50), 1) if lat_ms else None,
+            "latency_p95_ms": round(pct(lat_ms, 0.95), 1) if lat_ms else None,
+            "converged_all_nodes": converged,
+            "accounting_ok": (submitted == finalized + failed_receipt
+                              + rejected + unresolved),
+        }
+        self.results.append(rec)
+        print(f"{topo:6} {kind:6} conc={conc:<4} sub={submitted:<4} "
+              f"fin={finalized:<4} rej={rejected} unres={unresolved} "
+              f"elapsed={elapsed:7.2f}s TPS={rec['finalized_tps']:>8} "
+              f"blocks={blocks:<4} ops/blk={rec['ops_per_block']} "
+              f"blk_int={rec['block_interval_s']}s "
+              f"p50={rec['latency_p50_ms']}ms p95={rec['latency_p95_ms']}ms "
+              f"conv={converged} acct={rec['accounting_ok']}", flush=True)
+        return rec
+
+    # ---------- topology boot ----------
+    def genesis(self):
+        parts = [f"{h.ADDR['alice']}=10000000000000000",
+                 f"{h.ADDR['bob']}=10000000000000000"]
+        parts += [f"{h.ADDR[f'val{i}']}=1000000000000000" for i in (1, 2, 3)]
+        parts += [f"{a}=1000000" for a in self.sender_addrs]
+        return ",".join(parts)
+
+    def boot_single(self):
+        h.fresh_dbs(["nusa_bench_single"])
+        self.nonce = 5000
+        self.sender_seq = {}
+        h.start_node("bench-single", 18660, "nusa_bench_single", {
+            "GENESIS_ALLOCATIONS": self.genesis(),
+            "MODULE_OP_WAIT_SECS": "60",
+            "CONSENSUS_ROUND_TIMEOUT_MS": "3000",
+            "EPOCH_BLOCKS": "100",
+        })
+        return [18660]
+
+    def boot_3val(self, tamper_val1=False):
+        h.fresh_dbs(["nusa_bench_1", "nusa_bench_2", "nusa_bench_3"])
+        self.nonce = 5000
+        self.sender_seq = {}
+        ports, p2p = [18661, 18662, 18663], [30421, 30422, 30423]
+        validators = ",".join(h.ADDR[f"val{i}"] for i in (1, 2, 3))
+        for i in (1, 2, 3):
+            env = {
+                "GENESIS_ALLOCATIONS": self.genesis(),
+                "VALIDATORS": validators,
+                "VALIDATOR_PRIVKEY": h.KEYS[f"val{i}"],
+                "NODE_ID": f"val{i}",
+                "P2P_LISTEN": f"127.0.0.1:{p2p[i-1]}",
+                "P2P_PEERS": ",".join(f"127.0.0.1:{p}" for j, p in enumerate(p2p, 1) if j != i),
+                "MODULE_OP_WAIT_SECS": "60",
+                "CONSENSUS_ROUND_TIMEOUT_MS": "3000",
+                "EPOCH_BLOCKS": "100",
+            }
+            if tamper_val1 and i == 1:
+                env["NUSA_TAMPER_POST_STATE_HASH"] = "1"
+            h.start_node(f"bench-val{i}", ports[i-1], f"nusa_bench_{i}", env)
+        time.sleep(3)
+        return ports
+
+    def setup_token_and_warmup(self, ports):
+        # token/create + 1 warmup transfer + 1 warmup native tx.
+        self.nonce += 1
+        body = json.dumps({"creator": h.ADDR["alice"], "name": "Demo",
+                           "symbol": "DEMO", "total_supply": 100000000,
+                           "token_type": "ERC20"}).encode()
+        hdr = h.sign_headers(h.KEYS["alice"], "/token/create", body, nonce=self.nonce)
+        code, resp, _ = http_raw(ports[0], "POST", "/token/create", body, hdr)
+        assert code == 200 and not (isinstance(resp, dict) and resp.get("error")), (code, resp)
+        self.run_module_warmup(ports)
+        # warmup native: sender 0 seq 0
+        raw = self.presign_native_txs(1)
+        bob0 = h.balance(ports[0], h.ADDR["bob"])
+        body = h.rpc(ports[0], "nusa_sendRawTx", [raw[0][1]])
+        assert body.get("result"), body
+        deadline = time.time() + 60
+        while h.balance(ports[0], h.ADDR["bob"]) <= bob0 and time.time() < deadline:
+            time.sleep(0.05)
+        snap, ok, _ = self.wait_converged(ports, h.latest(ports[0])["height"])
+        assert ok, snap
+        print(f"setup+warmup done height={snap['tips'][0]['height']}", flush=True)
+
+    def run_module_warmup(self, ports):
+        presigned = self.presign_module_ops(1)
+        body, headers = presigned[0]
+        code, resp, _ = http_raw(ports[0], "POST", "/token/transfer", body, headers)
+        assert code == 200 and not resp.get("error"), (code, resp)
+
+    def stop_nodes(self):
+        for name, p in reversed(h.procs):
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except Exception:
+                    p.kill()
+        h.procs.clear()
+        time.sleep(1)
+
+    def count_for(self, conc):
+        if self.args.quick:
+            return 5 if conc == 1 else min(conc, 50)
+        return 10 if conc == 1 else max(100, conc)
+
+    def run(self):
+        for name, key in h.KEYS.items():
+            h.ADDR[name] = self.address_of(key)
+        # sender pool keys: deterministic, distinct from named keys
+        self.sender_keys = [(bytes([100 + (i % 100)]) * 31 + bytes([i // 100 + 7])).hex()
+                            for i in range(SENDER_POOL)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+            self.sender_addrs = list(ex.map(self.address_of, self.sender_keys))
+        assert len(set(self.sender_addrs)) == SENDER_POOL
+        h.ensure_postgres()
+        try:
+            if self.args.tamper_check:
+                return self.run_tamper_check()
+            for topo in self.args.topologies.split(","):
+                ports = self.boot_single() if topo == "single" else self.boot_3val()
+                try:
+                    self.setup_token_and_warmup(ports)
+                    for kind in self.args.kinds.split(","):
+                        for conc in [int(c) for c in self.args.concurrencies.split(",")]:
+                            count = self.count_for(conc)
+                            if kind == "module":
+                                self.run_module(topo, ports, conc, count)
+                            else:
+                                self.run_native(topo, ports, conc, count)
+                finally:
+                    self.stop_nodes()
+        finally:
+            self.stop_nodes()
+            h.stop_postgres()
+        print("\n| topology | kind | conc | submitted | finalized | elapsed_s | finalized TPS | ops/block | block interval s | p50 ms | p95 ms | converged |")
+        print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+        for r in self.results:
+            print(f"| {r['topology']} | {r['kind']} | {r['concurrency']} | {r['submitted']} | "
+                  f"{r['finalized']} | {r['elapsed_s']} | {r['finalized_tps']} | {r['ops_per_block']} | "
+                  f"{r['block_interval_s']} | {r['latency_p50_ms']} | {r['latency_p95_ms']} | {r['converged_all_nodes']} |")
+        bad = [r for r in self.results
+               if not r["converged_all_nodes"] or not r["accounting_ok"] or r["unresolved"]]
+        print(f"\nlabel={self.args.label} profile={self.args.profile} "
+              f"scenarios={len(self.results)} bad={len(bad)}")
+        if self.args.out:
+            with open(self.args.out, "w") as f:
+                json.dump({"label": self.args.label, "profile": self.args.profile,
+                           "results": self.results}, f, indent=1)
+            print("wrote", self.args.out)
+        return 1 if bad else 0
+
+    def run_tamper_check(self):
+        ports = self.boot_3val(tamper_val1=True)
+        try:
+            self.setup_token_and_warmup(ports)
+            rec = self.run_module("3val-tamper", ports, 50, 50)
+            logs = ""
+            for name in ("bench-val2", "bench-val3"):
+                try:
+                    logs += open(f"/tmp/p4-{name}.log").read()
+                except OSError:
+                    pass
+            rejected_tamper = "post-state hash mismatch" in logs
+            print(f"tamper-check: finalized={rec['finalized']}/50 "
+                  f"converged={rec['converged_all_nodes']} "
+                  f"mismatch_rejections_logged={rejected_tamper}")
+            ok = (rec["finalized"] == 50 and rec["converged_all_nodes"]
+                  and rejected_tamper and rec["unresolved"] == 0)
+            print("TAMPER-CHECK", "PASS" if ok else "FAIL")
+            return 0 if ok else 1
+        finally:
+            self.stop_nodes()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--profile", default="release", choices=["release", "debug"])
+    ap.add_argument("--skip-build", action="store_true")
+    ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--topologies", default="single,3val")
+    ap.add_argument("--kinds", default="module,native")
+    ap.add_argument("--concurrencies", default="1,10,50,100,200")
+    ap.add_argument("--label", default="run")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--tamper-check", action="store_true")
+    args = ap.parse_args()
+    if not args.skip_build:
+        cmd = [os.path.expanduser("~/.cargo/bin/cargo"), "build", "--bins"]
+        if args.profile == "release":
+            cmd.insert(2, "--release")
+        print("building:", " ".join(cmd), flush=True)
+        t0 = time.time()
+        env = dict(os.environ, CARGO_BUILD_JOBS="2")
+        subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+        print(f"build done in {time.time()-t0:.1f}s", flush=True)
+    return Bench(args).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -32,6 +32,12 @@ mod tests {
                 signature: [0u8; 64],
                 pq_pubkey: None,
                 pq_signature: None,
+                eth_tx_type: None,
+                eth_gas_limit: None,
+                eth_gas_price: None,
+                eth_max_priority_fee_per_gas: None,
+                eth_max_fee_per_gas: None,
+                secp256k1_signature: None,
             };
             txs.push(tx);
         }
@@ -173,6 +179,12 @@ mod tests {
                 signature: [0u8; 64],
                 pq_pubkey: None,
                 pq_signature: None,
+                eth_tx_type: None,
+                eth_gas_limit: None,
+                eth_gas_price: None,
+                eth_max_priority_fee_per_gas: None,
+                eth_max_fee_per_gas: None,
+                secp256k1_signature: None,
             });
         }
         

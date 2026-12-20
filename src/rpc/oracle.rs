@@ -13,8 +13,9 @@
 //!   `asset` may be `NUSA` or any token symbol (`DEMO`, ...); symbols
 //!   are normalized to upper case. Price semantics: USD per *whole*
 //!   unit of the asset; consumers value base-unit amounts as
-//!   `amount / 1e12 * price_usd` (token decimals are assumed 12 — the
-//!   TokenRegistry carries no decimals metadata, documented gap).
+//!   `amount / 10^decimals * price_usd` with the asset's own
+//!   TokenRegistry decimals (phase 7; native NUSA is 12 by
+//!   definition).
 //!   Sanity bounds: NUSA $0.01..=$100 (phase 5), other assets
 //!   $1e-8..=$1e9.
 //! - State is one snapshot (module `"oracle"`):
@@ -26,17 +27,35 @@
 //!   computes the identical median. (`v` stays 1: extra fields are
 //!   additive; a phase 5 binary restoring it keeps submissions and
 //!   drops evidence.)
-//! - Deviation guard (phase 6): a submission deviating more than
+//! - Deviation guard (phase 6) + market-crash corroboration
+//!   (phase 7): a submission deviating more than
 //!   `ORACLE_MAX_DEVIATION_PCT` (default 10%) from the current fresh
 //!   median of the *other* oracles (needs at least
 //!   `ORACLE_DEVIATION_MIN_OBSERVATIONS`, default 2, other fresh
 //!   observations — bootstrap submissions are not judged) is
-//!   **rejected** (not inserted), recorded in `deviations`, and a
-//!   slash-evidence record is stored (see [`OracleSlashEvidence`]).
-//!   Honest limits: during a genuine >10% market move the first
-//!   honest movers are rejected until enough observations expire or
-//!   the threshold is raised; the evidence proves deviation from the
-//!   then-median, not intent.
+//!   **rejected** (not inserted into the median), held as a pending
+//!   deviation, recorded in `deviations`, and a slash-evidence
+//!   record is stored (see [`OracleSlashEvidence`]).
+//!   A genuine market crash is distinguished from a single deviant
+//!   oracle by corroboration: when pending deviations from at
+//!   least a 2/3 quorum of the *active* oracles for the asset
+//!   (distinct oracles with a fresh accepted or pending observation,
+//!   including the submitter; minimum 2) agree within a tight band
+//!   (`ORACLE_CRASH_BAND_PCT`, default half the max deviation), the
+//!   move is accepted as a market move — all corroborating pending
+//!   observations and the current submission enter the median, and
+//!   their slash evidence is retracted (removed from the snapshot,
+//!   so a later slash-oracle fails evidence verification). A lone
+//!   deviant, or deviants disagreeing with each other, stay rejected
+//!   with slashable evidence. Staleness rules are unchanged: pending
+//!   deviations expire with the staleness window (evidence remains).
+//!   Honest limits: the first honest movers are still rejected
+//!   until the quorum forms, and a slash executed in that window
+//!   would hit an honest first mover — the slash path should apply
+//!   a corroboration grace period (coordinator wiring, see
+//!   CHANGES-PHASE7-HARDENING.md); 2/3 of active oracles colluding
+//!   can move the price, the same trust assumption as BFT quorum;
+//!   evidence proves deviation from the then-median, not intent.
 //! - The effective price per asset is the **median** of submissions
 //!   that are fresh relative to the deterministic execution clock
 //!   (`deterministic_now_secs`, i.e. block timestamp during replicated
@@ -119,6 +138,25 @@ pub fn deviation_min_observations() -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
         .unwrap_or(2)
+}
+
+/// Phase 7: tight band (percent) within which pending deviant
+/// observations corroborate each other as a market move
+/// (`ORACLE_CRASH_BAND_PCT`, default half of
+/// [`max_deviation_pct`]). Must be identical on all validators.
+pub fn crash_band_pct() -> f64 {
+    std::env::var("ORACLE_CRASH_BAND_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or_else(|| max_deviation_pct() / 2.0)
+}
+
+/// Phase 7 quorum of active oracles needed to accept a market move:
+/// ceil(2/3 * active), at least 2 (a single oracle never
+/// corroborates itself).
+pub fn crash_quorum(active_oracles: usize) -> usize {
+    ((2 * active_oracles + 2) / 3).max(2)
 }
 
 /// Normalize an asset symbol: trim, upper-case, 1..=16 chars of
@@ -254,12 +292,26 @@ struct Observation {
     timestamp: i64,
 }
 
+/// Phase 7: a rejected deviant submission held for market-crash
+/// corroboration. `evidence_id` links to its slash-evidence record,
+/// retracted if a quorum corroborates the move.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PendingDeviation {
+    pub oracle: String,
+    pub asset: String,
+    pub price_usd: f64,
+    pub timestamp: i64,
+    pub evidence_id: String,
+}
+
 #[derive(Clone, Default)]
 pub struct OracleService {
     /// asset -> oracle -> latest observation
     submissions: Arc<RwLock<HashMap<String, HashMap<String, Observation>>>>,
     /// Phase 6: recorded deviant submissions (rejected), oldest first.
     deviations: Arc<RwLock<Vec<OracleSlashEvidence>>>,
+    /// Phase 7: asset -> oracle -> pending deviant observation.
+    pending: Arc<RwLock<HashMap<String, HashMap<String, PendingDeviation>>>>,
 }
 
 impl OracleService {
@@ -285,12 +337,16 @@ impl OracleService {
             })
             .collect();
         let deviations = self.deviations.read().await;
+        let pending = self.pending.read().await;
         json!({
             "v": 1,
             "submissions": assets,
             // Additive phase 6 fields (v stays 1, see module doc).
             "deviations": serde_json::to_value(&*deviations).unwrap_or_else(|_| json!([])),
             "slash_evidence": serde_json::to_value(&*deviations).unwrap_or_else(|_| json!([])),
+            // Additive phase 7 field.
+            "pending_deviations": serde_json::to_value(&*pending)
+                .unwrap_or_else(|_| json!({})),
         })
     }
 
@@ -298,6 +354,16 @@ impl OracleService {
     /// oldest first. Coordinator: see [`OracleSlashEvidence`].
     pub async fn slash_evidence(&self) -> Vec<OracleSlashEvidence> {
         self.deviations.read().await.clone()
+    }
+
+    /// Phase 7: pending deviant observations awaiting market-move
+    /// corroboration, sorted by (asset, oracle).
+    pub async fn pending_deviations(&self) -> Vec<PendingDeviation> {
+        let pending = self.pending.read().await;
+        let mut out: Vec<PendingDeviation> =
+            pending.values().flat_map(|m| m.values().cloned()).collect();
+        out.sort_by(|a, b| (&a.asset, &a.oracle).cmp(&(&b.asset, &b.oracle)));
+        out
     }
 
     pub async fn restore(&self, v: serde_json::Value) -> Result<(), String> {
@@ -336,8 +402,23 @@ impl OracleService {
                 .map_err(|e| format!("oracle snapshot deviations invalid: {}", e))?,
             None => Vec::new(),
         };
+        // Phase 7 pending deviations (absent in phase <=6 snapshots).
+        let pending: HashMap<String, HashMap<String, PendingDeviation>> =
+            match obj.get("pending_deviations") {
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                    format!("oracle snapshot pending_deviations invalid: {}", e)
+                })?,
+                None => HashMap::new(),
+            };
+        for (asset, per_oracle) in &pending {
+            let asset_norm = normalize_asset(asset)?;
+            for entry in per_oracle.values() {
+                validate_price_for(&asset_norm, entry.price_usd)?;
+            }
+        }
         *self.submissions.write().await = parsed;
         *self.deviations.write().await = deviations;
+        *self.pending.write().await = pending;
         Ok(())
     }
 
@@ -373,53 +454,150 @@ impl OracleService {
                 timestamp, window, now
             ));
         }
+        // Phase 7: expire pending deviations outside the staleness
+        // window (their slash evidence remains recorded).
+        {
+            let mut pending = self.pending.write().await;
+            if let Some(per_oracle) = pending.get_mut(&asset) {
+                per_oracle.retain(|_, entry| {
+                    (now as i128 - entry.timestamp as i128).abs() <= window as i128
+                });
+            }
+        }
         // Phase 6 deviation guard: judge against the fresh median of
         // the OTHER oracles (own previous observation excluded, so an
         // oracle cannot anchor the median to itself).
-        let others: Vec<f64> = self
-            .fresh_observations(&asset)
-            .await
-            .into_iter()
+        let fresh_obs = self.fresh_observations(&asset).await;
+        let others: Vec<f64> = fresh_obs
+            .iter()
             .filter(|(o, _, _, fresh)| *fresh && o != &oracle)
-            .map(|(_, p, _, _)| p)
+            .map(|(_, p, _, _)| *p)
             .collect();
+        let mut market_move_corroborators: Vec<PendingDeviation> = Vec::new();
         if others.len() >= deviation_min_observations() {
             if let Some(med) = median(&others) {
                 let dev = deviation_pct(price, med);
                 let max_dev = max_deviation_pct();
                 if dev > max_dev {
-                    let evidence = OracleSlashEvidence {
-                        evidence_id: slash_evidence_id(&oracle, &asset, price, med, timestamp),
-                        oracle: oracle.clone(),
-                        asset: asset.clone(),
-                        submitted_price_usd: price,
-                        median_price_usd: med,
-                        deviation_pct: dev,
-                        max_deviation_pct: max_dev,
-                        observations: others.len(),
-                        timestamp,
-                        judged_at: now,
-                    };
-                    let evidence_id = evidence.evidence_id.clone();
-                    {
-                        let mut deviations = self.deviations.write().await;
-                        if !deviations.iter().any(|e| e.evidence_id == evidence_id) {
-                            deviations.push(evidence);
-                        }
+                    // Phase 7 market-crash corroboration: pending
+                    // deviants from other oracles agreeing with this
+                    // price within the tight band. Active oracles =
+                    // distinct oracles with a fresh accepted or
+                    // pending observation, including the submitter.
+                    let band = crash_band_pct();
+                    let pending_for_asset: Vec<PendingDeviation> = self
+                        .pending
+                        .read()
+                        .await
+                        .get(&asset)
+                        .map(|m| m.values().cloned().collect())
+                        .unwrap_or_default();
+                    let corroborators: Vec<PendingDeviation> = pending_for_asset
+                        .iter()
+                        .filter(|entry| {
+                            entry.oracle != oracle
+                                && deviation_pct(entry.price_usd, price) <= band
+                        })
+                        .cloned()
+                        .collect();
+                    let mut active: std::collections::HashSet<&str> = fresh_obs
+                        .iter()
+                        .filter(|(_, _, _, fresh)| *fresh)
+                        .map(|(o, _, _, _)| o.as_str())
+                        .collect();
+                    for entry in &pending_for_asset {
+                        active.insert(entry.oracle.as_str());
                     }
-                    return Err(format!(
-                        "oracle submission rejected: {} price {} deviates {:.2}% from fresh median {} (max {}%); slash evidence {} recorded",
-                        asset, price, dev, med, max_dev, evidence_id
-                    ));
+                    active.insert(oracle.as_str());
+                    let quorum = crash_quorum(active.len());
+                    if corroborators.len() + 1 < quorum {
+                        // Lone / uncorroborated deviant: rejected,
+                        // held pending, slash evidence recorded.
+                        let evidence = OracleSlashEvidence {
+                            evidence_id: slash_evidence_id(
+                                &oracle, &asset, price, med, timestamp,
+                            ),
+                            oracle: oracle.clone(),
+                            asset: asset.clone(),
+                            submitted_price_usd: price,
+                            median_price_usd: med,
+                            deviation_pct: dev,
+                            max_deviation_pct: max_dev,
+                            observations: others.len(),
+                            timestamp,
+                            judged_at: now,
+                        };
+                        let evidence_id = evidence.evidence_id.clone();
+                        {
+                            let mut deviations = self.deviations.write().await;
+                            if !deviations.iter().any(|e| e.evidence_id == evidence_id) {
+                                deviations.push(evidence);
+                            }
+                        }
+                        self.pending.write().await.entry(asset.clone()).or_default().insert(
+                            oracle.clone(),
+                            PendingDeviation {
+                                oracle: oracle.clone(),
+                                asset: asset.clone(),
+                                price_usd: price,
+                                timestamp,
+                                evidence_id: evidence_id.clone(),
+                            },
+                        );
+                        return Err(format!(
+                            "oracle submission rejected: {} price {} deviates {:.2}% from fresh median {} (max {}%); held pending market-move corroboration ({}/{} quorum), slash evidence {} recorded",
+                            asset,
+                            price,
+                            dev,
+                            med,
+                            max_dev,
+                            corroborators.len() + 1,
+                            quorum,
+                            evidence_id
+                        ));
+                    }
+                    // Quorum corroborates: this is a market move, not
+                    // a deviant oracle. Accept below and retract the
+                    // corroborators' evidence.
+                    market_move_corroborators = corroborators;
                 }
             }
         }
         {
             let mut submissions = self.submissions.write().await;
-            submissions
-                .entry(asset.clone())
-                .or_default()
-                .insert(oracle.clone(), Observation { price_usd: price, timestamp });
+            let per_oracle = submissions.entry(asset.clone()).or_default();
+            for entry in &market_move_corroborators {
+                per_oracle.insert(
+                    entry.oracle.clone(),
+                    Observation { price_usd: entry.price_usd, timestamp: entry.timestamp },
+                );
+            }
+            per_oracle.insert(
+                oracle.clone(),
+                Observation { price_usd: price, timestamp },
+            );
+        }
+        {
+            // Accepted submission clears the submitter's own pending
+            // deviation; a corroborated market move also clears the
+            // corroborators' pendings and retracts their evidence.
+            let mut pending = self.pending.write().await;
+            if let Some(per_oracle) = pending.get_mut(&asset) {
+                per_oracle.remove(&oracle);
+                for entry in &market_move_corroborators {
+                    per_oracle.remove(&entry.oracle);
+                }
+            }
+        }
+        if !market_move_corroborators.is_empty() {
+            let retract: std::collections::HashSet<&str> = market_move_corroborators
+                .iter()
+                .map(|e| e.evidence_id.as_str())
+                .collect();
+            self.deviations
+                .write()
+                .await
+                .retain(|e| !retract.contains(e.evidence_id.as_str()));
         }
         let view = self.price_view_asset(&asset).await;
         Ok(json!({
@@ -430,6 +608,8 @@ impl OracleService {
             "timestamp": timestamp,
             "median_price_usd": view["price_usd"],
             "fresh_submissions": view["submissions"],
+            "market_move": !market_move_corroborators.is_empty(),
+            "corroborated_by": market_move_corroborators.len(),
         }))
     }
 
@@ -553,6 +733,26 @@ impl OracleService {
             },
             None => (None, None),
         };
+        let pending_json: Vec<serde_json::Value> = self
+            .pending
+            .read()
+            .await
+            .get(&asset)
+            .map(|m| {
+                let mut entries: Vec<_> = m.values().collect();
+                entries.sort_by(|a, b| a.oracle.cmp(&b.oracle));
+                entries
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "oracle": e.oracle,
+                            "price_usd": e.price_usd,
+                            "timestamp": e.timestamp,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         json!({
             "asset": asset,
             "price_usd": price,
@@ -567,6 +767,7 @@ impl OracleService {
                 "timestamp": ts,
                 "fresh": fresh,
             })).collect::<Vec<_>>(),
+            "pending_deviations": pending_json,
         })
     }
 }
@@ -696,5 +897,85 @@ mod tests {
         let restored = OracleService::new();
         restored.restore(snap).await.unwrap();
         assert_eq!(restored.slash_evidence().await, evidence);
+    }
+
+    #[test]
+    fn crash_quorum_is_two_thirds_min_two() {
+        assert_eq!(crash_quorum(1), 2);
+        assert_eq!(crash_quorum(2), 2);
+        assert_eq!(crash_quorum(3), 2);
+        assert_eq!(crash_quorum(4), 3);
+        assert_eq!(crash_quorum(5), 4);
+        assert_eq!(crash_quorum(6), 4);
+    }
+
+    /// Phase 7: a quorum of oracles moving together (market crash)
+    /// is accepted without slashing; the first mover is initially
+    /// rejected+pending, then corroborated, evidence retracted.
+    #[tokio::test]
+    async fn market_crash_quorum_accepted_without_slash() {
+        std::env::set_var("ORACLE_ADDRESSES", "nusa1ora,nusa1orb,nusa1orc");
+        let oracle = OracleService::new();
+        let now = deterministic_now_secs();
+        let submit = |who: &str, price: f64| SubmitPriceRequest {
+            oracle: who.to_string(),
+            asset: "CRASH".to_string(),
+            price_usd: json!(price),
+            timestamp: Some(now),
+        };
+        for who in ["nusa1ora", "nusa1orb", "nusa1orc"] {
+            oracle.submit_price(submit(who, 2.0)).await.unwrap();
+        }
+        assert_eq!(oracle.asset_price_usd("CRASH").await.unwrap().0, 2.0);
+        // First mover: -50% vs median, rejected + pending + evidence.
+        let err = oracle
+            .submit_price(submit("nusa1ora", 1.0))
+            .await
+            .unwrap_err();
+        assert!(err.contains("pending"), "unexpected: {}", err);
+        assert_eq!(oracle.asset_price_usd("CRASH").await.unwrap().0, 2.0);
+        assert_eq!(oracle.slash_evidence().await.len(), 1);
+        assert_eq!(oracle.pending_deviations().await.len(), 1);
+        // Second oracle corroborates within the tight band (1.05 vs
+        // 1.0): 2 of 3 active = quorum -> market move accepted,
+        // evidence retracted, median follows the crash.
+        let out = oracle.submit_price(submit("nusa1orb", 1.05)).await.unwrap();
+        assert_eq!(out["market_move"], json!(true));
+        assert_eq!(out["corroborated_by"], json!(1));
+        assert_eq!(oracle.asset_price_usd("CRASH").await.unwrap().0, 1.05);
+        assert!(oracle.slash_evidence().await.is_empty());
+        assert!(oracle.pending_deviations().await.is_empty());
+        // Third oracle now submits near the new median: normal accept.
+        oracle.submit_price(submit("nusa1orc", 1.02)).await.unwrap();
+        assert_eq!(oracle.asset_price_usd("CRASH").await.unwrap().0, 1.02);
+        // Pending state survives snapshot/restore shape (empty here).
+        let snap = oracle.snapshot().await;
+        let restored = OracleService::new();
+        restored.restore(snap).await.unwrap();
+        assert_eq!(restored.asset_price_usd("CRASH").await.unwrap().0, 1.02);
+    }
+
+    /// Phase 7: deviants that disagree with each other do not
+    /// corroborate — both stay rejected with slashable evidence.
+    #[tokio::test]
+    async fn disagreeing_deviants_stay_slashable() {
+        std::env::set_var("ORACLE_ADDRESSES", "nusa1ora,nusa1orb,nusa1orc");
+        let oracle = OracleService::new();
+        let now = deterministic_now_secs();
+        let submit = |who: &str, price: f64| SubmitPriceRequest {
+            oracle: who.to_string(),
+            asset: "WILD".to_string(),
+            price_usd: json!(price),
+            timestamp: Some(now),
+        };
+        for who in ["nusa1ora", "nusa1orb", "nusa1orc"] {
+            oracle.submit_price(submit(who, 2.0)).await.unwrap();
+        }
+        // a: -50%, b: -75% — outside the tight band of each other.
+        assert!(oracle.submit_price(submit("nusa1ora", 1.0)).await.is_err());
+        assert!(oracle.submit_price(submit("nusa1orb", 0.5)).await.is_err());
+        assert_eq!(oracle.asset_price_usd("WILD").await.unwrap().0, 2.0);
+        assert_eq!(oracle.slash_evidence().await.len(), 2);
+        assert_eq!(oracle.pending_deviations().await.len(), 2);
     }
 }

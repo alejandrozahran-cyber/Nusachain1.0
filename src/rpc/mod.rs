@@ -1,3 +1,4 @@
+pub mod eth;
 pub mod server;
 pub mod governance;
 pub mod token;

@@ -20,11 +20,8 @@ use std::process::exit;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use nusa_chain::core::auth::{sign_request_hybrid, sign_request_with_chain_id};
-use nusa_chain::core::nusa_tx::active_chain_id;
+use nusa_chain::core::auth::sign_request;
 use nusa_chain::core::NusaTxV1;
-use pqcrypto_dilithium::dilithium2;
-use pqcrypto_traits::sign::{PublicKey as PqPublicKey, SecretKey as PqSecretKey};
 
 fn fail(message: String) -> ! {
     eprintln!("error: {message}");
@@ -99,53 +96,16 @@ fn main() {
 
     let nonce: u64 = parse_env("NUSA_NONCE", now.max(0) as u64);
     let timestamp: i64 = parse_env("NUSA_TIMESTAMP", now);
-    let chain_id: u32 = parse_env("NUSA_CHAIN_ID", active_chain_id());
 
-    let pq_pk_env = std::env::var("NUSA_PQ_PUBKEY").ok().filter(|v| !v.trim().is_empty());
-    let pq_sk_env = std::env::var("NUSA_PQ_PRIVKEY").ok().filter(|v| !v.trim().is_empty());
-
-    let (signer, headers) = match (pq_pk_env, pq_sk_env) {
-        (Some(pk_hex), Some(sk_hex)) => {
-            let pk_bytes = hex::decode(pk_hex.trim().trim_start_matches("0x").trim_start_matches("0X"))
-                .unwrap_or_else(|_| fail("NUSA_PQ_PUBKEY is not valid hex".to_string()));
-            let sk_bytes = hex::decode(sk_hex.trim().trim_start_matches("0x").trim_start_matches("0X"))
-                .unwrap_or_else(|_| fail("NUSA_PQ_PRIVKEY is not valid hex".to_string()));
-            let pq_pk = dilithium2::PublicKey::from_bytes(&pk_bytes)
-                .unwrap_or_else(|_| fail("invalid NUSA_PQ_PUBKEY".to_string()));
-            let pq_sk = dilithium2::SecretKey::from_bytes(&sk_bytes)
-                .unwrap_or_else(|_| fail("invalid NUSA_PQ_PRIVKEY".to_string()));
-            let addr = NusaTxV1::address_from_hybrid_pubkeys(
-                &signing_key.verifying_key().to_bytes(),
-                pq_pk.as_bytes(),
-            );
-            let hdrs = sign_request_hybrid(
-                &signing_key,
-                &pq_pk,
-                &pq_sk,
-                chain_id,
-                &method,
-                &path,
-                body.as_bytes(),
-                nonce,
-                timestamp,
-            );
-            (addr, hdrs)
-        }
-        (None, None) => {
-            let addr = NusaTxV1::address_from_pubkey(&signing_key.verifying_key().to_bytes());
-            let hdrs = sign_request_with_chain_id(
-                &signing_key,
-                chain_id,
-                &method,
-                &path,
-                body.as_bytes(),
-                nonce,
-                timestamp,
-            );
-            (addr, hdrs)
-        }
-        _ => fail("set both NUSA_PQ_PUBKEY and NUSA_PQ_PRIVKEY for hybrid PQ signing".to_string()),
-    };
+    let signer = NusaTxV1::address_from_pubkey(&signing_key.verifying_key().to_bytes());
+    let headers = sign_request(
+        &signing_key,
+        &method,
+        &path,
+        body.as_bytes(),
+        nonce,
+        timestamp,
+    );
 
     println!("Signer: {signer}");
     println!("{method} {path}");

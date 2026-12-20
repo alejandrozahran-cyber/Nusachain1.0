@@ -79,6 +79,9 @@ def main():
        {"oracle": ADDR["alice"], "asset": "NUSA", "price_usd": 1.20}, "oracle alice 1.20")
     op(ports[1], "bob", "/oracle/price",
        {"oracle": ADDR["bob"], "asset": "NUSA", "price_usd": 1.30}, "oracle bob 1.30")
+    # Phase 7: wait for val3 to apply bob's op before reading its
+    # oracle view (apply-lag race exposed by faster finalization).
+    h.wait_converged(ports, h.latest(ports[1])["height"], timeout=60)
     code, view, _ = http(ports[2], "GET", "/oracle/price")
     check("oracle median 1.25 visible on val3",
           code == 200 and abs((view.get("price_usd") or 0) - 1.25) < 1e-9

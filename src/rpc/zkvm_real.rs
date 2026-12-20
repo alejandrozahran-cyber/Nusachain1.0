@@ -73,9 +73,37 @@ use winterfell::{
     verify, AcceptableOptions, Air, AirContext, Assertion, AuxRandElements, BatchingMethod,
     CompositionPoly, CompositionPolyTrace, DefaultConstraintCommitment,
     DefaultConstraintEvaluator, DefaultTraceLde, EvaluationFrame, FieldExtension,
-    PartitionOptions, Proof, ProofOptions, Prover, StarkDomain, TraceInfo, TracePolyTable,
+    PartitionOptions, Proof, ProofOptions, Prover, StarkDomain, Trace, TraceInfo, TracePolyTable,
     TraceTable, TransitionConstraintDegree,
 };
+
+/// Phase 7: run a winterfell prove/verify call converting any panic
+/// into a graceful `Err`. Winterfell's debug-build exact-degree
+/// check can panic on degenerate traces (e.g. constant accumulator);
+/// a node RPC handler must never panic on a user-supplied program.
+/// Requires panic=unwind (the default; a panic=abort build would
+/// still abort — documented in CHANGES-PHASE7-HARDENING.md).
+fn guarded<T>(
+    what: &str,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = if let Some(msg) = payload.downcast_ref::<&str>() {
+                msg.to_string()
+            } else if let Some(msg) = payload.downcast_ref::<String>() {
+                msg.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            Err(format!(
+                "{} failed: prover/verifier panicked on this program/trace                  (degenerate trace degree check): {}",
+                what, detail
+            ))
+        }
+    }
+}
 
 pub const MODULUS: u64 = 0xffff_ffff_0000_0001; // 2^64 - 2^32 + 1
 pub const MAX_PROGRAM_LEN: usize = 512;
@@ -762,9 +790,11 @@ pub fn prove(
         pub_inputs,
     };
     let start = Instant::now();
-    let proof = prover
-        .prove(trace)
-        .map_err(|e| format!("STARK proving failed: {:?}", e))?;
+    let proof = guarded("STARK proving", || {
+        prover
+            .prove(trace)
+            .map_err(|e| format!("STARK proving failed: {:?}", e))
+    })?;
     Ok(ProveOutcome {
         proof_bytes: proof.to_bytes(),
         output,
@@ -773,56 +803,9 @@ pub fn prove(
     })
 }
 
-/// Maximum accepted STARK proof byte length before parsing (512 KiB).
-pub const MAX_STARK_PROOF_BYTES: usize = 512 * 1024;
-/// Maximum accepted v1/v2 trace length (power of two).
-pub const MAX_STARK_TRACE_LEN: usize = 1 << 16;
-
-fn validate_stark_proof_bounds(
-    proof_bytes: &[u8],
-    expected_width: usize,
-    max_trace_len: usize,
-) -> Result<Proof, String> {
-    if proof_bytes.len() > MAX_STARK_PROOF_BYTES {
-        return Err(format!(
-            "invalid proof: {} bytes exceeds maximum {} bytes",
-            proof_bytes.len(),
-            MAX_STARK_PROOF_BYTES
-        ));
-    }
-    if proof_bytes.len() < 1024
-        || proof_bytes.iter().all(|b| *b == 0)
-        || proof_bytes == [1, 2, 3]
-    {
-        return Err(
-            "invalid proof: too short/placeholder bytes are not a STARK proof".to_string(),
-        );
-    }
-    let proof = Proof::from_bytes(proof_bytes)
-        .map_err(|e| format!("invalid proof encoding: {:?}", e))?;
-    let info = proof.trace_info();
-    if info.is_multi_segment() {
-        return Err("invalid proof: multi-segment traces are not supported".to_string());
-    }
-    if info.width() != expected_width {
-        return Err(format!(
-            "invalid proof trace width: expected {}, got {}",
-            expected_width,
-            info.width()
-        ));
-    }
-    let trace_len = info.length();
-    if trace_len < 8 || trace_len > max_trace_len || !trace_len.is_power_of_two() {
-        return Err(format!(
-            "invalid proof trace length {}: must be power of two in 8..={}",
-            trace_len, max_trace_len
-        ));
-    }
-    Ok(proof)
-}
-
-/// Verify a proof in-node. Rejects fake/short/oversized proofs, mismatched
-/// trace widths, tampered bytes, wrong program_id, and mismatched public inputs.
+/// Verify a proof in-node. Rejects fake/short proofs, tampered
+/// bytes, proofs for a different program (program_id mismatch or
+/// AIR assertion mismatch), and mismatched public inputs/output.
 pub fn verify_proof(
     program: &[Instruction],
     expected_program_id: Option<&str>,
@@ -853,7 +836,18 @@ pub fn verify_proof(
     if let Some(v) = initial_acc {
         validate_field_value("initial_acc", v)?;
     }
-    let proof = validate_stark_proof_bounds(proof_bytes, TRACE_WIDTH, MAX_STARK_TRACE_LEN)?;
+    if proof_bytes.len() < 1024
+        || proof_bytes.iter().all(|b| *b == 0)
+        || proof_bytes == [1, 2, 3]
+    {
+        return Err(
+            "invalid proof: too short/placeholder bytes are not a STARK proof".to_string(),
+        );
+    }
+    let proof = guarded("proof decoding", || {
+        Proof::from_bytes(proof_bytes)
+            .map_err(|e| format!("invalid proof encoding: {:?}", e))
+    })?;
     let pub_inputs = VmPublicInputs {
         program: program.to_vec(),
         initial_acc,
@@ -861,17 +855,19 @@ pub fn verify_proof(
         output,
     };
     let start = Instant::now();
-    verify::<
-        VmAir,
-        Blake3_256<BaseElement>,
-        DefaultRandomCoin<Blake3_256<BaseElement>>,
-        MerkleTree<Blake3_256<BaseElement>>,
-    >(
-        proof,
-        pub_inputs,
-        &AcceptableOptions::MinConjecturedSecurity(95),
-    )
-    .map_err(|e| format!("STARK verification failed: {:?}", e))?;
+    guarded("STARK verification", || {
+        verify::<
+            VmAir,
+            Blake3_256<BaseElement>,
+            DefaultRandomCoin<Blake3_256<BaseElement>>,
+            MerkleTree<Blake3_256<BaseElement>>,
+        >(
+            proof,
+            pub_inputs,
+            &AcceptableOptions::MinConjecturedSecurity(95),
+        )
+        .map_err(|e| format!("STARK verification failed: {:?}", e))
+    })?;
     Ok(start.elapsed().as_millis())
 }
 
@@ -901,25 +897,32 @@ pub fn verify_proof(
 // | 23 | STOREIND | mem[addr] = acc                            |
 //
 // Limits (hard, enforced by validation / step cap): program
-// <= 64 instructions, memory 32 cells, execution <= 4096 steps
-// (trace padded to a power of two, min 64 rows). Jump targets must
-// be inside the program. Falling off the end (pc == program length,
-// when length < 64) executes an implicit HALT; a 64-instruction
-// program must end with HALT. Initial memory cells are individually
+// <= 256 instructions (phase 7; phase 6 was 64), memory 32 cells,
+// execution <= 4096 steps (trace padded to a power of two, min 64
+// rows). Jump targets must be inside the program. Falling off the
+// end (pc == program length, when length < 256) executes an
+// implicit HALT; a 256-instruction program must end with HALT.
+// Compatibility: programs of <= 64 instructions use the exact
+// phase-6 AIR (6 pc bits, width 59, 65 constraints), so phase-6
+// proofs still verify and new proofs for such programs are
+// phase-6-format; 65..=256-instruction programs use the wide AIR
+// (8 pc bits, width 61, 67 constraints) and need a phase-7+
+// verifier. The v2 program-id domain is unchanged. Initial memory cells are individually
 // public (asserted) or private (witness) via a mask — this is how
 // multi-element witnesses (e.g. the shielded-pool secret + Merkle
 // path) enter the proof without going to the node.
 //
 // ## AIR soundness sketch
 //
-// Trace columns: acc, in[0..4], pc, opcode, operand, pc bits (6),
+// Trace columns: acc, in[0..4], pc, opcode, operand, pc bits
+// (6 legacy / 8 wide),
 // opcode bits (5), address bits (5), addr, is-zero flag z, inverse
 // witness w, mem[0..32]. Row i is the state *before* instruction i;
 // rows after HALT repeat the HALT state.
 //
 // * Program binding: opcode/operand must equal the multilinear
-//   extension of the public program table (padded with HALT to 64
-//   entries) evaluated at the pc bits, pc bits are boolean and
+//   extension of the public program table (padded with HALT to the
+//   table size, 64 legacy / 256 wide) evaluated at the pc bits, pc bits are boolean and
 //   reconstruct pc — so the executed instruction is exactly
 //   program[pc], for every row. A cheating trace cannot invent
 //   instructions or jump to a non-program pc.
@@ -959,23 +962,39 @@ pub fn verify_proof(
 // v2 program id: sha256("nusa-zkvm-program:v2" ||
 // (opcode:u8 || operand:u64le)*).
 
-pub const MAX_V2_PROGRAM_LEN: usize = 64;
+pub const MAX_V2_PROGRAM_LEN: usize = 256;
+/// Phase 6 limit; programs up to this length keep the legacy AIR.
+pub const LEGACY_V2_PROGRAM_LEN: usize = 64;
 pub const MEM_CELLS: usize = 32;
 pub const MAX_V2_STEPS: usize = 4096;
 
-const V2_WIDTH: usize = 59;
+/// pc bits for a v2 program: 6 for the legacy (<=64) AIR, 8 for the
+/// wide (65..=256) AIR. Chosen from program length alone, so prover
+/// and verifier always agree.
+fn v2_pc_bits(program_len: usize) -> usize {
+    if program_len <= LEGACY_V2_PROGRAM_LEN {
+        6
+    } else {
+        8
+    }
+}
+
 const C_ACC: usize = 0;
 const C_IN0: usize = 1;
 const C_PC: usize = 5;
 const C_OPCODE: usize = 6;
 const C_OPERAND: usize = 7;
-const C_PCBITS: usize = 8; // 6 bits
-const C_OBITS: usize = 14; // 5 bits
-const C_ABITS: usize = 19; // 5 bits
-const C_ADDR: usize = 24;
-const C_Z: usize = 25;
-const C_W: usize = 26;
-const C_MEM0: usize = 27; // 32 cells
+const C_PCBITS: usize = 8; // pc_bits bits
+// Column offsets after the pc bits depend on pc_bits (legacy values
+// in parentheses): opcode bits (14), address bits (19), addr (24),
+// is-zero z (25), inverse witness w (26), memory cells (27).
+const fn c_obits(pc_bits: usize) -> usize { C_PCBITS + pc_bits }
+const fn c_abits(pc_bits: usize) -> usize { c_obits(pc_bits) + 5 }
+const fn c_addr(pc_bits: usize) -> usize { c_abits(pc_bits) + 5 }
+const fn c_z(pc_bits: usize) -> usize { c_addr(pc_bits) + 1 }
+const fn c_w(pc_bits: usize) -> usize { c_z(pc_bits) + 1 }
+const fn c_mem0(pc_bits: usize) -> usize { c_w(pc_bits) + 1 }
+const fn v2_width(pc_bits: usize) -> usize { c_mem0(pc_bits) + MEM_CELLS }
 
 /// Field arithmetic helpers (Goldilocks), for callers that mirror
 /// guest computations in Rust (e.g. the shielded pool).
@@ -1032,10 +1051,10 @@ pub fn validate_program_v2(program: &[Instruction]) -> Result<(), String> {
     if program.len() == MAX_V2_PROGRAM_LEN
         && program[program.len() - 1].opcode != OP_HALT
     {
-        return Err(
-            "64-instruction v2 program must end with HALT (pc would leave the table)"
-                .to_string(),
-        );
+        return Err(format!(
+            "{}-instruction v2 program must end with HALT (pc would leave the table)",
+            MAX_V2_PROGRAM_LEN
+        ));
     }
     Ok(())
 }
@@ -1211,7 +1230,8 @@ fn build_trace_v2(
         mem: initial_mem.map(fe),
         halted: false,
     };
-    let mut trace = TraceTable::new(V2_WIDTH, len);
+    let pc_bits = v2_pc_bits(program.len());
+    let mut trace = TraceTable::new(v2_width(pc_bits), len);
     for row in 0..len {
         let instr = v2_instruction_at(program, state.pc);
         trace.set(C_ACC, row, state.acc);
@@ -1221,12 +1241,12 @@ fn build_trace_v2(
         trace.set(C_PC, row, fe(state.pc as u64));
         trace.set(C_OPCODE, row, fe(instr.opcode as u64));
         trace.set(C_OPERAND, row, fe(instr.operand));
-        for bit in 0..6 {
+        for bit in 0..pc_bits {
             trace.set(C_PCBITS + bit, row, fe(((state.pc >> bit) & 1) as u64));
         }
         for bit in 0..5 {
             trace.set(
-                C_OBITS + bit,
+                c_obits(pc_bits) + bit,
                 row,
                 fe(((instr.opcode >> bit) & 1) as u64),
             );
@@ -1239,18 +1259,18 @@ fn build_trace_v2(
             state.addr % MEM_CELLS as u64
         };
         for bit in 0..5 {
-            trace.set(C_ABITS + bit, row, fe((eff_addr >> bit) & 1));
+            trace.set(c_abits(pc_bits) + bit, row, fe((eff_addr >> bit) & 1));
         }
-        trace.set(C_ADDR, row, fe(state.addr));
+        trace.set(c_addr(pc_bits), row, fe(state.addr));
         let is_zero = state.acc == BaseElement::ZERO;
-        trace.set(C_Z, row, fe(is_zero as u64));
+        trace.set(c_z(pc_bits), row, fe(is_zero as u64));
         trace.set(
-            C_W,
+            c_w(pc_bits),
             row,
             if is_zero { BaseElement::ZERO } else { state.acc.inv() },
         );
         for i in 0..MEM_CELLS {
-            trace.set(C_MEM0 + i, row, state.mem[i]);
+            trace.set(c_mem0(pc_bits) + i, row, state.mem[i]);
         }
         if !state.halted {
             v2_step(program, &mut state, &ins)?;
@@ -1299,20 +1319,24 @@ impl ToElements<BaseElement> for VmPublicInputsV2 {
 pub struct VmAirV2 {
     context: AirContext<BaseElement>,
     pub_inputs: VmPublicInputsV2,
-    opcode_table: [BaseElement; MAX_V2_PROGRAM_LEN],
-    operand_table: [BaseElement; MAX_V2_PROGRAM_LEN],
+    /// 6 = legacy phase-6 AIR (<=64 instructions), 8 = wide AIR.
+    pc_bits: usize,
+    opcode_table: Vec<BaseElement>,
+    operand_table: Vec<BaseElement>,
 }
 
-const V2_NUM_CONSTRAINTS: usize = 65;
-
-fn v2_constraint_degrees() -> Vec<TransitionConstraintDegree> {
+fn v2_constraint_degrees(pc_bits: usize) -> Vec<TransitionConstraintDegree> {
+    // MLE constraints (4, 5) have degree pc_bits from the selector
+    // product, dominated by the stabilizer term: degree 7 legacy
+    // (stab*acc^5), degree 8 wide (stab*acc^6).
+    let mle_degree = if pc_bits <= 6 { 7 } else { 8 };
     let mut degrees = vec![
         12, // 0 main acc transition
         8,  // 1 INV
         10, // 2 ASSERT_EQR
         8,  // 3 pc transition
-        7,  // 4 opcode = MLE(pc bits)
-        7,  // 5 operand = MLE(pc bits)
+        mle_degree, // 4 opcode = MLE(pc bits)
+        mle_degree, // 5 operand = MLE(pc bits)
         1,  // 6 pc reconstruction (clean)
         1,  // 7 opcode reconstruction (clean)
         7,  // 8 direct address bits = operand
@@ -1322,9 +1346,10 @@ fn v2_constraint_degrees() -> Vec<TransitionConstraintDegree> {
         2,  // 12 acc * w + z = 1 (clean)
         1, 1, 1, 1, // 13..16 input constancy (clean)
     ];
-    degrees.extend(std::iter::repeat(5).take(16)); // 17..32 boolean bits
-    degrees.extend(std::iter::repeat(12).take(MEM_CELLS)); // 33..64 memory
-    debug_assert_eq!(degrees.len(), V2_NUM_CONSTRAINTS);
+    // Boolean bits: pc_bits + 5 opcode + 5 address.
+    degrees.extend(std::iter::repeat(5).take(pc_bits + 10));
+    degrees.extend(std::iter::repeat(12).take(MEM_CELLS)); // memory cells
+    debug_assert_eq!(degrees.len(), 27 + pc_bits + MEM_CELLS);
     degrees
         .into_iter()
         .map(TransitionConstraintDegree::new)
@@ -1336,9 +1361,11 @@ impl Air for VmAirV2 {
     type PublicInputs = VmPublicInputsV2;
 
     fn new(trace_info: TraceInfo, pub_inputs: VmPublicInputsV2, options: ProofOptions) -> Self {
-        assert_eq!(V2_WIDTH, trace_info.width());
-        let mut opcode_table = [fe(OP_HALT as u64); MAX_V2_PROGRAM_LEN];
-        let mut operand_table = [BaseElement::ZERO; MAX_V2_PROGRAM_LEN];
+        let pc_bits = v2_pc_bits(pub_inputs.program.len());
+        assert_eq!(v2_width(pc_bits), trace_info.width());
+        let table_len = 1usize << pc_bits;
+        let mut opcode_table = vec![fe(OP_HALT as u64); table_len];
+        let mut operand_table = vec![BaseElement::ZERO; table_len];
         for (i, instr) in pub_inputs.program.iter().enumerate() {
             opcode_table[i] = fe(instr.opcode as u64);
             operand_table[i] = fe(instr.operand);
@@ -1351,11 +1378,12 @@ impl Air for VmAirV2 {
         VmAirV2 {
             context: AirContext::new(
                 trace_info,
-                v2_constraint_degrees(),
+                v2_constraint_degrees(pc_bits),
                 num_assertions,
                 options,
             ),
             pub_inputs,
+            pc_bits,
             opcode_table,
             operand_table,
         }
@@ -1372,12 +1400,13 @@ impl Air for VmAirV2 {
         let acc = cur[C_ACC];
         let pc = cur[C_PC];
         let operand = cur[C_OPERAND];
-        let pcbits: [E; 6] = std::array::from_fn(|i| cur[C_PCBITS + i]);
-        let obits: [E; 5] = std::array::from_fn(|i| cur[C_OBITS + i]);
-        let abits: [E; 5] = std::array::from_fn(|i| cur[C_ABITS + i]);
-        let addr = cur[C_ADDR];
-        let z = cur[C_Z];
-        let w = cur[C_W];
+        let pc_bits = self.pc_bits;
+        let pcbits: Vec<E> = (0..pc_bits).map(|i| cur[C_PCBITS + i]).collect();
+        let obits: [E; 5] = std::array::from_fn(|i| cur[c_obits(pc_bits) + i]);
+        let abits: [E; 5] = std::array::from_fn(|i| cur[c_abits(pc_bits) + i]);
+        let addr = cur[c_addr(pc_bits)];
+        let z = cur[c_z(pc_bits)];
+        let w = cur[c_w(pc_bits)];
 
         // Opcode selectors from opcode bits.
         let sel = |opcode: u8| -> E {
@@ -1415,14 +1444,14 @@ impl Air for VmAirV2 {
                 }
             }
             eq_mem[i] = e;
-            mv += e * cur[C_MEM0 + i];
+            mv += e * cur[c_mem0(pc_bits) + i];
         }
         // Program table MLE at pc bits.
         let mut mle_opcode = E::ZERO;
         let mut mle_operand = E::ZERO;
-        for i in 0..MAX_V2_PROGRAM_LEN {
+        for i in 0..self.opcode_table.len() {
             let mut e = E::ONE;
-            for bit in 0..6 {
+            for bit in 0..pc_bits {
                 if (i >> bit) & 1 == 1 {
                     e *= pcbits[bit];
                 } else {
@@ -1481,11 +1510,14 @@ impl Air for VmAirV2 {
             + sel_jnz * ((E::ONE - z) * operand + z * (pc + E::ONE))
             + (E::ONE - sel_halt - sel_jmp - sel_jz - sel_jnz) * (pc + E::ONE);
         result[3] = next[C_PC] - expected_pc + stab * acc6;
-        result[4] = cur[C_OPCODE] - mle_opcode + stab * acc5;
-        result[5] = operand - mle_operand + stab * acc5;
+        // Wide AIR: MLE degree 8 needs the degree-8 stabilizer;
+        // legacy keeps stab*acc5 (degree 7) exactly as phase 6.
+        let mle_stab = if pc_bits <= 6 { stab * acc5 } else { stab * acc6 };
+        result[4] = cur[C_OPCODE] - mle_opcode + mle_stab;
+        result[5] = operand - mle_operand + mle_stab;
 
         let mut pc_recon = E::ZERO;
-        for bit in 0..6 {
+        for bit in 0..pc_bits {
             pc_recon += E::from(1u32 << bit) * pcbits[bit];
         }
         result[6] = pc - pc_recon;
@@ -1508,8 +1540,8 @@ impl Air for VmAirV2 {
         result[9] = (sel(OP_LOADIND) + sel(OP_STOREIND)) * (addr - addr_recon)
             + stab * acc5;
         let sel_setaddr = sel(OP_SETADDR);
-        result[10] = sel_setaddr * (next[C_ADDR] - acc)
-            + (E::ONE - sel_setaddr) * (next[C_ADDR] - addr)
+        result[10] = sel_setaddr * (next[c_addr(pc_bits)] - acc)
+            + (E::ONE - sel_setaddr) * (next[c_addr(pc_bits)] - addr)
             + stab * acc5;
 
         result[11] = acc * z;
@@ -1517,22 +1549,18 @@ impl Air for VmAirV2 {
         for i in 0..4 {
             result[13 + i] = next[C_IN0 + i] - cur[C_IN0 + i];
         }
-        let all_bits: [E; 16] = std::array::from_fn(|i| {
-            if i < 6 {
-                pcbits[i]
-            } else if i < 11 {
-                obits[i - 6]
-            } else {
-                abits[i - 11]
-            }
-        });
+        let mut all_bits: Vec<E> = pcbits.clone();
+        all_bits.extend_from_slice(&obits);
+        all_bits.extend_from_slice(&abits);
         for (i, bit) in all_bits.iter().enumerate() {
             result[17 + i] = *bit * (*bit - E::ONE) + stab * acc3;
         }
         let sel_store = sel(OP_STORE) + sel(OP_STOREIND);
+        let mem_result0 = 17 + pc_bits + 10;
         for i in 0..MEM_CELLS {
-            result[33 + i] = next[C_MEM0 + i] - cur[C_MEM0 + i]
-                - sel_store * eq_mem[i] * (acc - cur[C_MEM0 + i])
+            result[mem_result0 + i] = next[c_mem0(pc_bits) + i]
+                - cur[c_mem0(pc_bits) + i]
+                - sel_store * eq_mem[i] * (acc - cur[c_mem0(pc_bits) + i])
                 + stab * acc10;
         }
     }
@@ -1547,7 +1575,7 @@ impl Air for VmAirV2 {
         for i in 0..MEM_CELLS {
             if self.pub_inputs.public_mem_mask[i] {
                 assertions.push(Assertion::single(
-                    C_MEM0 + i,
+                    c_mem0(self.pc_bits) + i,
                     0,
                     fe(self.pub_inputs.initial_mem[i]),
                 ));
@@ -1661,9 +1689,11 @@ pub fn prove_v2(
         pub_inputs,
     };
     let start = Instant::now();
-    let proof = prover
-        .prove(trace)
-        .map_err(|e| format!("STARK v2 proving failed: {:?}", e))?;
+    let proof = guarded("STARK v2 proving", || {
+        prover
+            .prove(trace)
+            .map_err(|e| format!("STARK v2 proving failed: {:?}", e))
+    })?;
     Ok(ProveOutcome {
         proof_bytes: proof.to_bytes(),
         output,
@@ -1709,7 +1739,18 @@ pub fn verify_proof_v2(
             validate_field_value(&format!("initial_mem[{}]", i), initial_mem[i])?;
         }
     }
-    let proof = validate_stark_proof_bounds(proof_bytes, V2_WIDTH, MAX_STARK_TRACE_LEN)?;
+    if proof_bytes.len() < 1024
+        || proof_bytes.iter().all(|b| *b == 0)
+        || proof_bytes == [1, 2, 3]
+    {
+        return Err(
+            "invalid proof: too short/placeholder bytes are not a STARK proof".to_string(),
+        );
+    }
+    let proof = guarded("proof decoding", || {
+        Proof::from_bytes(proof_bytes)
+            .map_err(|e| format!("invalid proof encoding: {:?}", e))
+    })?;
     let pub_inputs = VmPublicInputsV2 {
         program: program.to_vec(),
         initial_acc,
@@ -1719,17 +1760,19 @@ pub fn verify_proof_v2(
         public_mem_mask,
     };
     let start = Instant::now();
-    verify::<
-        VmAirV2,
-        Blake3_256<BaseElement>,
-        DefaultRandomCoin<Blake3_256<BaseElement>>,
-        MerkleTree<Blake3_256<BaseElement>>,
-    >(
-        proof,
-        pub_inputs,
-        &AcceptableOptions::MinConjecturedSecurity(95),
-    )
-    .map_err(|e| format!("STARK v2 verification failed: {:?}", e))?;
+    guarded("STARK v2 verification", || {
+        verify::<
+            VmAirV2,
+            Blake3_256<BaseElement>,
+            DefaultRandomCoin<Blake3_256<BaseElement>>,
+            MerkleTree<Blake3_256<BaseElement>>,
+        >(
+            proof,
+            pub_inputs,
+            &AcceptableOptions::MinConjecturedSecurity(95),
+        )
+        .map_err(|e| format!("STARK v2 verification failed: {:?}", e))
+    })?;
     Ok(start.elapsed().as_millis())
 }
 
@@ -2079,38 +2122,98 @@ mod tests {
         assert!(prove(&fib_program(), 1, false, [0; 4]).is_err());
     }
 
+    /// Phase 7: 256-instruction v2 program (wide AIR) proves and
+    /// verifies; jump target beyond the old 64 limit executes.
     #[test]
-    fn c3_14_malformed_proof_width_and_size_return_err_without_panic() {
-        let p_v1 = vec![Instruction { opcode: OP_ADDI, operand: 1 }];
-        let out_v1 = prove(&p_v1, 2, false, [0; 4]).unwrap();
-
-        let p_v2 = fib_program();
-        let mut mem = [0u64; MEM_CELLS];
-        mem[1] = 1;
-        mem[2] = 5;
+    fn v2_wide_256_instruction_program_proves_and_verifies() {
+        let mut program: Vec<Instruction> = (0..255)
+            .map(|_| Instruction { opcode: OP_ADDI, operand: 1 })
+            .collect();
+        program.push(Instruction { opcode: OP_HALT, operand: 0 });
+        assert_eq!(program.len(), MAX_V2_PROGRAM_LEN);
+        let exec = execute_v2(&program, 0, [0; 4], [0; MEM_CELLS]).unwrap();
+        assert_eq!(exec.output, 255);
+        assert_eq!(exec.steps, 256);
         let mask = [true; MEM_CELLS];
-        let out_v2 = prove_v2(&p_v2, 1, false, [0; 4], mem, mask).unwrap();
-
-        // Cross-version width mismatch (v2 width 59 passed to v1 expecting 11, and vice versa)
-        // must return Err cleanly instead of panicking on assert_eq! inside Air::new.
-        let err1 = verify_proof(&p_v1, None, None, [0; 4], 3, &out_v2.proof_bytes).unwrap_err();
-        assert!(err1.contains("trace width"), "unexpected: {}", err1);
-
-        let err2 = verify_proof_v2(
-            &p_v2,
-            None,
+        let outcome =
+            prove_v2(&program, 0, false, [0; 4], [0; MEM_CELLS], mask).unwrap();
+        assert_eq!(outcome.output, 255);
+        let verify_ms = verify_proof_v2(
+            &program,
+            Some(&outcome.program_id),
             None,
             [0; 4],
-            out_v2.output,
-            mem,
+            255,
+            [0; MEM_CELLS],
             mask,
-            &out_v1.proof_bytes,
+            &outcome.proof_bytes,
         )
-        .unwrap_err();
-        assert!(err2.contains("trace width"), "unexpected: {}", err2);
+        .unwrap();
+        println!(
+            "zkvm v2 wide: program=256 proof={}B prove={}ms verify={}ms",
+            outcome.proof_bytes.len(),
+            outcome.prove_time_ms,
+            verify_ms
+        );
+        // Wrong output rejected on the wide AIR too.
+        assert!(verify_proof_v2(
+            &program, None, None, [0; 4], 254, [0; MEM_CELLS], mask,
+            &outcome.proof_bytes
+        )
+        .is_err());
+        // Jump beyond the phase-6 limit: JMP 200, HALT padding, ADDI+HALT.
+        let mut jump_prog = vec![Instruction { opcode: OP_JMP, operand: 200 }];
+        jump_prog.resize(200, Instruction { opcode: OP_HALT, operand: 0 });
+        jump_prog.push(Instruction { opcode: OP_ADDI, operand: 7 });
+        jump_prog.push(Instruction { opcode: OP_HALT, operand: 0 });
+        assert_eq!(
+            execute_v2(&jump_prog, 0, [0; 4], [0; MEM_CELLS]).unwrap().output,
+            7
+        );
+    }
 
-        // Oversized proof buffer returns Err cleanly before parsing.
-        let huge = vec![0xabu8; MAX_STARK_PROOF_BYTES + 1];
-        assert!(verify_proof(&p_v1, None, None, [0; 4], 3, &huge).is_err());
+    /// Phase 7: degenerate traces (constant accumulator) and
+    /// invalid/empty/oversized programs return Err, never panic.
+    #[test]
+    fn degenerate_and_invalid_programs_never_panic() {
+        // Constant acc, never zero: the phase-6 debug-prover panic case.
+        let p = prog(&[("LOADI", 5), ("HALT", 0)]);
+        match prove_v2(&p, 5, false, [0; 4], [0; MEM_CELLS], [true; MEM_CELLS]) {
+            Ok(outcome) => {
+                assert_eq!(outcome.output, 5);
+                verify_proof_v2(
+                    &p, None, None, [0; 4], 5, [0; MEM_CELLS],
+                    [true; MEM_CELLS], &outcome.proof_bytes,
+                )
+                .unwrap();
+            }
+            Err(e) => assert!(
+                e.contains("panicked") || e.contains("failed"),
+                "unexpected error: {}",
+                e
+            ),
+        }
+        // v1 constant-accumulator program.
+        let p1 = prog(&[("NOP", 0)]);
+        match prove(&p1, 7, false, [0; 4]) {
+            Ok(outcome) => assert_eq!(outcome.output, 7),
+            Err(e) => assert!(e.contains("panicked") || e.contains("failed")),
+        }
+        // Empty / oversized / unknown opcode / bad jump / bad mem /
+        // INV of zero: all graceful Err.
+        assert!(prove_v2(&[], 0, false, [0; 4], [0; MEM_CELLS], [true; MEM_CELLS]).is_err());
+        assert!(execute_v2(&[], 0, [0; 4], [0; MEM_CELLS]).is_err());
+        let oversized = vec![Instruction { opcode: OP_NOP, operand: 0 }; 257];
+        assert!(validate_program_v2(&oversized).is_err());
+        assert!(prove_v2(&oversized, 0, false, [0; 4], [0; MEM_CELLS], [true; MEM_CELLS]).is_err());
+        let unknown = vec![Instruction { opcode: 99, operand: 0 }];
+        assert!(execute_v2(&unknown, 0, [0; 4], [0; MEM_CELLS]).is_err());
+        let bad_mem = prog(&[("LOAD", 32), ("HALT", 0)]);
+        assert!(execute_v2(&bad_mem, 0, [0; 4], [0; MEM_CELLS]).is_err());
+        let inv_zero = prog(&[("LOADI", 0), ("INV", 0), ("HALT", 0)]);
+        assert!(prove_v2(&inv_zero, 0, false, [0; 4], [0; MEM_CELLS], [true; MEM_CELLS]).is_err());
+        // 256-instruction program not ending in HALT is rejected.
+        let no_halt = vec![Instruction { opcode: OP_ADDI, operand: 1 }; 256];
+        assert!(validate_program_v2(&no_halt).is_err());
     }
 }

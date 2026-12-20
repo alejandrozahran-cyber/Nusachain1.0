@@ -4,8 +4,8 @@ use std::sync::Arc;
 use reqwest::Client;
 use serde::Serialize;
 use tokio::sync::Mutex;
-use tokio::time::{interval, Duration};
-use crate::core::module_log::{ModuleDispatch, ModuleMempool, ModuleRestoreHook};
+use tokio::time::Duration;
+use crate::core::module_log::{BatchConfig, ModuleDispatch, ModuleMempool, ModuleRestoreHook};
 use crate::core::{Block, Mempool, TransactionExecutor, WorldState, NusaTxReceipt, NusaTxV1};
 
 pub struct BlockProducer {
@@ -33,6 +33,8 @@ pub struct BlockProducer {
     /// a later switch to consensus then finds the epoch row.
     epoch_blocks: u64,
     min_validator_stake: u128,
+    /// Phase 7 batching window/caps (env, see BatchConfig).
+    batch: BatchConfig,
 }
 
 impl BlockProducer {
@@ -71,6 +73,7 @@ impl BlockProducer {
                 .ok()
                 .and_then(|v| v.trim().parse::<u128>().ok())
                 .unwrap_or(1_000_000_000_000),
+            batch: BatchConfig::from_env(),
         }
     }
 
@@ -87,24 +90,47 @@ impl BlockProducer {
         Vec<String>,
     ) {
         let stakes = state.list_validator_stakes().await.unwrap_or_default();
+        let suspended: std::collections::HashSet<String> = stakes
+            .iter()
+            .filter(|s| s.status == "suspended")
+            .map(|s| s.validator.clone())
+            .collect();
         let static_validators: Vec<String> = std::env::var("VALIDATORS")
             .unwrap_or_default()
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let max_active = std::env::var("MAX_ACTIVE_VALIDATORS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(crate::consensus::p2p::DEFAULT_MAX_ACTIVE_VALIDATORS);
-        let (set, weights, excluded) = crate::consensus::p2p::select_top_n_validators(
-            &stakes,
-            &static_validators,
+        let mut set: Vec<String> = static_validators
+            .iter()
+            .filter(|v| !suspended.contains(v.as_str()))
+            .cloned()
+            .collect();
+        let mut staked: Vec<&crate::core::state::ValidatorStake> = stakes
+            .iter()
+            .filter(|s| {
+                s.status != "suspended"
+                    && s.stake >= min_validator_stake
+                    && !set.contains(&s.validator)
+            })
+            .collect();
+        staked.sort_by(|a, b| a.validator.cmp(&b.validator));
+        for s in staked {
+            set.push(s.validator.clone());
+        }
+        if set.is_empty() {
+            set = static_validators;
+        }
+        let stake_tuples: Vec<(String, u128, bool)> = stakes
+            .iter()
+            .map(|s| (s.validator.clone(), s.stake, s.status == "suspended"))
+            .collect();
+        let (weights, suspended) = crate::consensus::bft::weights_from_stakes(
+            &set,
+            &stake_tuples,
             min_validator_stake,
-            max_active,
         );
-        (set, weights, excluded.into_iter().collect())
+        (set, weights, suspended.into_iter().collect())
     }
 
     pub async fn start(&self) {
@@ -114,16 +140,40 @@ impl BlockProducer {
         }
         match self.executor.state().latest_block().await {
             Some(tip) => println!(
-                "🏭 Block Producer started (interval: {}ms), resuming from tip #{} {}",
-                self.block_time_ms, tip.height, tip.hash
+                "🏭 Block Producer started (batch window: {:?}, max {} ops / {} txs per block), resuming from tip #{} {}",
+                self.batch.window, self.batch.max_module_ops, self.batch.max_txs, tip.height, tip.hash
             ),
-            None => println!("🏭 Block Producer started (interval: {}ms), no tip yet", self.block_time_ms),
+            None => println!("🏭 Block Producer started (batch window: {:?}), no tip yet", self.batch.window),
         }
-        let mut interval = interval(Duration::from_millis(self.block_time_ms));
-
+        // Phase 7: no fixed block interval. Poll the in-memory
+        // mempools (cheap, no DB) and produce as soon as a batch is
+        // full or the batching window since first-seen work elapses
+        // (default 5 ms, BLOCK_BATCH_WINDOW_MS), so a lone sequential
+        // op finalizes in ~window + execution instead of waiting out
+        // the old 500 ms interval. `block_time_ms` is retained as a
+        // constructor parameter for compatibility and no longer
+        // gates production.
+        let _ = self.block_time_ms;
+        let mut batch_since: Option<std::time::Instant> = None;
         loop {
-            interval.tick().await;
-            self.produce_block_internal().await;
+            let module_pool = self.module_mempool.lock().unwrap().clone();
+            let module_pending = module_pool.size().await;
+            let tx_pending = self.mempool.size().await;
+            let work = module_pending + tx_pending;
+            if work == 0 {
+                batch_since = None;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                continue;
+            }
+            let full = module_pending >= self.batch.max_module_ops
+                || tx_pending >= self.batch.max_txs;
+            let since = *batch_since.get_or_insert_with(std::time::Instant::now);
+            if full || since.elapsed() >= self.batch.window {
+                batch_since = None;
+                self.produce_block_internal().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
     }
 
@@ -176,7 +226,7 @@ impl BlockProducer {
         let parent_hash = tip.hash.clone();
 
         let module_mempool = self.module_mempool.lock().unwrap().clone();
-        let module_ops = module_mempool.peek(1000).await;
+        let module_ops = module_mempool.peek(self.batch.max_module_ops).await;
         let module_dispatch = self.module_dispatch.lock().unwrap().clone();
         if !module_ops.is_empty()
             && module_dispatch.is_none()
@@ -189,7 +239,7 @@ impl BlockProducer {
         }
         // Peek (do not drain) so a rolled-back apply leaves txs
         // queued for the next attempt.
-        let transactions = self.mempool.peek_transactions(1000).await;
+        let transactions = self.mempool.peek_transactions(self.batch.max_txs).await;
         if transactions.is_empty() && module_ops.is_empty() {
             // Nothing to do; the next block stays `block_number`.
             return false;
@@ -200,7 +250,7 @@ impl BlockProducer {
         let state = self.executor.state().clone();
         // Parent state hash BEFORE execution (phase 4 computed it
         // after native txs, which made it not the parent hash).
-        let module_state_hash_prev = state.module_state_hash().await.unwrap_or_default();
+
         let hook = self.module_restore_hook.lock().unwrap().clone();
         let validator_address = self.validator_address.clone();
         let ops_for_rollback = module_ops.clone();
@@ -208,6 +258,9 @@ impl BlockProducer {
         let epoch_blocks = self.epoch_blocks;
         let min_validator_stake = self.min_validator_stake;
         let _exec_guard = crate::core::module_log::execution_guard().await;
+        // Prev-state hash under the execution guard: must not
+        // observe another ambient transaction's uncommitted state.
+        let module_state_hash_prev = state.module_state_hash().await.unwrap_or_default();
         // Phase 6 atomic apply: txs + module ops + block row + tx
         // rows + payload + receipts in ONE ambient Postgres
         // transaction. Any failure (including NUSA_FAIL_APPLY_AT
@@ -225,15 +278,13 @@ impl BlockProducer {
                 // txs, module ops (execute_block_effects). Block
                 // hash commits successful txs + all module op ids,
                 // as phase 4.
-                let outcome = crate::core::module_log::execute_block_effects_with_context(
+                let outcome = crate::core::module_log::execute_block_effects(
                     &apply_state,
                     module_dispatch.as_ref(),
                     &transactions,
                     &module_ops,
                     block_number as u64,
                     block.timestamp,
-                    Some(&validator_address),
-                    None,
                 )
                 .await?;
                 for op in &module_ops {
@@ -252,10 +303,6 @@ impl BlockProducer {
                         }
                     }
                 }
-                block.set_module_state_hashes(
-                    module_state_hash_prev.clone(),
-                    outcome.post_state_hash.clone(),
-                );
                 apply_state
                     .insert_block(
                         block.number,
@@ -270,13 +317,46 @@ impl BlockProducer {
                 apply_state
                     .insert_transactions(block.number, &transactions, &outcome.tx_receipts)
                     .await?;
+                // Phase 7: commit the epoch weights hash in the
+                // stored payload, mirroring consensus proposals.
+                let epoch = (block.number as u64) / epoch_blocks.max(1);
+                let weights_hash = if epoch == 0 {
+                    let validators: Vec<String> = std::env::var("VALIDATORS")
+                        .unwrap_or_default()
+                        .split(',')
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                        .collect();
+                    crate::consensus::bft::weights_hash(
+                        &validators,
+                        None,
+                        &std::collections::HashSet::new(),
+                    )
+                } else {
+                    match apply_state.load_validator_epoch(epoch).await {
+                        Ok(Some(record)) => {
+                            let suspended: std::collections::HashSet<String> =
+                                record.suspended.into_iter().collect();
+                            let weights = if record.weights.is_empty() {
+                                None
+                            } else {
+                                Some(record.weights)
+                            };
+                            crate::consensus::bft::weights_hash(
+                                &record.validators,
+                                weights.as_ref(),
+                                &suspended,
+                            )
+                        }
+                        _ => String::new(),
+                    }
+                };
                 let payload = crate::consensus::BlockPayload {
                     height: block.number as u64,
                     hash: block.hash.clone(),
                     prev_hash: block.parent_hash.clone(),
                     timestamp: block.timestamp,
                     proposer: validator_address,
-                    block_proposer: None,
                     round: 0,
                     txs: block
                         .transactions
@@ -288,7 +368,8 @@ impl BlockProducer {
                     module_state_hash_prev,
                     module_state_hash: outcome.post_state_hash.clone(),
                     module_state_hash_post: outcome.post_state_hash.clone(),
-                    last_commit_signers: Vec::new(),
+                    weights_hash,
+                    valid_round: -1,
                 };
                 let payload_json =
                     serde_json::to_value(&payload).map_err(|e| e.to_string())?;
@@ -350,13 +431,13 @@ impl BlockProducer {
             };
         // Success (transaction committed): drain mempools, record
         // receipts in memory (already persisted inside the block
-        // transaction; record_finalized re-persists idempotently
+        // transaction; phase 7 records locally without re-persisting
         // and wakes waiters).
         let hashes: Vec<String> = transactions.iter().map(|t| t.hash.clone()).collect();
         self.mempool.remove_transactions(&hashes).await;
         if !module_ops.is_empty() {
             module_mempool
-                .record_finalized(&module_ops, &module_receipts)
+                .record_finalized_local(&module_ops, &module_receipts)
                 .await;
         }
         println!(

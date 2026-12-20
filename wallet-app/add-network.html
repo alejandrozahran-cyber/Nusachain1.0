@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Add NusaChain Network — Local Package (Not Live)</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f9; --card:#fff; --text:#16181d; --muted:#5b6472;
+          --border:#d9dee6; --accent:#0b63ce; --accent-text:#fff; --warn-bg:#fff4d6; --warn-border:#d9a400;
+          --warn-text:#5c4300; --danger-bg:#fde8e8; --danger-border:#c81e1e; --danger-text:#7a1010;
+          --code-bg:#eef1f5; --ok:#137333; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#121418; --card:#1b1e24; --text:#eceff4; --muted:#a7b0bf; --border:#333a45;
+            --accent:#4c9aff; --accent-text:#06182e; --warn-bg:#3a2f08; --warn-border:#d9a400;
+            --warn-text:#ffe08a; --danger-bg:#3d1111; --danger-border:#f28b82; --danger-text:#f6c6c2;
+            --code-bg:#262b33; --ok:#7bd88f; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background:var(--bg); color:var(--text); line-height:1.55; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 56px; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; }
+  h2 { font-size: 1.15rem; margin: 28px 0 8px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:20px; margin:16px 0; }
+  .alert { border:2px solid var(--danger-border); background:var(--danger-bg); color:var(--danger-text);
+           border-radius:14px; padding:16px 20px; margin:16px 0; }
+  .alert strong { display:block; font-size:1.05rem; margin-bottom:4px; }
+  .warn { border:1px solid var(--warn-border); background:var(--warn-bg); color:var(--warn-text);
+          border-radius:14px; padding:14px 18px; margin:16px 0; }
+  .seg { display:flex; gap:8px; flex-wrap:wrap; margin: 8px 0 16px; }
+  .seg button { flex:1 1 200px; padding:12px; border-radius:10px; border:1px solid var(--border);
+                background:var(--card); color:var(--text); font-size:1rem; cursor:pointer; text-align:left; }
+  .seg button[aria-pressed="true"] { border-color:var(--accent); outline:2px solid var(--accent); }
+  .seg small { display:block; color:var(--muted); }
+  label { display:block; font-weight:600; margin:16px 0 6px; }
+  label .hint { display:block; font-weight:400; color:var(--muted); font-size:.9rem; }
+  input[type="url"], select { width:100%; padding:11px 12px; border:1px solid var(--border);
+    border-radius:10px; background:var(--card); color:var(--text); font-size:1rem; }
+  input::placeholder { color:var(--muted); }
+  table { width:100%; border-collapse:collapse; margin:8px 0; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { width:38%; color:var(--muted); font-weight:600; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code { background:var(--code-bg); padding:1px 6px; border-radius:6px; overflow-wrap:anywhere; }
+  pre { background:var(--code-bg); padding:14px; border-radius:10px; overflow-x:auto; font-size:.85rem; }
+  .actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:20px; }
+  button.primary { background:var(--accent); color:var(--accent-text); border:0; padding:13px 20px;
+    border-radius:10px; font-size:1rem; font-weight:600; cursor:pointer; }
+  button.secondary { background:var(--card); color:var(--text); border:1px solid var(--border);
+    padding:13px 18px; border-radius:10px; font-size:1rem; cursor:pointer; }
+  button:disabled { opacity:.55; cursor:not-allowed; }
+  #status { margin-top:14px; min-height:1.4em; overflow-wrap:anywhere; }
+  #status.ok { color:var(--ok); } #status.err { color:var(--danger-border); }
+  ol, ul { padding-left: 22px; } li { margin: 6px 0; }
+  footer { color:var(--muted); font-size:.9rem; margin-top:32px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Add NusaChain to your wallet</h1>
+  <p class="sub">Local EIP-3085 package for MetaMask, Trust Wallet, Rabby, and OKX Wallet.
+     This page is self-contained and makes no external network calls of its own.</p>
+
+  <div class="alert" role="alert">
+    <strong>⛔ Do not use this yet — no public RPC has been published.</strong>
+    The NusaChain testnet is <b>OFF by owner order</b> and there is currently no official
+    public RPC or block-explorer URL. Do not add this network, and do not send funds,
+    until the owner publishes the official RPC URL. Any RPC URL someone else gives you
+    could be a fake endpoint that lies about your balance — only ever use the URL the
+    owner publishes through an official channel.
+  </div>
+
+  <section class="card" aria-labelledby="pick">
+    <h2 id="pick" style="margin-top:0">1. Choose network</h2>
+    <div class="seg" role="group" aria-label="Network">
+      <button type="button" id="btn-mainnet" aria-pressed="true">
+        NusaChain (mainnet)<small>Chain ID 1313376900 · 0x4e488a84</small>
+      </button>
+      <button type="button" id="btn-testnet" aria-pressed="false">
+        NusaChain Testnet<small>Chain ID 1313376901 · 0x4e488a85</small>
+      </button>
+    </div>
+
+    <table aria-label="Network parameters">
+      <tr><th>Network name</th><td id="f-name">NusaChain</td></tr>
+      <tr><th>Chain ID (decimal)</th><td id="f-chain-dec">1313376900</td></tr>
+      <tr><th>Chain ID (hex, EIP-3085)</th><td><code id="f-chain-hex">0x4e488a84</code></td></tr>
+      <tr><th>Currency</th><td>NUSA (name: NUSA, symbol: NUSA, decimals: 18)</td></tr>
+      <tr><th>RPC URL</th><td><em>Placeholder — not published yet. Fill in below only with the owner-published URL.</em></td></tr>
+      <tr><th>Block explorer</th><td><em>Placeholder — optional, not published yet.</em></td></tr>
+    </table>
+
+    <h2>2. Enter the owner-published URLs</h2>
+    <label for="rpc">RPC URL <span aria-hidden="true">*</span>
+      <span class="hint">Required. Placeholder only — there is no official URL yet. Must be
+      <code>https://…</code> (or <code>http://localhost…</code> for a local dev node).</span>
+    </label>
+    <input type="url" id="rpc" inputmode="url" autocomplete="off" spellcheck="false"
+           placeholder="https://RPC-URL-TO-BE-PUBLISHED-BY-OWNER.example">
+
+    <label for="explorer">Block explorer URL (optional)
+      <span class="hint">Leave empty if none has been published; it is then omitted from the request.</span>
+    </label>
+    <input type="url" id="explorer" inputmode="url" autocomplete="off" spellcheck="false"
+           placeholder="https://EXPLORER-URL-TO-BE-PUBLISHED-BY-OWNER.example">
+
+    <label for="provider">Wallet provider
+      <span class="hint">Detected injected providers appear here. On mobile, open this page inside
+      your wallet app's built-in browser so the provider is injected.</span>
+    </label>
+    <select id="provider"></select>
+
+    <h2>3. Add the network</h2>
+    <p>This sends one <code>wallet_addEthereumChain</code> (EIP-3085) request to the selected
+       wallet. Your wallet will show its own confirmation screen — check the chain ID and RPC
+       URL there before approving. This page never asks for a seed phrase or private key,
+       and never sends a transaction.</p>
+    <div class="actions">
+      <button type="button" class="primary" id="add">Add network to wallet</button>
+      <button type="button" class="secondary" id="copy">Copy parameters (JSON)</button>
+    </div>
+    <p id="status" role="status" aria-live="polite"></p>
+
+    <h2>Request preview</h2>
+    <pre id="preview" aria-label="EIP-3085 request preview"></pre>
+  </section>
+
+  <section class="card" aria-labelledby="limits">
+    <h2 id="limits" style="margin-top:0">What this network can and cannot do</h2>
+    <ul>
+      <li><b>Transfers only.</b> NusaChain's Ethereum-compatible interface supports sending and
+          receiving the native coin (NUSA) from standard wallets.</li>
+      <li><b>No EVM, no smart contracts.</b> Contract deployment, contract calls, ERC-20 tokens,
+          and dApps will not work on this network, even though the wallet UI may offer them.
+          Do not send tokens or interact with contracts here.</li>
+      <li><b>Fixed wallet fee: 1000 native base units</b> per transfer. Your wallet's displayed
+          gas estimate may differ slightly from the fee actually charged — the charged fee is
+          the fixed 1000 base units.</li>
+      <li><b>Units:</b> 1 NUSA = 10<sup>12</sup> native base units. Wallets display 18 decimals,
+          so each native base unit is scaled ×1,000,000 into the wei-style representation the
+          wallet shows (1 base unit = 1,000,000 wei; the 1000-base-unit fee = 0.000000001 NUSA
+          = 1,000,000,000 wei).</li>
+    </ul>
+  </section>
+
+  <section class="card" aria-labelledby="trust">
+    <h2 id="trust" style="margin-top:0">Trust Wallet: add manually (fallback)</h2>
+    <p>If the button above does not work in Trust Wallet, add the network by hand.
+       Menu labels vary slightly by app version:</p>
+    <ol>
+      <li>Open Trust Wallet and go to <b>Settings → Networks</b> (on some versions:
+          tap the wallet/network selector at the top of the home screen, then the
+          <b>+</b> / <b>Add custom network</b> option).</li>
+      <li>Tap <b>Add custom network</b> and choose the <b>Ethereum / EVM</b> network type.</li>
+      <li>Fill in exactly:
+        <ul>
+          <li><b>Network name:</b> <span id="t-name">NusaChain</span></li>
+          <li><b>Chain ID:</b> <span id="t-chain">1313376900</span>
+              (hex <code id="t-hex">0x4e488a84</code> if the form asks for hex)</li>
+          <li><b>Symbol:</b> NUSA</li>
+          <li><b>Decimals:</b> 18</li>
+          <li><b>RPC URL:</b> the owner-published URL (none exists yet — wait for it)</li>
+          <li><b>Block explorer URL:</b> the owner-published URL, or leave blank</li>
+        </ul>
+      </li>
+      <li>Save, then select the new network from the network list to view your NUSA balance.</li>
+    </ol>
+    <div class="warn">The same manual values work in MetaMask (Settings → Networks → Add network
+      manually), Rabby (More → Add Custom Network), and OKX Wallet (network selector →
+      Custom network), if their automatic add ever fails.</div>
+  </section>
+
+  <footer>Local package only — not published, no live endpoint. Chain IDs:
+    mainnet 1313376900 = <code>0x4e488a84</code>, testnet 1313376901 = <code>0x4e488a85</code>.</footer>
+</main>
+
+<script>
+"use strict";
+// Verified: 1313376900 = 0x4e488a84, 1313376901 = 0x4e488a85
+// (python3: hex(1313376900) -> '0x4e488a84'). Note: NOT 0x4e555341.
+var NETWORKS = {
+  mainnet: { chainIdDec: 1313376900, chainIdHex: "0x4e488a84", chainName: "NusaChain" },
+  testnet: { chainIdDec: 1313376901, chainIdHex: "0x4e488a85", chainName: "NusaChain Testnet" }
+};
+var current = "mainnet";
+
+var $ = function (id) { return document.getElementById(id); };
+
+function detectProviders() {
+  var found = [];
+  function add(label, provider) {
+    if (provider && typeof provider.request === "function" &&
+        !found.some(function (f) { return f.provider === provider; })) {
+      found.push({ label: label, provider: provider });
+    }
+  }
+  if (window.ethereum) {
+    if (Array.isArray(window.ethereum.providers)) {
+      window.ethereum.providers.forEach(function (p) {
+        add(p.isMetaMask ? "MetaMask" : p.isRabby ? "Rabby" :
+            p.isTrust ? "Trust Wallet" : p.isOkxWallet ? "OKX Wallet" : "Injected wallet", p);
+      });
+    }
+    add(window.ethereum.isMetaMask ? "MetaMask" :
+        window.ethereum.isRabby ? "Rabby" :
+        window.ethereum.isTrust ? "Trust Wallet" :
+        window.ethereum.isOkxWallet ? "OKX Wallet" : "Injected wallet (window.ethereum)",
+        window.ethereum);
+  }
+  add("OKX Wallet", window.okxwallet);
+  add("Trust Wallet", window.trustwallet);
+  return found;
+}
+
+var providers = detectProviders();
+(function fillProviders() {
+  var sel = $("provider");
+  sel.innerHTML = "";
+  if (!providers.length) {
+    var o = document.createElement("option");
+    o.value = ""; o.textContent = "No wallet provider detected — install/open a wallet, or add manually below";
+    sel.appendChild(o); sel.disabled = true;
+    return;
+  }
+  providers.forEach(function (p, i) {
+    var o = document.createElement("option");
+    o.value = String(i); o.textContent = p.label;
+    sel.appendChild(o);
+  });
+})();
+
+function validUrl(value, required) {
+  if (!value) return required ? "is required" : null;
+  if (/example|TO-BE-PUBLISHED/i.test(value)) return "still contains the placeholder — wait for the owner-published URL";
+  var u;
+  try { u = new URL(value); } catch (e) { return "is not a valid URL"; }
+  var local = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]";
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && local)) {
+    return "must use https:// (http:// is only allowed for localhost)";
+  }
+  return null;
+}
+
+function buildParams() {
+  var net = NETWORKS[current];
+  var rpc = $("rpc").value.trim();
+  var explorer = $("explorer").value.trim();
+  var param = {
+    chainId: net.chainIdHex,
+    chainName: net.chainName,
+    nativeCurrency: { name: "NUSA", symbol: "NUSA", decimals: 18 },
+    rpcUrls: [rpc || "https://RPC-URL-TO-BE-PUBLISHED-BY-OWNER.example"]
+  };
+  if (explorer) param.blockExplorerUrls = [explorer];
+  return param;
+}
+
+function refresh() {
+  var net = NETWORKS[current];
+  $("btn-mainnet").setAttribute("aria-pressed", String(current === "mainnet"));
+  $("btn-testnet").setAttribute("aria-pressed", String(current === "testnet"));
+  $("f-name").textContent = net.chainName;
+  $("f-chain-dec").textContent = String(net.chainIdDec);
+  $("f-chain-hex").textContent = net.chainIdHex;
+  $("t-name").textContent = net.chainName;
+  $("t-chain").textContent = String(net.chainIdDec);
+  $("t-hex").textContent = net.chainIdHex;
+  $("preview").textContent = JSON.stringify(
+    { method: "wallet_addEthereumChain", params: [buildParams()] }, null, 2);
+}
+
+function setStatus(msg, kind) {
+  var s = $("status");
+  s.textContent = msg;
+  s.className = kind || "";
+}
+
+$("btn-mainnet").addEventListener("click", function () { current = "mainnet"; refresh(); });
+$("btn-testnet").addEventListener("click", function () { current = "testnet"; refresh(); });
+$("rpc").addEventListener("input", refresh);
+$("explorer").addEventListener("input", refresh);
+
+$("add").addEventListener("click", function () {
+  var rpcErr = validUrl($("rpc").value.trim(), true);
+  if (rpcErr) { setStatus("RPC URL " + rpcErr + ".", "err"); $("rpc").focus(); return; }
+  var expErr = validUrl($("explorer").value.trim(), false);
+  if (expErr) { setStatus("Block explorer URL " + expErr + ".", "err"); $("explorer").focus(); return; }
+  var sel = $("provider");
+  var entry = providers[Number(sel.value)];
+  if (!entry) {
+    setStatus("No wallet provider detected in this browser. Open this page inside your " +
+              "wallet app's browser, install a wallet extension, or add the network manually " +
+              "using the values below.", "err");
+    return;
+  }
+  var btn = $("add");
+  btn.disabled = true;
+  setStatus("Request sent to " + entry.label + " — approve it in your wallet…");
+  entry.provider.request({ method: "wallet_addEthereumChain", params: [buildParams()] })
+    .then(function () {
+      setStatus("✅ " + NETWORKS[current].chainName + " (" + NETWORKS[current].chainIdHex +
+                ") added to " + entry.label + ". Remember: transfers only, no smart contracts.", "ok");
+    })
+    .catch(function (err) {
+      var code = err && err.code;
+      var msg = (err && err.message) ? err.message : String(err);
+      if (code === 4001) msg = "Request rejected in the wallet. Nothing was added.";
+      else if (code === -32601 || code === 4200) {
+        msg = entry.label + " does not support wallet_addEthereumChain here. " +
+              "Add the network manually using the values below.";
+      }
+      setStatus("⚠️ " + msg, "err");
+    })
+    .then(function () { btn.disabled = false; });
+});
+
+$("copy").addEventListener("click", function () {
+  var text = JSON.stringify(buildParams(), null, 2);
+  function done() { setStatus("Parameters copied. Note: placeholder URLs must be replaced " +
+                               "with the owner-published ones before use.", "ok"); }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done, function () {
+      setStatus("Copy failed — select the preview text and copy it manually.", "err");
+    });
+  } else {
+    setStatus("Clipboard unavailable here — select the preview text and copy it manually.", "err");
+  }
+});
+
+refresh();
+</script>
+</body>
+</html>

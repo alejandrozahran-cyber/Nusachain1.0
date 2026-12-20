@@ -45,6 +45,12 @@ bytes = "1"
 # minimal accumulator VM in src/rpc/zkvm_real.rs. No mock/dev mode.
 winterfell = "0.13"
 nusa-vm = { path = "l2-vm" }
+# Wallet compatibility (additive): keccak256 + secp256k1 ecrecover
+# for MetaMask-style signatures (tx v3, eth_* RPC adapter).
+sha3 = "0.10"
+k256 = { version = "0.13", features = ["ecdsa"] }
+dashmap = "5.5"
+crossbeam = "0.8"
 
 [[bin]]
 name = "nusa-node"
@@ -52,3 +58,12 @@ path = "src/main.rs"
 
 [workspace]
 members = [".", "l2-vm"]
+
+# Phase 7 release tuning. panic stays "unwind": zkVM graceful-error
+# handling relies on catch_unwind.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+strip = true

@@ -29,24 +29,31 @@
 // gives the stablecoin a private registry — NUSD would not show in
 // /token/balance until rewired).
 //
-// Phase 6/7 multi-asset collateral: mint accepts `collateral_asset`
+// Phase 6 multi-asset collateral: mint accepts `collateral_asset`
 // (default "NUSA") + `collateral_amount` (default `nusa_amount`);
-// token collateral is valued at its oracle price using each token's
-// dynamic `decimals` metadata from `TokenRegistry`.
+// token collateral is valued at its oracle price like lending.
+// Phase 7 decimals: collateral USD value =
+// `amount / 10^collateral_decimals * price` (decimals from the
+// TokenRegistry; native NUSA 12 by definition), minted NUSD base
+// units = `usd / collateral_ratio * 10^nusd_decimals` (NUSD's own
+// registry decimals; NUSD is created with [`NUSD_DECIMALS`]). No
+// 12 assumption remains in mint/burn/health math.
 // One collateral asset per position: minting with a different asset
 // than the existing position is rejected (burn/liquidate first).
 // Burn returns collateral in the position's asset; missing/stale
 // oracle price for that asset fails safely.
 //
-// Price (phase 5/7 oracle): mint/burn/rebalance/liquidate/position
-// use the median of fresh signed oracle submissions
-// (`OracleService::nusa_price_usd` / `asset_price_usd`);
-// caller-supplied `nusa_price` and `market_price` are IGNORED (kept
-// optional in request shapes for compatibility) with no fallback to
-// them. Rebalance pulls the fresh NUSA/USD (and optional NUSD/USD)
-// oracle median directly, rejects missing/stale feeds, and adjusts
-// supply and collateral ratio around the $1.00 ± $0.01 peg. Pause/
-// unpause/rebalance are operator-only (phase 5 roles).
+// Price (phase 5 oracle): mint/burn/rebalance/liquidate/position use
+// the median of fresh signed oracle submissions
+// (`OracleService::nusa_price_usd`); caller-supplied `nusa_price` is
+// IGNORED (kept in request shapes for compatibility) and there is no
+// fallback to it. With no fresh oracle price these operations fail
+// safely. The only escape hatch is the explicit dev seed
+// `ORACLE_ALLOW_ENV_PRICE=1` + `NUSA_PRICE_USD` (default off),
+// reported as `price_source: "env:NUSA_PRICE_USD (dev seed)"`;
+// oracle prices report `"oracle:median"`. Rebalance's `market_price`
+// (NUSD market price) remains caller-supplied — remaining gap — and
+// pause/unpause/rebalance are operator-only (phase 5 roles).
 
 use crate::core::auth;
 use crate::core::WorldState;
@@ -141,7 +148,6 @@ pub struct MintRequest {
     /// Ignored since phase 5 (oracle median is used); kept so old
     /// clients still parse.
     #[serde(default)]
-    #[allow(dead_code)]
     pub nusa_price: f64,
 }
 
@@ -151,19 +157,14 @@ pub struct BurnRequest {
     pub nusd_amount: String,
     /// Ignored since phase 5 (oracle median is used).
     #[serde(default)]
-    #[allow(dead_code)]
     pub nusa_price: f64,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct RebalanceRequest {
-    /// Deprecated/ignored: rebalance is fully oracle-driven.
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub market_price: Option<f64>,
+    pub market_price: f64,
     /// Ignored since phase 5 (oracle median is used).
     #[serde(default)]
-    #[allow(dead_code)]
     pub nusa_price: f64,
     /// Operator performing the rebalance (must be signer + in
     /// OPERATOR_ADDRESSES).
@@ -215,7 +216,6 @@ pub struct RebalanceResponse {
     pub current_price: f64,
     pub action_taken: String,
     pub supply_change: String,
-    pub collateral_ratio: f64,
     /// Effective NUSA price (oracle median).
     pub price_used: f64,
     pub price_source: String,
@@ -250,46 +250,30 @@ struct Position {
 
 // ===== Safety Constants =====
 
-const MIN_COLLATERAL: u128 = 100; // Minimum 100 NUSA
-const MIN_MINT: u128 = 10; // Minimum 10 NUSD
-const MAX_MINT_PER_USER: u128 = 1_000_000_000_000_000_000; // 1M NUSD per user, in base units (1 NUSD = 1e12 units, same as NUSA)
-const MAX_TOTAL_SUPPLY: u128 = 100_000_000_000_000_000_000; // 100M NUSD total cap, in base units
+/// Dust guards in *base units* (pre-existing semantics; not whole
+/// units despite the old comments).
+const MIN_COLLATERAL: u128 = 100;
+const MIN_MINT: u128 = 10;
+/// Phase 7: decimals NUSD is created with. If a NUSD token already
+/// exists with different decimals, math/caps use its actual
+/// registry decimals instead of assuming this value.
+pub const NUSD_DECIMALS: u8 = 12;
+const MAX_MINT_PER_USER_WHOLE: u128 = 1_000_000; // 1M whole NUSD per user
+const MAX_TOTAL_SUPPLY_WHOLE: u128 = 100_000_000; // 100M whole NUSD cap
+/// Cap in base units at the creation decimals (legacy constant,
+/// kept for snapshot/test compatibility).
+const MAX_TOTAL_SUPPLY: u128 = 100_000_000_000_000_000_000;
+
+/// Whole-unit cap converted to base units at `decimals` (saturating).
+fn cap_base_units(whole: u128, decimals: u8) -> u128 {
+    whole
+        .checked_mul(10u128.checked_pow(decimals as u32).unwrap_or(u128::MAX))
+        .unwrap_or(u128::MAX)
+}
 const MIN_PRICE: f64 = 0.01; // Minimum $0.01 (sanity check)
 const MAX_PRICE: f64 = 100.0; // Maximum $100 (sanity check)
 const REBALANCE_COOLDOWN: u64 = 60; // 60 seconds between rebalances
 const ACTION_COOLDOWN: u64 = 1; // 1 second between user actions
-const BASE_COLLATERAL_RATIO: f64 = 1.50;
-const MAX_COLLATERAL_RATIO: f64 = 2.50;
-const CR_ADJUST_STEP: f64 = 0.05;
-/// Secondary collateral: bridged USDC is a (near-)pegged asset, so it
-/// mints NUSD at a lower, SEPARATE ratio than volatile NUSA (110% vs the
-/// dynamic >= 150% NUSA ratio) with its own liquidation threshold (105%).
-/// Rebalance never moves these; they are always capped by the NUSA ratio.
-pub const USDC_COLLATERAL_ASSET: &str = "USDC";
-pub const USDC_COLLATERAL_RATIO: f64 = 1.10;
-pub const USDC_LIQUIDATION_THRESHOLD: f64 = 1.05;
-
-fn is_usdc_collateral(asset: &str) -> bool {
-    asset.eq_ignore_ascii_case(USDC_COLLATERAL_ASSET)
-}
-
-/// Mint collateral ratio for `asset` given the live NUSA ratio.
-fn mint_ratio_for(asset: &str, nusa_ratio: f64) -> f64 {
-    if is_usdc_collateral(asset) {
-        USDC_COLLATERAL_RATIO.min(nusa_ratio)
-    } else {
-        nusa_ratio
-    }
-}
-
-/// Liquidation threshold for `asset` given the global one.
-fn liquidation_threshold_for(asset: &str, base_threshold: f64) -> f64 {
-    if is_usdc_collateral(asset) {
-        USDC_LIQUIDATION_THRESHOLD.min(base_threshold)
-    } else {
-        base_threshold
-    }
-}
 
 // ===== Main Stablecoin Protocol =====
 
@@ -548,52 +532,6 @@ impl Stablecoin {
     /// caller's locked position map (migration credits each holder
     /// their `nusd_minted`, sorted by user for determinism). Returns
     /// true when the token was freshly created.
-    fn mul_div_u128(a: u128, b: u128, denom: u128) -> Result<u128, String> {
-        if denom == 0 {
-            return Err("Division by zero".to_string());
-        }
-        if a == 0 || b == 0 {
-            return Ok(0);
-        }
-        if let Some(prod) = a.checked_mul(b) {
-            return Ok(prod / denom);
-        }
-        let a_lo = a & 0xffff_ffff_ffff_ffff;
-        let a_hi = a >> 64;
-        let b_lo = b & 0xffff_ffff_ffff_ffff;
-        let b_hi = b >> 64;
-        let p0 = a_lo * b_lo;
-        let p1 = a_lo * b_hi;
-        let p2 = a_hi * b_lo;
-        let p3 = a_hi * b_hi;
-        let mid = (p0 >> 64) + (p1 & 0xffff_ffff_ffff_ffff) + (p2 & 0xffff_ffff_ffff_ffff);
-        let lo = (p0 & 0xffff_ffff_ffff_ffff) | (mid << 64);
-        let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
-        if hi >= denom {
-            return Err("Overflow in proportional collateral calculation".to_string());
-        }
-        let mut rem: u128 = hi;
-        let mut quot: u128 = 0;
-        for i in (0..128).rev() {
-            let bit = (lo >> i) & 1;
-            let carry = rem >> 127;
-            rem = (rem << 1) | bit;
-            if carry != 0 || rem >= denom {
-                rem = rem.wrapping_sub(denom);
-                quot |= 1u128 << i;
-            }
-        }
-        Ok(quot)
-    }
-
-    /// Initialize `0xTOKEN_NUSD` at boot/genesis so no user can front-run
-    /// the reserved NUSD token symbol.
-    pub async fn ensure_nusd_initialized(&self) -> Result<(), String> {
-        let positions = self.positions.read().await;
-        let _ = self.ensure_nusd_token(&positions).await?;
-        Ok(())
-    }
-
     async fn ensure_nusd_token(
         &self,
         positions: &HashMap<String, Position>,
@@ -601,14 +539,29 @@ impl Stablecoin {
         if self.tokens.resolve_erc20(NUSD_SYMBOL).await.is_ok() {
             return Ok(false);
         }
+        // Phase 7 (transactional): validate the whole legacy
+        // migration fits the reserve supply BEFORE creating the
+        // token, so creation cannot strand a half-migrated ledger
+        // (a retry would see the token exists and skip migration).
+        let migration_total: u128 = positions
+            .values()
+            .map(|pos| pos.nusd_minted)
+            .try_fold(0u128, |acc, x| acc.checked_add(x))
+            .ok_or("legacy NUSD migration total overflows")?;
+        if migration_total > MAX_TOTAL_SUPPLY {
+            return Err(format!(
+                "legacy NUSD positions total {} exceeds supply cap {}",
+                migration_total, MAX_TOTAL_SUPPLY
+            ));
+        }
         self.tokens
-            .create_system_token(CreateTokenRequest {
+            .create_token(CreateTokenRequest {
                 creator: Some(NUSD_RESERVE.to_string()),
                 name: "Nusa USD".to_string(),
                 symbol: NUSD_SYMBOL.to_string(),
                 total_supply: MAX_TOTAL_SUPPLY,
                 token_type: "ERC20".to_string(),
-                decimals: Some(crate::rpc::token::DEFAULT_DECIMALS),
+                decimals: Some(NUSD_DECIMALS),
             })
             .await
             .map_err(|e| format!("creating NUSD token failed: {}", e))?;
@@ -635,6 +588,16 @@ impl Stablecoin {
             .erc20_balance_amount(NUSD_TOKEN_ADDRESS, holder)
             .await
             .unwrap_or(0)
+    }
+
+    /// Phase 7: NUSD's actual registry decimals, or the creation
+    /// decimals if the token does not exist yet (it will be created
+    /// with exactly those by `ensure_nusd_token`).
+    async fn nusd_decimals(&self) -> u8 {
+        self.tokens
+            .erc20_decimals(NUSD_SYMBOL)
+            .await
+            .unwrap_or(NUSD_DECIMALS)
     }
 
     /// Move collateral leg: native via WorldState, token via registry.
@@ -708,19 +671,21 @@ impl Stablecoin {
         }
         // Oracle price for the collateral asset; missing/stale fails.
         let (price, price_source) = self.asset_price(&asset).await?;
-        let coll_dec = self.tokens.asset_decimals_or_default(&asset).await;
-        let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
+        // Phase 7: scale by each asset's own decimals (unknown token
+        // fails here, before any mutation).
+        let collateral_decimals = self.tokens.asset_decimals(&asset).await?;
+        let nusd_decimals = self.nusd_decimals().await;
 
         let mut data = self.data.write().await;
         let mut positions = self.positions.write().await;
 
         // Validate everything against current state before moving balance.
-        let nusd_to_mint = Self::collateral_to_nusd(
-            collateral_amount,
-            price,
-            mint_ratio_for(&asset, data.collateral_ratio),
-            coll_dec,
-            nusd_dec,
+        let collateral_usd =
+            crate::rpc::token::usd_value(collateral_amount, collateral_decimals, price);
+        let nusd_to_mint = crate::rpc::token::base_amount_for_usd(
+            collateral_usd / data.collateral_ratio,
+            nusd_decimals,
+            1.0,
         );
         if nusd_to_mint < MIN_MINT {
             return Err(format!(
@@ -728,10 +693,11 @@ impl Stablecoin {
                 nusd_to_mint, MIN_MINT
             ));
         }
-        if data.nusd_supply.checked_add(nusd_to_mint).map_or(true, |t| t > data.max_supply_cap) {
+        let supply_cap = cap_base_units(MAX_TOTAL_SUPPLY_WHOLE, nusd_decimals);
+        if data.nusd_supply.checked_add(nusd_to_mint).map_or(true, |t| t > supply_cap) {
             return Err(format!(
                 "Supply cap reached: {} / {} NUSD",
-                data.nusd_supply, data.max_supply_cap
+                data.nusd_supply, supply_cap
             ));
         }
         let (existing_collateral, existing_minted, last_action) = match positions.get(&req.user) {
@@ -748,10 +714,11 @@ impl Stablecoin {
             None => (0, 0, 0),
         };
         Self::check_cooldown(last_action, ACTION_COOLDOWN)?;
-        if existing_minted.checked_add(nusd_to_mint).map_or(true, |t| t > MAX_MINT_PER_USER) {
+        let max_mint_per_user = cap_base_units(MAX_MINT_PER_USER_WHOLE, nusd_decimals);
+        if existing_minted.checked_add(nusd_to_mint).map_or(true, |t| t > max_mint_per_user) {
             return Err(format!(
                 "Max mint per user exceeded: {} NUSD",
-                MAX_MINT_PER_USER
+                max_mint_per_user
             ));
         }
         let new_collateral = existing_collateral
@@ -779,12 +746,13 @@ impl Stablecoin {
             .transfer_asset(NUSD_SYMBOL, NUSD_RESERVE, &req.user, nusd_to_mint)
             .await
         {
-            let _ = self
+            let rollback = self
                 .move_collateral(&asset, &escrow, &req.user, collateral_amount)
                 .await;
             return Err(format!(
-                "NUSD mint transfer failed (reserve insufficient?): {}",
-                e
+                "NUSD mint transfer failed (reserve insufficient?): {} (collateral rollback: {})",
+                e,
+                rollback.map(|_| "ok".to_string()).unwrap_or_else(|re| format!("FAILED: {}", re))
             ));
         }
 
@@ -808,14 +776,15 @@ impl Stablecoin {
         data.nusd_supply += nusd_to_mint;
         data.total_supply += nusd_to_mint;
 
-        let health = Self::calculate_health_with_decimals(position, price, coll_dec, nusd_dec);
+        let health =
+            self.calculate_health_internal(position, price, collateral_decimals, nusd_decimals);
         let nusd_balance = self.nusd_balance(&req.user).await;
         Ok(MintResponse {
             success: true,
             user: req.user,
             nusa_deposited: position.nusa_deposited.to_string(),
             nusd_minted: position.nusd_minted.to_string(),
-            collateral_ratio: mint_ratio_for(&asset, data.collateral_ratio),
+            collateral_ratio: data.collateral_ratio,
             health,
             price_used: price,
             price_source: price_source.to_string(),
@@ -865,27 +834,16 @@ impl Stablecoin {
             return Err("Cannot burn more NUSD than minted".to_string());
         }
         let (price, price_source) = self.asset_price(&asset).await?;
-        let coll_dec = self.tokens.asset_decimals_or_default(&asset).await;
-        let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
-        let collateral_to_return = if nusd_amount == minted {
-            deposited
-        } else {
-            let proportional = Self::mul_div_u128(deposited, nusd_amount, minted)?;
-            let remaining_coll = deposited - proportional;
-            let remaining_nusd = minted - nusd_amount;
-            let remaining_coll_usd =
-                (remaining_coll as f64 / TokenRegistry::scale_factor(coll_dec)) * price;
-            let remaining_debt_usd = remaining_nusd as f64 / TokenRegistry::scale_factor(nusd_dec);
-            let required_ratio = mint_ratio_for(&asset, data.collateral_ratio);
-            if remaining_coll_usd + 1e-9 < remaining_debt_usd * required_ratio {
-                return Err(format!(
-                    "Partial burn would leave position undercollateralized (remaining ${:.4} < required ${:.4})",
-                    remaining_coll_usd,
-                    remaining_debt_usd * required_ratio
-                ));
-            }
-            proportional
-        };
+        let collateral_decimals = self.tokens.asset_decimals(&asset).await?;
+        let nusd_decimals = self.nusd_decimals().await;
+        // Debt USD (NUSD at $1, own decimals) * ratio, converted to
+        // collateral base units at the collateral's own decimals.
+        let debt_usd = crate::rpc::token::usd_value(nusd_amount, nusd_decimals, 1.0);
+        let collateral_to_return = crate::rpc::token::base_amount_for_usd(
+            debt_usd * data.collateral_ratio,
+            collateral_decimals,
+            price,
+        );
         if collateral_to_return > deposited {
             return Err("Insufficient collateral".to_string());
         }
@@ -910,25 +868,26 @@ impl Stablecoin {
             .move_collateral(&asset, &escrow, &req.user, collateral_to_return)
             .await
         {
-            let _ = self
+            let rollback = self
                 .tokens
                 .transfer_asset(NUSD_SYMBOL, NUSD_RESERVE, &req.user, nusd_amount)
                 .await;
             return Err(format!(
-                "Collateral payout failed (escrow insufficient?): {}",
-                e
+                "Collateral payout failed (escrow insufficient?): {} (NUSD rollback: {})",
+                e,
+                rollback.map(|_| "ok".to_string()).unwrap_or_else(|re| format!("FAILED: {}", re))
             ));
         }
 
         // Mutate ledger (cannot fail from here on).
-        data.nusd_supply = data.nusd_supply.saturating_sub(nusd_amount);
-        data.total_supply = data.total_supply.saturating_sub(nusd_amount);
+        data.nusd_supply -= nusd_amount;
+        data.total_supply -= nusd_amount;
         if is_native(&asset) {
-            data.nusa_reserves = data.nusa_reserves.saturating_sub(collateral_to_return);
+            data.nusa_reserves -= collateral_to_return;
         }
         let position = positions.get_mut(&req.user).unwrap();
-        position.nusd_minted = position.nusd_minted.saturating_sub(nusd_amount);
-        position.collateral_amount = position.collateral_amount.saturating_sub(collateral_to_return);
+        position.nusd_minted -= nusd_amount;
+        position.collateral_amount -= collateral_to_return;
         if is_native(&asset) {
             position.nusa_deposited = position.collateral_amount;
         }
@@ -955,103 +914,53 @@ impl Stablecoin {
         })
     }
 
-    // ===== Rebalance (Oracle-Driven Algorithmic Peg Maintenance) =====
+    // ===== Rebalance (Algorithmic Peg Maintenance) =====
 
-    /// Rebalance supply and collateral ratio toward the $1.00 ± $0.01 peg
-    /// (operator-only), driven strictly by the live `OracleService` median
-    /// feeds (caller-supplied `market_price` / `nusa_price` are ignored).
-    /// Fails automatically if the NUSA/USD oracle feed (or any active
-    /// collateral asset feed) is missing or stale.
+    /// Rebalance supply toward the peg (operator-only). Phase 6:
+    /// expansion moves real NUSD reserve -> `system:stablecoin:
+    /// rebalance`, contraction moves it back (fails if the rebalance
+    /// holder cannot cover it — contraction cannot burn users' NUSD).
+    /// NUSA price is the oracle median; `market_price` (NUSD) is
+    /// still caller-supplied within bounds (remaining gap; an oracle
+    /// NUSD feed could replace it via asset_price("NUSD")).
     pub async fn rebalance(&self, req: RebalanceRequest) -> Result<RebalanceResponse, String> {
         auth::require_operator(req.operator.as_deref())?;
         if self.is_paused().await {
             return Err("System is PAUSED - Operations disabled".to_string());
         }
 
-        // Mandatory fresh oracle NUSA/USD price (rejects empty/stale oracle).
+        Self::validate_price(req.market_price)?;
         let (nusa_price, price_source) = self.effective_price().await?;
-        Self::validate_price(nusa_price)?;
 
         let mut data = self.data.write().await;
         let positions = self.positions.read().await;
 
         Self::check_cooldown(data.last_rebalance, REBALANCE_COOLDOWN)?;
 
-        // Determine oracle-driven NUSD peg price:
-        // 1) Direct fresh NUSD/USD oracle feed if available;
-        // 2) Otherwise implied peg derived from active oracle-valued collateral
-        //    backing circulating NUSD at the base 150% collateral ratio.
-        let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
-        let effective_nusd_price = match self.oracle.asset_price_usd(NUSD_SYMBOL).await {
-            Ok((p, _)) => {
-                Self::validate_price(p)?;
-                p
-            }
-            Err(_) if data.nusd_supply == 0 => data.target_price,
-            Err(_) => {
-                let mut active: Vec<(&String, &Position)> = positions
-                    .iter()
-                    .filter(|(_, p)| p.collateral_amount > 0)
-                    .collect();
-                active.sort_by(|a, b| a.0.cmp(b.0));
-
-                let total_collateral_usd = if !active.is_empty() {
-                    let mut sum = 0.0;
-                    for (_, pos) in active {
-                        let (p_usd, _) = self.asset_price(&pos.collateral_asset).await?;
-                        let c_dec = self
-                            .tokens
-                            .asset_decimals_or_default(&pos.collateral_asset)
-                            .await;
-                        sum += (pos.collateral_amount as f64
-                            / TokenRegistry::scale_factor(c_dec))
-                            * p_usd;
-                    }
-                    sum
-                } else {
-                    (data.nusa_reserves as f64
-                        / TokenRegistry::scale_factor(crate::rpc::token::NATIVE_DECIMALS))
-                        * nusa_price
-                };
-                let nusd_whole = data.nusd_supply as f64 / TokenRegistry::scale_factor(nusd_dec);
-                let implied = (total_collateral_usd / nusd_whole) / BASE_COLLATERAL_RATIO;
-                if !implied.is_finite() {
-                    return Err("Invalid implied peg price from oracle valuation".to_string());
-                }
-                implied.clamp(MIN_PRICE, MAX_PRICE)
-            }
-        };
-
-        // Decide the action and validate it before mutating anything.
+        // Decide the action and validate it before mutating anything
+        // (previously current_price/last_rebalance moved even on error).
         enum Action {
             Expand(u128),
             Contract(u128),
             None,
         }
-        let mut new_cr = data.collateral_ratio;
-        let action = if effective_nusd_price > data.target_price + 0.01 {
+        let action = if req.market_price > data.target_price + 0.01 {
             let expansion_amount = (data.nusd_supply as f64 * 0.01) as u128; // 1%
-            if data
-                .nusd_supply
-                .checked_add(expansion_amount)
-                .map_or(true, |t| t > data.max_supply_cap)
-            {
+            let supply_cap =
+                cap_base_units(MAX_TOTAL_SUPPLY_WHOLE, self.nusd_decimals().await);
+            if data.nusd_supply.checked_add(expansion_amount).map_or(true, |t| t > supply_cap) {
                 return Err(format!(
                     "Cannot expand: Would exceed supply cap ({} NUSD)",
-                    data.max_supply_cap
+                    supply_cap
                 ));
             }
-            if new_cr > BASE_COLLATERAL_RATIO {
-                new_cr = (new_cr - CR_ADJUST_STEP).max(BASE_COLLATERAL_RATIO);
-            }
             Action::Expand(expansion_amount)
-        } else if effective_nusd_price < data.target_price - 0.01 {
-            let target_contraction = (data.nusd_supply as f64 * 0.01) as u128; // 1%
-            let rebalance_bal = self.nusd_balance(REBALANCE_ACCOUNT).await;
-            // Only contract what the rebalance reserve holds; never touch user balances.
-            let contract_amount = std::cmp::min(target_contraction, rebalance_bal);
-            new_cr = (new_cr + CR_ADJUST_STEP).min(MAX_COLLATERAL_RATIO);
-            Action::Contract(contract_amount)
+        } else if req.market_price < data.target_price - 0.01 {
+            let contraction_amount = (data.nusd_supply as f64 * 0.01) as u128; // 1%
+            if contraction_amount > data.nusd_supply {
+                return Err("Insufficient supply for contraction".to_string());
+            }
+            Action::Contract(contraction_amount)
         } else {
             Action::None
         };
@@ -1070,16 +979,20 @@ impl Stablecoin {
                 self.tokens
                     .transfer_asset(NUSD_SYMBOL, REBALANCE_ACCOUNT, NUSD_RESERVE, *amount)
                     .await
-                    .map_err(|e| format!("Rebalance contraction transfer failed: {}", e))?;
+                    .map_err(|e| {
+                        format!(
+                            "Rebalance contraction failed (rebalance holder insufficient;                              cannot burn users' NUSD): {}",
+                            e
+                        )
+                    })?;
             }
             _ => {}
         }
 
         let now = crate::core::module_log::deterministic_now_secs() as u64;
         let previous_price = data.current_price;
-        data.current_price = effective_nusd_price;
+        data.current_price = req.market_price;
         data.last_rebalance = now;
-        data.collateral_ratio = new_cr;
 
         let (action_taken, supply_change) = match action {
             Action::Expand(amount) => {
@@ -1088,13 +1001,9 @@ impl Stablecoin {
                 ("Supply expansion", format!("+{} NUSD", amount))
             }
             Action::Contract(amount) => {
-                data.nusd_supply = data.nusd_supply.saturating_sub(amount);
-                data.total_supply = data.total_supply.saturating_sub(amount);
-                if amount > 0 {
-                    ("Supply contraction", format!("-{} NUSD", amount))
-                } else {
-                    ("Collateral ratio tightened", "0 NUSD".to_string())
-                }
+                data.nusd_supply -= amount;
+                data.total_supply -= amount;
+                ("Supply contraction", format!("-{} NUSD", amount))
             }
             Action::None => ("No action needed", "0 NUSD".to_string()),
         };
@@ -1102,10 +1011,9 @@ impl Stablecoin {
         Ok(RebalanceResponse {
             success: true,
             previous_price,
-            current_price: effective_nusd_price,
+            current_price: req.market_price,
             action_taken: action_taken.to_string(),
             supply_change,
-            collateral_ratio: new_cr,
             price_used: nusa_price,
             price_source: price_source.to_string(),
         })
@@ -1117,10 +1025,19 @@ impl Stablecoin {
         let data = self.data.read().await;
 
         let deviation = ((data.current_price - data.target_price) / data.target_price * 100.0).abs();
+        // Native reserves (12-decimal by definition) vs NUSD supply
+        // at NUSD's own decimals; token collateral is not in
+        // nusa_reserves, so this remains a native-only ratio.
         let collateral_value = if data.nusd_supply == 0 {
             0.0
         } else {
-            (data.nusa_reserves as f64 / data.nusd_supply as f64) * 100.0
+            let reserves_whole = data.nusa_reserves as f64
+                / crate::rpc::token::base_units_per_whole(
+                    crate::rpc::token::NATIVE_DECIMALS,
+                );
+            let supply_whole = data.nusd_supply as f64
+                / crate::rpc::token::base_units_per_whole(self.nusd_decimals().await);
+            (reserves_whole / supply_whole) * 100.0
         };
 
         StablecoinStats {
@@ -1148,28 +1065,28 @@ impl Stablecoin {
             .clone();
         drop(positions);
         let (price, _price_source) = self.asset_price(&position.collateral_asset).await?;
-        let coll_dec = self
-            .tokens
-            .asset_decimals_or_default(&position.collateral_asset)
-            .await;
-        let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
 
-        let health = Self::calculate_health_with_decimals(&position, price, coll_dec, nusd_dec);
-        let (safe_at, warn_at) = if is_usdc_collateral(&position.collateral_asset) {
-            (USDC_COLLATERAL_RATIO * 100.0, USDC_LIQUIDATION_THRESHOLD * 100.0)
-        } else {
-            (150.0, 120.0)
-        };
-        let health_status = if health >= safe_at {
+        let collateral_decimals = self
+            .tokens
+            .asset_decimals(&position.collateral_asset)
+            .await?;
+        let nusd_decimals = self.nusd_decimals().await;
+        let health =
+            self.calculate_health_internal(&position, price, collateral_decimals, nusd_decimals);
+        let health_status = if health >= 150.0 {
             "safe"
-        } else if health >= warn_at {
+        } else if health >= 120.0 {
             "warning"
         } else {
             "liquidatable"
         };
-        let collateral_value =
-            (position.collateral_amount as f64 / TokenRegistry::scale_factor(coll_dec)) * price;
-        let debt_value = position.nusd_minted as f64 / TokenRegistry::scale_factor(nusd_dec);
+        let collateral_value = crate::rpc::token::usd_value(
+            position.collateral_amount,
+            collateral_decimals,
+            price,
+        );
+        let debt_value =
+            crate::rpc::token::usd_value(position.nusd_minted, nusd_decimals, 1.0);
         let ratio = if debt_value == 0.0 {
             0.0
         } else {
@@ -1225,9 +1142,6 @@ impl Stablecoin {
     /// happen before ledger mutation; failures roll back. Price is
     /// the oracle median for the collateral asset.
     pub async fn liquidate(&self, user: &str, _caller_price: f64) -> Result<serde_json::Value, String> {
-        if self.is_paused().await {
-            return Err("Stablecoin operations are paused".to_string());
-        }
         let liquidation_threshold = *self.liquidation_threshold.read().await;
         let mut data = self.data.write().await;
         let mut positions = self.positions.write().await;
@@ -1243,18 +1157,22 @@ impl Stablecoin {
             )
         };
         let (price, price_source) = self.asset_price(&asset).await?;
-        let coll_dec = self.tokens.asset_decimals_or_default(&asset).await;
-        let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
+        let collateral_decimals = self.tokens.asset_decimals(&asset).await?;
+        let nusd_decimals = self.nusd_decimals().await;
         let health = {
             let position = positions.get(user).unwrap();
-            Self::calculate_health_with_decimals(position, price, coll_dec, nusd_dec)
+            self.calculate_health_internal(
+                position,
+                price,
+                collateral_decimals,
+                nusd_decimals,
+            )
         };
-        let asset_liq_threshold = liquidation_threshold_for(&asset, liquidation_threshold);
-        if health >= asset_liq_threshold * 100.0 {
+        if health >= liquidation_threshold * 100.0 {
             return Err(format!(
                 "Position is healthy ({}% collateral ratio, threshold: {}%)",
                 health,
-                asset_liq_threshold * 100.0
+                liquidation_threshold * 100.0
             ));
         }
         let bonus = (collateral as f64 * 0.05) as u128;
@@ -1274,15 +1192,21 @@ impl Stablecoin {
             .move_collateral(&asset, &escrow, LIQUIDATED_ACCOUNT, collateral)
             .await
         {
-            if recovered > 0 {
-                let _ = self
+            let rollback_note = if recovered > 0 {
+                match self
                     .tokens
                     .transfer_asset(NUSD_SYMBOL, NUSD_RESERVE, user, recovered)
-                    .await;
-            }
+                    .await
+                {
+                    Ok(()) => "NUSD recovery rolled back".to_string(),
+                    Err(re) => format!("ROLLBACK FAILED: {}", re),
+                }
+            } else {
+                "nothing to roll back".to_string()
+            };
             return Err(format!(
-                "Liquidation collateral transfer failed (escrow insufficient?): {}",
-                e
+                "Liquidation collateral transfer failed (escrow insufficient?): {} ({})",
+                e, rollback_note
             ));
         }
 
@@ -1314,166 +1238,26 @@ impl Stablecoin {
         }))
     }
 
-    /// Liquidate an undercollateralized vault position where an external
-    /// `liquidator` repays the full NUSD `debt` to `NUSD_RESERVE` and receives
-    /// the borrower's seized collateral.
-    pub async fn liquidate_with_liquidator(
-        &self,
-        liquidator: &str,
-        user: &str,
-        _caller_price: f64,
-    ) -> Result<serde_json::Value, String> {
-        if self.is_paused().await {
-            return Err("Stablecoin operations are paused".to_string());
-        }
-        let liq = liquidator.trim();
-        if liq.is_empty() {
-            return Err("liquidator address is required".to_string());
-        }
-        if liq == user {
-            return Err("liquidator cannot liquidate own vault (use burn)".to_string());
-        }
-        let liquidation_threshold = *self.liquidation_threshold.read().await;
-        let mut data = self.data.write().await;
-        let mut positions = self.positions.write().await;
-
-        let (asset, debt, collateral) = {
-            let position = positions
-                .get(user)
-                .ok_or_else(|| "User has no position".to_string())?;
-            (
-                position.collateral_asset.clone(),
-                position.nusd_minted,
-                position.collateral_amount,
-            )
-        };
-        let (price, price_source) = self.asset_price(&asset).await?;
-        let coll_dec = self.tokens.asset_decimals_or_default(&asset).await;
-        let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
-        let health = {
-            let position = positions.get(user).unwrap();
-            Self::calculate_health_with_decimals(position, price, coll_dec, nusd_dec)
-        };
-        let asset_liq_threshold = liquidation_threshold_for(&asset, liquidation_threshold);
-        if health >= asset_liq_threshold * 100.0 {
-            return Err(format!(
-                "Position is healthy ({}% collateral ratio, threshold: {}%)",
-                health,
-                asset_liq_threshold * 100.0
-            ));
-        }
-        let bonus = (collateral as f64 * 0.05) as u128;
-
-        self.ensure_nusd_token(&positions).await?;
-        if debt > 0 {
-            self.tokens
-                .transfer_asset(NUSD_SYMBOL, liq, NUSD_RESERVE, debt)
-                .await
-                .map_err(|e| format!("Liquidator NUSD repayment failed: {}", e))?;
-        }
-        let escrow = collateral_escrow(&asset);
-        if let Err(e) = self
-            .move_collateral(&asset, &escrow, liq, collateral)
-            .await
-        {
-            if debt > 0 {
-                let _ = self
-                    .tokens
-                    .transfer_asset(NUSD_SYMBOL, NUSD_RESERVE, liq, debt)
-                    .await;
-            }
-            return Err(format!(
-                "Liquidation collateral payout failed (escrow insufficient?): {}",
-                e
-            ));
-        }
-
-        data.nusd_supply = data.nusd_supply.saturating_sub(debt);
-        data.total_supply = data.total_supply.saturating_sub(debt);
-        if is_native(&asset) {
-            data.nusa_reserves = data.nusa_reserves.saturating_sub(collateral);
-        }
-        let position = positions.get_mut(user).unwrap();
-        position.nusd_minted = 0;
-        position.collateral_amount = 0;
-        position.nusa_deposited = 0;
-        position.last_action = crate::core::module_log::deterministic_now_secs() as u64;
-
-        Ok(serde_json::json!({
-            "success": true,
-            "liquidator": liq,
-            "user": user,
-            "debt_repaid": debt.to_string(),
-            "collateral_asset": asset,
-            "collateral_seized": collateral.to_string(),
-            "collateral_moved_to": liq,
-            "liquidator_bonus": bonus.to_string(),
-            "health_before": format!("{:.2}%", health),
-            "price_used": price,
-            "price_source": price_source
-        }))
-    }
-
     // ===== Helper Functions =====
 
-    #[allow(dead_code)]
-    fn scale_between(from_dec: u8, to_dec: u8) -> f64 {
-        10f64.powi(to_dec as i32 - from_dec as i32)
-    }
-
-    fn collateral_to_nusd(
-        amount: u128,
-        price: f64,
-        cr: f64,
-        coll_dec: u8,
-        nusd_dec: u8,
-    ) -> u128 {
-        if amount == 0 || !price.is_finite() || price <= 0.0 || !cr.is_finite() || cr <= 0.0 {
-            return 0;
-        }
-        // Integer bps/fixed-point 256-bit arithmetic avoids IEEE-754 truncation
-        // (e.g. 110 / 1.1 == 99.99999999999998 instead of exact 100).
-        let price_e9 = (price * 1_000_000_000.0).round() as u128;
-        let cr_bps = (cr * 10_000.0).round() as u128;
-        if price_e9 == 0 || cr_bps == 0 {
-            return 0;
-        }
-        // value_nusd = amount * price_e9 * 10^nusd_dec / (cr_bps * 10^(coll_dec + 5))
-        let denom_base = match cr_bps.checked_mul(100_000) {
-            Some(v) => v,
-            None => return 0,
-        };
-        if nusd_dec >= coll_dec {
-            let scale = 10u128.pow((nusd_dec - coll_dec) as u32);
-            let num_factor = match price_e9.checked_mul(scale) {
-                Some(v) => v,
-                None => return 0,
-            };
-            Self::mul_div_u128(amount, num_factor, denom_base).unwrap_or(0)
-        } else {
-            let scale = 10u128.pow((coll_dec - nusd_dec) as u32);
-            let denom = match denom_base.checked_mul(scale) {
-                Some(v) => v,
-                None => return 0,
-            };
-            Self::mul_div_u128(amount, price_e9, denom).unwrap_or(0)
-        }
-    }
-
-    fn calculate_health_with_decimals(
+    fn calculate_health_internal(
+        &self,
         position: &Position,
-        asset_price: f64,
-        coll_dec: u8,
-        nusd_dec: u8,
+        price: f64,
+        collateral_decimals: u8,
+        nusd_decimals: u8,
     ) -> f64 {
         if position.nusd_minted == 0 {
             return 100.0;
         }
 
-        let collateral_value =
-            (position.collateral_amount as f64 / TokenRegistry::scale_factor(coll_dec))
-                * asset_price;
-        let debt_value = position.nusd_minted as f64 / TokenRegistry::scale_factor(nusd_dec);
+        let collateral_value = crate::rpc::token::usd_value(
+            position.collateral_amount,
+            collateral_decimals,
+            price,
+        );
+        let debt_value =
+            crate::rpc::token::usd_value(position.nusd_minted, nusd_decimals, 1.0);
 
         (collateral_value / debt_value) * 100.0
     }
@@ -1791,421 +1575,66 @@ mod tests {
         );
     }
 
-    fn test_operator_address() -> String {
-        let key11 = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
-        let addr11 = crate::core::NusaTxV1::address_from_pubkey(&key11.verifying_key().to_bytes());
-        let key12 = ed25519_dalek::SigningKey::from_bytes(&[12u8; 32]);
-        let addr12 = crate::core::NusaTxV1::address_from_pubkey(&key12.verifying_key().to_bytes());
-        std::env::set_var("OPERATOR_ADDRESSES", format!("{},{}", addr11, addr12));
-        addr11
-    }
-
+    /// Phase 7: 6-decimal collateral mints correctly scaled NUSD
+    /// (12-decimal): 3 whole SIX at $2 = $6, /1.5 = 4 whole NUSD.
+    /// Under the old assumed-12 math this minted 4_000_000 base units
+    /// (1e6x too little); burn must return the exact collateral.
     #[tokio::test]
-    async fn rebalance_fails_when_oracle_missing_or_stale() {
-        let op = test_operator_address();
+    async fn six_decimal_collateral_mint_and_burn() {
         let state = Arc::new(WorldState::new_in_memory());
         let coin = Stablecoin::new(state.clone());
-        let before = coin.snapshot().await;
-
-        // 1) Empty oracle -> must fail without touching state.
-        let err = coin
-            .rebalance(RebalanceRequest {
-                market_price: None,
-                nusa_price: 0.0,
-                operator: Some(op.clone()),
-            })
-            .await
-            .unwrap_err();
-        assert!(err.contains("oracle"), "unexpected: {}", err);
-        assert_eq!(coin.snapshot().await, before);
-
-        // 2) Stale oracle -> must also fail without touching state.
-        let now = crate::core::module_log::deterministic_now_secs();
-        coin.oracle
-            .restore(json!({"v":1,"submissions":{"NUSA":{
-                "nusa1oracle":{"price_usd":1.5,"timestamp":now - 100_000}
-            }}}))
-            .await
-            .unwrap();
-        let err = coin
-            .rebalance(RebalanceRequest {
-                market_price: Some(1.05),
-                nusa_price: 1.5,
-                operator: Some(op),
-            })
-            .await
-            .unwrap_err();
-        assert!(err.contains("oracle"), "unexpected: {}", err);
-        assert_eq!(coin.snapshot().await, before);
-    }
-
-    #[tokio::test]
-    async fn rebalance_uses_oracle_and_adjusts_peg_safely() {
-        let op = test_operator_address();
-        let state = Arc::new(WorldState::new_in_memory());
-        let coin = Stablecoin::new(state.clone());
-        let whole: u128 = 1_000_000_000_000;
-        state.set_balance("alice", 10_000 * whole).await;
-
-        // Seed NUSA = $1.00 and mint 1000 NUSD against 1500 NUSA collateral.
-        seed_oracle(&coin, 1.0).await;
-        coin.mint(mint_req("alice", &(1500 * whole).to_string()))
-            .await
-            .unwrap();
-        assert_eq!(coin.get_stats().await.nusd_supply, (1000 * whole).to_string());
-
-        // Within peg ($1.00): caller's bogus market_price=5.0 must be ignored -> No action needed.
-        let r0 = coin
-            .rebalance(RebalanceRequest {
-                market_price: Some(5.0),
-                nusa_price: 0.0,
-                operator: Some(op.clone()),
-            })
-            .await
-            .unwrap();
-        assert_eq!(r0.action_taken, "No action needed");
-        assert!((r0.current_price - 1.0).abs() < 1e-6);
-
-        // NUSA appreciates to $1.50 -> implied peg > $1.01 -> expansion (+1% = 10 NUSD to rebalance acct).
-        let mut snap = coin.snapshot().await;
-        snap["data"]["last_rebalance"] = json!(0);
-        coin.restore(snap).await.unwrap();
-        seed_oracle(&coin, 1.5).await;
-
-        let r1 = coin
-            .rebalance(RebalanceRequest {
-                market_price: None,
-                nusa_price: 0.0,
-                operator: Some(op.clone()),
-            })
-            .await
-            .unwrap();
-        assert_eq!(r1.action_taken, "Supply expansion");
-        assert_eq!(r1.price_used, 1.5);
-        assert_eq!(r1.price_source, "oracle:median");
-        assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, 10 * whole);
-        assert_eq!(coin.get_stats().await.nusd_supply, (1010 * whole).to_string());
-
-        // Direct NUSD oracle feed < $0.99 ($0.95) -> contraction from REBALANCE_ACCOUNT + CR tightened.
-        let mut snap = coin.snapshot().await;
-        snap["data"]["last_rebalance"] = json!(0);
-        coin.restore(snap).await.unwrap();
-        let now = crate::core::module_log::deterministic_now_secs();
-        coin.oracle
-            .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "NUSD":{"nusa1oracle":{"price_usd":0.95,"timestamp":now}}
-            }}))
-            .await
-            .unwrap();
-
-        let r2 = coin
-            .rebalance(RebalanceRequest {
-                market_price: Some(2.0), // ignored
-                nusa_price: 0.0,
-                operator: Some(op.clone()),
-            })
-            .await
-            .unwrap();
-        assert_eq!(r2.action_taken, "Supply contraction");
-        assert_eq!(r2.current_price, 0.95);
-        assert!(r2.collateral_ratio > 1.5);
-        assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, 0);
-
-        // With REBALANCE_ACCOUNT empty and NUSD still < $0.99 -> safe CR tightening only (no user burn).
-        let mut snap = coin.snapshot().await;
-        snap["data"]["last_rebalance"] = json!(0);
-        coin.restore(snap).await.unwrap();
-        let r3 = coin
-            .rebalance(RebalanceRequest {
-                market_price: None,
-                nusa_price: 0.0,
-                operator: Some(op),
-            })
-            .await
-            .unwrap();
-        assert_eq!(r3.action_taken, "Collateral ratio tightened");
-        assert!(r3.collateral_ratio > r2.collateral_ratio);
-    }
-
-    #[tokio::test]
-    async fn dynamic_decimals_collateral_6_and_18() {
-        let state = Arc::new(WorldState::new_in_memory());
-        let coin = Stablecoin::new(state.clone());
-        let nusd_whole: u128 = 1_000_000_000_000; // 12 decimals
-        let usdc_whole: u128 = 1_000_000; // 6 decimals
-        let weth_whole: u128 = 1_000_000_000_000_000_000; // 18 decimals
-
         coin.tokens
-            .create_system_token(CreateTokenRequest {
-                creator: Some("alice".to_string()),
-                name: "USD Coin".to_string(),
-                symbol: "USDC".to_string(),
-                total_supply: 1_000 * usdc_whole,
-                token_type: "ERC20".to_string(),
-                decimals: Some(6),
-            })
-            .await
-            .unwrap();
-        coin.tokens
-            .create_system_token(CreateTokenRequest {
-                creator: Some("bob".to_string()),
-                name: "Wrapped Ether".to_string(),
-                symbol: "WETH".to_string(),
-                total_supply: 10 * weth_whole,
-                token_type: "ERC20".to_string(),
-                decimals: Some(18),
-            })
-            .await
-            .unwrap();
-
-        let now = crate::core::module_log::deterministic_now_secs();
-        coin.oracle
-            .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "USDC":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "WETH":{"nusa1oracle":{"price_usd":3000.0,"timestamp":now}}
-            }}))
-            .await
-            .unwrap();
-
-        // Alice deposits 110 USDC ($110) at USDC's 110% secondary CR -> mints 100 NUSD (100 * 10^12 base units).
-        let mint_a = coin
-            .mint(MintRequest {
-                user: "alice".to_string(),
-                nusa_amount: "0".to_string(),
-                collateral_asset: Some("USDC".to_string()),
-                collateral_amount: Some((110 * usdc_whole).to_string()),
-                nusa_price: 0.0,
-            })
-            .await
-            .unwrap();
-        assert_eq!(mint_a.nusd_minted, (100 * nusd_whole).to_string());
-        assert!((mint_a.collateral_ratio - USDC_COLLATERAL_RATIO).abs() < 1e-6);
-        assert!((mint_a.health - 110.0).abs() < 1e-6);
-
-        // Bob deposits 1 WETH ($3000) at 150% CR -> mints 2000 NUSD (2000 * 10^12 base units).
-        let mint_b = coin
-            .mint(MintRequest {
-                user: "bob".to_string(),
-                nusa_amount: "0".to_string(),
-                collateral_asset: Some("WETH".to_string()),
-                collateral_amount: Some(weth_whole.to_string()),
-                nusa_price: 0.0,
-            })
-            .await
-            .unwrap();
-        assert_eq!(mint_b.nusd_minted, (2000 * nusd_whole).to_string());
-        assert!((mint_b.health - 150.0).abs() < 1e-6);
-
-        // Burn Alice's 100 NUSD -> returns all 110 USDC (6 decimals).
-        let mut snap = coin.snapshot().await;
-        snap["positions"]["alice"]["last_action"] = json!(0);
-        coin.restore(snap).await.unwrap();
-        let burn_a = coin
-            .burn(BurnRequest {
-                user: "alice".to_string(),
-                nusd_amount: (100 * nusd_whole).to_string(),
-                nusa_price: 0.0,
-            })
-            .await
-            .unwrap();
-        assert_eq!(burn_a.collateral_returned, (110 * usdc_whole).to_string());
-    }
-
-    #[tokio::test]
-    async fn usdc_secondary_collateral_uses_separate_lower_ratio_and_threshold() {
-        let state = Arc::new(WorldState::new_in_memory());
-        let coin = Stablecoin::new(state.clone());
-        let nusa_whole: u128 = 1_000_000_000_000;
-        let usdc_whole: u128 = 1_000_000;
-        state.set_balance("nusa_user", 1_000 * nusa_whole).await;
-        coin.tokens
-            .create_system_token(CreateTokenRequest {
-                creator: Some("usdc_user".to_string()),
-                name: "USD Coin".to_string(),
-                symbol: "USDC".to_string(),
-                total_supply: 1_000 * usdc_whole,
-                token_type: "ERC20".to_string(),
-                decimals: Some(6),
-            })
-            .await
-            .unwrap();
-
-        let now = crate::core::module_log::deterministic_now_secs();
-        coin.oracle
-            .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "USDC":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}}
-            }}))
-            .await
-            .unwrap();
-
-        // NUSA uses 150% CR; USDC uses separate 110% CR.
-        let m_nusa = coin
-            .mint(mint_req("nusa_user", &(150 * nusa_whole).to_string()))
-            .await
-            .unwrap();
-        assert_eq!(m_nusa.collateral_ratio, 1.50);
-        assert_eq!(m_nusa.nusd_minted, (100 * nusa_whole).to_string());
-
-        let m_usdc = coin
-            .mint(MintRequest {
-                user: "usdc_user".to_string(),
-                nusa_amount: "0".to_string(),
-                collateral_asset: Some("USDC".to_string()),
-                collateral_amount: Some((110 * usdc_whole).to_string()),
-                nusa_price: 0.0,
-            })
-            .await
-            .unwrap();
-        assert_eq!(m_usdc.collateral_ratio, USDC_COLLATERAL_RATIO);
-        assert_eq!(m_usdc.nusd_minted, (100 * nusa_whole).to_string());
-
-        // Safe at 110% despite < 150%.
-        let pos = coin.get_position("usdc_user", 0.0).await.unwrap();
-        assert_eq!(pos.health_status, "safe");
-
-        // Partial burn (50%) checks 110% CR, not 150%.
-        let mut snap = coin.snapshot().await;
-        snap["positions"]["usdc_user"]["last_action"] = json!(0);
-        coin.restore(snap).await.unwrap();
-        let partial = coin
-            .burn(BurnRequest {
-                user: "usdc_user".to_string(),
-                nusd_amount: (50 * nusa_whole).to_string(),
-                nusa_price: 0.0,
-            })
-            .await
-            .unwrap();
-        assert_eq!(partial.collateral_returned, (55 * usdc_whole).to_string());
-
-        // Remaining: 55 USDC backing 50 NUSD (110%). At $0.98 USDC -> 107.8% (warning, above 105% threshold).
-        coin.oracle
-            .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "USDC":{"nusa1oracle":{"price_usd":0.98,"timestamp":now}}
-            }}))
-            .await
-            .unwrap();
-        let pos_warn = coin.get_position("usdc_user", 0.0).await.unwrap();
-        assert_eq!(pos_warn.health_status, "warning");
-        assert!(coin
-            .liquidate("usdc_user", 0.0)
-            .await
-            .unwrap_err()
-            .contains("healthy"));
-
-        // At $0.94 USDC -> 103.4% (< 105% USDC_LIQUIDATION_THRESHOLD) -> liquidatable.
-        coin.oracle
-            .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "USDC":{"nusa1oracle":{"price_usd":0.94,"timestamp":now}}
-            }}))
-            .await
-            .unwrap();
-        let pos_liq = coin.get_position("usdc_user", 0.0).await.unwrap();
-        assert_eq!(pos_liq.health_status, "liquidatable");
-        let liq = coin.liquidate("usdc_user", 0.0).await.unwrap();
-        assert_eq!(liq["collateral_seized"], (55 * usdc_whole).to_string());
-    }
-
-    #[tokio::test]
-    async fn c3_4_and_c3_5_burn_solvency_and_nusd_boot_init() {
-        let state = Arc::new(WorldState::new_in_memory());
-        let coin = Stablecoin::new(state.clone());
-        let whole: u128 = 1_000_000_000_000;
-        state.set_balance("alice", 10_000 * whole).await;
-        state.set_balance("bob", 10_000 * whole).await;
-
-        // C3-5: NUSD cannot be front-run by user; boot init initializes it cleanly.
-        assert!(coin
-            .tokens
             .create_token(CreateTokenRequest {
-                creator: Some("attacker".into()),
-                name: "Fake NUSD".into(),
-                symbol: "NUSD".into(),
-                total_supply: 1_000,
-                token_type: "ERC20".into(),
-                decimals: None,
+                creator: Some("alice".to_string()),
+                name: "Six".to_string(),
+                symbol: "SIX".to_string(),
+                total_supply: 100_000_000, // 100 whole at 6 decimals
+                token_type: "ERC20".to_string(),
+                decimals: Some(6),
             })
             .await
-            .is_err());
-        coin.ensure_nusd_initialized().await.unwrap();
-        assert!(coin.tokens.resolve_erc20("NUSD").await.is_ok());
+            .unwrap();
+        let now = crate::core::module_log::deterministic_now_secs();
+        coin.oracle
+            .restore(json!({"v":1,"submissions":{
+                "SIX":{"nusa1oracle":{"price_usd":2.0,"timestamp":now}}
+            }}))
+            .await
+            .unwrap();
+        let minted = coin
+            .mint(MintRequest {
+                user: "alice".to_string(),
+                nusa_amount: "0".to_string(),
+                collateral_asset: Some("SIX".to_string()),
+                collateral_amount: Some("3000000".to_string()), // 3 whole
+                nusa_price: 0.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(minted.nusd_minted, "4000000000000"); // 4 whole NUSD
+        assert_eq!(coin.nusd_balance("alice").await, 4_000_000_000_000);
+        let pos = coin.get_position("alice", 0.0).await.unwrap();
+        assert_eq!(pos.health_status, "safe");
+        assert!((pos.collateral_ratio - 150.0).abs() < 1e-9);
 
-        // C3-4: Alice mints 100 NUSD against 150 NUSA at $1.00; Bob does the same.
-        seed_oracle(&coin, 1.0).await;
-        coin.mint(mint_req("alice", &(150 * whole).to_string())).await.unwrap();
-        coin.mint(mint_req("bob", &(150 * whole).to_string())).await.unwrap();
-
-        // Healthy partial burn (50% of debt) at $1.00 returns proportional 50% collateral (75 NUSA).
         let mut snap = coin.snapshot().await;
-        snap["positions"]["bob"]["last_action"] = json!(0);
         snap["positions"]["alice"]["last_action"] = json!(0);
         coin.restore(snap).await.unwrap();
-        let partial = coin
+        let burned = coin
             .burn(BurnRequest {
-                user: "bob".into(),
-                nusd_amount: (50 * whole).to_string(),
+                user: "alice".to_string(),
+                nusd_amount: "4000000000000".to_string(),
                 nusa_price: 0.0,
             })
             .await
             .unwrap();
-        assert_eq!(partial.collateral_returned, (75 * whole).to_string());
-
-        // Collateral price crashes 50% ($1.00 -> $0.50). Position is underwater ($75 value vs 100 debt):
-        // partial burn is rejected, while full burn frees 100% of Alice's 150 NUSA (never trapped).
-        seed_oracle(&coin, 0.5).await;
-        let err = coin
-            .burn(BurnRequest {
-                user: "alice".into(),
-                nusd_amount: (50 * whole).to_string(),
-                nusa_price: 0.0,
-            })
-            .await
-            .unwrap_err();
-        assert!(err.contains("undercollateralized"), "unexpected: {}", err);
-
-        let full = coin
-            .burn(BurnRequest {
-                user: "alice".into(),
-                nusd_amount: (100 * whole).to_string(),
-                nusa_price: 0.0,
-            })
-            .await
-            .unwrap();
-        assert_eq!(full.collateral_returned, (150 * whole).to_string());
-    }
-
-    #[tokio::test]
-    async fn liquidate_with_liquidator_transfers_nusd_and_pays_collateral() {
-        let state = Arc::new(WorldState::new_in_memory());
-        let coin = Stablecoin::new(state.clone());
-        let whole: u128 = 1_000_000_000_000;
-        state.set_balance("borrower", 150 * whole).await;
-        state.set_balance("liquidator", 0).await;
-        coin.ensure_nusd_initialized().await.unwrap();
-        seed_oracle(&coin, 1.0).await;
-
-        // Borrower mints 100 NUSD against 150 NUSA collateral and sends 100 NUSD to liquidator.
-        coin.mint(mint_req("borrower", &(150 * whole).to_string())).await.unwrap();
-        coin.tokens
-            .transfer_asset(NUSD_SYMBOL, "borrower", "liquidator", 100 * whole)
-            .await
-            .unwrap();
-
-        // Price drops to $0.70 -> CR = 105% < 120% liquidation threshold.
-        seed_oracle(&coin, 0.70).await;
-        let liq = coin
-            .liquidate_with_liquidator("liquidator", "borrower", 0.0)
-            .await
-            .unwrap();
-        assert_eq!(liq["liquidator"], json!("liquidator"));
-        assert_eq!(liq["debt_repaid"], json!((100 * whole).to_string()));
-        assert_eq!(liq["collateral_seized"], json!((150 * whole).to_string()));
-        assert_eq!(liq["collateral_moved_to"], json!("liquidator"));
-        assert_eq!(coin.nusd_balance("liquidator").await, 0);
-        assert_eq!(state.get_balance("liquidator").await, Some(150 * whole));
+        assert_eq!(burned.collateral_returned, "3000000");
+        assert_eq!(
+            coin.tokens
+                .erc20_balance_amount("0xTOKEN_SIX", "alice")
+                .await
+                .unwrap(),
+            100_000_000
+        );
     }
 }

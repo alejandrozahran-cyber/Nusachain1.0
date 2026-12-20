@@ -12,10 +12,26 @@ use crate::core::{Block, Mempool, TransactionExecutor, WorldState};
 // so ~1 in 16 hashes passed and thousands of blocks were "mined" per
 // second without ever being stored.)
 const DEFAULT_DIFFICULTY_BITS: u32 = 16;
-const BLOCK_REWARD: u128 = 50_000_000_000_000; // 50 NUSA per block
+const BLOCK_REWARD: u128 = 50_000_000_000_000; // 50 NUSA per block (native 12 decimals)
+
+/// Phase 7: the reward credits for one mined block, as data. The
+/// coordinator/producer integration point if rewards ever move into
+/// BFT apply: compute with [`Miner::reward_ops`], then credit with
+/// [`Miner::credit_reward_ops`] *inside* the caller's ambient block
+/// transaction (it refuses to run outside one, so the credit can
+/// never commit separately from the block).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MiningRewardOps {
+    pub block_number: u128,
+    pub total_reward: u128,
+    pub miner_address: String,
+    pub miner_amount: u128,
+    pub ubi_pool_address: String,
+    pub ubi_amount: u128,
+}
 const HALVING_INTERVAL: u128 = 190_000; // Halve reward every 190k blocks (adjusted for 19M supply)
 const UBI_TAX_RATE: u128 = 2; // 2% of mining rewards go to UBI pool
-const UBI_POOL_ADDRESS: &str = "system:ubi-pool";
+const UBI_POOL_ADDRESS: &str = "0xUBI_POOL_000000000000000000000000000000";
 /// Default minimum time between mined blocks, so local dev mining cannot
 /// inflate balances with thousands of blocks per second regardless of
 /// hashrate. Override with MINING_BLOCK_INTERVAL_MS.
@@ -56,8 +72,25 @@ pub fn leading_zero_bits(hash_hex: &str) -> u32 {
 
 /// Proof-of-Work Miner. In MINING_MODE the miner is the single block
 /// producer: it executes mempool transactions, mines the next block on
-/// top of the stored chain tip, stores it, and only then credits the
-/// block reward — once per stored block.
+/// top of the stored chain tip, stores it, and credits the block
+/// reward — once per stored block.
+///
+/// Phase 7 atomicity: the whole round (unbonding release, tx
+/// execution, block insert, tx insert, miner + UBI reward credits)
+/// runs inside ONE ambient WorldState transaction
+/// (`begin_ambient_tx`/`commit_ambient_tx`, the same mechanism as
+/// BFT block apply) while holding `module_log::execution_guard`, so
+/// local-only mutations cannot join or interleave. Any failure
+/// rolls everything back: no stored block without its reward, no
+/// reward without its block, no executed txs without the block.
+/// Trade-off, documented honestly: the execution guard and the DB
+/// transaction are held across the PoW nonce search (the executed
+/// tx set determines the block hash, so execution must precede
+/// mining), so local mutations wait for the mining round; at the
+/// default difficulty (16 bits, ~65k hashes expected) and 2s block
+/// interval this is a dev-mode chain, and correctness wins. On the
+/// in-memory backend the ambient transaction is a pre-round clone
+/// restored on rollback (same as BFT apply on that backend).
 pub struct Miner {
     pub miner_address: String,
     pub mempool: Arc<Mempool>,
@@ -140,8 +173,49 @@ impl Miner {
         println!("⛏️  Mining stopped");
     }
 
-    /// Mine, store and reward a single block on top of the stored tip.
+    /// Mine, store and reward a single block on top of the stored tip,
+    /// atomically (see struct docs). Test-only failure injection:
+    /// `NUSA_FAIL_MINER_AT=after_block_insert|after_reward` aborts
+    /// the round at that point (default off).
     pub async fn mine_block(&self) -> Result<Block, String> {
+        let fail_at = std::env::var("NUSA_FAIL_MINER_AT").ok();
+        self.mine_block_inner(fail_at.as_deref()).await
+    }
+
+    async fn mine_block_inner(&self, fail_at: Option<&str>) -> Result<Block, String> {
+        // Serialize with BFT apply/speculation and local mutations:
+        // the ambient transaction is process-global.
+        let _guard = crate::core::module_log::execution_guard().await;
+        self.state.begin_ambient_tx().await.map_err(|e| {
+            format!("miner cannot start block transaction: {}", e)
+        })?;
+        match self.mine_block_in_tx(fail_at).await {
+            Ok(block) => {
+                self.state.commit_ambient_tx().await.map_err(|e| {
+                    format!(
+                        "miner block #{} commit failed (ambiguous; check tip before retry): {}",
+                        block.number, e
+                    )
+                })?;
+                *self.blocks_mined.write().await += 1;
+                Ok(block)
+            }
+            Err(e) => {
+                if let Err(re) = self.state.rollback_ambient_tx().await {
+                    return Err(format!(
+                        "{} (ambient rollback also failed: {})",
+                        e, re
+                    ));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// One mining round inside the ambient transaction opened by
+    /// [`Miner::mine_block_inner`]. Every WorldState write here joins
+    /// that transaction; returning Err rolls the whole round back.
+    async fn mine_block_in_tx(&self, fail_at: Option<&str>) -> Result<Block, String> {
         let tip = self
             .state
             .latest_block()
@@ -206,7 +280,10 @@ impl Miner {
         );
         *self.total_hashrate.write().await = hashrate;
 
-        // Store first — reward is credited only for a stored block, once.
+        // Store block + txs + reward in the same ambient transaction:
+        // they commit together or not at all (phase 7). A tx-insert
+        // failure is now fatal to the round instead of leaving a
+        // stored block with missing tx rows.
         self.state
             .insert_block(
                 block.number,
@@ -217,49 +294,66 @@ impl Miner {
             )
             .await
             .map_err(|e| format!("Failed to store mined block #{}: {}", block.number, e))?;
-
-        if let Err(e) = self
-            .state
-            .insert_transactions(block.number, &transactions, &receipts)
-            .await
-        {
-            eprintln!("⚠️ Failed to insert mined block transactions: {}", e);
+        if fail_at == Some("after_block_insert") {
+            return Err("injected miner failure at after_block_insert (test-only)".to_string());
         }
 
-        self.award_mining_reward(block.number).await;
-        *self.blocks_mined.write().await += 1;
+        self.state
+            .insert_transactions(block.number, &transactions, &receipts)
+            .await
+            .map_err(|e| {
+                format!("Failed to insert mined block #{} transactions: {}", block.number, e)
+            })?;
+
+        let ops = self.reward_ops(block.number);
+        self.credit_reward_ops(&ops).await?;
+        if fail_at == Some("after_reward") {
+            return Err("injected miner failure at after_reward (test-only)".to_string());
+        }
 
         Ok(block)
     }
 
-    /// Award mining reward to miner (with 2% UBI tax).
-    /// Called only after the block has been stored.
-    async fn award_mining_reward(&self, block_number: u128) {
+    /// Reward credits for `block_number` (miner 98% + UBI pool 2%).
+    pub fn reward_ops(&self, block_number: u128) -> MiningRewardOps {
         let total_reward = self.calculate_block_reward(block_number);
-        let ubi_tax = (total_reward * UBI_TAX_RATE) / 100;
-        let miner_reward = total_reward - ubi_tax;
-
-        match self.state.add_balance(&self.miner_address, miner_reward).await {
-            Ok(_) => {
-                println!(
-                    "   💰 Mining reward: {} units (98%) → {}",
-                    miner_reward, self.miner_address
-                );
-            }
-            Err(e) => {
-                println!("   ❌ Failed to award mining reward: {}", e);
-                return;
-            }
+        let ubi_amount = (total_reward * UBI_TAX_RATE) / 100;
+        MiningRewardOps {
+            block_number,
+            total_reward,
+            miner_address: self.miner_address.clone(),
+            miner_amount: total_reward - ubi_amount,
+            ubi_pool_address: UBI_POOL_ADDRESS.to_string(),
+            ubi_amount,
         }
+    }
 
-        match self.state.add_balance(UBI_POOL_ADDRESS, ubi_tax).await {
-            Ok(_) => {
-                println!("   🌍 UBI contribution: {} units (2%)", ubi_tax);
-            }
-            Err(e) => {
-                println!("   ⚠️  Failed to add UBI tax: {}", e);
-            }
+    /// Credit reward ops. MUST run inside an ambient block
+    /// transaction (the caller's, or the miner round's): refuses
+    /// otherwise, so a reward can never commit separately from its
+    /// block. Either credit failing returns Err and the caller's
+    /// rollback undoes both.
+    pub async fn credit_reward_ops(&self, ops: &MiningRewardOps) -> Result<(), String> {
+        if !self.state.ambient_tx_active() {
+            return Err(
+                "credit_reward_ops requires an ambient block transaction                  (begin_ambient_tx) so the reward commits with its block"
+                    .to_string(),
+            );
         }
+        self.state
+            .add_balance(&ops.miner_address, ops.miner_amount)
+            .await
+            .map_err(|e| format!("Failed to award mining reward: {}", e))?;
+        println!(
+            "   💰 Mining reward: {} units (98%) → {}",
+            ops.miner_amount, ops.miner_address
+        );
+        self.state
+            .add_balance(&ops.ubi_pool_address, ops.ubi_amount)
+            .await
+            .map_err(|e| format!("Failed to add UBI tax: {}", e))?;
+        println!("   🌍 UBI contribution: {} units (2%)", ops.ubi_amount);
+        Ok(())
     }
 
     /// Calculate block reward (with halving)
@@ -319,6 +413,52 @@ mod tests {
         // Reward credited exactly once per stored block (98% of 50 NUSA).
         let expected = 2 * (BLOCK_REWARD - BLOCK_REWARD * UBI_TAX_RATE / 100);
         assert_eq!(state.get_balance("nusa1miner").await, Some(expected));
+        // UBI pool got 2% per block, in the same transactions.
+        assert_eq!(
+            state.get_balance(UBI_POOL_ADDRESS).await,
+            Some(2 * (BLOCK_REWARD * UBI_TAX_RATE / 100))
+        );
+    }
+
+    /// Phase 7: a failure after block insert / after reward credit
+    /// rolls back the WHOLE round — no block, no reward — and the
+    /// next round mines the same height and pays exactly once.
+    #[tokio::test]
+    async fn failed_round_rolls_back_block_and_reward() {
+        std::env::set_var("MINING_DIFFICULTY", "8");
+        std::env::set_var("MINING_BLOCK_INTERVAL_MS", "0");
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let miner = Miner::new("nusa1miner2".to_string(), mempool, state.clone());
+
+        for fail_at in ["after_block_insert", "after_reward"] {
+            let err = miner.mine_block_inner(Some(fail_at)).await.unwrap_err();
+            assert!(err.contains("injected"), "unexpected: {}", err);
+            // Tip still genesis, no reward, no UBI credit.
+            assert_eq!(state.latest_block().await.unwrap().height, 0);
+            assert_eq!(state.get_balance("nusa1miner2").await, None);
+            assert_eq!(state.get_balance(UBI_POOL_ADDRESS).await, None);
+            assert_eq!(miner.get_blocks_mined().await, 0);
+        }
+        // Clean round: height 1, reward exactly once.
+        let block = miner.mine_block_inner(None).await.unwrap();
+        assert_eq!(block.number, 1);
+        let ops = miner.reward_ops(1);
+        assert_eq!(state.get_balance("nusa1miner2").await, Some(ops.miner_amount));
+        assert_eq!(state.get_balance(UBI_POOL_ADDRESS).await, Some(ops.ubi_amount));
+        assert_eq!(ops.miner_amount + ops.ubi_amount, ops.total_reward);
+    }
+
+    /// Phase 7: reward credit refuses to run outside an ambient
+    /// block transaction (cannot commit separately from a block).
+    #[tokio::test]
+    async fn credit_reward_ops_requires_ambient_tx() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let miner = Miner::new("nusa1miner3".to_string(), mempool, state.clone());
+        let ops = miner.reward_ops(1);
+        assert!(miner.credit_reward_ops(&ops).await.is_err());
+        assert_eq!(state.get_balance("nusa1miner3").await, None);
     }
 }
 
@@ -357,47 +497,72 @@ impl MiningPool {
         println!("📊 Share submitted by: {} (difficulty: {})", miner_address, difficulty);
     }
 
-    /// Distribute mining reward to pool participants
-    pub async fn distribute_reward(&self, total_reward: u128, state: Arc<WorldState>) {
-        let shares = self.shares.read().await;
-        let total_shares: u64 = shares.values().sum();
-
+    /// Distribute mining reward to pool participants atomically
+    /// (phase 7): all credits run in one ambient transaction under
+    /// the execution guard; any failure rolls every credit back and
+    /// shares are kept for a retry (previously partial payouts were
+    /// kept and shares cleared anyway). Returns Err on failure.
+    /// Note: integer-division remainder of `distributable` is not
+    /// paid out (pre-existing; it stays undistributed).
+    pub async fn distribute_reward(
+        &self,
+        total_reward: u128,
+        state: Arc<WorldState>,
+    ) -> Result<(), String> {
+        let shares_snapshot: Vec<(String, u64)> = {
+            let shares = self.shares.read().await;
+            shares.iter().map(|(m, s)| (m.clone(), *s)).collect()
+        };
+        let total_shares: u64 = shares_snapshot.iter().map(|(_, s)| *s).sum();
         if total_shares == 0 {
             println!("⚠️  No shares to distribute");
-            return;
+            return Ok(());
         }
 
         // Pool fee
         let pool_fee = (total_reward * self.fee_percent as u128) / 100;
         let distributable = total_reward - pool_fee;
-
+        // Whole-NUSA display only (native asset is 12 decimals by
+        // definition; amounts themselves stay in base units).
+        let whole = |base: u128| {
+            base / 10u128.pow(crate::rpc::token::NATIVE_DECIMALS as u32)
+        };
         println!("💰 Distributing pool reward:");
-        println!("   Total: {} NUSA", total_reward / 1_000_000_000_000);
-        println!("   Pool fee ({}%): {} NUSA", self.fee_percent, pool_fee / 1_000_000_000_000);
-        println!("   Distributable: {} NUSA", distributable / 1_000_000_000_000);
+        println!("   Total: {} NUSA", whole(total_reward));
+        println!("   Pool fee ({}%): {} NUSA", self.fee_percent, whole(pool_fee));
+        println!("   Distributable: {} NUSA", whole(distributable));
 
-        // Distribute proportionally
-        for (miner, miner_shares) in shares.iter() {
-            let miner_reward = (distributable * *miner_shares as u128) / total_shares as u128;
-
-            match state.add_balance(miner, miner_reward).await {
-                Ok(_) => {
-                    println!("   💸 {} NUSA → {}", miner_reward / 1_000_000_000_000, miner);
-                }
-                Err(e) => {
-                    println!("   ❌ Failed to pay {}: {}", miner, e);
-                }
+        let _guard = crate::core::module_log::execution_guard().await;
+        state.begin_ambient_tx().await?;
+        let result = async {
+            for (miner, miner_shares) in &shares_snapshot {
+                let miner_reward =
+                    (distributable * *miner_shares as u128) / total_shares as u128;
+                state.add_balance(miner, miner_reward).await.map_err(|e| {
+                    format!("Failed to pay {}: {}", miner, e)
+                })?;
+                println!("   💸 {} NUSA → {}", whole(miner_reward), miner);
+            }
+            if pool_fee > 0 {
+                state
+                    .add_balance(&self.pool_address, pool_fee)
+                    .await
+                    .map_err(|e| format!("Failed to pay pool fee: {}", e))?;
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                state.commit_ambient_tx().await?;
+                // Reset shares only after the payout committed.
+                self.shares.write().await.clear();
+                Ok(())
+            }
+            Err(e) => {
+                let _ = state.rollback_ambient_tx().await;
+                Err(e)
             }
         }
-
-        // Pay pool fee
-        if pool_fee > 0 {
-            let _ = state.add_balance(&self.pool_address, pool_fee).await;
-        }
-
-        // Reset shares for next round
-        drop(shares);
-        let mut shares_mut = self.shares.write().await;
-        shares_mut.clear();
     }
 }

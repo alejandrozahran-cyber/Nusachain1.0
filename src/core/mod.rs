@@ -8,6 +8,7 @@ pub mod executor_fast;
 pub mod executor_extreme;
 pub mod mempool;
 pub mod module_log;
+pub mod eth_tx;
 pub mod nusa_tx;
 pub mod state;
 pub mod state_batched;
@@ -28,8 +29,9 @@ pub use auth::{
 pub use block::Block;
 pub use executor::TransactionExecutor;
 pub use mempool::Mempool;
+pub use eth_tx::decode_eth_transfer;
 pub use nusa_tx::{sign_nusa_tx, NusaTxReceipt, NusaTxV1};
-pub use state::{WorldState};
+pub use state::{StateSnapshot, UnbondingEntry, ValidatorStake, WorldState};
 pub mod token;
 pub mod governance;
 pub mod contract;
