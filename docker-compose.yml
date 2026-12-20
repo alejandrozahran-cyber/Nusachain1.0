@@ -10,7 +10,8 @@ services:
       TRUSTED_RPC: "${TRUSTED_RPC:-false}"
       FAUCET_ENABLED: "${FAUCET_ENABLED:-false}"
       NUSA_NETWORK: "${NUSA_NETWORK:-mainnet}"
-      NUSA_REQUIRE_PQ: "${NUSA_REQUIRE_PQ:-true}"
+      # PQ default OFF everywhere (see .env.example): L3/web wallet are Ed25519-only today.
+      NUSA_REQUIRE_PQ: "${NUSA_REQUIRE_PQ:-false}"
       # Inside the container the RPC must bind 0.0.0.0 for the published
       # port to work. A non-empty API key is required.
       RPC_BIND: "${RPC_BIND:-0.0.0.0}"
@@ -90,6 +91,9 @@ services:
     networks:
       - nusa-network
 
+  # L3 signs Ed25519-only today; it works because NUSA_REQUIRE_PQ
+  # defaults OFF everywhere (batch 5). If an operator enables PQ,
+  # L3 signed requests will be rejected until L3 gains PQ signing.
   nusa-l3-ai:
     build:
       context: ./l3-ai

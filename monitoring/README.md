@@ -2,7 +2,7 @@
 
 This directory is the observability config home for the compose stack.
 It contains configuration only — no code. The legacy Go/Python
-monitoring modules that used to live here (and in `archive/monitoring/`)
+monitoring modules that used to live here (archive removed in batch 5; history in git)
 were deleted on revival: they were never wired into any service, parts
 did not compile, and their economics/security/TPS figures were invented
 constants, not measurements. History remains in git.

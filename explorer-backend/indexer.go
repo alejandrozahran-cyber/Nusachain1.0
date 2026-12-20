@@ -650,9 +650,9 @@ func cors(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 
-		if len(allowedOrigins) == 0 {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
-		} else if origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/"); origin != "" {
+		// Empty allowlist = same-origin only: no CORS header, never "*"
+		// (audit v2, batch 5). Set EXPLORER_CORS_ORIGINS to allow origins.
+		if origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/"); origin != "" {
 			for _, o := range allowedOrigins {
 				if strings.EqualFold(o, origin) {
 					w.Header().Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))

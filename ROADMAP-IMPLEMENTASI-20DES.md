@@ -27,6 +27,13 @@ dry-run-default dengan kill switch + batas posisi/rugi harian, ter-deploy
 via compose profile `trading`. Archive kini kosong dari item kode di
 tree lokal kanonis; salinan lama di remote menunggu penghapusan fisik
 via git push biasa (snapshot push tidak bisa menghapus path).
+Batch 5 (selesai, lihat `CHANGES-BATCH5-20DES.md`): item S audit v2 —
+`archive/` (73 file) + tombstone Wave-1 dihapus dari tree, CLI
+`kms/cmd/kms` yang hilang di remote dipulihkan, default PQ disamakan
+OFF di semua permukaan (kode/compose/validator-kit/env; L3 + web
+wallet Ed25519-only tidak lagi berpotensi tertolak stack resmi),
+banner superseded 3 dokumen sisa, startup banner jujur, CORS explorer
+tidak lagi `*`, `gen_nusa_tx` berhenti mencetak private key.
 
 Ukuran: S = kecil (jam), M = menengah (hari), L = besar (minggu+).
 Kolom "Butuh Zahran" = keputusan/kredensial/dependensi eksternal yang
@@ -45,7 +52,7 @@ tidak boleh diputuskan sepihak.
 | 2.7 | Bridge: pisah seed committee | Threshold ≥2 co-signer di kode | Semua seed relayer di satu host (env) — threshold belum desentralisasi nyata | M | Host/operator terpisah untuk tiap co-signer |
 | 2.8 | ~~L3 trading bot loop + deploy~~ SELESAI de-karantina batch 4 | Loop polling dry-run-default, kill switch, batas posisi/rugi harian, compose profile `trading`, tes mock | Live trading tetap butuh keputusan + testnet hidup | M | Apakah bot boleh kirim transaksi nyata di testnet (TRADING_LIVE_ENABLED) |
 | 2.9 | AI contract auditor nyata | 3 regex, confidence hardcoded (D12) | Analisis nyata atau turunkan klaim jadi linter sederhana | M | — (turunkan klaim = S) |
-| 2.10 | PQ selaras di L3/wallet | Dilithium2 tx v2 + signed module request, default OFF | Signing PQ di L3 Python + web wallet; kebijakan `NUSA_REQUIRE_PQ` konsisten (L3 Ed25519-only bisa tertolak bila PQ wajib) | M | Kebijakan: PQ wajib atau opsional |
+| 2.10 | PQ selaras di L3/wallet | Dilithium2 tx v2 + signed module request, default OFF | Signing PQ di L3 Python + web wallet; kebijakan `NUSA_REQUIRE_PQ` konsisten sejak batch 5: default OFF di semua permukaan; signing PQ L3/wallet tetap kurang | M | Kebijakan: PQ wajib atau opsional |
 | 2.11 | Block-STM / parallel executor aman | Kode ada (C1/C2), produksi sequential | Parallel executor tanpa signature check — wiring aman butuh verifikasi tanda tangan + determinisme + benchmark finalized sebelum/ sesudah | L | — |
 | 2.12 | State/ultra cache + MiningPool + core/governance.rs yatim | Kode ada (C3/C4/C5), governance nyata di `src/rpc/governance.rs` | Wire dengan bukti manfaat terukur, atau karantina seperti Wave 1; `scripts/optimize-tps-phase1.sh` meregenerasi cache/block_stm_optimized — keputusan keep/archive | S–M | Keputusan keep vs archive untuk script regenerasi |
 | 2.13 | Explorer indexer + API Pages | Backend proxy RPC + cache (A17), frontend jujur (Wave 1) | Indexer nyata (proposer asli dari backend), konfigurasi API agar GitHub Pages tidak offline default | M | Hosting API explorer (domain/server) |

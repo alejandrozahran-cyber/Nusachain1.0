@@ -164,7 +164,9 @@ POSTGRES_DB=nusa_validator
 RPC_API_KEY=${rpc_key}
 FAUCET_ENABLED=false
 TRUSTED_RPC=false
-NUSA_REQUIRE_PQ=true
+# PQ default OFF everywhere: L3/web wallet sign Ed25519-only today.
+# Set true only when every client can produce Dilithium2 signatures.
+NUSA_REQUIRE_PQ=false
 NUSA_CHAIN_ID=1313376900
 
 NODE_ID=${addr}

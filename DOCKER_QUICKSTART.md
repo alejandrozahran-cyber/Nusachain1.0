@@ -1,3 +1,5 @@
+> **SUPERSEDED (20 Dec 2026):** The claims below do not reflect the current code and must not be quoted as current state (this includes any production-ready/mainnet, high-TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, mining-pool, or quantum-resistant end-to-end claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only.
+
 # Docker Compose Quick Start
 
 Compose runs the Rust node, PostgreSQL, the Go RPC-proxy explorer,
@@ -201,7 +203,7 @@ curl -s http://localhost:8545/health | jq
 
 1. **Test Registration:**
    - Use Postman/Insomnia to test `/ubi/register` endpoint
-   - Requires WorldID proof (get from https://worldcoin.org)
+   - WorldID is NOT integrated yet; UBI verification is pending (see ROADMAP-IMPLEMENTASI-20DES.md)
 
 2. **Deploy Smart Contract:** tidak ada jalur deploy kontrak EVM/Solidity
    di repo ini (legacy `web3-client/` dikarantina ke `archive/`, lihat

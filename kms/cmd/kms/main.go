@@ -1,0 +1,307 @@
+// Command kms is the CLI consumer of the kms library: create and
+// restore HD wallets, sign and verify messages, and export/import
+// encrypted (wallet-app v2) keyfiles.
+//
+// Secrets are never taken from argv (visible in process listings):
+//   - keyfile password: $KMS_PASSWORD / $NUSA_WALLET_PASSWORD, else a
+//     no-echo terminal prompt (confirmation required on create/export)
+//   - mnemonic (restore/export): $KMS_MNEMONIC, else a no-echo prompt
+//   - BIP39 passphrase: $KMS_PASSPHRASE (optional "25th word")
+//
+// The mnemonic is printed only by `create --show-mnemonic`, once, with
+// a warning. Private keys/seeds are never printed.
+package main
+
+import (
+	"bufio"
+	"crypto/ed25519"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"golang.org/x/term"
+
+	"github.com/alejandrozahran-cyber/Nusachain1.0/kms"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	var err error
+	switch os.Args[1] {
+	case "create":
+		err = cmdCreate(os.Args[2:])
+	case "restore":
+		err = cmdRestore(os.Args[2:], false)
+	case "export":
+		err = cmdRestore(os.Args[2:], true)
+	case "import":
+		err = cmdImport(os.Args[2:])
+	case "sign":
+		err = cmdSign(os.Args[2:])
+	case "verify":
+		err = cmdVerify(os.Args[2:])
+	case "-h", "--help", "help":
+		usage()
+	default:
+		fmt.Fprintf(os.Stderr, "kms: unknown command %q\n", os.Args[1])
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "kms:", err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprint(os.Stderr, `kms — Nusa Chain HD wallet (BIP39 + SLIP-0010 Ed25519, m/44'/1313376900'/account'/0')
+
+Usage:
+  kms create  [--words 12|24] [--account N] [--out keyfile.json] [--show-mnemonic] [--force]
+  kms restore [--account N] [--out keyfile.json] [--force]
+  kms export  [--account N] --out keyfile.json [--force]   (mnemonic -> encrypted keyfile)
+  kms import  --keyfile keyfile.json                       (decrypt, show address/pubkey only)
+  kms sign    --keyfile keyfile.json --message TEXT
+  kms verify  --pubkey HEX --message TEXT --signature HEX
+
+Secrets via environment or no-echo prompt, never argv:
+  KMS_PASSWORD / NUSA_WALLET_PASSWORD   keyfile password
+  KMS_MNEMONIC                          mnemonic for restore/export
+  KMS_PASSPHRASE                        optional BIP39 passphrase ("25th word")
+
+The mnemonic is shown only by: kms create --show-mnemonic
+`)
+}
+
+// promptSecret reads a secret from the environment if set, otherwise
+// prompts on the terminal without echo (falling back to a plain stdin
+// line when stdin is not a terminal, e.g. a pipe).
+func promptSecret(envNames []string, prompt string) (string, error) {
+	for _, name := range envNames {
+		if v := os.Getenv(name); v != "" {
+			return v, nil
+		}
+	}
+	fmt.Fprint(os.Stderr, prompt)
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(b)), nil
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && line == "" {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
+}
+
+func keyfilePassword(confirm bool) (string, error) {
+	password, err := promptSecret(
+		[]string{"KMS_PASSWORD", "NUSA_WALLET_PASSWORD"}, "Keyfile password: ")
+	if err != nil {
+		return "", err
+	}
+	if password == "" {
+		return "", fmt.Errorf("keyfile password must be non-empty")
+	}
+	// Confirm only when the password was typed interactively; an
+	// env-provided password is already exactly what the caller set.
+	fromEnv := os.Getenv("KMS_PASSWORD") != "" || os.Getenv("NUSA_WALLET_PASSWORD") != ""
+	if confirm && !fromEnv {
+		again, err := promptSecret(nil, "Confirm password: ")
+		if err != nil {
+			return "", err
+		}
+		if again != password {
+			return "", fmt.Errorf("passwords do not match")
+		}
+	}
+	return password, nil
+}
+
+func writeKeyfile(path string, wallet *kms.Wallet, force bool) error {
+	password, err := keyfilePassword(true)
+	if err != nil {
+		return err
+	}
+	data, err := wallet.ExportEncrypted(password)
+	if err != nil {
+		return err
+	}
+	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	if force {
+		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	}
+	f, err := os.OpenFile(path, flags, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return fmt.Errorf("%s already exists (use --force to overwrite)", path)
+		}
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(append(data, '\n')); err != nil {
+		return err
+	}
+	fmt.Printf("keyfile: %s (encrypted, scrypt + AES-256-GCM)\n", path)
+	return nil
+}
+
+func printWallet(wallet *kms.Wallet) {
+	fmt.Printf("address: %s\n", wallet.Address())
+	fmt.Printf("pubkey:  0x%s\n", hex.EncodeToString(wallet.PublicKey()))
+	if wallet.FromMnemonic() {
+		fmt.Printf("path:    %s\n", kms.DerivationPath(wallet.Account()))
+	}
+}
+
+func cmdCreate(args []string) error {
+	fs := flag.NewFlagSet("create", flag.ExitOnError)
+	words := fs.Int("words", 24, "mnemonic length: 12 or 24")
+	account := fs.Uint("account", 0, "account index")
+	out := fs.String("out", "", "write encrypted keyfile to this path")
+	showMnemonic := fs.Bool("show-mnemonic", false, "print the mnemonic once (write it down offline)")
+	force := fs.Bool("force", false, "overwrite --out if it exists")
+	fs.Parse(args)
+
+	if *out == "" && !*showMnemonic {
+		return fmt.Errorf("refusing to create an unrecoverable wallet: " +
+			"pass --out keyfile.json and/or --show-mnemonic")
+	}
+	wallet, mnemonic, err := kms.NewWallet(kms.Options{
+		Words: *words, Account: uint32(*account),
+		Passphrase: os.Getenv("KMS_PASSPHRASE"),
+	})
+	if err != nil {
+		return err
+	}
+	printWallet(wallet)
+	if *out != "" {
+		if err := writeKeyfile(*out, wallet, *force); err != nil {
+			return err
+		}
+	}
+	if *showMnemonic {
+		fmt.Println("\nWARNING: write this mnemonic down offline. Anyone who")
+		fmt.Println("reads it controls the funds. It will not be shown again.")
+		fmt.Printf("\nmnemonic: %s\n", mnemonic)
+	} else if *out != "" {
+		fmt.Println("mnemonic not shown (re-run create with --show-mnemonic " +
+			"for a new wallet if you need a paper backup)")
+	}
+	return nil
+}
+
+// cmdRestore implements restore (show address, optionally save a
+// keyfile) and export (mnemonic -> encrypted keyfile, --out required).
+func cmdRestore(args []string, export bool) error {
+	name := "restore"
+	if export {
+		name = "export"
+	}
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
+	account := fs.Uint("account", 0, "account index")
+	out := fs.String("out", "", "write encrypted keyfile to this path")
+	force := fs.Bool("force", false, "overwrite --out if it exists")
+	fs.Parse(args)
+	if export && *out == "" {
+		return fmt.Errorf("export requires --out keyfile.json")
+	}
+	mnemonic, err := promptSecret([]string{"KMS_MNEMONIC"}, "Mnemonic: ")
+	if err != nil {
+		return err
+	}
+	wallet, err := kms.WalletFromMnemonic(mnemonic, kms.Options{
+		Account: uint32(*account), Passphrase: os.Getenv("KMS_PASSPHRASE"),
+	})
+	if err != nil {
+		return err
+	}
+	printWallet(wallet)
+	if *out != "" {
+		return writeKeyfile(*out, wallet, *force)
+	}
+	return nil
+}
+
+func loadKeyfile(path string) (*kms.Wallet, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	password, err := keyfilePassword(false)
+	if err != nil {
+		return nil, err
+	}
+	return kms.ImportEncrypted(data, password)
+}
+
+func cmdImport(args []string) error {
+	fs := flag.NewFlagSet("import", flag.ExitOnError)
+	keyfile := fs.String("keyfile", "", "encrypted keyfile path")
+	fs.Parse(args)
+	if *keyfile == "" {
+		return fmt.Errorf("import requires --keyfile")
+	}
+	wallet, err := loadKeyfile(*keyfile)
+	if err != nil {
+		return err
+	}
+	printWallet(wallet)
+	fmt.Println("keyfile decrypted OK (seed not shown)")
+	return nil
+}
+
+func cmdSign(args []string) error {
+	fs := flag.NewFlagSet("sign", flag.ExitOnError)
+	keyfile := fs.String("keyfile", "", "encrypted keyfile path")
+	message := fs.String("message", "", "message to sign")
+	fs.Parse(args)
+	if *keyfile == "" || *message == "" {
+		return fmt.Errorf("sign requires --keyfile and --message")
+	}
+	wallet, err := loadKeyfile(*keyfile)
+	if err != nil {
+		return err
+	}
+	printWallet(wallet)
+	fmt.Printf("signature: 0x%s\n", hex.EncodeToString(wallet.Sign([]byte(*message))))
+	return nil
+}
+
+func cmdVerify(args []string) error {
+	fs := flag.NewFlagSet("verify", flag.ExitOnError)
+	pubkeyHex := fs.String("pubkey", "", "Ed25519 public key, hex")
+	message := fs.String("message", "", "message that was signed")
+	signatureHex := fs.String("signature", "", "Ed25519 signature, hex")
+	fs.Parse(args)
+	if *pubkeyHex == "" || *message == "" || *signatureHex == "" {
+		return fmt.Errorf("verify requires --pubkey, --message and --signature")
+	}
+	pubkey, err := hex.DecodeString(strings.TrimPrefix(*pubkeyHex, "0x"))
+	if err != nil || len(pubkey) != ed25519.PublicKeySize {
+		return fmt.Errorf("invalid --pubkey (want %d bytes hex)", ed25519.PublicKeySize)
+	}
+	signature, err := hex.DecodeString(strings.TrimPrefix(*signatureHex, "0x"))
+	if err != nil || len(signature) != ed25519.SignatureSize {
+		return fmt.Errorf("invalid --signature (want %d bytes hex)", ed25519.SignatureSize)
+	}
+	address, err := kms.AddressFromPubKey(ed25519.PublicKey(pubkey))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("address: %s\n", address)
+	if !kms.Verify(ed25519.PublicKey(pubkey), []byte(*message), signature) {
+		return fmt.Errorf("signature INVALID")
+	}
+	fmt.Println("signature valid")
+	return nil
+}

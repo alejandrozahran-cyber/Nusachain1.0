@@ -129,8 +129,8 @@ func TestExplorerAPI(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), tc.wantBody) {
 			t.Errorf("GET %s: body %s, want substring %q", tc.path, rec.Body, tc.wantBody)
 		}
-		if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
-			t.Errorf("GET %s: missing CORS header", tc.path)
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("GET %s: CORS header = %q, want empty (same-origin default, never *)", tc.path, got)
 		}
 	}
 }
@@ -304,5 +304,30 @@ func TestUpstreamContextCancellation(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("upstream RPC did not cancel promptly when request context was canceled")
+	}
+}
+
+func TestCORSAllowlist(t *testing.T) {
+	node := fakeNode(t)
+	defer node.Close()
+	s := &server{rpc: newRPCClient(node.URL, "")}
+
+	t.Setenv("EXPLORER_CORS_ORIGINS", "https://explorer.example")
+	handler := cors(s.routes())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req.Header.Set("Origin", "https://explorer.example")
+	handler.ServeHTTP(rec, req)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://explorer.example" {
+		t.Errorf("allowed origin: ACAO = %q, want echoed origin", got)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	handler.ServeHTTP(rec, req)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("disallowed origin: ACAO = %q, want empty", got)
 	}
 }

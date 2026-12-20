@@ -112,10 +112,10 @@ async fn async_main() {
 
     println!("✅ WASM VM ready");
     println!("⚠️  Legacy crypto module is an XOR demo, NOT AES-256 — do not rely on it");
-    println!("✅ Smart Contract Engine ready");
-    println!("✅ Governance System ready");
-    println!("✅ Upgrade Manager ready");
-    println!("✅ Token Standards (ERC-20/721) ready");
+    println!("⚠️  Contract call endpoint is a stub (returns fixed bytes) — not a contract engine yet");
+    println!("✅ Governance module ready (1-account-1-vote, quorum 1 — hardening pending)");
+    println!("⚠️  Upgrade manager is a version-string swap stub — no real upgrade path yet");
+    println!("✅ Token/NFT modules ready (no ERC-20 allowance semantics yet)");
 
     // 🌍 UBI System Integration
     println!("🌍 UBI: served by this node (no separate Go UBI service)");

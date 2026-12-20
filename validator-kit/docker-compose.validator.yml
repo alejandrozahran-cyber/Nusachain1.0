@@ -22,7 +22,8 @@ services:
       FAUCET_ENABLED: "false"
       TRUSTED_RPC: "false"
       NUSA_NETWORK: "${NUSA_NETWORK:-mainnet}"
-      NUSA_REQUIRE_PQ: "${NUSA_REQUIRE_PQ:-true}"
+      # PQ default OFF everywhere (see .env.example): L3/web wallet are Ed25519-only today.
+      NUSA_REQUIRE_PQ: "${NUSA_REQUIRE_PQ:-false}"
       NUSA_CHAIN_ID: "${NUSA_CHAIN_ID:-1313376900}"
       RPC_BIND: "0.0.0.0"
       RPC_PORT: "8545"

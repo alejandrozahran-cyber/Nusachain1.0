@@ -26,6 +26,34 @@ fn parse_hex_env(key: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// Private keys are never printed by default (audit v2, batch 5).
+/// They are written to $NUSA_KEY_OUT with mode 0600 when set, or
+/// printed only when NUSA_PRINT_PRIVATE_KEY=true is set explicitly
+/// (with a warning on stderr).
+fn emit_private_keys(pairs: &[(&str, String)]) {
+    if let Ok(path) = std::env::var("NUSA_KEY_OUT") {
+        let mut body = String::new();
+        for (label, value) in pairs {
+            body.push_str(&format!("{}=0x{}\n", label, value));
+        }
+        std::fs::write(&path, body).expect("write NUSA_KEY_OUT");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600 NUSA_KEY_OUT");
+        }
+        println!("Private key(s) written to {} (mode 0600), not printed.", path);
+    } else if std::env::var("NUSA_PRINT_PRIVATE_KEY").as_deref() == Ok("true") {
+        eprintln!("WARNING: printing private key(s) because NUSA_PRINT_PRIVATE_KEY=true. Anyone with this output controls the funds.");
+        for (label, value) in pairs {
+            println!("{}: 0x{}", label, value);
+        }
+    } else {
+        println!("Private key(s) NOT printed. Set NUSA_KEY_OUT=/path/to/keys.env to save them (mode 0600), or NUSA_PRINT_PRIVATE_KEY=true to print with a warning.");
+    }
+}
+
 fn main() {
     let sig_alg = std::env::var("NUSA_SIG_ALG").unwrap_or_else(|_| "ed25519".to_string());
     let mut rng = OsRng;
@@ -89,9 +117,11 @@ fn main() {
             println!("From address: {}", tx.from);
             println!("To address: {}", tx.to);
             println!("Ed25519 public key: 0x{}", hex::encode(pubkey));
-            println!("Ed25519 private key: 0x{}", hex::encode(signing_key.to_bytes()));
+            emit_private_keys(&[
+                ("NUSA_PRIVKEY", hex::encode(signing_key.to_bytes())),
+                ("NUSA_PQ_PRIVKEY", hex::encode(pq_secret.as_bytes())),
+            ]);
             println!("PQ public key: 0x{}", hex::encode(pq_pubkey.as_bytes()));
-            println!("PQ private key: 0x{}", hex::encode(pq_secret.as_bytes()));
             println!("Raw tx hex:");
             println!("0x{}", hex::encode(raw));
         }
@@ -112,7 +142,7 @@ fn main() {
             println!("From address: {}", from_addr);
             println!("To address: {}", to_addr);
             println!("Public key: 0x{}", hex::encode(pubkey));
-            println!("Private key: 0x{}", hex::encode(signing_key.to_bytes()));
+            emit_private_keys(&[("NUSA_PRIVKEY", hex::encode(signing_key.to_bytes()))]);
             println!("Raw tx hex:");
             println!("0x{}", hex::encode(raw));
         }

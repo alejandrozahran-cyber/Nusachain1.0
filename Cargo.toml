@@ -62,7 +62,7 @@ warp = { version = "0.4.2", features = ["test"] }
 
 [workspace]
 members = [".", "l2-vm", "pq-ffi"]
-# Quarantined code (archive/) is never part of the build. See archive/README.md.
+# Quarantined archive/ was removed in batch 5 (20 Dec 2026); history in git.
 exclude = ["archive"]
 
 # Phase 7 release tuning. panic stays "unwind": zkVM graceful-error
