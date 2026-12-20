@@ -21,10 +21,10 @@ import (
 )
 
 const (
-	version     = "1.0.0"
-	defaultPort = "8081"
+	version        = "1.0.0"
+	defaultPort    = "8081"
 	defaultRustRPC = "http://127.0.0.1:8545"
-	banner      = `
+	banner         = `
 ╔═══════════════════════════════════════════╗
 ║                                           ║
 ║           🔥 NUSA CHAIN 🔥                ║
@@ -80,6 +80,7 @@ type EventStore struct {
 	db        *sql.DB
 	rustRPC   string
 	mempool   *mempool.Mempool
+	modules   *moduleRegistry
 	idemMu    sync.Mutex
 	idemMap   map[string]time.Time
 }
@@ -103,6 +104,9 @@ func (s *EventStore) handleBlock(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	s.appendLog("block_produced", event)
 	s.persistBlock(event)
+	if s.modules != nil {
+		s.modules.onBlock(event)
+	}
 	log.Printf("⛓️  Block #%d received (txs: %d, success: %d, failed: %d)", event.Height, event.TxCount, event.Successful, event.Failed)
 	writeJSON(w, map[string]any{"ok": true})
 }
@@ -127,6 +131,9 @@ func (s *EventStore) handleTx(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	s.appendLog("tx_applied", event)
 	s.persistTx(event)
+	if s.modules != nil {
+		s.modules.onTx(event)
+	}
 	writeJSON(w, map[string]any{"ok": true})
 }
 
@@ -134,7 +141,7 @@ func (s *EventStore) handleStatus(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	writeJSON(w, map[string]any{
-		"ok":       true,
+		"ok":        true,
 		"lastBlock": s.LastBlock,
 		"lastTx":    s.LastTx,
 		"txTotal":   s.TxTotal,
@@ -519,6 +526,7 @@ func main() {
 	store.rustRPC = rustRPC
 	store.idemMap = make(map[string]time.Time)
 	store.mempool = mempool.NewMempoolWithNonceProvider(mempool.NewRustRPCNonceProvider(rustRPC))
+	store.modules = newModuleRegistry(store)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/events/block_produced", store.handleBlock)
@@ -533,6 +541,8 @@ func main() {
 	mux.HandleFunc("/v1/mempool", store.handleMempool)
 	mux.HandleFunc("/v1/mempool/submit", store.handleMempoolSubmit)
 	mux.HandleFunc("/v1/crypto/schemes", handlePQSchemes)
+	mux.HandleFunc("/v1/modules", store.modules.handleModules)
+	mux.HandleFunc("/v1/modules/", store.modules.handleModules)
 	mux.HandleFunc("/v1/log_path", func(w http.ResponseWriter, _ *http.Request) {
 		store.mu.RLock()
 		defer store.mu.RUnlock()

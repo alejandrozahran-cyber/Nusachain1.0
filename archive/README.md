@@ -22,8 +22,11 @@ states what that requires. Per Zahran's direction (2026-12-20 evening),
 quarantine is a fix-and-restore queue, not a permanent home: every item
 below is to be fixed, wired, and tested back into the tree in daily
 batches, until no unused code remains. Revived so far: `web3-client/`, `monitoring/`, `pq-ffi/` (batch 1) and
-executor variants + benchmarks (batch 2), same evening. Remaining:
-`kms/`, `l1-core-pkg/` (16 Go orphan packages), `scripts/`.
+executor variants + benchmarks (batch 2), same evening. Remaining: `scripts/` only (generators that recreate fake executors;
+awaiting Zahran's decision: delete permanently or rewrite honestly).
+Batch 3 (2026-12-20) revived `kms/` as a secure rewrite and wired all
+16 Go packages into `l1-core/cmd/nusa`; see
+`CHANGES-DEQUARANTINE3-20DES.md`.
 
 ---
 

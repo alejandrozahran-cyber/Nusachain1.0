@@ -22,12 +22,12 @@ func GenerateQuantumKeypair() (*QuantumKeypair, error) {
 func (kp *QuantumKeypair) QuantumSign(message []byte) []byte {
 	// Combine private key + message
 	combined := append(kp.PrivateKey, message...)
-	
+
 	// Multi-round hashing for security
 	hash1 := sha3.Sum512(combined)
 	hash2 := sha512.Sum512(hash1[:])
 	signature := sha3.Sum512(hash2[:])
-	
+
 	return signature[:]
 }
 
@@ -35,7 +35,7 @@ func (kp *QuantumKeypair) QuantumSign(message []byte) []byte {
 func QuantumVerify(publicKey, message, signature []byte) bool {
 	// Simplified verification (production needs full SPHINCS+)
 	expectedHash := sha3.Sum512(append(publicKey, message...))
-	
+
 	// Constant-time comparison
 	return len(signature) == 64 && constantTimeCompare(expectedHash[:], signature)
 }
@@ -44,12 +44,12 @@ func constantTimeCompare(a, b []byte) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	
+
 	result := byte(0)
 	for i := 0; i < len(a); i++ {
 		result |= a[i] ^ b[i]
 	}
-	
+
 	return result == 0
 }
 

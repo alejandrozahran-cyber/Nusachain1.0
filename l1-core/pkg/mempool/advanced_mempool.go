@@ -18,35 +18,35 @@ import (
 // Features: Priority queue, spam prevention, gossip optimization, RBF
 
 type Mempool struct {
-	Transactions     map[string]*PendingTransaction
-	PriorityQueue    *PriorityQueue
-	MaxSize          int
-	MaxTxPerAccount  int
-	MinGasPrice      uint64
-	SpamFilter       *SpamFilter
-	GossipProtocol   *GossipProtocol
-	NonceProvider    func(address string) (uint64, bool)
-	TotalReceived    uint64
-	TotalDropped     uint64
-	TotalReplaced    uint64
+	Transactions    map[string]*PendingTransaction
+	PriorityQueue   *PriorityQueue
+	MaxSize         int
+	MaxTxPerAccount int
+	MinGasPrice     uint64
+	SpamFilter      *SpamFilter
+	GossipProtocol  *GossipProtocol
+	NonceProvider   func(address string) (uint64, bool)
+	TotalReceived   uint64
+	TotalDropped    uint64
+	TotalReplaced   uint64
 }
 
 type PendingTransaction struct {
-	TxHash       string
-	From         string
-	To           string
-	Value        uint64
-	GasPrice     uint64
-	GasLimit     uint64
-	Nonce        uint64
-	Data         []byte
-	PubKey       []byte
-	Signature    []byte
-	SigAlg       string
-	Timestamp    time.Time
-	Priority     float64
-	Size         uint64
-	Replaceable  bool // RBF enabled
+	TxHash      string
+	From        string
+	To          string
+	Value       uint64
+	GasPrice    uint64
+	GasLimit    uint64
+	Nonce       uint64
+	Data        []byte
+	PubKey      []byte
+	Signature   []byte
+	SigAlg      string
+	Timestamp   time.Time
+	Priority    float64
+	Size        uint64
+	Replaceable bool // RBF enabled
 }
 
 // Priority Queue for transaction ordering
@@ -77,13 +77,13 @@ func (pq *PriorityQueue) Pop() interface{} {
 
 // Spam Filter
 type SpamFilter struct {
-	AccountTxCount   map[string]int
-	IPTxCount        map[string]int
-	BlacklistedAddr  map[string]bool
-	SeenTx           map[string]time.Time
-	MaxTxPerMinute   int
-	MaxSeenAge       time.Duration
-	LastCleanup      time.Time
+	AccountTxCount  map[string]int
+	IPTxCount       map[string]int
+	BlacklistedAddr map[string]bool
+	SeenTx          map[string]time.Time
+	MaxTxPerMinute  int
+	MaxSeenAge      time.Duration
+	LastCleanup     time.Time
 }
 
 // Gossip Protocol for tx propagation
@@ -595,17 +595,17 @@ func (mp *Mempool) GetStats() map[string]interface{} {
 	}
 
 	return map[string]interface{}{
-		"pending_txs":      len(mp.Transactions),
-		"max_size":         mp.MaxSize,
-		"utilization":      float64(len(mp.Transactions)) / float64(mp.MaxSize) * 100,
-		"total_received":   mp.TotalReceived,
-		"total_dropped":    mp.TotalDropped,
-		"total_replaced":   mp.TotalReplaced,
-		"avg_gas_price":    avgGasPrice,
-		"total_value":      totalValue,
-		"min_gas_price":    mp.MinGasPrice,
-		"gossip_peers":     len(mp.GossipProtocol.Peers),
-		"blacklisted":      len(mp.SpamFilter.BlacklistedAddr),
+		"pending_txs":    len(mp.Transactions),
+		"max_size":       mp.MaxSize,
+		"utilization":    float64(len(mp.Transactions)) / float64(mp.MaxSize) * 100,
+		"total_received": mp.TotalReceived,
+		"total_dropped":  mp.TotalDropped,
+		"total_replaced": mp.TotalReplaced,
+		"avg_gas_price":  avgGasPrice,
+		"total_value":    totalValue,
+		"min_gas_price":  mp.MinGasPrice,
+		"gossip_peers":   len(mp.GossipProtocol.Peers),
+		"blacklisted":    len(mp.SpamFilter.BlacklistedAddr),
 	}
 }
 

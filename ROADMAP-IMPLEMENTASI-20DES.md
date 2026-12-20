@@ -14,9 +14,13 @@ tidak ada kode tidak terpakai. De-karantina batch 1 (selesai, lihat
 `CHANGES-DEQUARANTINE1-20DES.md`): web3-client, monitoring, pq-ffi
 hidup lagi dengan fix + tes. De-karantina batch 2 (selesai, lihat
 `CHANGES-DEQUARANTINE2-20DES.md`): executor variants eksekusi nyata
-+ benchmark pengukuran nyata hidup lagi. Antrean de-karantina
-berikutnya: kms tulis ulang aman, 16 package Go orphan di-wire
-satu-satu.
++ benchmark pengukuran nyata hidup lagi. De-karantina batch 3 (selesai, lihat
+`CHANGES-DEQUARANTINE3-20DES.md`): kms ditulis ulang aman dari nol
+(BIP39 acak, Ed25519, keyfile scrypt+AES-256-GCM kompatibel
+wallet-app) dan 16 package Go orphan di-wire ke sidecar cmd/nusa
+sebagai modul non-otoritatif dengan tes. Antrean archive tersisa:
+`archive/scripts/` (generator executor palsu — keputusan Zahran:
+hapus permanen atau tulis ulang sebagai optimizer jujur).
 
 Ukuran: S = kecil (jam), M = menengah (hari), L = besar (minggu+).
 Kolom "Butuh Zahran" = keputusan/kredensial/dependensi eksternal yang
