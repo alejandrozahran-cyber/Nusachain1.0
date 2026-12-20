@@ -73,11 +73,27 @@ impl BlockSTM {
         transactions: Vec<NusaTxV1>,
         block_number: u64,
     ) -> Vec<NusaTxReceipt> {
+        self.execute_parallel_at(transactions, block_number, Utc::now().timestamp())
+            .await
+    }
+
+    /// Batch 7: deterministic Block-STM. Optimistic candidates run in
+    /// parallel against a versioned snapshot; commit resolves in block
+    /// order, re-executing any candidate that failed optimistically or
+    /// read a stale version (conflict abort/retry), then applies the
+    /// survivors through the same sequential `apply_nusa_tx` path.
+    /// Final balances/sequences/receipt statuses therefore match
+    /// sequential execution of the same ordered tx set.
+    pub async fn execute_parallel_at(
+        &self,
+        transactions: Vec<NusaTxV1>,
+        block_number: u64,
+        now_ts: i64,
+    ) -> Vec<NusaTxReceipt> {
         if transactions.is_empty() {
             return Vec::new();
         }
 
-        let now_ts = Utc::now().timestamp();
         let mut cache = self.prefetch_state(&transactions).await;
 
         let candidates: Vec<ExecCandidate> = transactions

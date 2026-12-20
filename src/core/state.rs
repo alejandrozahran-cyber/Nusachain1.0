@@ -466,6 +466,11 @@ pub struct WorldState {
     /// Shared by every clone, so handlers/executor/producer clones
     /// all join the same ambient transaction.
     tx_ctx: Arc<TxContext>,
+    /// Batch 7: two-level account read cache (state_cache +
+    /// ultra_cache), shared by every clone. Bypassed during an
+    /// ambient block transaction; cleared on commit/rollback and
+    /// on direct mutations (see state_cache module docs).
+    account_cache: Arc<super::state_cache::AccountReadCache>,
 }
 
 
@@ -515,6 +520,28 @@ impl Drop for AmbientTxGuard {
 impl WorldState {
     /// Whether an ambient block transaction is currently open on
     /// this state (shared across clones).
+    /// Batch 7: drop every cached account read. Called on ambient
+    /// commit/rollback (block effects may have changed any balance)
+    /// and after direct mutations outside a block transaction.
+    pub fn invalidate_account_cache(&self) {
+        self.account_cache.clear();
+    }
+
+    /// Direct mutations outside a block transaction invalidate the
+    /// read cache immediately; inside one, commit/rollback clears
+    /// it (and reads bypass it meanwhile).
+    fn invalidate_cache_if_not_ambient(&self) {
+        if !self.ambient_tx_active() {
+            self.invalidate_account_cache();
+        }
+    }
+
+    /// (lru_hits, lru_misses, ultra_hits, ultra_misses) of the
+    /// account read cache; zeros when disabled.
+    pub fn account_cache_stats(&self) -> (u64, u64, u64, u64) {
+        self.account_cache.stats()
+    }
+
     pub fn ambient_tx_active(&self) -> bool {
         self.tx_ctx.active.load(Ordering::SeqCst)
     }
@@ -598,14 +625,18 @@ impl WorldState {
             self.tx_ctx.active.store(false, Ordering::SeqCst);
             guard.take()
         };
-        match ambient {
+        let result = match ambient {
             Some(AmbientTx::Pg(tx)) => tx
                 .commit()
                 .await
                 .map_err(|e| format!("commit ambient tx: {}", e)),
             Some(AmbientTx::Memory(_)) => Ok(()),
             None => Err("commit with no ambient transaction active".to_string()),
-        }
+        };
+        // Committed (or ambiguously committed) block effects may
+        // have changed balances: never serve pre-block cache reads.
+        self.invalidate_account_cache();
+        result
     }
 
     /// Roll the ambient transaction back: no block, no effects, no
@@ -618,7 +649,7 @@ impl WorldState {
             self.tx_ctx.active.store(false, Ordering::SeqCst);
             guard.take()
         };
-        match ambient {
+        let result = match ambient {
             Some(AmbientTx::Pg(tx)) => tx
                 .rollback()
                 .await
@@ -630,7 +661,9 @@ impl WorldState {
                 Ok(())
             }
             None => Err("rollback with no ambient transaction active".to_string()),
-        }
+        };
+        self.invalidate_account_cache();
+        result
     }
 
     /// Run `body` as one atomic unit on a single connection: inside
@@ -695,6 +728,8 @@ impl WorldState {
             match body(&mut tx).await {
                 Ok(value) => {
                     tx.commit().await.map_err(|e| e.to_string())?;
+                    // Raw-SQL unit may have moved balances.
+                    self.invalidate_account_cache();
                     Ok(value)
                 }
                 Err(e) => {
@@ -1503,18 +1538,8 @@ struct AccountRow {
 }
 
 #[derive(Debug, FromRow)]
-struct BalanceRow {
-    balance: BigDecimal,
-}
-
-#[derive(Debug, FromRow)]
 struct NonceRow {
     nonce: BigDecimal,
-}
-
-#[derive(Debug, FromRow)]
-struct SequenceRow {
-    sequence: i64,
 }
 
 #[derive(Debug, FromRow)]
@@ -1790,6 +1815,7 @@ impl WorldState {
         let state = Self {
             backend: Backend::Pg(db),
             tx_ctx: Arc::new(TxContext::default()),
+            account_cache: Arc::new(super::state_cache::AccountReadCache::from_env()),
         };
         state.ensure_genesis_block().await;
         state.check_no_partial_block().await;
@@ -1922,6 +1948,7 @@ impl WorldState {
         proposer: &str,
         total_tx_fees: u128,
     ) -> Result<BlockEconomicsReceipt, String> {
+        self.invalidate_cache_if_not_ambient();
         if height == 0 {
             return Ok(BlockEconomicsReceipt::default());
         }
@@ -2149,6 +2176,7 @@ impl WorldState {
         now_ts: i64,
         height: u64,
     ) -> Result<serde_json::Value, String> {
+        self.invalidate_cache_if_not_ambient();
         let addr = address.trim();
         if addr.is_empty() {
             return Err("address is required".to_string());
@@ -2587,6 +2615,7 @@ impl WorldState {
         let state = Self {
             backend: Backend::Memory(Arc::new(Mutex::new(MemoryDb::default()))),
             tx_ctx: Arc::new(TxContext::default()),
+            account_cache: Arc::new(super::state_cache::AccountReadCache::from_env()),
         };
         // Genesis block, height 0 (insert_block validation allows only this
         // height on an empty chain).
@@ -2696,6 +2725,8 @@ impl WorldState {
                 nonce: 0,
                 sequence: 0,
             });
+            drop(db);
+            self.invalidate_account_cache();
             return;
         }
         let b = BigDecimal::from(balance);
@@ -2710,6 +2741,7 @@ impl WorldState {
         .bind(b)
         .exec_on(self)
         .await;
+        self.invalidate_account_cache();
     }
 
     /// Test/dev helper: set an account balance directly (creates the
@@ -2718,6 +2750,8 @@ impl WorldState {
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             db.accounts.entry(address.to_string()).or_default().balance = balance;
+            drop(db);
+            self.invalidate_account_cache();
             return;
         }
         let _ = sqlx::query(
@@ -2731,6 +2765,7 @@ impl WorldState {
         .bind(BigDecimal::from(balance))
         .exec_on(self)
         .await;
+        self.invalidate_account_cache();
     }
 
     /// Test/dev helper: set an account sequence directly.
@@ -2738,6 +2773,8 @@ impl WorldState {
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             db.accounts.entry(address.to_string()).or_default().sequence = sequence;
+            drop(db);
+            self.invalidate_account_cache();
             return;
         }
         let _ = sqlx::query(
@@ -2751,40 +2788,46 @@ impl WorldState {
         .bind(sequence as i64)
         .exec_on(self)
         .await;
+        self.invalidate_account_cache();
     }
 
     pub async fn get_balance(&self, address: &str) -> Option<u128> {
-        if let Some(db) = self.mem() {
-            let db = db.lock().unwrap();
-            return db.accounts.get(address).map(|a| a.balance);
-        }
-        let row = sqlx::query_as::<_, BalanceRow>(
-            r#"SELECT balance FROM accounts WHERE address = $1"#
-        )
-        .bind(address)
-        .fetch_optional_on(self)
-        .await
-        .ok()??;
-
-        row.balance.to_u128()
+        self.get_balance_and_sequence(address).await.and_then(|(b, _)| b)
     }
 
+    /// Batch 7 cached read path: served from the two-level account
+    /// cache when no ambient block transaction is active; inside a
+    /// block transaction it always reads through (uncommitted
+    /// effects must be visible) and does not populate the cache.
     pub async fn get_balance_and_sequence(
         &self,
         address: &str,
     ) -> Option<(Option<u128>, u64)> {
-        if let Some(db) = self.mem() {
-            let db = db.lock().unwrap();
-            return db.accounts.get(address).map(|a| (Some(a.balance), a.sequence));
+        let cacheable = !self.ambient_tx_active();
+        if cacheable {
+            if let Some((balance, sequence)) = self.account_cache.get(address) {
+                return Some((Some(balance), sequence));
+            }
         }
-        let row = sqlx::query_as::<_, AccountRow>(
-            r#"SELECT balance, nonce, sequence FROM accounts WHERE address = $1"#,
-        )
-        .bind(address)
-        .fetch_optional_on(self)
-        .await
-        .ok()??;
-        Some((row.balance.to_u128(), row.sequence.max(0) as u64))
+        let result = if let Some(db) = self.mem() {
+            let db = db.lock().unwrap();
+            db.accounts.get(address).map(|a| (Some(a.balance), a.sequence))
+        } else {
+            let row = sqlx::query_as::<_, AccountRow>(
+                r#"SELECT balance, nonce, sequence FROM accounts WHERE address = $1"#,
+            )
+            .bind(address)
+            .fetch_optional_on(self)
+            .await
+            .ok()??;
+            Some((row.balance.to_u128(), row.sequence.max(0) as u64))
+        };
+        if cacheable {
+            if let Some((Some(balance), sequence)) = result {
+                self.account_cache.put(address, balance, sequence);
+            }
+        }
+        result
     }
 
     pub async fn get_block_by_hash(&self, hash: &str) -> Option<BlockInfo> {
@@ -2818,6 +2861,8 @@ impl WorldState {
                 .balance
                 .checked_add(amount)
                 .ok_or_else(|| "Balance overflow".to_string())?;
+            drop(db);
+            self.invalidate_account_cache();
             return Ok(());
         }
         let amount_dec = BigDecimal::from(amount);
@@ -2835,6 +2880,7 @@ impl WorldState {
         .await
         .map_err(|e| format!("Failed to add balance: {}", e))?;
 
+        self.invalidate_account_cache();
         Ok(())
     }
 
@@ -2855,19 +2901,7 @@ impl WorldState {
     }
 
     pub async fn get_sequence(&self, address: &str) -> Option<u64> {
-        if let Some(db) = self.mem() {
-            let db = db.lock().unwrap();
-            return db.accounts.get(address).map(|a| a.sequence);
-        }
-        let row = sqlx::query_as::<_, SequenceRow>(
-            r#"SELECT sequence FROM accounts WHERE address = $1"#
-        )
-        .bind(address)
-        .fetch_optional_on(self)
-        .await
-        .ok()??;
-
-        Some(row.sequence.max(0) as u64)
+        self.get_balance_and_sequence(address).await.map(|(_, seq)| seq)
     }
 
     pub async fn transfer_balance(&self, from: &str, to: &str, amount: u128) -> Result<String, String> {
@@ -2886,6 +2920,8 @@ impl WorldState {
             }
             let to_acc = db.accounts.entry(to.to_string()).or_default();
             to_acc.balance += amount;
+            drop(db);
+            self.invalidate_cache_if_not_ambient();
             return Ok(format!("0x{}", hex::encode(Sha256::digest(
                 format!("{}:{}:{}", from, to, amount).as_bytes(),
             ))));
@@ -2894,6 +2930,7 @@ impl WorldState {
         let to = to.to_string();
         self.with_db_unit(move |conn| Box::pin(transfer_balance_pg(conn, from, to, amount)))
             .await?;
+        self.invalidate_cache_if_not_ambient();
 
         use std::time::{SystemTime, UNIX_EPOCH};
         use rand::Rng;
@@ -2940,14 +2977,21 @@ impl WorldState {
             sender.balance -= total_cost;
             sender.nonce += 1;
             db.accounts.entry(to.to_string()).or_default().balance += value;
+            drop(db);
+            self.invalidate_cache_if_not_ambient();
             return Ok(());
         }
         let from = from.to_string();
         let to = to.to_string();
-        self.with_db_unit(move |conn| {
-            Box::pin(apply_transaction_with_fee_pg(conn, from, to, nonce, value, fee))
-        })
-        .await
+        let result = self
+            .with_db_unit(move |conn| {
+                Box::pin(apply_transaction_with_fee_pg(conn, from, to, nonce, value, fee))
+            })
+            .await;
+        if result.is_ok() {
+            self.invalidate_cache_if_not_ambient();
+        }
+        result
     }
 
     pub async fn apply_nusa_tx(
@@ -2983,14 +3027,21 @@ impl WorldState {
             sender.balance -= total_cost;
             sender.sequence += 1;
             db.accounts.entry(to.to_string()).or_default().balance += amount;
+            drop(db);
+            self.invalidate_cache_if_not_ambient();
             return Ok(());
         }
         let from = from.to_string();
         let to = to.to_string();
-        self.with_db_unit(move |conn| {
-            Box::pin(apply_nusa_tx_pg(conn, from, to, sequence, amount, fee))
-        })
-        .await
+        let result = self
+            .with_db_unit(move |conn| {
+                Box::pin(apply_nusa_tx_pg(conn, from, to, sequence, amount, fee))
+            })
+            .await;
+        if result.is_ok() {
+            self.invalidate_cache_if_not_ambient();
+        }
+        result
     }
 
     /// Insert a block, enforcing chain continuity: on an empty chain only
@@ -3297,6 +3348,7 @@ impl WorldState {
     }
 
     pub async fn db_execute(&self, query: &str) -> Result<(), String> {
+        self.invalidate_cache_if_not_ambient();
         let _db = self
             .pg()
             .ok_or_else(|| "db_execute is not supported by the in-memory backend".to_string())?;
@@ -3308,6 +3360,7 @@ impl WorldState {
     }
 
     pub async fn transfer(&self, from: &str, to: &str, amount: u128) -> Result<(), String> {
+        self.invalidate_cache_if_not_ambient();
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             let from_balance = db
@@ -3323,6 +3376,8 @@ impl WorldState {
             }
             db.accounts.get_mut(from).unwrap().balance -= amount;
             db.accounts.entry(to.to_string()).or_default().balance += amount;
+            drop(db);
+            self.invalidate_cache_if_not_ambient();
             return Ok(());
         }
         // Get balances
@@ -3615,6 +3670,7 @@ impl WorldState {
     /// to the restored max id so speculative governance/unbonding
     /// inserts do not consume ids (ids feed the state hash).
     pub async fn restore_state(&self, snap: &StateSnapshot) -> Result<(), String> {
+        self.invalidate_cache_if_not_ambient();
         if self.ambient_tx_active() {
             return Err(
                 "restore_state inside ambient block transaction (phase 6: use tx rollback)"
@@ -4774,6 +4830,7 @@ impl WorldState {
         amount: u128,
         height: u64,
     ) -> Result<u128, String> {
+        self.invalidate_cache_if_not_ambient();
         if amount == 0 {
             return Err("stake amount must be > 0".to_string());
         }
@@ -4824,6 +4881,7 @@ impl WorldState {
         height: u64,
         unbonding_blocks: u64,
     ) -> Result<(u128, u64), String> {
+        self.invalidate_cache_if_not_ambient();
         if amount == 0 {
             return Err("unstake amount must be > 0".to_string());
         }
@@ -4876,6 +4934,7 @@ impl WorldState {
         height: u64,
         evidence_hash: &str,
     ) -> Result<(u128, u128), String> {
+        self.invalidate_cache_if_not_ambient();
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             if !db.slashed_evidence.insert(evidence_hash.to_string()) {
@@ -5100,6 +5159,7 @@ impl WorldState {
         &self,
         height: u64,
     ) -> Result<Vec<(String, u128)>, String> {
+        self.invalidate_cache_if_not_ambient();
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             let mut released = Vec::new();
@@ -6448,5 +6508,41 @@ mod phase6_state_tests {
             .unwrap();
         assert_eq!(res2["claim_count"], serde_json::json!(2));
         assert_eq!(state.get_balance("nusa1alice").await, Some(10 * NUSA_UNIT));
+    }
+
+    /// Batch 7: account read cache never serves stale balances —
+    /// direct mutations, ambient commit, and ambient rollback all
+    /// invalidate; reads inside an ambient transaction see
+    /// uncommitted effects (cache bypass).
+    #[tokio::test]
+    async fn account_cache_never_serves_stale_reads() {
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1cache".to_string(), 1_000).await;
+        assert_eq!(state.get_balance("nusa1cache").await, Some(1_000));
+        // Second read is a cache hit.
+        assert_eq!(state.get_balance("nusa1cache").await, Some(1_000));
+        let (hits, _, _, _) = state.account_cache_stats();
+        assert!(hits >= 1, "expected cache hit, stats {:?}", state.account_cache_stats());
+
+        // Direct mutation invalidates.
+        state.add_balance("nusa1cache", 500).await.unwrap();
+        assert_eq!(state.get_balance("nusa1cache").await, Some(1_500));
+        state.set_balance("nusa1cache", 42).await;
+        assert_eq!(state.get_balance("nusa1cache").await, Some(42));
+
+        // Inside ambient tx: read sees uncommitted write.
+        state.begin_ambient_tx().await.unwrap();
+        state.add_balance("nusa1cache", 8).await.unwrap();
+        assert_eq!(state.get_balance("nusa1cache").await, Some(50));
+        state.rollback_ambient_tx().await.unwrap();
+        assert_eq!(state.get_balance("nusa1cache").await, Some(42));
+
+        // Commit path: post-commit read reflects the block effect.
+        state.begin_ambient_tx().await.unwrap();
+        state.apply_nusa_tx("nusa1cache", "nusa1other", 0, 10, 1).await.unwrap();
+        state.commit_ambient_tx().await.unwrap();
+        assert_eq!(state.get_balance("nusa1cache").await, Some(31));
+        assert_eq!(state.get_sequence("nusa1cache").await, Some(1));
+        assert_eq!(state.get_balance("nusa1other").await, Some(10));
     }
 }

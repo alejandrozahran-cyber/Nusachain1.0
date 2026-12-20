@@ -2225,18 +2225,20 @@ pub async fn execute_block_effects_with_context(
     proposer: Option<&str>,
     last_commit_liveness: Option<(&[String], &std::collections::HashSet<String>)>,
 ) -> Result<BlockExecution, String> {
+    // Batch 7: native txs execute through the configured executor
+    // mode (NUSA_EXECUTOR_MODE, default sequential). All modes are
+    // sequential-equivalent except `extreme` (rejects invalid
+    // signatures); see core::executor docs. Receipt order = tx order.
     let executor = crate::core::TransactionExecutor::new(Arc::new(state.clone()));
     state.process_unbonding(height).await?;
-    let mut tx_receipts = Vec::with_capacity(txs.len());
+    let tx_receipts = executor
+        .execute_batch_at(txs.to_vec(), height, block_timestamp)
+        .await;
     let mut total_tx_fees: u128 = 0;
-    for tx in txs {
-        let receipt = executor
-            .execute_at_timestamp(tx, height, block_timestamp)
-            .await;
+    for (tx, receipt) in txs.iter().zip(tx_receipts.iter()) {
         if receipt.status {
             total_tx_fees = total_tx_fees.saturating_add(tx.fee);
         }
-        tx_receipts.push(receipt);
     }
     let module_receipts = if ops.is_empty() {
         Vec::new()

@@ -20,8 +20,11 @@ services:
       MIN_VALIDATOR_STAKE: "${MIN_VALIDATOR_STAKE:-1000000000000000}"
       GOVERNANCE_MIN_PROPOSER_BALANCE: "${GOVERNANCE_MIN_PROPOSER_BALANCE:-1000000000000}"
       GOVERNANCE_QUORUM: "${GOVERNANCE_QUORUM:-1}"
-      # Disable the optional callback to the removed legacy Go service.
-      GO_EVENT_URL: "off"
+      # Batch 7: Go sidecar (l1-core) is a real compose service;
+      # block/tx events push to it. Set GO_EVENT_URL=off to run the
+      # Rust node standalone.
+      GO_EVENT_URL: "${GO_EVENT_URL:-http://nusa-go-sidecar:8081}"
+      NUSA_EXECUTOR_MODE: "${NUSA_EXECUTOR_MODE:-sequential}"
       NUSA_CHAIN_ID: "${NUSA_CHAIN_ID:-1313376900}"
     ports:
       - "127.0.0.1:8545:8545"
@@ -220,6 +223,33 @@ services:
     restart: unless-stopped
     depends_on:
       - prometheus
+    networks:
+      - nusa-network
+
+  # Go sidecar (l1-core): module registry (16 packages) fed by
+  # block/tx events from the Rust node (GO_EVENT_URL above).
+  # Authority boundary: Rust core is authoritative; the sidecar
+  # mirrors/measures only and never mints/finalizes/pays.
+  # Localhost-only port: the sidecar has no auth of its own.
+  nusa-go-sidecar:
+    build:
+      context: ./l1-core
+      dockerfile: Dockerfile
+    container_name: nusa-go-sidecar
+    environment:
+      NUSA_GO_PORT: "8081"
+    ports:
+      - "127.0.0.1:8081:8081"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8081/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
     networks:
       - nusa-network
 

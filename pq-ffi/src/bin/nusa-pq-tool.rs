@@ -1,0 +1,161 @@
+//! nusa-pq-tool — operator CLI consumer of the pq-ffi C ABI
+//! (batch 7 production consumer).
+//!
+//! Operators use this to generate PQ keypairs and sign/verify
+//! detached messages (e.g. validator/module-request payloads)
+//! through exactly the exported `extern "C"` functions a C/Flutter
+//! consumer calls — no separate crypto path.
+//!
+//! Usage:
+//!   nusa-pq-tool keygen <scheme> <pubkey-file> <secret-file>
+//!   nusa-pq-tool sign   <scheme> <secret-file> <message-file> <sig-file>
+//!   nusa-pq-tool verify <scheme> <pubkey-file> <message-file> <sig-file>
+//!
+//! Schemes: dilithium2|dilithium3|dilithium5|sphincs+-sha2-128f-simple|...
+//! (see pq-ffi/README.md) plus `ed25519`.
+//! Secret files are written 0600 on Unix and never printed.
+//! Exit codes: 0 ok / verified, 1 verification failed, 2 usage/IO/FFI error.
+
+use nusa_pq::{
+    nusa_ed25519_keypair, nusa_ed25519_sign, nusa_ed25519_verify, nusa_pq_keypair, nusa_pq_sign,
+    nusa_pq_verify, NUSA_PQ_OK, NUSA_PQ_VERIFY_FAILED,
+};
+use std::ffi::CString;
+use std::process::ExitCode;
+
+fn write_secret(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn keygen(scheme: &str, pub_path: &str, sec_path: &str) -> Result<(), String> {
+    let mut pk = vec![0u8; 8192];
+    let mut sk = vec![0u8; 8192];
+    let mut pk_len = pk.len() as u32;
+    let mut sk_len = sk.len() as u32;
+    let rc = if scheme == "ed25519" {
+        nusa_ed25519_keypair(pk.as_mut_ptr(), &mut pk_len, sk.as_mut_ptr(), &mut sk_len)
+    } else {
+        let scheme_c = CString::new(scheme).map_err(|e| e.to_string())?;
+        nusa_pq_keypair(
+            scheme_c.as_ptr(),
+            pk.as_mut_ptr(),
+            &mut pk_len,
+            sk.as_mut_ptr(),
+            &mut sk_len,
+        )
+    };
+    if rc != NUSA_PQ_OK {
+        return Err(format!("keypair failed: FFI rc={rc} (unsupported scheme?)"));
+    }
+    pk.truncate(pk_len as usize);
+    sk.truncate(sk_len as usize);
+    std::fs::write(pub_path, &pk).map_err(|e| format!("write {pub_path}: {e}"))?;
+    write_secret(sec_path, &sk).map_err(|e| format!("write {sec_path}: {e}"))?;
+    println!("{scheme} keypair: pubkey {} B -> {pub_path}, secret {} B -> {sec_path} (0600)", pk.len(), sk.len());
+    Ok(())
+}
+
+fn sign(scheme: &str, sec_path: &str, msg_path: &str, sig_path: &str) -> Result<(), String> {
+    let sk = std::fs::read(sec_path).map_err(|e| format!("read {sec_path}: {e}"))?;
+    let msg = std::fs::read(msg_path).map_err(|e| format!("read {msg_path}: {e}"))?;
+    let mut sig = vec![0u8; 65536];
+    let mut sig_len = sig.len() as u32;
+    let rc = if scheme == "ed25519" {
+        nusa_ed25519_sign(
+            msg.as_ptr(),
+            msg.len() as u32,
+            sk.as_ptr(),
+            sk.len() as u32,
+            sig.as_mut_ptr(),
+            &mut sig_len,
+        )
+    } else {
+        let scheme_c = CString::new(scheme).map_err(|e| e.to_string())?;
+        nusa_pq_sign(
+            scheme_c.as_ptr(),
+            msg.as_ptr(),
+            msg.len() as u32,
+            sk.as_ptr(),
+            sk.len() as u32,
+            sig.as_mut_ptr(),
+            &mut sig_len,
+        )
+    };
+    if rc != NUSA_PQ_OK {
+        return Err(format!("sign failed: FFI rc={rc}"));
+    }
+    sig.truncate(sig_len as usize);
+    std::fs::write(sig_path, &sig).map_err(|e| format!("write {sig_path}: {e}"))?;
+    println!("{scheme} signature {} B -> {sig_path}", sig.len());
+    Ok(())
+}
+
+/// Ok(true) verified, Ok(false) verification failed.
+fn verify(scheme: &str, pub_path: &str, msg_path: &str, sig_path: &str) -> Result<bool, String> {
+    let pk = std::fs::read(pub_path).map_err(|e| format!("read {pub_path}: {e}"))?;
+    let msg = std::fs::read(msg_path).map_err(|e| format!("read {msg_path}: {e}"))?;
+    let sig = std::fs::read(sig_path).map_err(|e| format!("read {sig_path}: {e}"))?;
+    let rc = if scheme == "ed25519" {
+        nusa_ed25519_verify(
+            msg.as_ptr(),
+            msg.len() as u32,
+            pk.as_ptr(),
+            pk.len() as u32,
+            sig.as_ptr(),
+            sig.len() as u32,
+        )
+    } else {
+        let scheme_c = CString::new(scheme).map_err(|e| e.to_string())?;
+        nusa_pq_verify(
+            scheme_c.as_ptr(),
+            msg.as_ptr(),
+            msg.len() as u32,
+            pk.as_ptr(),
+            pk.len() as u32,
+            sig.as_ptr(),
+            sig.len() as u32,
+        )
+    };
+    match rc {
+        NUSA_PQ_OK => Ok(true),
+        NUSA_PQ_VERIFY_FAILED => Ok(false),
+        other => Err(format!("verify error: FFI rc={other}")),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let usage = "usage: nusa-pq-tool keygen|sign|verify <scheme> <files...>";
+    let result: Result<bool, String> = match args.get(1).map(String::as_str) {
+        Some("keygen") if args.len() == 5 => {
+            keygen(&args[2], &args[3], &args[4]).map(|()| true)
+        }
+        Some("sign") if args.len() == 6 => {
+            sign(&args[2], &args[3], &args[4], &args[5]).map(|()| true)
+        }
+        Some("verify") if args.len() == 6 => verify(&args[2], &args[3], &args[4], &args[5]),
+        _ => Err(usage.to_string()),
+    };
+    match result {
+        Ok(true) => {
+            if args.get(1).map(String::as_str) == Some("verify") {
+                println!("verify: OK");
+            }
+            ExitCode::from(0)
+        }
+        Ok(false) => {
+            println!("verify: FAILED");
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("nusa-pq-tool: {e}");
+            ExitCode::from(2)
+        }
+    }
+}

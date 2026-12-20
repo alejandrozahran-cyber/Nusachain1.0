@@ -101,6 +101,13 @@ pub struct Miner {
     pub blocks_mined: Arc<RwLock<u128>>,
     pub mining: Arc<RwLock<bool>>,
     block_interval_ms: u64,
+    /// Batch 7: optional mining pool (MINING_POOL_ENABLED=true).
+    /// When set, the miner's 98% reward share is distributed
+    /// through the pool by submitted shares instead of credited
+    /// directly. Default off: direct credit, exactly as before.
+    /// Whether PoW mining itself stays is Zahran's pending
+    /// decision; this only wires the pool accounting honestly.
+    pool: Option<Arc<MiningPool>>,
 }
 
 impl Miner {
@@ -122,6 +129,7 @@ impl Miner {
             blocks_mined: Arc::new(RwLock::new(0)),
             mining: Arc::new(RwLock::new(false)),
             block_interval_ms: env_u64("MINING_BLOCK_INTERVAL_MS", DEFAULT_BLOCK_INTERVAL_MS),
+            pool: MiningPool::from_env(),
         }
     }
 
@@ -232,10 +240,11 @@ impl Miner {
         let _ = self.state.process_unbonding(block_number as u64).await;
         // Execute mempool transactions for real, in order.
         let transactions = self.mempool.get_transactions(1000).await;
-        let mut receipts = Vec::with_capacity(transactions.len());
-        for tx in &transactions {
-            receipts.push(self.executor.execute(tx, block_number as u64).await);
-        }
+        // Batch 7: same configured executor mode as BFT/producer apply.
+        let receipts = self
+            .executor
+            .execute_batch(transactions.clone(), block_number as u64)
+            .await;
 
         let mut block = Block::new(block_number, parent_hash, self.miner_address.clone());
         block.difficulty = difficulty;
@@ -340,14 +349,37 @@ impl Miner {
                     .to_string(),
             );
         }
-        self.state
-            .add_balance(&ops.miner_address, ops.miner_amount)
-            .await
-            .map_err(|e| format!("Failed to award mining reward: {}", e))?;
-        println!(
-            "   💰 Mining reward: {} units (98%) → {}",
-            ops.miner_amount, ops.miner_address
-        );
+        match &self.pool {
+            Some(pool) => {
+                // Pool mode: this miner's share for the round is the
+                // block difficulty; payout splits ops.miner_amount
+                // across all submitted shares (pool fee to the pool
+                // address), inside the same ambient transaction.
+                pool.register_miner(ops.miner_address.clone()).await;
+                pool.submit_share(
+                    ops.miner_address.clone(),
+                    *self.current_difficulty.read().await,
+                )
+                .await;
+                pool.distribute_reward_in_tx(ops.miner_amount, Arc::clone(&self.state))
+                    .await
+                    .map_err(|e| format!("Failed to distribute pool reward: {}", e))?;
+                println!(
+                    "   💰 Mining reward: {} units (98%) → pool {}",
+                    ops.miner_amount, pool.pool_address
+                );
+            }
+            None => {
+                self.state
+                    .add_balance(&ops.miner_address, ops.miner_amount)
+                    .await
+                    .map_err(|e| format!("Failed to award mining reward: {}", e))?;
+                println!(
+                    "   💰 Mining reward: {} units (98%) → {}",
+                    ops.miner_amount, ops.miner_address
+                );
+            }
+        }
         self.state
             .add_balance(&ops.ubi_pool_address, ops.ubi_amount)
             .await
@@ -460,6 +492,52 @@ mod tests {
         assert!(miner.credit_reward_ops(&ops).await.is_err());
         assert_eq!(state.get_balance("nusa1miner3").await, None);
     }
+
+    /// Batch 7: pool payout splits by shares, pool fee to pool
+    /// address, shares reset only on success; standalone
+    /// distribute_reward wraps its own ambient transaction.
+    #[tokio::test]
+    async fn pool_distributes_by_shares_with_fee() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let pool = MiningPool::new("nusa1pool".to_string(), 2);
+        pool.register_miner("nusa1alice".to_string()).await;
+        pool.register_miner("nusa1bob".to_string()).await;
+        pool.submit_share("nusa1alice".to_string(), 300).await;
+        pool.submit_share("nusa1bob".to_string(), 100).await;
+
+        pool.distribute_reward(1_000_000, Arc::clone(&state)).await.unwrap();
+        // Fee 2% = 20_000; distributable 980_000 split 3:1.
+        assert_eq!(state.get_balance("nusa1pool").await, Some(20_000));
+        assert_eq!(state.get_balance("nusa1alice").await, Some(735_000));
+        assert_eq!(state.get_balance("nusa1bob").await, Some(245_000));
+        // Shares reset: a second distribution pays nothing.
+        pool.distribute_reward(1_000_000, Arc::clone(&state)).await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(735_000));
+    }
+
+    /// Batch 7: miner with pool enabled routes the 98% share
+    /// through the pool inside the mining round transaction.
+    #[tokio::test]
+    async fn miner_pool_mode_pays_through_pool() {
+        std::env::set_var("MINING_DIFFICULTY", "8");
+        std::env::set_var("MINING_BLOCK_INTERVAL_MS", "0");
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let mut miner = Miner::new("nusa1poolminer".to_string(), mempool, state.clone());
+        miner.pool = Some(Arc::new(MiningPool::new("nusa1pooladdr".to_string(), 2)));
+
+        let block = miner.mine_block().await.unwrap();
+        assert_eq!(block.number, 1);
+        let ops = miner.reward_ops(1);
+        let fee = ops.miner_amount * 2 / 100;
+        // Sole share holder: miner gets miner_amount - pool fee.
+        assert_eq!(
+            state.get_balance("nusa1poolminer").await,
+            Some(ops.miner_amount - fee)
+        );
+        assert_eq!(state.get_balance("nusa1pooladdr").await, Some(fee));
+        assert_eq!(state.get_balance(UBI_POOL_ADDRESS).await, Some(ops.ubi_amount));
+    }
 }
 
 /// Mining pool for coordinating multiple miners
@@ -471,6 +549,35 @@ pub struct MiningPool {
 }
 
 impl MiningPool {
+    /// Pool from environment: `MINING_POOL_ENABLED=true` plus
+    /// `MINING_POOL_ADDRESS` (required) and `MINING_POOL_FEE_PERCENT`
+    /// (default 2, clamped 0..=50). Returns None when disabled or
+    /// misconfigured (logged), so the miner falls back to direct
+    /// reward credit instead of paying a placeholder address.
+    pub fn from_env() -> Option<Arc<Self>> {
+        let enabled = matches!(
+            std::env::var("MINING_POOL_ENABLED").ok().as_deref(),
+            Some(v) if v.eq_ignore_ascii_case("true") || v == "1"
+        );
+        if !enabled {
+            return None;
+        }
+        let address = std::env::var("MINING_POOL_ADDRESS").unwrap_or_default();
+        if address.trim().is_empty() {
+            eprintln!(
+                "⚠️ MINING_POOL_ENABLED=true but MINING_POOL_ADDRESS is empty; pool disabled, direct reward credit"
+            );
+            return None;
+        }
+        let fee = std::env::var("MINING_POOL_FEE_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(2)
+            .min(50);
+        println!("👷 Mining pool enabled: {} (fee {}%)", address, fee);
+        Some(Arc::new(Self::new(address, fee)))
+    }
+
     pub fn new(pool_address: String, fee_percent: u8) -> Self {
         MiningPool {
             pool_address,
@@ -509,6 +616,35 @@ impl MiningPool {
         total_reward: u128,
         state: Arc<WorldState>,
     ) -> Result<(), String> {
+        let _guard = crate::core::module_log::execution_guard().await;
+        state.begin_ambient_tx().await?;
+        match self.distribute_reward_in_tx(total_reward, Arc::clone(&state)).await {
+            Ok(()) => state.commit_ambient_tx().await,
+            Err(e) => {
+                let _ = state.rollback_ambient_tx().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Distribute inside the caller's ambient block transaction
+    /// (batch 7: the miner round). Caller must hold the execution
+    /// guard and an active ambient transaction; shares reset only
+    /// after every credit succeeded, so a caller rollback keeps
+    /// them for the retry round. Note: if the caller later rolls
+    /// back after this returns Ok, credits roll back with the block
+    /// but shares were already reset — the retry round re-submits
+    /// its share, so no payout is lost or doubled.
+    pub async fn distribute_reward_in_tx(
+        &self,
+        total_reward: u128,
+        state: Arc<WorldState>,
+    ) -> Result<(), String> {
+        if !state.ambient_tx_active() {
+            return Err(
+                "distribute_reward_in_tx requires an ambient block transaction".to_string(),
+            );
+        }
         let shares_snapshot: Vec<(String, u64)> = {
             let shares = self.shares.read().await;
             shares.iter().map(|(m, s)| (m.clone(), *s)).collect()
@@ -532,8 +668,6 @@ impl MiningPool {
         println!("   Pool fee ({}%): {} NUSA", self.fee_percent, whole(pool_fee));
         println!("   Distributable: {} NUSA", whole(distributable));
 
-        let _guard = crate::core::module_log::execution_guard().await;
-        state.begin_ambient_tx().await?;
         let result = async {
             for (miner, miner_shares) in &shares_snapshot {
                 let miner_reward =
@@ -554,15 +688,11 @@ impl MiningPool {
         .await;
         match result {
             Ok(()) => {
-                state.commit_ambient_tx().await?;
-                // Reset shares only after the payout committed.
+                // Reset shares only after every credit succeeded.
                 self.shares.write().await.clear();
                 Ok(())
             }
-            Err(e) => {
-                let _ = state.rollback_ambient_tx().await;
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 }

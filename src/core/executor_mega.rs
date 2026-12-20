@@ -35,7 +35,16 @@ impl MegaExecutor {
         transactions: Vec<NusaTxV1>,
         block_number: u64,
     ) -> Vec<NusaTxReceipt> {
-        let block_ts = Utc::now().timestamp();
+        self.execute_mega_at(transactions, block_number, Utc::now().timestamp())
+            .await
+    }
+
+    pub async fn execute_mega_at(
+        &self,
+        transactions: Vec<NusaTxV1>,
+        block_number: u64,
+        block_ts: i64,
+    ) -> Vec<NusaTxReceipt> {
         if transactions.is_empty() {
             return Vec::new();
         }

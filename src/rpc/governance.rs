@@ -685,22 +685,16 @@ impl GovernanceRpc {
         }
 
         let amount = proposal.amount_u128();
-        let total_votes = proposal.votes_for + proposal.votes_against;
         let required_quorum = quorum()?;
-        let passed = proposal.votes_for > proposal.votes_against && total_votes >= required_quorum;
+        // Batch 7: the single tally rule lives in core::governance.
+        let outcome = crate::core::governance::tally(
+            proposal.votes_for,
+            proposal.votes_against,
+            required_quorum,
+        );
 
-        if !passed {
-            let reason = if total_votes < required_quorum {
-                format!(
-                    "quorum not met ({} votes, need {})",
-                    total_votes, required_quorum
-                )
-            } else {
-                format!(
-                    "votes_for ({}) <= votes_against ({})",
-                    proposal.votes_for, proposal.votes_against
-                )
-            };
+        if !outcome.passed() {
+            let reason = outcome.failure_reason().unwrap_or_default();
             // Zero-period dev proposals can still collect votes while
             // active, so a failed execute there is non-terminal (use
             // cancel_proposal to abandon one and recover the escrow).

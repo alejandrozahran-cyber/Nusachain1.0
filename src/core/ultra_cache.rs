@@ -50,6 +50,14 @@ impl UltraCache {
         }
     }
 
+    pub fn invalidate(&self, address: &str) {
+        self.accounts.write().unwrap().remove(address);
+    }
+
+    pub fn clear(&self) {
+        self.accounts.write().unwrap().clear();
+    }
+
     pub fn stats(&self) -> (u64, u64, f64) {
         let hits = self.hits.load(Ordering::Relaxed);
         let misses = self.misses.load(Ordering::Relaxed);

@@ -34,7 +34,7 @@ pub use auth::{
     AuthError, VerifiedSigner,
 };
 pub use block::Block;
-pub use executor::TransactionExecutor;
+pub use executor::{ExecutorMode, TransactionExecutor};
 pub use mempool::Mempool;
 pub use eth_tx::decode_eth_transfer;
 pub use nusa_tx::{sign_nusa_tx, NusaTxReceipt, NusaTxV1};

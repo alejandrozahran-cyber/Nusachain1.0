@@ -23,12 +23,21 @@ impl BlockSTMOptimized {
         transactions: Vec<NusaTxV1>,
         block_number: u64,
     ) -> Vec<NusaTxReceipt> {
+        self.execute_parallel_at(transactions, block_number, Utc::now().timestamp())
+            .await
+    }
+
+    pub async fn execute_parallel_at(
+        &self,
+        transactions: Vec<NusaTxV1>,
+        block_number: u64,
+        now_ts: i64,
+    ) -> Vec<NusaTxReceipt> {
         if transactions.is_empty() {
             return Vec::new();
         }
 
         let start = std::time::Instant::now();
-        let now_ts = Utc::now().timestamp();
 
         // 🚀 OPTIMIZATION: Parallel state prefetching
         let mut cache = self.prefetch_state_parallel(&transactions).await;
@@ -50,7 +59,7 @@ impl BlockSTMOptimized {
 
         for (tx, candidate) in transactions.iter().zip(candidates.into_iter()) {
             let mut resolved = candidate;
-            if resolved.status && Self::has_conflict(&resolved, &cache) {
+            if !resolved.status || Self::has_conflict(&resolved, &cache) {
                 resolved = BlockSTM::optimistic_execute_static(tx, &cache);
             }
 
