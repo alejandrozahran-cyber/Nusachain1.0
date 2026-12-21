@@ -1914,22 +1914,36 @@ struct TxContext {
     /// so mirrors can lock it unconditionally without the
     /// deadlock risk the ambient tokio mutex has.
     op_snapshots: std::sync::Mutex<Vec<(u64, Box<MemoryDb>)>>,
+    /// Batch 37: ambient memory/KV pre-transaction snapshot,
+    /// moved OUT of the tokio `inner` mutex into its own std
+    /// mutex (same pattern as `op_snapshots`). The batch-36
+    /// mirror had to `try_lock` `inner` — a `with_db_unit`
+    /// body or a begin/commit/rollback section holding it
+    /// made the mirror silently skip, and a rollback landing
+    /// right after could wipe a just-admitted pending op /
+    /// WAL write. Std mutex, brief synchronous sections only,
+    /// never across `.await`: mirrors now always apply, and
+    /// admission (live + snapshots) is atomic against
+    /// begin-clone / rollback-restore under this lock.
+    /// Lock order everywhere: ambient_snapshot, then
+    /// op_snapshots, then the live MemoryDb lock.
+    ambient_snapshot: std::sync::Mutex<Option<Box<MemoryDb>>>,
 }
 
 enum AmbientTx {
     Pg(sqlx::Transaction<'static, Postgres>),
-    /// In-memory backend (tests/dev only): pre-transaction clone,
-    /// restored on rollback. The Postgres path above is the real
-    /// single-transaction mechanism; the memory backend has no
-    /// transaction log to roll back, so it still clones.
-    Memory(Box<MemoryDb>),
-    /// Embedded-KV backend: pre-transaction clone (restored on
-    /// rollback, exactly like Memory) plus the persist gate held
-    /// for the whole block transaction so the background flusher
-    /// can never persist uncommitted block state. Commit = one
-    /// atomic KV batch of the changed records.
+    /// In-memory backend (tests/dev only). The pre-transaction
+    /// clone lives in `TxContext::ambient_snapshot` (batch 37)
+    /// so admission mirrors can always reach it; this variant
+    /// is only the marker that an ambient transaction is open.
+    Memory,
+    /// Embedded-KV backend: snapshot in
+    /// `TxContext::ambient_snapshot` (exactly like Memory)
+    /// plus the persist gate held for the whole block
+    /// transaction so the background flusher can never persist
+    /// uncommitted block state. Commit = one atomic KV batch
+    /// of the changed records.
     Kv {
-        snapshot: Box<MemoryDb>,
         _gate: tokio::sync::OwnedMutexGuard<()>,
     },
 }
@@ -1945,6 +1959,53 @@ pub struct WorldState {
     /// ambient block transaction; cleared on commit/rollback and
     /// on direct mutations (see state_cache module docs).
     account_cache: Arc<super::state_cache::AccountReadCache>,
+    /// Batch 37: per-root Merkle proof cache (tree + canonical
+    /// values), shared by every clone. Keyed by root and only
+    /// ever served for the exact root asked for — the proof
+    /// endpoint asks for the COMMITTED tip root, so a cached
+    /// tree stays servable after local state moves past the
+    /// tip, and a speculative/uncommitted tree is never
+    /// served. Bounded entries + bytes; see
+    /// `state_merkle_proof_for_root`.
+    merkle_cache: Arc<std::sync::Mutex<MerkleProofCache>>,
+}
+
+/// Batch 37: one cached proof tree for one root.
+struct CachedProofTree {
+    root: String,
+    tree: Arc<super::merkle::MerkleTree>,
+    values: Arc<HashMap<String, Vec<u8>>>,
+    /// Approximate resident bytes (keys + values + tree
+    /// hashes) for the cache byte cap.
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct MerkleProofCache {
+    /// Most-recently-used first.
+    entries: Vec<CachedProofTree>,
+    hits: u64,
+    misses: u64,
+}
+
+/// Batch 37 proof-cache bounds: a handful of recent roots
+/// (tip + speculative neighbours), hard byte ceiling so
+/// whole-module snapshot values cannot grow it unboundedly.
+/// A single state larger than the per-entry cap is simply
+/// not cached (proofs rebuild, as before batch 37).
+const MERKLE_CACHE_MAX_ENTRIES: usize = 4;
+const MERKLE_CACHE_MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const MERKLE_CACHE_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Batch 37: `state_merkle_proof_for_root` failure modes.
+/// `Diverged` is fail-closed (current state is not at the
+/// asked-for root and no cached tree exists for it — never
+/// serve a proof against a different root than asked);
+/// `Internal` is a storage/self-verification failure.
+#[derive(Debug)]
+pub enum ProofForRootError {
+    Diverged { current: String },
+    Internal(String),
 }
 
 
@@ -1971,27 +2032,40 @@ impl Drop for AmbientTxGuard {
             return;
         }
         self.state.tx_ctx.active.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = self.state.tx_ctx.inner.try_lock() {
-            if let Some(ambient) = guard.take() {
-                match ambient {
-                    AmbientTx::Memory(snapshot) => {
-                        if let Backend::Memory(db) = &self.state.backend {
-                            let mut live = db.lock().unwrap_or_else(|e| e.into_inner());
-                            *live = *snapshot;
-                        }
-                    }
-                    AmbientTx::Kv { snapshot, .. } => {
-                        if let Backend::Kv(kv) = &self.state.backend {
-                            let mut live = kv.db.lock().unwrap_or_else(|e| e.into_inner());
-                            *live = *snapshot;
-                        }
-                    }
-                    AmbientTx::Pg(_) => {}
+        // Batch 37: memory/KV snapshot is in the std-mutex slot,
+        // so Drop-restore never depends on winning `inner`
+        // (held across awaits by PG paths / begin / commit).
+        // Take + restore under the slot lock: atomic against a
+        // concurrent admission mirror.
+        if self.state.mem().is_some() {
+            let mut slot = self
+                .state
+                .tx_ctx
+                .ambient_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(snapshot) = slot.take() {
+                if let Some(db) = self.state.mem() {
+                    *db.lock().unwrap_or_else(|e| e.into_inner()) = *snapshot;
                 }
+            }
+            drop(slot);
+            // Clear the marker/gate too when reachable; if
+            // `inner` is contended the marker is cleared by
+            // the spawned rollback below instead.
+            if let Ok(mut guard) = self.state.tx_ctx.inner.try_lock() {
+                guard.take();
+                return;
+            }
+        } else if let Ok(mut guard) = self.state.tx_ctx.inner.try_lock() {
+            if let Some(ambient) = guard.take() {
                 // AmbientTx::Pg(tx): dropping sqlx::Transaction schedules
                 // rollback on connection return/drop.
+                drop(ambient);
+                return;
             }
-        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let state = self.state.clone();
             handle.spawn(async move {
                 let _ = state.rollback_ambient_tx().await;
@@ -2065,19 +2139,30 @@ impl WorldState {
         }
         match &self.backend {
             Backend::Memory(db) => {
-                let snapshot = db.lock().unwrap().clone();
-                *guard = Some(AmbientTx::Memory(Box::new(snapshot)));
+                // Clone + install under the slot lock (batch 37):
+                // an admission either lands before the clone
+                // (and is in the snapshot) or mirrors into the
+                // installed snapshot — never in between.
+                let mut slot = self
+                    .tx_ctx
+                    .ambient_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *slot = Some(Box::new(db.lock().unwrap().clone()));
+                *guard = Some(AmbientTx::Memory);
             }
             Backend::Kv(kv) => {
                 // Hold the persist gate for the whole block
                 // transaction: the background flusher must never
                 // write uncommitted block state to disk.
                 let gate = kv.gate.clone().lock_owned().await;
-                let snapshot = kv.db.lock().unwrap().clone();
-                *guard = Some(AmbientTx::Kv {
-                    snapshot: Box::new(snapshot),
-                    _gate: gate,
-                });
+                let mut slot = self
+                    .tx_ctx
+                    .ambient_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *slot = Some(Box::new(kv.db.lock().unwrap().clone()));
+                *guard = Some(AmbientTx::Kv { _gate: gate });
             }
             Backend::Pg(pool) => {
                 let mut tx = pool
@@ -2119,13 +2204,24 @@ impl WorldState {
             self.tx_ctx.active.store(false, Ordering::SeqCst);
             guard.take()
         };
+        // Batch 37: committed state is live; the pre-tx
+        // snapshot must not survive to be restored later or
+        // mirrored into. Cleared before the KV persist, as
+        // before (a failed commit already dropped it).
+        if matches!(ambient, Some(AmbientTx::Memory) | Some(AmbientTx::Kv { .. })) {
+            self.tx_ctx
+                .ambient_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
         let result = match ambient {
             Some(AmbientTx::Pg(tx)) => tx
                 .commit()
                 .await
                 .map_err(|e| format!("commit ambient tx: {}", e)),
-            Some(AmbientTx::Memory(_)) => Ok(()),
-            Some(AmbientTx::Kv { _gate, .. }) => match &self.backend {
+            Some(AmbientTx::Memory) => Ok(()),
+            Some(AmbientTx::Kv { _gate }) => match &self.backend {
                 // One atomic KV batch = the block commit point.
                 // On error the in-memory state is ahead of disk;
                 // last_persisted is unchanged so the flusher /
@@ -2160,20 +2256,32 @@ impl WorldState {
                 .rollback()
                 .await
                 .map_err(|e| format!("rollback ambient tx: {}", e)),
-            Some(AmbientTx::Memory(snapshot)) => {
-                if let Backend::Memory(db) = &self.backend {
-                    *db.lock().unwrap() = *snapshot;
+            Some(AmbientTx::Memory) | Some(AmbientTx::Kv { .. }) => {
+                // Batch 37: take + restore under the slot lock,
+                // atomic against admission mirrors — an op
+                // admitted concurrently either mirrored into
+                // this snapshot (and survives the restore) or
+                // lands after it on the restored live state.
+                // KV disk was never touched during the
+                // transaction (gate held, persist only on
+                // commit): restoring the clone is the full
+                // rollback.
+                let mut slot = self
+                    .tx_ctx
+                    .ambient_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match slot.take() {
+                    Some(snapshot) => {
+                        if let Some(db) = self.mem() {
+                            *db.lock().unwrap() = *snapshot;
+                        }
+                        Ok(())
+                    }
+                    None => Err(
+                        "ambient snapshot missing on rollback (already taken)".to_string(),
+                    ),
                 }
-                Ok(())
-            }
-            Some(AmbientTx::Kv { snapshot, .. }) => {
-                // Disk was never touched during the transaction
-                // (gate held, persist only on commit): restoring
-                // the in-memory clone is the full rollback.
-                if let Backend::Kv(kv) = &self.backend {
-                    *kv.db.lock().unwrap() = *snapshot;
-                }
-                Ok(())
             }
             None => Err("rollback with no ambient transaction active".to_string()),
         };
@@ -2255,33 +2363,65 @@ impl WorldState {
         }
     }
 
-    /// Batch 36: apply an admission-time mirror mutation to
-    /// every snapshot a rollback could restore: the ambient
-    /// block snapshot (memory/KV; `try_lock` because a
-    /// `with_db_unit` body may hold the ambient lock across a
-    /// call that mirrors — blocking would deadlock, skipping
-    /// only loses the mirror in that already-documented case)
-    /// and every open op-savepoint snapshot (std mutex, brief
-    /// synchronous sections only, always applied). Pending-op
+    /// Batch 36+37: apply an admission-time mutation to the
+    /// live memory/KV state AND every snapshot a rollback
+    /// could restore (ambient block snapshot + every open
+    /// op-savepoint snapshot), as one atomic unit. Pending-op
     /// admission/deletion and consensus WAL use this so they
     /// survive ambient AND non-ambient op rollbacks exactly
     /// like their Postgres pool writes survive both.
-    fn mirror_to_snapshots(&self, mut f: impl FnMut(&mut MemoryDb)) {
-        if let Ok(mut tx_guard) = self.tx_ctx.inner.try_lock() {
-            match tx_guard.as_mut() {
-                Some(AmbientTx::Memory(snapshot)) => f(snapshot),
-                Some(AmbientTx::Kv { snapshot, .. }) => f(snapshot),
-                _ => {}
-            }
-        }
+    ///
+    /// Batch 37 closes the batch-36 hole: the ambient mirror
+    /// used to `try_lock` the tokio ambient mutex and skip
+    /// when contended, and live-then-mirror was two separate
+    /// steps a rollback restore could land between. Now the
+    /// ambient snapshot lives in a std mutex and this holds
+    /// ambient -> op-snapshots -> live (the lock order every
+    /// begin-clone / rollback-restore also takes), so an
+    /// admission is never half-visible to a rollback.
+    /// Returns the live mutation's result, or `None` on the
+    /// Postgres backend (callers use the pool path there).
+    fn admission_mutate<T>(&self, mut f: impl FnMut(&mut MemoryDb) -> T) -> Option<T> {
+        let db = self.mem()?;
+        let mut slot = self
+            .tx_ctx
+            .ambient_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut stack = self
             .tx_ctx
             .op_snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let result = f(&mut db.lock().unwrap());
+        if let Some(snapshot) = slot.as_mut() {
+            f(snapshot);
+        }
         for (_, snapshot) in stack.iter_mut() {
             f(snapshot);
         }
+        Some(result)
+    }
+
+    /// Batch 37: take one op-savepoint snapshot AND restore
+    /// it over the live state while holding the op-snapshot
+    /// lock, so a concurrent admission cannot land on live
+    /// state that this restore then wipes (its mirror target
+    /// already taken). `false` = snapshot already taken.
+    fn restore_op_snapshot(&self, id: u64) -> bool {
+        let mut stack = self
+            .tx_ctx
+            .op_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = stack.iter().position(|(sid, _)| *sid == id) else {
+            return false;
+        };
+        let snapshot = stack.remove(pos).1;
+        if let Some(db) = self.mem() {
+            *db.lock().unwrap_or_else(|e| e.into_inner()) = *snapshot;
+        }
+        true
     }
 
     /// Remove one op-savepoint snapshot from the shared stack.
@@ -2325,12 +2465,17 @@ impl WorldState {
         match &self.backend {
             Backend::Memory(db) => {
                 let id = self.tx_ctx.savepoint_seq.fetch_add(1, Ordering::SeqCst);
-                let snapshot = Box::new(db.lock().unwrap().clone());
-                self.tx_ctx
+                // Clone + push under the stack lock (batch 37):
+                // admission either precedes the clone or mirrors
+                // into the pushed snapshot, never between.
+                let mut stack = self
+                    .tx_ctx
                     .op_snapshots
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((id, snapshot));
+                    .unwrap_or_else(|e| e.into_inner());
+                let snapshot = Box::new(db.lock().unwrap().clone());
+                stack.push((id, snapshot));
+                drop(stack);
                 Ok(OpSavepoint {
                     state: self.clone(),
                     kind: OpSavepointKind::Memory(id),
@@ -2349,12 +2494,14 @@ impl WorldState {
                     Some(kv.gate.clone().lock_owned().await)
                 };
                 let id = self.tx_ctx.savepoint_seq.fetch_add(1, Ordering::SeqCst);
-                let snapshot = Box::new(kv.db.lock().unwrap().clone());
-                self.tx_ctx
+                let mut stack = self
+                    .tx_ctx
                     .op_snapshots
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((id, snapshot));
+                    .unwrap_or_else(|e| e.into_inner());
+                let snapshot = Box::new(kv.db.lock().unwrap().clone());
+                stack.push((id, snapshot));
+                drop(stack);
                 Ok(OpSavepoint {
                     state: self.clone(),
                     kind: OpSavepointKind::Kv { id, gate },
@@ -2457,26 +2604,14 @@ impl WorldState {
     /// restore hook from the post-rollback snapshots.
     pub async fn rollback_op_savepoint(&self, mut sp: OpSavepoint) -> Result<(), String> {
         let result = match &sp.kind {
-            OpSavepointKind::Memory(id) => match self.take_op_snapshot(*id) {
-                Some(snapshot) => {
-                    if let Backend::Memory(db) = &self.backend {
-                        *db.lock().unwrap() = *snapshot;
-                    }
+            OpSavepointKind::Memory(id) | OpSavepointKind::Kv { id, .. } => {
+                if self.restore_op_snapshot(*id) {
                     sp.armed = false;
                     Ok(())
+                } else {
+                    Err("op savepoint snapshot already taken".to_string())
                 }
-                None => Err("op savepoint snapshot already taken".to_string()),
-            },
-            OpSavepointKind::Kv { id, .. } => match self.take_op_snapshot(*id) {
-                Some(snapshot) => {
-                    if let Backend::Kv(kv) = &self.backend {
-                        *kv.db.lock().unwrap() = *snapshot;
-                    }
-                    sp.armed = false;
-                    Ok(())
-                }
-                None => Err("op savepoint snapshot already taken".to_string()),
-            },
+            }
             OpSavepointKind::PgOwnedTx => {
                 sp.armed = false;
                 self.rollback_ambient_tx().await
@@ -2539,16 +2674,7 @@ impl Drop for OpSavepoint {
             OpSavepointKind::Kv { id, .. } => *id,
             OpSavepointKind::PgSavepoint(_) | OpSavepointKind::PgOwnedTx => return,
         };
-        if let Some(snapshot) = self.state.take_op_snapshot(id) {
-            match &self.state.backend {
-                Backend::Memory(db) => {
-                    *db.lock().unwrap_or_else(|e| e.into_inner()) = *snapshot;
-                }
-                Backend::Kv(kv) => {
-                    *kv.db.lock().unwrap_or_else(|e| e.into_inner()) = *snapshot;
-                }
-                Backend::Pg(_) => {}
-            }
+        if self.state.restore_op_snapshot(id) {
             self.state.invalidate_account_cache();
         }
     }
@@ -3510,6 +3636,7 @@ impl WorldState {
             backend: Backend::Kv(kv.clone()),
             tx_ctx: Arc::new(TxContext::default()),
             account_cache: Arc::new(super::state_cache::AccountReadCache::from_env()),
+            merkle_cache: Arc::new(std::sync::Mutex::new(MerkleProofCache::default())),
         };
         state.ensure_genesis_block().await;
         state.check_no_partial_block().await;
@@ -3757,6 +3884,7 @@ impl WorldState {
             backend: Backend::Pg(db),
             tx_ctx: Arc::new(TxContext::default()),
             account_cache: Arc::new(super::state_cache::AccountReadCache::from_env()),
+            merkle_cache: Arc::new(std::sync::Mutex::new(MerkleProofCache::default())),
         };
         state.ensure_genesis_block().await;
         state.check_no_partial_block().await;
@@ -4550,10 +4678,151 @@ impl WorldState {
     /// replicated-state divergence.
     pub async fn state_merkle_root(&self) -> Result<String, String> {
         let entries = self.state_merkle_entries().await?;
-        Ok(format!(
-            "0x{}",
-            super::merkle::MerkleTree::build(&entries).root_hex()
-        ))
+        let tree = super::merkle::MerkleTree::build(&entries);
+        let root = format!("0x{}", tree.root_hex());
+        // Batch 37: the tree is already built — cache it under
+        // its root so the first light-client proof for the
+        // block this hash commits to is O(log n), not another
+        // O(state) rebuild. Keyed by root and only served for
+        // that exact root, so caching a speculative root is
+        // harmless: it is served only if that root becomes
+        // the committed tip root.
+        self.cache_proof_tree(&root, tree, entries);
+        Ok(root)
+    }
+
+    /// Batch 37: insert (or refresh) one proof tree in the
+    /// per-root cache, enforcing entry/byte caps. Oversized
+    /// states are not cached; proofs for them rebuild.
+    fn cache_proof_tree(
+        &self,
+        root: &str,
+        tree: super::merkle::MerkleTree,
+        entries: Vec<(String, Vec<u8>)>,
+    ) {
+        // Consume the entries (no extra O(state) clone on the
+        // hash path); last wins, matching MerkleTree::build.
+        let values: HashMap<String, Vec<u8>> = entries.into_iter().collect();
+        let mut bytes: usize = values.iter().map(|(k, v)| k.len() + v.len()).sum();
+        // Tree hashes: ~2 hashes per leaf.
+        bytes += values.len().saturating_mul(64);
+        if bytes > MERKLE_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        let mut cache = self
+            .merkle_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.entries.retain(|e| e.root != root);
+        cache.entries.insert(
+            0,
+            CachedProofTree {
+                root: root.to_string(),
+                tree: Arc::new(tree),
+                values: Arc::new(values),
+                bytes,
+            },
+        );
+        while cache.entries.len() > MERKLE_CACHE_MAX_ENTRIES
+            || cache.entries.iter().map(|e| e.bytes).sum::<usize>()
+                > MERKLE_CACHE_MAX_TOTAL_BYTES
+        {
+            if cache.entries.pop().is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Batch 37: cached tree+values for exactly this root, if
+    /// present (refreshes LRU order, counts the hit/miss).
+    fn cached_proof_tree(
+        &self,
+        root: &str,
+    ) -> Option<(Arc<super::merkle::MerkleTree>, Arc<HashMap<String, Vec<u8>>>)> {
+        let mut cache = self
+            .merkle_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match cache.entries.iter().position(|e| e.root == root) {
+            Some(pos) => {
+                cache.hits += 1;
+                let entry = cache.entries.remove(pos);
+                let out = (entry.tree.clone(), entry.values.clone());
+                cache.entries.insert(0, entry);
+                Some(out)
+            }
+            None => {
+                cache.misses += 1;
+                None
+            }
+        }
+    }
+
+    /// (cached_roots, hits, misses) of the batch-37 proof
+    /// cache; honest counters for tests/status, no estimates.
+    pub fn merkle_proof_cache_stats(&self) -> (usize, u64, u64) {
+        let cache = self
+            .merkle_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (cache.entries.len(), cache.hits, cache.misses)
+    }
+
+    /// Batch 37: inclusion proof + committed value for one
+    /// EXACT root (the committed tip root at the RPC layer).
+    ///
+    /// Cache hit: O(log n) proof from the cached tree, no
+    /// state scan — and still correct after local state has
+    /// moved past that root, because the proof verifies
+    /// against the root it was built for, which is the root
+    /// the caller asked to anchor to. Cache miss: build from
+    /// current state once; if the current root is not the
+    /// asked-for root, `Err(Diverged)` (fail-closed, the
+    /// batch-36 409 semantics) and nothing is served or
+    /// cached under the asked-for root. `Ok(None)` = key
+    /// absent at that root. Self-verifies before returning,
+    /// cache hit or not.
+    pub async fn state_merkle_proof_for_root(
+        &self,
+        root: &str,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, super::merkle::InclusionProof)>, ProofForRootError> {
+        if let Some((tree, values)) = self.cached_proof_tree(root) {
+            return Self::proof_from_tree(&tree, &values, key)
+                .map_err(ProofForRootError::Internal);
+        }
+        let entries = self
+            .state_merkle_entries()
+            .await
+            .map_err(ProofForRootError::Internal)?;
+        let tree = super::merkle::MerkleTree::build(&entries);
+        let current = format!("0x{}", tree.root_hex());
+        if current != root {
+            return Err(ProofForRootError::Diverged { current });
+        }
+        let values: HashMap<String, Vec<u8>> = entries.iter().cloned().collect();
+        let out = Self::proof_from_tree(&tree, &values, key)
+            .map_err(ProofForRootError::Internal)?;
+        self.cache_proof_tree(root, tree, entries);
+        Ok(out)
+    }
+
+    fn proof_from_tree(
+        tree: &super::merkle::MerkleTree,
+        values: &HashMap<String, Vec<u8>>,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, super::merkle::InclusionProof)>, String> {
+        let Some(proof) = tree.proof(key) else {
+            return Ok(None);
+        };
+        let value = values
+            .get(key)
+            .cloned()
+            .ok_or_else(|| "merkle proof key vanished from entries".to_string())?;
+        if !super::merkle::verify_proof(&tree.root(), key, &value, &proof) {
+            return Err("merkle proof self-verification failed".to_string());
+        }
+        Ok(Some((value, proof)))
     }
 
     /// Inclusion proof for one canonical entry key
@@ -4590,18 +4859,10 @@ impl WorldState {
         let entries = self.state_merkle_entries().await?;
         let tree = super::merkle::MerkleTree::build(&entries);
         let root = format!("0x{}", tree.root_hex());
-        let Some(proof) = tree.proof(key) else {
-            return Ok((root, None));
-        };
-        let value = entries
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-            .ok_or_else(|| "merkle proof key vanished from entries".to_string())?;
-        if !super::merkle::verify_proof(&tree.root(), key, &value, &proof) {
-            return Err("merkle proof self-verification failed".to_string());
-        }
-        Ok((root, Some((value, proof))))
+        let values: HashMap<String, Vec<u8>> = entries.iter().cloned().collect();
+        let found = Self::proof_from_tree(&tree, &values, key)?;
+        self.cache_proof_tree(&root, tree, entries);
+        Ok((root, found))
     }
 
     async fn state_merkle_entries(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -4877,6 +5138,7 @@ impl WorldState {
             backend: Backend::Memory(Arc::new(Mutex::new(MemoryDb::default()))),
             tx_ctx: Arc::new(TxContext::default()),
             account_cache: Arc::new(super::state_cache::AccountReadCache::from_env()),
+            merkle_cache: Arc::new(std::sync::Mutex::new(MerkleProofCache::default())),
         };
         // Genesis block, height 0 (insert_block validation allows only this
         // height on an empty chain).
@@ -7204,27 +7466,30 @@ impl WorldState {
             return Err("persist_pending_op: module op contains NUL (\\u0000) character".to_string());
         }
         let op_id = op.id();
-        if let Some(db) = self.mem() {
-            let mut inserted = false;
-            {
-                let mut db = db.lock().unwrap();
-                if !db.pending_ops.contains_key(&op_id) {
+        // Mirror Postgres pool behavior (batch 35 ambient,
+        // batch 36 op-savepoint, batch 37 atomic): live insert
+        // + record into every snapshot a rollback would
+        // restore, so a newly admitted op survives ambient and
+        // non-ambient op rollbacks. The snapshot insert marks
+        // it dirty, so after a KV rollback the next persist
+        // writes it to disk. `inserted` is the LIVE result
+        // (first application); snapshot applications discard
+        // theirs.
+        let mut first = true;
+        let mut inserted = false;
+        if self
+            .admission_mutate(|db| {
+                let was_absent = !db.pending_ops.contains_key(&op_id);
+                if was_absent {
                     db.pending_ops.insert(op_id.clone(), op.clone());
-                    inserted = true;
                 }
-            }
-            // Mirror Postgres pool behavior (batch 35 ambient,
-            // batch 36 op-savepoint): record into every snapshot
-            // a rollback would restore, so a newly admitted op
-            // survives ambient and non-ambient op rollbacks. The
-            // snapshot insert marks it dirty, so after a KV
-            // rollback the next persist writes it to disk.
-            self.mirror_to_snapshots(|snapshot| {
-                snapshot
-                    .pending_ops
-                    .entry(op_id.clone())
-                    .or_insert_with(|| op.clone());
-            });
+                if first {
+                    inserted = was_absent;
+                    first = false;
+                }
+            })
+            .is_some()
+        {
             return Ok(inserted);
         }
         let pool = self
@@ -7286,23 +7551,19 @@ impl WorldState {
         if op_ids.is_empty() {
             return Ok(());
         }
-        if let Some(db) = self.mem() {
-            {
-                let mut db = db.lock().unwrap();
+        // Batch 36+37: delete live + in every rollback
+        // snapshot atomically. Before batch 36 only the memory
+        // ambient snapshot was updated: a KV ambient rollback
+        // resurrected pruned pending ops, and any op-savepoint
+        // rollback did too.
+        if self
+            .admission_mutate(|db| {
                 for id in op_ids {
                     db.pending_ops.remove(id);
                 }
-            }
-            // Batch 36: mirror the deletion into every rollback
-            // snapshot (ambient memory/KV + op-savepoint). Before
-            // this, only the memory ambient snapshot was updated:
-            // a KV ambient rollback resurrected pruned pending
-            // ops, and any op-savepoint rollback did too.
-            self.mirror_to_snapshots(|snapshot| {
-                for id in op_ids {
-                    snapshot.pending_ops.remove(id);
-                }
-            });
+            })
+            .is_some()
+        {
             return Ok(());
         }
         let pool = self
@@ -7842,21 +8103,17 @@ impl WorldState {
         round: u64,
         wal_json: &serde_json::Value,
     ) -> Result<(), String> {
-        if let Some(db) = self.mem() {
-            {
-                let mut db = db.lock().unwrap();
+        // WAL is documented to survive speculative rollbacks
+        // (batch 35 ambient memory/KV, batch 36 op-savepoint,
+        // batch 37 atomic): write live + every rollback
+        // snapshot; the insert marks it dirty for KV.
+        if self
+            .admission_mutate(|db| {
                 db.consensus_wal
                     .insert(node_id.to_string(), wal_json.clone());
-            }
-            // WAL is documented to survive speculative
-            // rollbacks (batch 35 ambient memory/KV, batch 36
-            // op-savepoint too): mirror into every rollback
-            // snapshot; the insert marks it dirty for KV.
-            self.mirror_to_snapshots(|snapshot| {
-                snapshot
-                    .consensus_wal
-                    .insert(node_id.to_string(), wal_json.clone());
-            });
+            })
+            .is_some()
+        {
             return Ok(());
         }
         let pool = self
@@ -10931,5 +11188,208 @@ mod batch36_tests {
             .unwrap();
         assert_eq!(root2, root);
         assert!(absent.is_none());
+    }
+}
+
+#[cfg(test)]
+mod batch37_tests {
+    use super::*;
+
+    fn op(nonce: u64) -> crate::core::module_log::ModuleOp {
+        crate::core::module_log::ModuleOp {
+            path: "/token/create".to_string(),
+            query: String::new(),
+            body: "{}".to_string(),
+            signer: "nusa1alice".to_string(),
+            pubkey: "0x00".to_string(),
+            nonce,
+            timestamp: 100,
+            signature: "0x00".to_string(),
+            chain_id: crate::core::nusa_tx::active_chain_id(),
+            pq_pubkey: None,
+            pq_signature: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_cache_serves_committed_root_after_state_moves() {
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1alice".to_string(), 12_345).await;
+        // Hash computation (as at block commit) populates cache.
+        let committed = state.module_state_hash().await.unwrap();
+        assert_eq!(state.merkle_proof_cache_stats().0, 1);
+
+        // Local state moves past the committed root.
+        state.set_balance("nusa1alice", 999).await;
+        assert_ne!(state.module_state_hash().await.unwrap(), committed);
+
+        // Proof for the committed root still served, from
+        // cache, with the COMMITTED value, verifying against
+        // the committed root.
+        let (value, proof) = state
+            .state_merkle_proof_for_root(&committed, "account/nusa1alice")
+            .await
+            .unwrap()
+            .expect("present at committed root");
+        assert_eq!(String::from_utf8(value.clone()).unwrap(), "12345|0|0");
+        let root_bytes: [u8; 32] = hex::decode(committed.trim_start_matches("0x"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(super::super::merkle::verify_proof(
+            &root_bytes,
+            "account/nusa1alice",
+            &value,
+            &proof
+        ));
+        let (_, hits, _) = state.merkle_proof_cache_stats();
+        assert!(hits >= 1, "served from cache, hits={}", hits);
+
+        // Absent key at cached root: None, not an error.
+        assert!(state
+            .state_merkle_proof_for_root(&committed, "account/nusa1nobody")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Unknown root + state elsewhere: fail-closed Diverged.
+        let bogus = format!("0x{}", "ab".repeat(32));
+        match state
+            .state_merkle_proof_for_root(&bogus, "account/nusa1alice")
+            .await
+        {
+            Err(ProofForRootError::Diverged { current }) => {
+                assert_eq!(current, state.module_state_hash().await.unwrap());
+            }
+            other => panic!("expected Diverged, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_cache_evicts_oldest_root_beyond_cap() {
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1alice".to_string(), 0).await;
+        let mut roots = Vec::new();
+        for i in 1..=(MERKLE_CACHE_MAX_ENTRIES as u128 + 2) {
+            state.set_balance("nusa1alice", i).await;
+            roots.push(state.module_state_hash().await.unwrap());
+        }
+        assert_eq!(
+            state.merkle_proof_cache_stats().0,
+            MERKLE_CACHE_MAX_ENTRIES
+        );
+        // Oldest root evicted and state has moved on: Diverged,
+        // never a proof against the wrong root.
+        match state
+            .state_merkle_proof_for_root(&roots[0], "account/nusa1alice")
+            .await
+        {
+            Err(ProofForRootError::Diverged { .. }) => {}
+            other => panic!("expected Diverged, got {:?}", other.map(|_| ())),
+        }
+        // Newest root still cached and servable.
+        assert!(state
+            .state_merkle_proof_for_root(roots.last().unwrap(), "account/nusa1alice")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn ambient_mirror_applies_while_inner_lock_held() {
+        // Batch 36 hole: mirror try_lock(inner) skipped when
+        // the ambient lock was held (with_db_unit body, begin/
+        // commit section). Batch 37: snapshot in std-mutex
+        // slot, mirror always applies.
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1alice".to_string(), 100).await;
+        state.begin_ambient_tx().await.unwrap();
+        state.set_balance("nusa1alice", 1).await;
+        let admitted = op(1);
+        {
+            // Hold the tokio ambient lock across the admission,
+            // exactly the contention that used to skip mirror.
+            let _held = state.tx_ctx.inner.lock().await;
+            assert!(state.persist_pending_op(&admitted).await.unwrap());
+            state
+                .save_consensus_wal("node1", 7, 0, &serde_json::json!({"locked": "0xabc"}))
+                .await
+                .unwrap();
+        }
+        state.rollback_ambient_tx().await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(100));
+        let pending = state.load_pending_ops().await.unwrap();
+        assert_eq!(pending.len(), 1, "admitted op survives ambient rollback");
+        assert_eq!(pending[0].id(), admitted.id());
+        assert!(state.load_consensus_wal("node1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn admission_racing_ambient_rollback_is_never_lost() {
+        // Admission (live + mirror) is atomic against
+        // rollback-restore: whichever side of the restore an
+        // admission lands, an acknowledged op is present after.
+        for round in 0..30u64 {
+            let state = WorldState::new_in_memory();
+            state.create_account("nusa1alice".to_string(), 100).await;
+            state.begin_ambient_tx().await.unwrap();
+            state.set_balance("nusa1alice", 1).await;
+            let admitted = op(round + 1);
+            let admit_state = state.clone();
+            let admit_op = admitted.clone();
+            let admit = tokio::spawn(async move {
+                admit_state.persist_pending_op(&admit_op).await.unwrap()
+            });
+            state.rollback_ambient_tx().await.unwrap();
+            assert!(admit.await.unwrap());
+            let pending = state.load_pending_ops().await.unwrap();
+            assert_eq!(pending.len(), 1, "round {} lost admitted op", round);
+            assert_eq!(pending[0].id(), admitted.id());
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_racing_op_savepoint_rollback_is_never_lost() {
+        for round in 0..30u64 {
+            let state = WorldState::new_in_memory();
+            state.create_account("nusa1alice".to_string(), 100).await;
+            let sp = state.begin_op_savepoint().await.unwrap();
+            state.set_balance("nusa1alice", 1).await;
+            let admitted = op(round + 1);
+            let admit_state = state.clone();
+            let admit_op = admitted.clone();
+            let admit = tokio::spawn(async move {
+                admit_state.persist_pending_op(&admit_op).await.unwrap()
+            });
+            state.rollback_op_savepoint(sp).await.unwrap();
+            assert!(admit.await.unwrap());
+            let pending = state.load_pending_ops().await.unwrap();
+            assert_eq!(pending.len(), 1, "round {} lost admitted op", round);
+            assert_eq!(pending[0].id(), admitted.id());
+        }
+    }
+
+    #[tokio::test]
+    async fn ambient_guard_drop_restores_while_inner_lock_held() {
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1alice".to_string(), 100).await;
+        let guard = state.begin_ambient_tx_guard().await.unwrap();
+        state.set_balance("nusa1alice", 1).await;
+        {
+            let _held = state.tx_ctx.inner.lock().await;
+            drop(guard);
+            // Restored synchronously from the std-mutex slot,
+            // without winning the contended tokio lock.
+            assert_eq!(state.get_balance("nusa1alice").await, Some(100));
+        }
+        // Marker cleanup (spawned rollback) eventually lands;
+        // a fresh ambient transaction can then begin.
+        for _ in 0..100 {
+            if state.begin_ambient_tx().await.is_ok() {
+                state.rollback_ambient_tx().await.unwrap();
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
     }
 }

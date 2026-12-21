@@ -250,6 +250,40 @@ pub struct BlockPayload {
     pub last_commit_votes: Vec<Vote>,
 }
 
+/// Batch 37: parse stored sync payloads into the contiguous
+/// prefix a syncing peer can actually apply. A corrupt stored
+/// payload used to be silently skipped (`filter_map(.ok())`),
+/// handing the peer a non-contiguous batch whose apply then
+/// failed on the gap with no trace on the serving node.
+/// Now: stop at the first corrupt (or height-mismatched)
+/// payload, return the prefix plus `(height, error)` so the
+/// caller logs it loudly; the peer syncs what is intact and
+/// the operator sees the corruption.
+fn parse_sync_payloads(
+    rows: Vec<(u128, serde_json::Value)>,
+) -> (Vec<BlockPayload>, Option<(u128, String)>) {
+    let mut blocks = Vec::with_capacity(rows.len());
+    for (height, value) in rows {
+        match serde_json::from_value::<BlockPayload>(value) {
+            Ok(payload) if payload.height as u128 == height => blocks.push(payload),
+            Ok(payload) => {
+                return (
+                    blocks,
+                    Some((
+                        height,
+                        format!(
+                            "stored payload height {} != row height {}",
+                            payload.height, height
+                        ),
+                    )),
+                );
+            }
+            Err(e) => return (blocks, Some((height, e.to_string()))),
+        }
+    }
+    (blocks, None)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum P2pMessage {
@@ -1939,14 +1973,35 @@ impl P2pNode {
                     self.on_vote(vote).await;
                 }
                 P2pMessage::GetBlocks { from_height } => {
-                    let blocks = self
+                    // Batch 37: load errors and corrupt stored
+                    // payloads are logged, never silently
+                    // skipped; only the contiguous intact
+                    // prefix is served (see parse_sync_payloads).
+                    let rows = match self
                         .state
                         .load_block_payloads(from_height as u128, MAX_SYNC_BLOCKS_PER_MSG as u32)
                         .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|(_, v)| serde_json::from_value::<BlockPayload>(v).ok())
-                        .collect::<Vec<_>>();
+                    {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            eprintln!(
+                                "⛔ GetBlocks from {}: load_block_payloads({}) failed: {}",
+                                remote, from_height, e
+                            );
+                            Vec::new()
+                        }
+                    };
+                    let (blocks, corrupt) = parse_sync_payloads(rows);
+                    if let Some((height, e)) = corrupt {
+                        eprintln!(
+                            "⛔ GetBlocks from {}: stored payload at height {} corrupt ({}); \
+                             serving {} intact block(s) before it",
+                            remote,
+                            height,
+                            e,
+                            blocks.len()
+                        );
+                    }
                     if !blocks.is_empty() {
                         self.send_to(conn_id, &P2pMessage::Blocks { blocks })
                             .await;
@@ -5074,5 +5129,56 @@ mod wave2_p0_regression_tests {
         // Re-importing same or older height must be rejected (anti-rollback).
         assert!(fresh.import_certified_snapshot(&snap).await.is_err());
         assert_eq!(state_a.latest_block().await.unwrap().height, 2);
+    }
+}
+
+#[cfg(test)]
+mod batch37_sync_payload_tests {
+    use super::*;
+
+    fn payload_json(height: u64) -> serde_json::Value {
+        serde_json::json!({
+            "height": height,
+            "hash": format!("0xhash{}", height),
+            "prev_hash": "0xprev",
+            "timestamp": 1,
+            "proposer": "nusa1proposer",
+            "round": 0,
+            "txs": [],
+            "precommits": [],
+        })
+    }
+
+    #[test]
+    fn sync_payloads_serve_contiguous_prefix_before_corrupt_row() {
+        // Batch 37: corrupt stored payload stops the batch
+        // (prefix only) and is reported, never silently
+        // skipped into a non-contiguous batch.
+        let rows = vec![
+            (1u128, payload_json(1)),
+            (2u128, serde_json::json!({"height": "corrupt"})),
+            (3u128, payload_json(3)),
+        ];
+        let (blocks, corrupt) = parse_sync_payloads(rows);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].height, 1);
+        let (height, _err) = corrupt.expect("corruption reported");
+        assert_eq!(height, 2);
+    }
+
+    #[test]
+    fn sync_payloads_height_mismatch_is_corruption() {
+        let rows = vec![(5u128, payload_json(6))];
+        let (blocks, corrupt) = parse_sync_payloads(rows);
+        assert!(blocks.is_empty());
+        assert_eq!(corrupt.expect("reported").0, 5);
+    }
+
+    #[test]
+    fn sync_payloads_all_intact_no_corruption() {
+        let rows = vec![(1u128, payload_json(1)), (2u128, payload_json(2))];
+        let (blocks, corrupt) = parse_sync_payloads(rows);
+        assert_eq!(blocks.len(), 2);
+        assert!(corrupt.is_none());
     }
 }

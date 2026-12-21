@@ -5242,13 +5242,14 @@ impl RpcServer {
     /// Batch 36: light-client Merkle inclusion proof for one
     /// canonical state key (`GET /v1/state/proof?key=...`).
     /// Read-only. Fail-closed against the COMMITTED root:
-    /// the proof is served only when the current state root
-    /// equals the `module_state_hash` stored in the tip block
-    /// payload — a node whose state has moved past its tip
-    /// (local execution between blocks, divergence) answers
-    /// 409 instead of handing out a proof against an
-    /// uncommitted root a light client cannot anchor to a
-    /// block. The client still verifies the proof against
+    /// the proof is served only for the `module_state_hash`
+    /// stored in the tip block payload — from the batch-37
+    /// per-root cache when present (correct even after local
+    /// state moved past the tip), otherwise built from
+    /// current state only if it is still at that root. A
+    /// node past its tip with no cached tree answers 409
+    /// instead of handing out a proof against an uncommitted
+    /// root a light client cannot anchor to a block. The client still verifies the proof against
     /// the root from a block header it trusts; `height` /
     /// `tip_hash` here only say which block to anchor to.
     ///
@@ -5307,21 +5308,32 @@ impl RpcServer {
                 "tip block payload carries no committed module_state_hash; proof unavailable"
                     .to_string(),
             ))?;
-        let (root, found) = self
+        // Batch 37: proof for the committed root exactly.
+        // Cache hit serves O(log n) even after local state
+        // moved past the tip (the proof anchors to the tip
+        // root either way); cache miss + state past the tip
+        // stays fail-closed 409, as batch 36.
+        let found = match self
             .state
-            .state_merkle_proof_with_value(key)
+            .state_merkle_proof_for_root(&committed, key)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        if root != committed {
-            return Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "current state root {} != committed tip root {} at height {}; \
-                     retry after the next block",
-                    root, committed, tip.height
-                ),
-            ));
-        }
+        {
+            Ok(found) => found,
+            Err(crate::core::state::ProofForRootError::Diverged { current }) => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "current state root {} != committed tip root {} at height {}; \
+                         retry after the next block",
+                        current, committed, tip.height
+                    ),
+                ));
+            }
+            Err(crate::core::state::ProofForRootError::Internal(e)) => {
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+            }
+        };
+        let root = committed.clone();
         let (value, proof) = found.ok_or((
             StatusCode::NOT_FOUND,
             format!("key not present in committed state at height {}", tip.height),
@@ -6520,9 +6532,25 @@ mod batch36_proof_tests {
             .unwrap_err();
         assert_eq!(status, warp::http::StatusCode::NOT_FOUND);
 
-        // State moves past the tip (local execution): 409, the
-        // proof is never served against an uncommitted root.
+        // Batch 37: state moves past the tip (local
+        // execution), but the committed tree is cached — the
+        // proof is still served, anchored to the committed
+        // root with the committed value, never the new one.
         state.set_balance("nusa1alice", 999).await;
+        let body = server
+            .state_proof_reply("account/nusa1alice")
+            .await
+            .unwrap();
+        assert_eq!(body["root"], root);
+        assert_eq!(body["value_utf8"], "12345|0|0");
+
+        // Once the committed tree is evicted from the bounded
+        // cache and state is past the tip: fail-closed 409
+        // again, never a proof against an uncommitted root.
+        for i in 0..8u128 {
+            state.set_balance("nusa1alice", 2_000 + i).await;
+            state.module_state_hash().await.unwrap();
+        }
         let (status, msg) = server
             .state_proof_reply("account/nusa1alice")
             .await

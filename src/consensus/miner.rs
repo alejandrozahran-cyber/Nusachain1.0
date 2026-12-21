@@ -252,7 +252,15 @@ impl Miner {
         // height (deterministic, same as consensus/producer apply).
         // Mining mode still executes module ops locally (phase 4
         // semantics); validator/* ops need the replicated log.
-        let _ = self.state.process_unbonding(block_number as u64).await;
+        // Batch 37: propagate like the consensus apply path
+        // (module_log `?`) — silently mining past a failed
+        // unbonding release diverges from nodes that applied
+        // it and leaves matured stake stuck with no trace.
+        // Returning Err rolls the whole round back.
+        self.state
+            .process_unbonding(block_number as u64)
+            .await
+            .map_err(|e| format!("process_unbonding at {}: {}", block_number, e))?;
         // Execute mempool transactions for real, in order.
         let transactions = self.mempool.get_transactions(1000).await;
         // Batch 7: same configured executor mode as BFT/producer apply.
