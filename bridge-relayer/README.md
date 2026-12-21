@@ -7,7 +7,7 @@ Zero-dependency Node.js (>= 18) relayer service for bridging verified canonical 
 1. Polls finalized EVM blocks via `eth_blockNumber` + `eth_getLogs` (with `EVM_CONFIRMATIONS` safety lag).
 2. Fetches the block's `stateRoot` and `receiptsRoot` via `eth_getBlockByNumber` and signs a v2 `ExternalHeader` commitment (`nusa-ext-header:v2`) with authorized committee Ed25519 keys.
 3. Builds the SHA-256 Merkle inclusion proof over asset-bound `ExternalLockEvent` leaves (`nusa-ext-lock:v2`).
-4. Signs both the bridge threshold claim (`nusa-bridge-claim:v2`, chain-qualified `claim_id = {externalChainId}:{txHash}:{logIndex}`) and the Nusa RPC envelope (`x-nusa-*`), submitting to `POST /bridge/deposit`.
+4. Signs both the bridge threshold claim (`nusa-bridge-claim:v3` (binds `from_address`; empty for mint/deposit), chain-qualified `claim_id = {externalChainId}:{txHash}:{logIndex}`) and the Nusa RPC envelope (`x-nusa-*`), submitting to `POST /bridge/deposit`.
 5. On the Nusa Chain side, `Withdraw` (`POST /bridge/withdraw`) is subject to `MAX_DAILY_BRIDGE_OUTFLOW` (default `1,000,000` whole tokens per asset per UTC day) and `MAX_CHECKPOINT_AGE_BLOCKS` (`1024`).
 
 ## Configuration

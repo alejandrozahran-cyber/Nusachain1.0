@@ -1,6 +1,6 @@
 # 💰 NUSA CHAIN - TOKENOMICS
 
-> **Status note (21 Dec 2026):** The figures below are design constants, not a live network. The hard cap is **decided: 19,000,000 NUSA** (Zahran, 21 Dec 2026; the floated 5,000,000 cap and 1,000,000 Satoshi-wallet burn were not adopted), enforced in code as `MAX_SUPPLY = 19_000_000 * 10^12` base units on every native mint path (genesis, BFT block reward, PoW miner, faucet) via the gate-4 supply invariant `total_minted <= MAX_SUPPLY`. Allocation/vesting below remain design figures pending final decisions. The dev-fund address below is a placeholder, there is **no 3-of-5 multisig** and no enforced vesting lock yet, and UBI identity verification via WorldID/Gitcoin Passport is **not integrated** (core stores a `proof_id`; sybil resistance currently depends on operator verification). See `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`) for current state.
+> **Status note (21 Dec 2026):** The figures below are design constants, not a live network. The hard cap is **decided: 19,000,000 NUSA** (Zahran, 21 Dec 2026; the floated 5,000,000 cap and 1,000,000 Satoshi-wallet burn were not adopted), enforced in code as `MAX_SUPPLY = 19_000_000 * 10^12` base units on every native mint path (genesis, BFT block reward, PoW miner, faucet) via the gate-4 supply invariant `total_minted <= MAX_SUPPLY`. Allocation/vesting below remain design figures pending final decisions. The dev-fund address below is a placeholder, there is **no 3-of-5 multisig** and no enforced vesting lock yet, and UBI identity verification via WorldID/Gitcoin Passport is **not integrated** and the provider choice is **pending Zahran's decision** (batch 23: operator verification is required by default — `UBI_REQUIRE_OPERATOR_VERIFY` defaults true and a self-supplied `proof_id` never self-verifies; sybil resistance depends on the operator registry until a provider is integrated). See `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`) for current state.
 
 ## 📊 Token Supply Overview
 
@@ -18,7 +18,7 @@
   - 30% of transaction fees
   - Smart contract deployment fees (1%)
 - **UBI Distribution:** 5 NUSA/verified person/day
-- **Verification:** WorldID or Gitcoin Passport (**planned, not integrated yet** — currently operator/`proof_id` based)
+- **Verification:** WorldID or Gitcoin Passport (**planned, not integrated yet**, provider decision pending — currently operator verification required by default, batch 23)
 
 ---
 
@@ -52,7 +52,7 @@
 - **Verification:** WorldID or Gitcoin Passport (**planned, not integrated yet**)
 - **Frequency:** Daily claims
 - **Limit:** One claim per 24 hours
-- **Sybil Protection:** Planned biometric verification (not integrated); today it depends on operator verification of `proof_id`
+- **Sybil Protection:** Planned biometric verification (not integrated); today operator verification is required by default (batch 23) and an invented `proof_id` cannot self-verify
 
 #### Economic Sustainability
 

@@ -24,7 +24,7 @@
 //   `operator`, bound to the signer), AND the body must carry at
 //   least `BRIDGE_THRESHOLD` (default 2) distinct Ed25519
 //   co-signatures from operators/validators over the canonical claim
-//   `nusa-bridge-claim:v1:{claim_id}:{recipient}:{amount}:{source_chain}`
+//   `nusa-bridge-claim:v3 (chain/action/tx/claim/recipient/from/amount/source, length-prefixed)`
 //   (see `core::auth::bridge_claim_message`). A single operator
 //   cannot mint/unlock alone. Processed `claim_id`s are persisted in
 //   the bridge snapshot; replaying a claim is rejected. This proves
@@ -816,7 +816,7 @@ pub struct MintWrappedRequest {
     #[serde(default)]
     pub source_chain: Option<String>,
     /// >= BRIDGE_THRESHOLD distinct operator/validator co-signatures
-    /// over `nusa-bridge-claim:v1:{claim_id}:{to_address}:{amount}:{source_chain}`.
+    /// over `nusa-bridge-claim:v3 (see core::auth::bridge_claim_message; unlock binds from_address)`.
     #[serde(default)]
     pub signatures: Vec<ClaimSignatureInput>,
     /// Phase 6: light-client proof bundle. Required when a trusted
@@ -846,7 +846,9 @@ pub struct BurnUnlockRequest {
     #[serde(default)]
     pub source_chain: Option<String>,
     /// >= BRIDGE_THRESHOLD distinct co-signatures over the claim
-    /// message (recipient = `to_address`).
+    /// message (recipient = `to_address`, batch 23: `from_address`
+    /// — the WNUSA holder debited — is bound into the signed
+    /// payload and cannot be swapped after signing).
     #[serde(default)]
     pub signatures: Vec<ClaimSignatureInput>,
     /// External chain proof of the burn event (required when a
@@ -1298,6 +1300,7 @@ impl BridgeService {
         tx_id: &str,
         claim_id: &str,
         recipient: &str,
+        from_address: &str,
         amount: u128,
         source_chain: &str,
         signatures: &[ClaimSignatureInput],
@@ -1329,6 +1332,7 @@ impl BridgeService {
             tx_id,
             claim_id,
             recipient,
+            from_address,
             amount,
             source_chain,
             &signed,
@@ -1607,6 +1611,8 @@ impl BridgeService {
             &req.tx_id,
             &claim_id,
             &req.to_address,
+            // Deposit debits no holder; sign the empty from.
+            "",
             amount,
             &claim_source,
             &req.signatures,
@@ -1862,7 +1868,7 @@ impl BridgeService {
     // Phase 5 authorization: submitting operator must be in
     // OPERATOR_ADDRESSES and the claim must carry >= BRIDGE_THRESHOLD
     // distinct operator/validator Ed25519 co-signatures over
-    // `nusa-bridge-claim:v1:{claim_id}:{to_address}:{amount}:{source_chain}`.
+    // `nusa-bridge-claim:v3 (see core::auth::bridge_claim_message; unlock binds from_address)`.
     // Amount must match the locked bookkeeping, the tx must still be
     // Locked (a second mint — double-mint — is rejected even with a
     // fresh claim id), and the claim id is consumed (replay rejected,
@@ -1915,6 +1921,8 @@ impl BridgeService {
             &req.tx_id,
             &claim_id,
             &req.to_address,
+            // Mint debits no holder; sign the empty from.
+            "",
             amount,
             &source_chain,
             &req.signatures,
@@ -2044,12 +2052,17 @@ impl BridgeService {
             .clone()
             .unwrap_or_else(|| format!("{}:unlock:{}", req.tx_id, amount));
         let source_chain = req.source_chain.clone().unwrap_or(default_source);
+        // Batch 23: from_address (the WNUSA holder to debit) is
+        // bound into the threshold claim payload, so signatures
+        // collected for one holder cannot be replayed with the
+        // holder swapped to someone else.
         Self::verify_claim(
             &data,
             "unlock",
             &req.tx_id,
             &claim_id,
             &req.to_address,
+            &req.from_address,
             amount,
             &source_chain,
             &req.signatures,
@@ -2275,7 +2288,23 @@ mod tests {
         amount: u128,
         source: &str,
     ) -> Vec<ClaimSignatureInput> {
-        let msg = auth::bridge_claim_message(action, tx_id, claim_id, recipient, amount, source);
+        // Fixture holder for unlock claims is "0xdest" (the minted
+        // WNUSA holder in these tests); mint/deposit sign empty.
+        let from = if action == "unlock" { "0xdest" } else { "" };
+        claim_sigs_from(action, tx_id, claim_id, recipient, from, amount, source)
+    }
+    fn claim_sigs_from(
+        action: &str,
+        tx_id: &str,
+        claim_id: &str,
+        recipient: &str,
+        from_address: &str,
+        amount: u128,
+        source: &str,
+    ) -> Vec<ClaimSignatureInput> {
+        let msg = auth::bridge_claim_message(
+            action, tx_id, claim_id, recipient, from_address, amount, source,
+        );
         [11u8, 12]
             .iter()
             .map(|seed| {
@@ -2480,6 +2509,80 @@ mod tests {
         );
     }
 
+    /// Batch 23: threshold signatures bind `from_address`. Sigs
+    /// collected for holder 0xdest cannot be replayed with
+    /// from_address swapped to another WNUSA holder (victim),
+    /// which previously burned the victim's WNUSA and unlocked
+    /// native to the recipient.
+    #[tokio::test]
+    async fn batch23_burn_unlock_holder_swap_after_signatures_rejected() {
+        setup_env();
+        let state = Arc::new(WorldState::new_in_memory());
+        state.set_balance("alice", 1_000).await;
+        let bridge = BridgeService::new(state.clone());
+        bridge.lock_assets(lock_req("txswap", "alice", 400)).await.unwrap();
+        let minted = bridge
+            .mint_wrapped(mint_req("txswap", "claim-swap-mint", "0xdest", 400))
+            .await
+            .unwrap();
+        // Victim also holds WNUSA (received half from 0xdest).
+        bridge
+            .tokens
+            .transfer_asset(WRAPPED_NATIVE_SYMBOL, "0xdest", "victim", 200)
+            .await
+            .unwrap();
+        assert_eq!(wnusa(&bridge, "victim").await, 200);
+        assert_eq!(wnusa(&bridge, "0xdest").await, 200);
+
+        // Committee signs unlock of 200 from 0xdest to alice;
+        // operator swaps the holder to victim.
+        let sigs = claim_sigs_from(
+            "unlock", "txswap", "claim-swap-unlock", "alice", "0xdest", 200, "Ethereum",
+        );
+        let err = bridge
+            .burn_and_unlock(BurnUnlockRequest {
+                tx_id: "txswap".to_string(),
+                from_address: "victim".to_string(),
+                to_address: "alice".to_string(),
+                amount: "200".to_string(),
+                wrapped_token_id: minted.wrapped_token_id.clone(),
+                operator: Some(addr(11)),
+                claim_id: Some("claim-swap-unlock".to_string()),
+                source_chain: Some("Ethereum".to_string()),
+                signatures: sigs.clone(),
+                light_client: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("signature"), "swap must fail signature check: {err}");
+        // Nothing moved: victim WNUSA, escrow and alice intact.
+        assert_eq!(wnusa(&bridge, "victim").await, 200);
+        assert_eq!(wnusa(&bridge, "0xdest").await, 200);
+        assert_eq!(state.get_balance(BRIDGE_ESCROW).await, Some(400));
+        assert_eq!(state.get_balance("alice").await, Some(600));
+
+        // The signed-for holder unlocks fine with the same claim
+        // (failed swap did not consume it).
+        let done = bridge
+            .burn_and_unlock(BurnUnlockRequest {
+                tx_id: "txswap".to_string(),
+                from_address: "0xdest".to_string(),
+                to_address: "alice".to_string(),
+                amount: "200".to_string(),
+                wrapped_token_id: minted.wrapped_token_id,
+                operator: Some(addr(11)),
+                claim_id: Some("claim-swap-unlock".to_string()),
+                source_chain: Some("Ethereum".to_string()),
+                signatures: sigs,
+                light_client: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(done.wrapped_burned, "200");
+        assert_eq!(wnusa(&bridge, "victim").await, 200);
+        assert_eq!(state.get_balance("alice").await, Some(800));
+    }
+
     fn mint_req(tx_id: &str, claim_id: &str, to: &str, amount: u128) -> MintWrappedRequest {
         MintWrappedRequest {
             tx_id: tx_id.to_string(),
@@ -2557,8 +2660,8 @@ mod tests {
                 operator: Some(addr(11)),
                 claim_id: Some("claim-w-unlock-mallory".to_string()),
                 source_chain: Some("Ethereum".to_string()),
-                signatures: claim_sigs(
-                    "unlock", "txw", "claim-w-unlock-mallory", "alice", 400, "Ethereum",
+                signatures: claim_sigs_from(
+                    "unlock", "txw", "claim-w-unlock-mallory", "alice", "mallory", 400, "Ethereum",
                 ),
                 light_client: None,
             })

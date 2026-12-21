@@ -2058,62 +2058,144 @@ impl RpcServer {
                                 ));
                             }
                         },
-                        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0) as u128,
+                        Some(serde_json::Value::Number(n)) => match n.as_u64() {
+                            Some(v) => v as u128,
+                            None => {
+                                return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                    warp::reply::json(&json!({"error": "invalid deploy fee"})),
+                                    warp::http::StatusCode::BAD_REQUEST,
+                                ));
+                            }
+                        },
                         _ => 0,
                     };
-                    if deploy_fee > 0 {
-                        let deployer = body
-                            .get("deployer")
-                            .and_then(|v| v.as_str())
-                            .or(signer_hdr.as_deref())
-                            .unwrap_or("");
-                        if deployer.is_empty() {
-                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                                warp::reply::json(&json!({"error": "deployer address required when fee > 0"})),
-                                warp::http::StatusCode::BAD_REQUEST,
-                            ));
-                        }
-                        if let Err(err) = wasm_state.apply_contract_deploy_fee(deployer, deploy_fee).await {
-                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                                warp::reply::json(&json!({"error": err})),
-                                warp::http::StatusCode::BAD_REQUEST,
-                            ));
-                        }
-                    }
-                    let mut vm = wasm_vm.lock().await;
-                    // Batch 19: content-derived id; reject the
-                    // crafted-collision case instead of persisting
-                    // bytecode the VM refused to store.
-                    let contract_id = match vm.deploy_contract_checked(bytecode.clone()) {
-                        Ok((id, _already)) => id,
+                    // Batch 23: the fee payer is the verified
+                    // signer, never a body-named third party.
+                    // Admission already enforces actor binding
+                    // (auth::actor_for_path v1/wasm/deploy); this
+                    // re-check is defense in depth so the handler
+                    // alone can never charge a victim.
+                    let payer = match resolve_deploy_payer(
+                        signer_hdr.as_deref(),
+                        body.get("deployer").and_then(|v| v.as_str()),
+                        deploy_fee,
+                    ) {
+                        Ok(payer) => payer,
                         Err(e) => {
                             return Ok::<_, warp::Rejection>(warp::reply::with_status(
                                 warp::reply::json(&json!({"error": e})),
-                                warp::http::StatusCode::CONFLICT,
+                                warp::http::StatusCode::FORBIDDEN,
                             ));
                         }
                     };
+                    // Validate BEFORE charging: compile + import
+                    // allowlist + collision + duplicate check.
+                    // Invalid bytecode and idempotent re-deploys
+                    // are never charged. The VM lock is held
+                    // across validate -> fee -> store -> persist
+                    // so the preview cannot race another deploy;
+                    // this route already holds the local-mutation
+                    // guard.
+                    let mut vm = wasm_vm.lock().await;
+                    let (contract_id, already_deployed) =
+                        match vm.preview_deploy(&bytecode) {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                let status = if e.contains("already exists") {
+                                    warp::http::StatusCode::CONFLICT
+                                } else {
+                                    warp::http::StatusCode::BAD_REQUEST
+                                };
+                                return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                    warp::reply::json(&json!({"error": e})),
+                                    status,
+                                ));
+                            }
+                        };
+                    if already_deployed {
+                        let commitment = format!(
+                            "0x{}",
+                            hex::encode(
+                                vm.get_contract_commitment(&contract_id)
+                                    .map(|bytes| bytes.to_vec())
+                                    .unwrap_or_default()
+                            )
+                        );
+                        return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&json!({
+                                "contract_id": contract_id,
+                                "commitment": commitment,
+                                "already_deployed": true,
+                                "fee_charged": "0",
+                                "replicated": false,
+                            })),
+                            warp::http::StatusCode::OK,
+                        ));
+                    }
+                    // Fee only after validation passed.
+                    let mut fee_cuts = (0u128, 0u128);
+                    if deploy_fee > 0 {
+                        let payer = payer.as_deref().unwrap_or_default();
+                        match wasm_state.apply_contract_deploy_fee(payer, deploy_fee).await {
+                            Ok(cuts) => fee_cuts = cuts,
+                            Err(err) => {
+                                return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                    warp::reply::json(&json!({"error": err})),
+                                    warp::http::StatusCode::BAD_REQUEST,
+                                ));
+                            }
+                        }
+                    }
+                    let refund_fee = |state: Arc<WorldState>, payer: Option<String>, cuts: (u128, u128)| async move {
+                        match payer {
+                            Some(payer) if cuts.0 + cuts.1 > 0 => state
+                                .refund_contract_deploy_fee(&payer, cuts.0, cuts.1)
+                                .await
+                                .map_err(|e| format!(" (additionally fee refund failed: {e})"))
+                                .err()
+                                .unwrap_or_default(),
+                            _ => String::new(),
+                        }
+                    };
+                    if let Err(e) = vm.deploy_contract_checked(bytecode.clone()) {
+                        let note = refund_fee(wasm_state.clone(), payer.clone(), fee_cuts).await;
+                        return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&json!({"error": format!("{e}{note}")})),
+                            warp::http::StatusCode::CONFLICT,
+                        ));
+                    }
                     let commitment_bytes = vm
                         .get_contract_commitment(&contract_id)
                         .map(|bytes| bytes.to_vec())
                         .unwrap_or_default();
-                    drop(vm);
-
                     if let Err(err) = wasm_state
                         .save_wasm_contract(&contract_id, &bytecode, &commitment_bytes)
                         .await
                     {
+                        // Persist failed after the fee: remove the
+                        // in-memory contract and refund in full.
+                        vm.remove_contract(&contract_id);
+                        let note = refund_fee(wasm_state.clone(), payer.clone(), fee_cuts).await;
                         return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&json!({"error": err})),
+                            warp::reply::json(&json!({"error": format!("{err}{note}")})),
                             warp::http::StatusCode::INTERNAL_SERVER_ERROR,
                         ));
                     }
+                    drop(vm);
 
                     let commitment = format!("0x{}", hex::encode(&commitment_bytes));
                     Ok::<_, warp::Rejection>(warp::reply::with_status(
                         warp::reply::json(&json!({
                             "contract_id": contract_id,
                             "commitment": commitment,
+                            "already_deployed": false,
+                            "fee_charged": deploy_fee.to_string(),
+                            // Batch 23: this route remains
+                            // local-only (not a replicated module
+                            // op); use POST /wasm/deploy for a
+                            // replicated deploy. Stated in-band
+                            // instead of silently diverging.
+                            "replicated": false,
                         })),
                         warp::http::StatusCode::OK,
                     ))
@@ -4072,10 +4154,39 @@ impl RpcServer {
             .and_then(move |signer_hdr: Option<String>, req: WasmDeployRequest| {
                 let server = server_wasm_deploy.clone();
                 async move {
-                    // Batch 19: validate + duplicate-check BEFORE
-                    // charging any deploy fee. Invalid payloads
-                    // and idempotent re-deploys are never charged,
-                    // identically on every replica.
+                    // Batch 19/23: validate (compile + imports +
+                    // duplicate) BEFORE charging any deploy fee,
+                    // and the payer is the verified signer —
+                    // never a body-named third party. Invalid
+                    // payloads and idempotent re-deploys are
+                    // never charged, identically on every replica.
+                    // If the deploy then fails after the fee
+                    // (persist), the fee is refunded in full;
+                    // in replicated execution the per-op
+                    // savepoint would roll it back regardless.
+                    let fee: u128 = match req.fee.as_deref() {
+                        None => 0,
+                        Some(fee_str) => match fee_str.trim().parse::<u128>() {
+                            Ok(fee) => fee,
+                            Err(_) => {
+                                return Ok::<_, warp::Rejection>(warp::reply::json(
+                                    &serde_json::json!({"success": false, "error": "invalid deploy fee"}),
+                                ));
+                            }
+                        },
+                    };
+                    let payer = match resolve_deploy_payer(
+                        signer_hdr.as_deref(),
+                        req.deployer.as_deref(),
+                        fee,
+                    ) {
+                        Ok(payer) => payer,
+                        Err(e) => {
+                            return Ok::<_, warp::Rejection>(warp::reply::json(
+                                &serde_json::json!({"success": false, "error": e}),
+                            ));
+                        }
+                    };
                     let already_deployed = match server.wasm_rpc.deploy_preview(&req.code).await {
                         Ok((_id, already)) => already,
                         Err(e) => {
@@ -4084,32 +4195,37 @@ impl RpcServer {
                             ));
                         }
                     };
-                    if !already_deployed {
-                        if let Some(fee_str) = req.fee.as_deref() {
-                          match fee_str.trim().parse::<u128>() {
-                              Ok(fee) if fee > 0 => {
-                                  let deployer = req
-                                      .deployer
-                                      .as_deref()
-                                      .or(signer_hdr.as_deref())
-                                      .unwrap_or("");
-                                  if deployer.is_empty() {
-                                      return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "deployer address required when fee > 0"})));
-                                  }
-                                  if let Err(e) = server.state.apply_contract_deploy_fee(deployer, fee).await {
-                                      return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": e})));
-                                  }
-                              }
-                              Ok(_) => {}
-                              Err(_) => {
-                                  return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "invalid deploy fee"})));
-                              }
-                          }
+                    let mut fee_cuts = (0u128, 0u128);
+                    if !already_deployed && fee > 0 {
+                        let payer = payer.as_deref().unwrap_or_default();
+                        match server.state.apply_contract_deploy_fee(payer, fee).await {
+                            Ok(cuts) => fee_cuts = cuts,
+                            Err(e) => {
+                                return Ok::<_, warp::Rejection>(warp::reply::json(
+                                    &serde_json::json!({"success": false, "error": e}),
+                                ));
+                            }
                         }
                     }
                     match server.wasm_rpc.deploy_contract(req.code).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => {
+                            let mut note = String::new();
+                            if let Some(payer) = payer.as_deref() {
+                                if fee_cuts.0 + fee_cuts.1 > 0 {
+                                    if let Err(re) = server
+                                        .state
+                                        .refund_contract_deploy_fee(payer, fee_cuts.0, fee_cuts.1)
+                                        .await
+                                    {
+                                        note = format!(" (additionally fee refund failed: {re})");
+                                    }
+                                }
+                            }
+                            Ok(warp::reply::json(
+                                &serde_json::json!({"success": false, "error": format!("{e}{note}")}),
+                            ))
+                        }
                     }
                 }
             });
@@ -5025,6 +5141,43 @@ fn cors_preflight_response(
         })
 }
 
+/// Batch 23: resolve who pays a wasm deploy fee. The payer is
+/// always the verified signer: a body `deployer` naming anyone
+/// else is rejected (victim fee drain), and a fee with no signer
+/// is rejected fail-closed. Returns `None` when no fee is due.
+pub(crate) fn resolve_deploy_payer(
+    signer: Option<&str>,
+    deployer: Option<&str>,
+    fee: u128,
+) -> Result<Option<String>, String> {
+    let signer = signer.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let deployer = deployer.map(|s| s.trim()).filter(|s| !s.is_empty());
+    if let Some(deployer) = deployer {
+        match signer {
+            Some(signer) if signer == deployer => {}
+            Some(signer) => {
+                return Err(format!(
+                    "deployer {deployer} does not match signer {signer}:                      deploy fee can only be charged to the signer"
+                ));
+            }
+            None => {
+                return Err(
+                    "deployer named but no verified signer: deploy fee payer must sign"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if fee > 0 {
+        match signer {
+            Some(signer) => Ok(Some(signer.to_string())),
+            None => Err("verified signer required when deploy fee > 0".to_string()),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
 pub(crate) fn should_persist_module_states(
     method: &str,
     path: &str,
@@ -5377,6 +5530,32 @@ mod wave1_p0_regression_tests {
         .unwrap()
         .unwrap_err();
         assert!(err.contains("wasm"));
+    }
+
+    /// Batch 23: a deploy fee can only ever be charged to the
+    /// verified signer — naming a victim as `deployer` (the old
+    /// /v1/wasm/deploy drain) is rejected, as is a fee with no
+    /// signer at all.
+    #[test]
+    fn batch23_deploy_payer_is_signer_victim_cannot_be_charged() {
+        // Victim named, attacker signs: rejected.
+        assert!(resolve_deploy_payer(Some("nusa1attacker"), Some("nusa1victim"), 100).is_err());
+        // Victim named, nobody signs: rejected.
+        assert!(resolve_deploy_payer(None, Some("nusa1victim"), 100).is_err());
+        // Fee with no signer/deployer: rejected fail-closed.
+        assert!(resolve_deploy_payer(None, None, 100).is_err());
+        // Signer pays when deployer absent or equal to signer.
+        assert_eq!(
+            resolve_deploy_payer(Some("nusa1alice"), None, 100).unwrap(),
+            Some("nusa1alice".to_string())
+        );
+        assert_eq!(
+            resolve_deploy_payer(Some("nusa1alice"), Some("nusa1alice"), 100).unwrap(),
+            Some("nusa1alice".to_string())
+        );
+        // No fee: no payer, but a mismatched deployer still fails.
+        assert_eq!(resolve_deploy_payer(Some("nusa1alice"), None, 0).unwrap(), None);
+        assert!(resolve_deploy_payer(Some("nusa1alice"), Some("nusa1victim"), 0).is_err());
     }
 
     #[tokio::test]

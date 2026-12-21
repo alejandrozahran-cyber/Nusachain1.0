@@ -129,6 +129,7 @@ describe("bridge-relayer primitives", () => {
       "dep-relayer-1",
       `eth-sepolia:${parsed.event.event_id}`,
       alice,
+      "",
       "250000000",
       "Ethereum#USDC",
     );

@@ -30,8 +30,13 @@ console.log(JSON.stringify({pubkey:'0x'+pub.toString('hex'),signature:'0x'+sig.t
         raise RuntimeError("node sign failed: " + out.stderr)
     return json.loads(out.stdout)
 
-def claim_sigs(claim_id, recipient, amount, source_chain, signers):
-    msg = f"nusa-bridge-claim:v1:{claim_id}:{recipient}:{amount}:{source_chain}".encode()
+def claim_sigs(action, tx_id, claim_id, recipient, from_address, amount, source_chain, signers):
+    # v3 claim (batch 23): length-prefixed, binds from_address
+    # (empty for mint). Chain id = MAINNET_CHAIN_ID default.
+    def lp(x): return f"{len(x.encode())}:{x}"
+    msg = ("nusa-bridge-claim:v3\n1313376900\n" + "\n".join(
+        [lp(action), lp(tx_id), lp(claim_id), lp(recipient), lp(from_address),
+         str(amount), lp(source_chain)]) + "\n").encode()
     sigs = []
     for name in signers:
         s = ed25519_sign(KEYS[name], msg)
@@ -143,7 +148,7 @@ def main():
         "to_chain": "Ethereum", "to_address": ADDR["bob"],
         "amount": "100000000000", "token": "NUSA"}, "bridge/lock")
     bob_before = h.balance(ports[0], ADDR["bob"])
-    one = claim_sigs("p5-claim-1", ADDR["bob"], "100000000000", "NUSA", ["alice"])
+    one = claim_sigs("mint", "p5-bridge-1", "p5-claim-1", ADDR["bob"], "", "100000000000", "NUSA", ["alice"])
     code, resp, _ = signed_op(ports[0], "alice", "/bridge/mint",
         {"tx_id": "p5-bridge-1", "to_chain": "Ethereum", "to_address": ADDR["bob"],
          "amount": "100000000000", "operator": ADDR["alice"],
@@ -152,7 +157,7 @@ def main():
     check("bridge mint single-signature rejected (threshold 2)",
           isinstance(resp, dict) and bool(resp.get("error")),
           f"code={code} resp={json.dumps(resp)[:200]}")
-    two = claim_sigs("p5-claim-1", ADDR["bob"], "100000000000", "NUSA",
+    two = claim_sigs("mint", "p5-bridge-1", "p5-claim-1", ADDR["bob"], "", "100000000000", "NUSA",
                      ["alice", "bob"])
     op(ports[1], "alice", "/bridge/mint",
        {"tx_id": "p5-bridge-1", "to_chain": "Ethereum", "to_address": ADDR["bob"],
@@ -160,7 +165,7 @@ def main():
         "claim_id": "p5-claim-1", "source_chain": "NUSA", "signatures": two},
        "bridge/mint 2-of-2 threshold")
     # Mint creates wrapped bookkeeping; burn/unlock releases native.
-    unlock_sigs = claim_sigs("p5-claim-unlock-1", ADDR["bob"],
+    unlock_sigs = claim_sigs("unlock", "p5-bridge-1", "p5-claim-unlock-1", ADDR["bob"], ADDR["bob"],
                              "100000000000", "Ethereum", ["alice", "bob"])
     op(ports[2], "alice", "/bridge/burn",
        {"tx_id": "p5-bridge-1", "from_address": ADDR["bob"],

@@ -100,6 +100,54 @@ pub const WASM_STORAGE_STATE_KEY: &str = "wasm-storage";
 pub const WASM_RPC_REGISTRY_STATE_KEY: &str = "wasm-rpc-registry";
 pub const LOCAL_ONLY_MODULE_STATE_KEYS: &[&str] = &[WASM_STORAGE_STATE_KEY];
 
+/// Batch 23: UBI self-verification is OFF by default. A claimant
+/// supplying an invented `proof_id` (any string >= 6 chars labelled
+/// worldid/gitcoin) is NOT verification — no external provider is
+/// checked anywhere in this codebase, and the choice of a real
+/// provider (World ID / Gitcoin Passport / operator registry) is
+/// still pending Zahran's decision. Until then the only path into
+/// the verified registry is operator verification (`/ubi/verify`,
+/// operator role + signer binding), so `UBI_REQUIRE_OPERATOR_VERIFY`
+/// defaults to true. Only an explicit `false` re-enables the legacy
+/// self-verify path, and only outside production
+/// (`NUSA_NETWORK=mainnet|testnet` or `NUSA_PRODUCTION=true|1`
+/// clamp it back to true, mirroring the batch-22 stake/block-time
+/// production floors). Bound into the consensus config hash.
+pub fn resolve_ubi_require_operator_verify(raw: Option<&str>, production: bool) -> bool {
+    if production {
+        return true;
+    }
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("false")
+    )
+}
+
+/// Whether this process runs with a production marker (same
+/// definition as the batch-22 floors).
+pub fn production_env() -> bool {
+    std::env::var("NUSA_NETWORK")
+        .map(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("mainnet") || v.eq_ignore_ascii_case("testnet")
+        })
+        .unwrap_or(false)
+        || std::env::var("NUSA_PRODUCTION")
+            .map(|v| {
+                let v = v.trim();
+                v.eq_ignore_ascii_case("true") || v == "1"
+            })
+            .unwrap_or(false)
+}
+
+/// Effective `UBI_REQUIRE_OPERATOR_VERIFY` for this process.
+pub fn ubi_require_operator_verify() -> bool {
+    resolve_ubi_require_operator_verify(
+        std::env::var("UBI_REQUIRE_OPERATOR_VERIFY").ok().as_deref(),
+        production_env(),
+    )
+}
+
 /// Overflow-safe percentage `(amount * pct) / 100`.
 pub fn pct_of(amount: u128, pct: u128) -> u128 {
     (amount / 100)
@@ -900,6 +948,125 @@ impl WorldState {
             }
         }
     }
+
+    /// Batch 23: per-module-op savepoint. Opened by
+    /// `module_log::execute_module_ops` AFTER the op nonce is
+    /// claimed and BEFORE the handler runs, so a handler that
+    /// moves funds / writes registry or nullifier state and then
+    /// returns an error is rolled back in full (balances,
+    /// account nonces/sequences, module_state snapshots incl.
+    /// shielded nullifiers and the wasm registry row, stakes,
+    /// governance rows written through WorldState) while the
+    /// claimed auth nonce stays consumed — a same-op retry is a
+    /// replay rejection, never a double-pay, and a fresh-nonce
+    /// retry re-executes from the rolled-back state.
+    ///
+    /// Postgres inside the ambient block transaction: a real
+    /// `SAVEPOINT`. Postgres with no ambient transaction (direct
+    /// execution outside a block): the savepoint owns an ambient
+    /// transaction, committed on release / rolled back on
+    /// failure. In-memory backend: a `MemoryDb` clone (the same
+    /// mechanism its ambient transaction uses).
+    pub async fn begin_op_savepoint(&self) -> Result<OpSavepoint, String> {
+        match &self.backend {
+            Backend::Memory(db) => Ok(OpSavepoint {
+                kind: OpSavepointKind::Memory(Box::new(db.lock().unwrap().clone())),
+            }),
+            Backend::Pg(_) => {
+                if self.ambient_tx_active() {
+                    let sp = format!(
+                        "nusa_op_sp_{}",
+                        self.tx_ctx.savepoint_seq.fetch_add(1, Ordering::SeqCst)
+                    );
+                    let mut guard = self.tx_ctx.inner.lock().await;
+                    let tx = match guard.as_mut() {
+                        Some(AmbientTx::Pg(tx)) => tx,
+                        _ => return Err("ambient transaction vanished".to_string()),
+                    };
+                    sqlx::query(&format!("SAVEPOINT {}", sp))
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(|e| format!("op savepoint: {}", e))?;
+                    Ok(OpSavepoint {
+                        kind: OpSavepointKind::PgSavepoint(sp),
+                    })
+                } else {
+                    self.begin_ambient_tx().await?;
+                    Ok(OpSavepoint {
+                        kind: OpSavepointKind::PgOwnedTx,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Handler succeeded: keep its effects (release the
+    /// savepoint / commit the owned transaction / drop the
+    /// memory snapshot).
+    pub async fn release_op_savepoint(&self, sp: OpSavepoint) -> Result<(), String> {
+        match sp.kind {
+            OpSavepointKind::Memory(_) => Ok(()),
+            OpSavepointKind::PgOwnedTx => self.commit_ambient_tx().await,
+            OpSavepointKind::PgSavepoint(name) => {
+                let mut guard = self.tx_ctx.inner.lock().await;
+                let tx = match guard.as_mut() {
+                    Some(AmbientTx::Pg(tx)) => tx,
+                    _ => return Err("ambient transaction vanished".to_string()),
+                };
+                sqlx::query(&format!("RELEASE SAVEPOINT {}", name))
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| format!("release op savepoint: {}", e))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Handler failed: undo every WorldState effect since
+    /// [`Self::begin_op_savepoint`]. In-memory module-handler
+    /// state is NOT touched here — the caller reloads it via the
+    /// restore hook from the post-rollback snapshots.
+    pub async fn rollback_op_savepoint(&self, sp: OpSavepoint) -> Result<(), String> {
+        let result = match sp.kind {
+            OpSavepointKind::Memory(snapshot) => {
+                if let Backend::Memory(db) = &self.backend {
+                    *db.lock().unwrap() = *snapshot;
+                }
+                Ok(())
+            }
+            OpSavepointKind::PgOwnedTx => self.rollback_ambient_tx().await,
+            OpSavepointKind::PgSavepoint(name) => {
+                let mut guard = self.tx_ctx.inner.lock().await;
+                let tx = match guard.as_mut() {
+                    Some(AmbientTx::Pg(tx)) => tx,
+                    _ => return Err("ambient transaction vanished".to_string()),
+                };
+                sqlx::query(&format!("ROLLBACK TO SAVEPOINT {}", name))
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| format!("rollback to op savepoint: {}", e))?;
+                sqlx::query(&format!("RELEASE SAVEPOINT {}", name))
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| format!("release op savepoint: {}", e))?;
+                Ok(())
+            }
+        };
+        self.invalidate_account_cache();
+        result
+    }
+}
+
+/// Handle from [`WorldState::begin_op_savepoint`]; must be
+/// released or rolled back exactly once.
+pub struct OpSavepoint {
+    kind: OpSavepointKind,
+}
+
+enum OpSavepointKind {
+    Memory(Box<MemoryDb>),
+    PgSavepoint(String),
+    PgOwnedTx,
 }
 
 // Ambient-aware query execution: a query built anywhere in this
@@ -2312,11 +2479,69 @@ impl WorldState {
             }
         }
         if ubi_cut > 0 {
-            let mut tok = self.load_tokenomics_state().await?;
-            tok.total_ubi_funded = tok.total_ubi_funded.saturating_add(ubi_cut);
-            self.save_tokenomics_state(&tok).await?;
+            let booked = async {
+                let mut tok = self.load_tokenomics_state().await?;
+                tok.total_ubi_funded = tok.total_ubi_funded.saturating_add(ubi_cut);
+                self.save_tokenomics_state(&tok).await
+            }
+            .await;
+            if let Err(e) = booked {
+                // Batch 23: never keep a fee whose bookkeeping
+                // failed — refund both cuts before reporting.
+                let _ = self
+                    .refund_contract_deploy_fee(deployer, ubi_cut, treasury_cut)
+                    .await;
+                return Err(e);
+            }
         }
         Ok((ubi_cut, treasury_cut))
+    }
+
+    /// Batch 23: reverse a deploy fee charged by
+    /// [`Self::apply_contract_deploy_fee`] when the deploy then
+    /// fails (persist/collision): treasury cut and UBI cut return
+    /// to the deployer and `total_ubi_funded` is un-booked, so a
+    /// failed deploy costs the deployer nothing. Best-effort per
+    /// leg with the first error reported; legs that succeeded are
+    /// not re-charged.
+    pub async fn refund_contract_deploy_fee(
+        &self,
+        deployer: &str,
+        ubi_cut: u128,
+        treasury_cut: u128,
+    ) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
+        if treasury_cut > 0 {
+            if let Err(e) = self
+                .transfer_balance(TREASURY_ACCOUNT, deployer, treasury_cut)
+                .await
+            {
+                first_err.get_or_insert(e);
+            }
+        }
+        if ubi_cut > 0 {
+            match self
+                .transfer_balance(UBI_POOL_ACCOUNT, deployer, ubi_cut)
+                .await
+            {
+                Ok(_) => {
+                    if let Ok(mut tok) = self.load_tokenomics_state().await {
+                        tok.total_ubi_funded =
+                            tok.total_ubi_funded.saturating_sub(ubi_cut);
+                        if let Err(e) = self.save_tokenomics_state(&tok).await {
+                            first_err.get_or_insert(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Public supply & emission metrics computed deterministically from `WorldState`.
@@ -2470,12 +2695,14 @@ impl WorldState {
         }
         let mut ubi = self.load_ubi_state().await?;
         if !ubi.verified_identities.contains_key(addr) {
-            let require_op = std::env::var("UBI_REQUIRE_OPERATOR_VERIFY")
-                .map(|v| v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-            if require_op {
+            // Batch 23: default operator-verify required; a
+            // self-supplied proof_id is never accepted unless an
+            // operator explicitly opted out outside production
+            // (see resolve_ubi_require_operator_verify).
+            if ubi_require_operator_verify() {
                 return Err(
-                    "Account is not verified in UBI registry (operator verification required)"
+                    "Account is not verified in UBI registry (operator verification required; \
+                     self-supplied proof_id is not accepted)"
                         .to_string(),
                 );
             }
@@ -7556,6 +7783,83 @@ mod phase6_state_tests {
             .unwrap();
         assert_eq!(res2["claim_count"], serde_json::json!(2));
         assert_eq!(state.get_balance("nusa1alice").await, Some(10 * NUSA_UNIT));
+    }
+
+    /// Batch 23: UBI Sybil drain closed by default — an invented
+    /// self-supplied proof_id no longer self-verifies; only the
+    /// operator-verify path (`ubi_verify_identity`, operator role
+    /// at the RPC layer) admits an account. Provider choice
+    /// (World ID/Gitcoin/registry) remains pending Zahran; no
+    /// external provider is checked in code.
+    #[tokio::test]
+    async fn batch23_ubi_self_verify_rejected_by_default_operator_path_works() {
+        // Resolution rules (pure, no env mutation).
+        assert!(resolve_ubi_require_operator_verify(None, false), "default true");
+        assert!(resolve_ubi_require_operator_verify(Some("true"), false));
+        assert!(resolve_ubi_require_operator_verify(Some("garbage"), false));
+        assert!(!resolve_ubi_require_operator_verify(Some("false"), false), "dev opt-out");
+        assert!(
+            resolve_ubi_require_operator_verify(Some("false"), true),
+            "production clamps opt-out"
+        );
+
+        let state = WorldState::new_in_memory();
+        state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
+        state.add_balance(UBI_POOL_ACCOUNT, 100 * NUSA_UNIT).await.unwrap();
+
+        // Invented proof_id, plausible provider label: rejected,
+        // pool untouched, account not registered.
+        let err = state
+            .ubi_claim(
+                "nusa1sybil",
+                Some("worldid"),
+                Some("invented-proof-123456"),
+                1_700_000_000,
+                1,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("operator verification required"), "{err}");
+        assert_eq!(state.get_balance("nusa1sybil").await, None);
+        assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(100 * NUSA_UNIT));
+        let ubi = state.load_ubi_state().await.unwrap();
+        assert!(!ubi.verified_identities.contains_key("nusa1sybil"));
+
+        // Operator verify path remains: register, then claim.
+        state
+            .ubi_verify_identity("nusa1sybil", "registry", "operator-checked-001", 1_700_000_010)
+            .await
+            .unwrap();
+        let res = state
+            .ubi_claim("nusa1sybil", None, None, 1_700_000_020, 2)
+            .await
+            .unwrap();
+        assert_eq!(res["amount"], serde_json::json!((5 * NUSA_UNIT).to_string()));
+        assert_eq!(state.get_balance("nusa1sybil").await, Some(5 * NUSA_UNIT));
+    }
+
+    /// Batch 23: a deploy fee refunded after a failed deploy
+    /// returns both cuts and un-books total_ubi_funded.
+    #[tokio::test]
+    async fn batch23_deploy_fee_refund_restores_balances_and_bookkeeping() {
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1deployer".to_string(), 100 * NUSA_UNIT).await;
+        state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
+        state.create_account(TREASURY_ACCOUNT.to_string(), 0).await;
+        let (ubi_cut, treasury_cut) = state
+            .apply_contract_deploy_fee("nusa1deployer", 100 * NUSA_UNIT)
+            .await
+            .unwrap();
+        assert_eq!(state.get_balance("nusa1deployer").await, Some(0));
+        state
+            .refund_contract_deploy_fee("nusa1deployer", ubi_cut, treasury_cut)
+            .await
+            .unwrap();
+        assert_eq!(state.get_balance("nusa1deployer").await, Some(100 * NUSA_UNIT));
+        assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(0));
+        assert_eq!(state.get_balance(TREASURY_ACCOUNT).await, Some(0));
+        let tok = state.load_tokenomics_state().await.unwrap();
+        assert_eq!(tok.total_ubi_funded, 0);
     }
 
     /// Batch 7: account read cache never serves stale balances —

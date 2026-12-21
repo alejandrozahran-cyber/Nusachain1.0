@@ -230,6 +230,9 @@ impl BlockProducer {
         // transaction. Any failure (including NUSA_FAIL_APPLY_AT
         // injection) or crash before commit leaves no partial
         // state; txs/ops stay queued.
+        // Batch 23: same hook also serves per-op savepoint
+        // rollback inside execute_block_effects.
+        let hook_for_ops = hook.clone();
         let applied = crate::core::module_log::with_block_tx(
             &state,
             hook.as_ref(),
@@ -242,9 +245,10 @@ impl BlockProducer {
                 // txs, module ops (execute_block_effects). Block
                 // hash commits successful txs + all module op ids,
                 // as phase 4.
-                let outcome = crate::core::module_log::execute_block_effects_with_context(
+                let outcome = crate::core::module_log::execute_block_effects_with_context_and_hook(
                     &apply_state,
                     module_dispatch.as_ref(),
+                    hook_for_ops.as_ref(),
                     &transactions,
                     &module_ops,
                     block_number as u64,

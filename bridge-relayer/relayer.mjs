@@ -135,24 +135,29 @@ export function verifyMerkleProof(chainId, event, proof, eventsRoot) {
 }
 
 /**
- * Domain-separated v2 bridge claim message matching `src/core/auth.rs`.
+ * Domain-separated v3 bridge claim message matching `src/core/auth.rs`.
+ * Batch 23 binds `fromAddress` (the holder debited by an unlock;
+ * empty string for mint/deposit) so signatures cannot be replayed
+ * with the holder swapped.
  */
 export function bridgeClaimMessage(
   action,
   txId,
   claimId,
   recipient,
+  fromAddress,
   amount,
   sourceChain,
   chainId = DEFAULT_CHAIN_ID,
 ) {
   const bLen = (s) => Buffer.byteLength(s, "utf8");
   return (
-    `nusa-bridge-claim:v2\n${chainId >>> 0}\n` +
+    `nusa-bridge-claim:v3\n${chainId >>> 0}\n` +
     `${bLen(action)}:${action}\n` +
     `${bLen(txId)}:${txId}\n` +
     `${bLen(claimId)}:${claimId}\n` +
     `${bLen(recipient)}:${recipient}\n` +
+    `${bLen(fromAddress)}:${fromAddress}\n` +
     `${BigInt(amount).toString()}\n` +
     `${bLen(sourceChain)}:${sourceChain}\n`
   );
@@ -164,6 +169,7 @@ export function signBridgeClaim(keypair, params) {
     params.txId,
     params.claimId,
     params.recipient,
+    params.fromAddress ?? "",
     params.amount,
     params.sourceChain,
     params.chainId ?? DEFAULT_CHAIN_ID,

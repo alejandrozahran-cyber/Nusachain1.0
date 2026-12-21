@@ -68,6 +68,19 @@
 //! mutations must take [`local_mutation_guard`] or they would join
 //! the block transaction.
 //!
+//! Batch 23: per-op savepoint inside that transaction. Each op's
+//! handler runs after its nonce claim inside
+//! `WorldState::begin_op_savepoint` (PG `SAVEPOINT` / memory
+//! clone); a failed receipt rolls back all of that op's effects
+//! (balances, module snapshots incl. nullifiers/registries,
+//! stakes) and reloads in-memory handler state via the restore
+//! hook, while the nonce stays consumed. A handler that
+//! transfers then errors therefore cannot leave a partial
+//! commit that a retry would double-pay. Handlers whose error
+//! return is a terminal state change (governance rejection +
+//! escrow refund) return success instead, so their effects are
+//! kept deliberately.
+//!
 //! Replicated paths: token, nft, marketplace, dex, lending,
 //! stablecoin, bridge, governance, rollups, gamefi, oracle,
 //! validator, shielded (phase 6 fixed-denomination pool; its
@@ -843,6 +856,35 @@ pub async fn execute_module_ops(
     height: u64,
     block_timestamp: i64,
 ) -> Result<Vec<ModuleReceipt>, String> {
+    execute_module_ops_with_hook(state, dispatch, None, ops, height, block_timestamp).await
+}
+
+/// [`execute_module_ops`] with the in-memory module restore hook
+/// wired (production apply/speculation). Batch 23 per-op
+/// savepoint: after the nonce claim, each handler runs inside a
+/// savepoint (`WorldState::begin_op_savepoint`); a failed
+/// receipt (status >= 400, `error` set, or `success:false`)
+/// rolls back ALL of that op's WorldState effects — balances,
+/// module_state snapshots (nullifiers, registries), stakes —
+/// and reloads in-memory handler state via `hook` from the
+/// post-rollback snapshots, so a multi-transfer handler that
+/// errors midway cannot leave the first transfer committed
+/// (double-pay on retry). The auth nonce stays consumed:
+/// same-op retry is a replay rejection, fresh-nonce retry
+/// re-executes from rolled-back state. Without a hook the DB
+/// rollback still happens, but in-memory handler state may keep
+/// the failed op's effects (logged; production wires the hook).
+/// A savepoint/rollback failure aborts with `Err` (caller rolls
+/// back the whole block) rather than finalizing a receipt whose
+/// atomicity could not be guaranteed.
+pub async fn execute_module_ops_with_hook(
+    state: &WorldState,
+    dispatch: &ModuleDispatch,
+    hook: Option<&ModuleRestoreHook>,
+    ops: &[ModuleOp],
+    height: u64,
+    block_timestamp: i64,
+) -> Result<Vec<ModuleReceipt>, String> {
     let verifications = verify_module_ops_parallel(ops, None);
     let mut receipts = Vec::with_capacity(ops.len());
     for (index, (op, verification)) in ops.iter().zip(verifications.into_iter()).enumerate() {
@@ -879,6 +921,14 @@ pub async fn execute_module_ops(
                 continue;
             }
         }
+        // Batch 23: savepoint AFTER the nonce claim (nonce stays
+        // consumed on handler failure) and BEFORE the handler.
+        let savepoint = state.begin_op_savepoint().await.map_err(|e| {
+            format!(
+                "module op savepoint failed for op {} at h{}#{}: {}",
+                op_id, height, index, e
+            )
+        })?;
         let result = {
             let _clock_guard = ExecutionClockGuard::enter(block_timestamp, height);
             // Phase 5: validator/* ops execute in core (staking tables
@@ -898,6 +948,21 @@ pub async fn execute_module_ops(
                         .map(|e| e.is_null())
                         .unwrap_or(true)
                     && response.get("success").and_then(|v| v.as_bool()) != Some(false);
+                if success {
+                    state.release_op_savepoint(savepoint).await.map_err(|e| {
+                        format!(
+                            "module op savepoint release failed for op {} at h{}#{}: {}",
+                            op_id, height, index, e
+                        )
+                    })?;
+                } else {
+                    rollback_failed_op(state, savepoint, hook, op).await.map_err(|e| {
+                        format!(
+                            "module op rollback failed for op {} at h{}#{}: {}",
+                            op_id, height, index, e
+                        )
+                    })?;
+                }
                 receipts.push(ModuleReceipt {
                     op_id,
                     height,
@@ -908,14 +973,45 @@ pub async fn execute_module_ops(
                 });
             }
             Err(e) => {
+                // Transport failure: roll this op back, then abort
+                // so the caller's block transaction rolls back too.
+                let _ = rollback_failed_op(state, savepoint, hook, op).await;
                 return Err(format!(
                     "module dispatch failed for op {} at h{}#{}: {}",
                     op_id, height, index, e
-                ))
+                ));
             }
         }
     }
     Ok(receipts)
+}
+
+/// Batch 23: undo a failed op — DB savepoint rollback first
+/// (module_state rows return to their pre-op values, including
+/// any snapshot the handler persisted before erroring), then
+/// reload in-memory handler state from those post-rollback
+/// snapshots via the restore hook. Validator ops touch no
+/// in-memory service and skip the hook.
+async fn rollback_failed_op(
+    state: &WorldState,
+    savepoint: crate::core::state::OpSavepoint,
+    hook: Option<&ModuleRestoreHook>,
+    op: &ModuleOp,
+) -> Result<(), String> {
+    state.rollback_op_savepoint(savepoint).await?;
+    if !is_validator_path(&op.path) {
+        match hook {
+            Some(hook) => {
+                let snapshots = state.load_all_module_states().await?;
+                hook(snapshots).await?;
+            }
+            None => eprintln!(
+                "⛔ Module restore hook not wired: failed op {} rolled back in DB                  but in-memory module handler state may keep its effects.",
+                op.id()
+            ),
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------
@@ -2269,6 +2365,36 @@ pub async fn execute_block_effects_with_context(
     proposer: Option<&str>,
     last_commit_liveness: Option<(&[String], &std::collections::HashSet<String>)>,
 ) -> Result<BlockExecution, String> {
+    execute_block_effects_with_context_and_hook(
+        state,
+        dispatch,
+        None,
+        txs,
+        ops,
+        height,
+        block_timestamp,
+        proposer,
+        last_commit_liveness,
+    )
+    .await
+}
+
+/// [`execute_block_effects_with_context`] with the in-memory
+/// module restore hook wired for batch-23 per-op savepoint
+/// rollback (production apply/speculation pass it; the hookless
+/// wrapper remains for tests/bench).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_block_effects_with_context_and_hook(
+    state: &WorldState,
+    dispatch: Option<&ModuleDispatch>,
+    hook: Option<&ModuleRestoreHook>,
+    txs: &[crate::core::NusaTxV1],
+    ops: &[ModuleOp],
+    height: u64,
+    block_timestamp: i64,
+    proposer: Option<&str>,
+    last_commit_liveness: Option<(&[String], &std::collections::HashSet<String>)>,
+) -> Result<BlockExecution, String> {
     // Batch 7: native txs execute through the configured executor
     // mode (NUSA_EXECUTOR_MODE, default sequential). All modes are
     // sequential-equivalent except `extreme` (rejects invalid
@@ -2289,7 +2415,8 @@ pub async fn execute_block_effects_with_context(
     } else {
         match dispatch {
             Some(dispatch) => {
-                execute_module_ops(state, dispatch, ops, height, block_timestamp).await?
+                execute_module_ops_with_hook(state, dispatch, hook, ops, height, block_timestamp)
+                    .await?
             }
             None => {
                 // Validator-only ops need no loopback dispatch; give
@@ -2300,8 +2427,15 @@ pub async fn execute_block_effects_with_context(
                             Err(format!("no dispatch wired for {}", op.path))
                         })
                     });
-                    execute_module_ops(state, &unreachable, ops, height, block_timestamp)
-                        .await?
+                    execute_module_ops_with_hook(
+                        state,
+                        &unreachable,
+                        hook,
+                        ops,
+                        height,
+                        block_timestamp,
+                    )
+                    .await?
                 } else {
                     return Err(
                         "module dispatch not wired; cannot execute block with module ops"
@@ -2559,9 +2693,10 @@ pub async fn speculative_execute_with_context(
     last_commit_liveness: Option<(&[String], &std::collections::HashSet<String>)>,
 ) -> Result<BlockExecution, String> {
     with_tx_mode(state, hook, ops, TxKind::Speculative, false, || async {
-        execute_block_effects_with_context(
+        execute_block_effects_with_context_and_hook(
             state,
             dispatch,
+            hook,
             txs,
             ops,
             height,
@@ -3043,6 +3178,137 @@ mod tests {
         assert!(!receipts[0].success);
         assert!(receipts[1].success);
     }
+    /// Batch 23: per-op savepoint atomicity. A handler that
+    /// performs two transfers, writes a registry/nullifier
+    /// snapshot and mutates in-memory registry state, then
+    /// errors, leaves NOTHING behind; the nonce stays consumed
+    /// so the same op cannot be retried into a double-pay, and
+    /// a fresh-nonce retry pays exactly once.
+    #[tokio::test]
+    async fn batch23_failed_op_savepoint_rolls_back_all_effects_no_double_pay() {
+        let state = WorldState::new_in_memory();
+        state.create_account("alice".to_string(), 1_000).await;
+        state.create_account("bob".to_string(), 0).await;
+        state.create_account("carol".to_string(), 0).await;
+
+        // In-memory registry shadow, restored via the hook from
+        // post-rollback snapshots (production wiring shape).
+        let registry = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hook: ModuleRestoreHook = {
+            let registry = registry.clone();
+            Arc::new(move |snapshots| {
+                let registry = registry.clone();
+                Box::pin(async move {
+                    let entries = snapshots
+                        .iter()
+                        .find(|(name, _)| name == "token")
+                        .and_then(|(_, v)| v.get("registry"))
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    *registry.lock().unwrap() = entries;
+                    Ok(())
+                })
+            })
+        };
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch: ModuleDispatch = {
+            let state = state.clone();
+            let registry = registry.clone();
+            let calls = calls.clone();
+            Arc::new(move |op, _ts| {
+                let state = state.clone();
+                let registry = registry.clone();
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    // Multi-transfer + nullifier/registry write,
+                    // THEN error (the audit's double-pay shape).
+                    state.transfer_balance("alice", "bob", 300).await.unwrap();
+                    state.transfer_balance("alice", "carol", 200).await.unwrap();
+                    state
+                        .save_module_state(
+                            "token",
+                            &json!({"registry": ["nullifier-1"]}),
+                        )
+                        .await
+                        .unwrap();
+                    registry.lock().unwrap().push("nullifier-1".to_string());
+                    if op.body.contains("fail") {
+                        Ok((200, json!({"success": false, "error": "boom after transfers"})))
+                    } else {
+                        Ok((200, json!({"success": true})))
+                    }
+                })
+            })
+        };
+
+        let failing = signed_op("/token/create", "{\"fail\":1}", 1, 100);
+        let receipts = execute_module_ops_with_hook(
+            &state,
+            &dispatch,
+            Some(&hook),
+            std::slice::from_ref(&failing),
+            1,
+            100,
+        )
+        .await
+        .unwrap();
+        assert!(!receipts[0].success);
+        // All effects rolled back: balances, snapshot, registry.
+        assert_eq!(state.get_balance("alice").await, Some(1_000));
+        assert_eq!(state.get_balance("bob").await, Some(0));
+        assert_eq!(state.get_balance("carol").await, Some(0));
+        assert_eq!(state.load_module_state("token").await.unwrap(), None);
+        assert!(registry.lock().unwrap().is_empty(), "in-memory registry restored");
+        // Nonce stays consumed (savepoint opened after claim).
+        assert!(state.auth_nonce_claimed(&failing.signer, 1).await.unwrap());
+
+        // Same-op retry: replay rejection, handler not re-run,
+        // no double-pay.
+        let receipts = execute_module_ops_with_hook(
+            &state,
+            &dispatch,
+            Some(&hook),
+            std::slice::from_ref(&failing),
+            2,
+            100,
+        )
+        .await
+        .unwrap();
+        assert!(!receipts[0].success);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.get_balance("bob").await, Some(0));
+
+        // Fresh-nonce retry executes from rolled-back state and
+        // pays exactly once.
+        let retry = signed_op("/token/create", "{}", 2, 100);
+        let receipts = execute_module_ops_with_hook(
+            &state,
+            &dispatch,
+            Some(&hook),
+            &[retry],
+            3,
+            100,
+        )
+        .await
+        .unwrap();
+        assert!(receipts[0].success, "{:?}", receipts[0].response);
+        assert_eq!(state.get_balance("alice").await, Some(500));
+        assert_eq!(state.get_balance("bob").await, Some(300));
+        assert_eq!(state.get_balance("carol").await, Some(200));
+        assert_eq!(
+            state.load_module_state("token").await.unwrap(),
+            Some(json!({"registry": ["nullifier-1"]}))
+        );
+        assert_eq!(registry.lock().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn speculative_execute_rolls_back_and_hash_mismatch_detected() {
         let state = WorldState::new_in_memory();

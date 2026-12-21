@@ -79,7 +79,7 @@ use crate::consensus::bft::{
 use crate::consensus::bft::{sign_proposal_v3, sign_vote};
 use crate::core::auth;
 use crate::core::module_log::{
-    crash_point, execute_block_effects_with_context, execution_guard, fail_point,
+    crash_point, execute_block_effects_with_context_and_hook, execution_guard, fail_point,
     is_validator_path, post_state_hash_matches,
     speculative_execute_with_context, verify_module_ops_parallel, with_block_tx, AdmitOutcome,
     ModuleDispatch, ModuleMempool, ModuleOp, ModuleRestoreHook, TxKind,
@@ -509,10 +509,26 @@ impl ConsensusConfig {
             Some(m @ ("parallel" | "batched" | "fast" | "mega" | "extreme")) => m,
             _ => "sequential",
         };
-        // Mirrors state.rs ubi_claim: only "true" enables it.
-        let ubi_require_operator_verify = get("UBI_REQUIRE_OPERATOR_VERIFY")
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        // Batch 23: mirrors state.rs ubi_claim — operator verify
+        // required by default, explicit "false" opts out only
+        // outside production (production clamps to true).
+        let production = get("NUSA_NETWORK")
+            .map(|v| {
+                let v = v.trim();
+                v.eq_ignore_ascii_case("mainnet") || v.eq_ignore_ascii_case("testnet")
+            })
+            .unwrap_or(false)
+            || get("NUSA_PRODUCTION")
+                .map(|v| {
+                    let v = v.trim();
+                    v.eq_ignore_ascii_case("true") || v == "1"
+                })
+                .unwrap_or(false);
+        let ubi_require_operator_verify =
+            crate::core::state::resolve_ubi_require_operator_verify(
+                get("UBI_REQUIRE_OPERATOR_VERIFY").as_deref(),
+                production,
+            );
         let mut material = String::from("nusa-consensus-config:v1\n");
         material.push_str(&format!("chain_id={}\n", crate::core::nusa_tx::active_chain_id()));
         material.push_str(&format!("genesis_hash={}\n", genesis_block_hash()));
@@ -3367,6 +3383,9 @@ impl P2pNode {
             );
         }
         let hook = self.restore_hook();
+        // Batch 23: same hook also serves per-op savepoint
+        // rollback inside execute_block_effects.
+        let hook_for_ops = hook.clone();
         let ops_for_rollback = payload.module_ops.clone();
         let block_proposer_owned = block_proposer.to_string();
         let _exec_guard = execution_guard().await;
@@ -3382,9 +3401,10 @@ impl P2pNode {
                     } else {
                         None
                     };
-                let outcome = execute_block_effects_with_context(
+                let outcome = execute_block_effects_with_context_and_hook(
                     &self.state,
                     module_dispatch.as_ref(),
+                    hook_for_ops.as_ref(),
                     &txs,
                     &payload.module_ops,
                     payload.height,
@@ -4407,18 +4427,31 @@ mod wave2_p0_regression_tests {
             }
         };
         assert_ne!(h, base.config_hash_with(&env));
+        // Batch 23: UBI operator-verify is the default, so an
+        // explicit opt-out ("false", dev only) is what changes
+        // the hash; "true" normalizes to the default.
         let env = |k: &str| -> Option<String> {
             match k {
-                "UBI_REQUIRE_OPERATOR_VERIFY" => Some("true".to_string()),
+                "UBI_REQUIRE_OPERATOR_VERIFY" => Some("false".to_string()),
                 _ => None,
             }
         };
         assert_ne!(h, base.config_hash_with(&env));
+        // Production clamps the opt-out back to the default.
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "UBI_REQUIRE_OPERATOR_VERIFY" => Some("false".to_string()),
+                "NUSA_NETWORK" => Some("mainnet".to_string()),
+                _ => None,
+            }
+        };
+        assert_eq!(h, base.config_hash_with(&env));
         // Aliases/defaults normalize identically.
         let env = |k: &str| -> Option<String> {
             match k {
                 "NUSA_EXECUTOR_MODE" => Some("seq".to_string()),
                 "GOVERNANCE_QUORUM" => Some("1".to_string()),
+                "UBI_REQUIRE_OPERATOR_VERIFY" => Some("true".to_string()),
                 _ => None,
             }
         };

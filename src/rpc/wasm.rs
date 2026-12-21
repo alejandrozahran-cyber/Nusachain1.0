@@ -118,12 +118,13 @@ impl WasmRpc {
 
     /// `(contract_id, already_deployed)` for a payload, without
     /// mutating. The id is content-derived (batch 19), so this
-    /// is identical on every replica.
+    /// is identical on every replica. Batch 23: this is full
+    /// validation (compile + import allowlist + collision), run
+    /// before any deploy fee is charged.
     pub async fn deploy_preview(&self, code_hex: &str) -> Result<(String, bool), String> {
         let code = Self::decode_deploy_code(code_hex)?;
-        let id = WasmVM::contract_id_for_code(&code);
         let vm = self.vm.read().await;
-        Ok((id.clone(), vm.has_contract(&id)))
+        vm.preview_deploy(&code)
     }
 
     /// Current registry snapshot (rollback restore hook / tests).
@@ -145,6 +146,9 @@ impl WasmRpc {
     pub async fn deploy_contract(&self, code_hex: String) -> Result<serde_json::Value, String> {
         let code = Self::decode_deploy_code(&code_hex)?;
         let mut vm = self.vm.write().await;
+        // Batch 23: never store bytecode that does not compile /
+        // import only nusa.* (execute would reject it anyway).
+        vm.preview_deploy(&code)?;
         let (contract_id, already_deployed) = vm.deploy_contract_checked(code)?;
         if !already_deployed {
             if let Err(e) = self.persist_locked(&vm).await {

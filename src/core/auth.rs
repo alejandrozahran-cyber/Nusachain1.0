@@ -481,7 +481,10 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
     // account charged the deploy fee) must be the signer, so a
     // proposer cannot replicate a fee charge against someone
     // else. Absent deployer = fee falls back to the signer.
-    if p == "wasm/deploy" {
+    // Batch 23: same binding for the local-only /v1/wasm/deploy
+    // route, which previously charged body.deployer with no
+    // signer binding at all (victim fee drain).
+    if p == "wasm/deploy" || p == "v1/wasm/deploy" {
         return body_field(body_json, "deployer");
     }
 
@@ -798,24 +801,33 @@ pub fn require_oracle(oracle: Option<&str>) -> Result<String, String> {
 /// the UTF-8 bytes, no hashing):
 ///
 /// ```text
-/// nusa-bridge-claim:v2
+/// nusa-bridge-claim:v3
 /// {chain_id}
 /// {len(action)}:{action}
 /// {len(tx_id)}:{tx_id}
 /// {len(claim_id)}:{claim_id}
 /// {len(recipient)}:{recipient}
+/// {len(from_address)}:{from_address}
 /// {amount}
 /// {len(source_chain)}:{source_chain}
 /// ```
 ///
 /// Length-prefixed string framing eliminates `:` delimiter collisions,
 /// and binding `chain_id`, `action` (`"mint"` vs `"unlock"`), + `tx_id`
-/// prevents cross-chain and cross-action signature replay.
+/// prevents cross-chain and cross-action signature replay. Batch 23
+/// (v3) also binds `from_address` — the WNUSA holder debited by an
+/// unlock — so threshold signatures collected for one holder cannot
+/// be replayed with `from_address` swapped to another holder
+/// (burning their WNUSA to unlock native to `recipient`). Mint /
+/// external-deposit claims debit no holder and sign the empty
+/// string. v2 signatures no longer verify; committee co-signers
+/// must re-sign under v3 (pre-mainnet, testnet off).
 pub fn bridge_claim_message(
     action: &str,
     tx_id: &str,
     claim_id: &str,
     recipient: &str,
+    from_address: &str,
     amount: u128,
     source_chain: &str,
 ) -> String {
@@ -825,6 +837,7 @@ pub fn bridge_claim_message(
         tx_id,
         claim_id,
         recipient,
+        from_address,
         amount,
         source_chain,
     )
@@ -837,11 +850,12 @@ pub fn bridge_claim_message_with_chain_id(
     tx_id: &str,
     claim_id: &str,
     recipient: &str,
+    from_address: &str,
     amount: u128,
     source_chain: &str,
 ) -> String {
     format!(
-        "nusa-bridge-claim:v2\n{}\n{}:{}\n{}:{}\n{}:{}\n{}:{}\n{}\n{}:{}\n",
+        "nusa-bridge-claim:v3\n{}\n{}:{}\n{}:{}\n{}:{}\n{}:{}\n{}:{}\n{}\n{}:{}\n",
         chain_id,
         action.len(),
         action,
@@ -851,6 +865,8 @@ pub fn bridge_claim_message_with_chain_id(
         claim_id,
         recipient.len(),
         recipient,
+        from_address.len(),
+        from_address,
         amount,
         source_chain.len(),
         source_chain
@@ -876,6 +892,7 @@ pub fn verify_bridge_claim(
     tx_id: &str,
     claim_id: &str,
     recipient: &str,
+    from_address: &str,
     amount: u128,
     source_chain: &str,
     signatures: &[ClaimSignature],
@@ -886,6 +903,7 @@ pub fn verify_bridge_claim(
         tx_id,
         claim_id,
         recipient,
+        from_address,
         amount,
         source_chain,
         signatures,
@@ -901,6 +919,7 @@ pub fn verify_bridge_claim_with(
     tx_id: &str,
     claim_id: &str,
     recipient: &str,
+    from_address: &str,
     amount: u128,
     source_chain: &str,
     signatures: &[ClaimSignature],
@@ -908,7 +927,7 @@ pub fn verify_bridge_claim_with(
     allowed: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<String>, String> {
     let threshold = threshold.max(1);
-    let message = bridge_claim_message(action, tx_id, claim_id, recipient, amount, source_chain);
+    let message = bridge_claim_message(action, tx_id, claim_id, recipient, from_address, amount, source_chain);
     let mut signers: Vec<String> = Vec::new();
     for entry in signatures {
         let signer = entry.signer.trim();
@@ -1303,6 +1322,18 @@ mod tests {
             ("/rollups/batch/create", json!({}), None),
             ("/marketplace/auction/end/abc", json!({}), None),
             ("/wasm/deploy", json!({}), None),
+            // Batch 23: named deployer binds the signer on both
+            // deploy routes (fee payer cannot be a victim).
+            (
+                "/wasm/deploy",
+                json!({"deployer": "nusa1dep"}),
+                Some("nusa1dep"),
+            ),
+            (
+                "/v1/wasm/deploy",
+                json!({"deployer": "nusa1dep"}),
+                Some("nusa1dep"),
+            ),
             // Missing actor field -> None (handler parsing rejects body).
             ("/token/transfer", json!({"to": "nusa1z"}), None),
         ];
@@ -1415,9 +1446,9 @@ mod tests {
 
     #[test]
     fn bridge_claim_threshold_verification() {
-        let msg = bridge_claim_message("mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum");
+        let msg = bridge_claim_message("mint", "tx-1", "claim-1", "nusa1dest", "", 500, "Ethereum");
         assert!(msg.starts_with(&format!(
-            "nusa-bridge-claim:v2\n{}\n4:mint\n4:tx-1\n",
+            "nusa-bridge-claim:v3\n{}\n4:mint\n4:tx-1\n",
             crate::core::nusa_tx::NUSA_CHAIN_ID
         )));
         let a = claim_sig(11, &msg);
@@ -1426,7 +1457,7 @@ mod tests {
 
         // Two distinct allowed signers reach threshold 2.
         let signers = verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum",
+            "mint", "tx-1", "claim-1", "nusa1dest", "", 500, "Ethereum",
             &[a.clone(), b.clone()], 2, &allowed,
         )
         .unwrap();
@@ -1434,25 +1465,25 @@ mod tests {
 
         // Single operator is rejected at threshold 2.
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum", &[a.clone()], 2, &allowed,
+            "mint", "tx-1", "claim-1", "nusa1dest", "", 500, "Ethereum", &[a.clone()], 2, &allowed,
         )
         .is_err());
         // Duplicate signer does not count twice.
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum",
+            "mint", "tx-1", "claim-1", "nusa1dest", "", 500, "Ethereum",
             &[a.clone(), a.clone()], 2, &allowed,
         )
         .is_err());
         // Signer outside the set is rejected even with a valid sig.
         let outsider = claim_sig(13, &msg);
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum",
+            "mint", "tx-1", "claim-1", "nusa1dest", "", 500, "Ethereum",
             &[a.clone(), outsider], 2, &allowed,
         )
         .is_err());
         // Signature over a different amount does not verify.
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", 501, "Ethereum",
+            "mint", "tx-1", "claim-1", "nusa1dest", "", 501, "Ethereum",
             &[a.clone(), b.clone()], 2, &allowed,
         )
         .is_err());
@@ -1460,7 +1491,7 @@ mod tests {
         let mut forged = b.clone();
         forged.signer = a.signer.clone();
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", 500, "Ethereum",
+            "mint", "tx-1", "claim-1", "nusa1dest", "", 500, "Ethereum",
             &[forged], 1, &allowed,
         )
         .is_err());
@@ -1468,25 +1499,25 @@ mod tests {
 
     #[test]
     fn c3_11_bridge_claim_domain_and_delimiter_ambiguity_rejected() {
-        let mint_msg = bridge_claim_message("mint", "tx-1", "a:b", "c", 100, "Ethereum");
+        let mint_msg = bridge_claim_message("mint", "tx-1", "a:b", "c", "", 100, "Ethereum");
         let a = claim_sig(11, &mint_msg);
         let a_signer = a.signer.clone();
         let allowed = |addr: &str| addr == a_signer;
 
         // Mint claim signature cannot replay under "unlock" action.
         assert!(verify_bridge_claim_with(
-            "unlock", "tx-1", "a:b", "c", 100, "Ethereum",
+            "unlock", "tx-1", "a:b", "c", "nusa1holder", 100, "Ethereum",
             &[a.clone()], 1, &allowed,
         )
         .is_err());
 
         // Length-prefix prevents delimiter shifting ("a:b" + "c" != "a" + "b:c").
         assert_ne!(
-            bridge_claim_message("mint", "tx-1", "a:b", "c", 100, "Ethereum"),
-            bridge_claim_message("mint", "tx-1", "a", "b:c", 100, "Ethereum")
+            bridge_claim_message("mint", "tx-1", "a:b", "c", "", 100, "Ethereum"),
+            bridge_claim_message("mint", "tx-1", "a", "b:c", "", 100, "Ethereum")
         );
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "a", "b:c", 100, "Ethereum",
+            "mint", "tx-1", "a", "b:c", "", 100, "Ethereum",
             &[a], 1, &allowed,
         )
         .is_err());
@@ -1642,6 +1673,7 @@ mod tests {
             "tx-1",
             "claim-1",
             "nusa1dest",
+            "",
             500,
             "Ethereum",
         );
@@ -1651,6 +1683,7 @@ mod tests {
             "tx-1",
             "claim-1",
             "nusa1dest",
+            "",
             500,
             "Ethereum",
         );
@@ -1665,6 +1698,7 @@ mod tests {
             "tx-1",
             "claim-1",
             "nusa1dest",
+            "",
             500,
             "Ethereum",
             &[a],

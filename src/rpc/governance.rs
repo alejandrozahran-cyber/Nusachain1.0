@@ -792,10 +792,23 @@ impl GovernanceRpc {
                     reason, refund_err
                 ));
             }
-            return Err(format!(
-                "Proposal did not pass: {}. Escrow refunded to proposer.",
-                reason
-            ));
+            // Batch 23: terminal rejection is a successful,
+            // state-changing execution (status -> rejected +
+            // escrow refund), so it must return Ok — returning
+            // Err would make the per-op savepoint roll the
+            // rejection/refund back and the proposal could never
+            // reach its terminal state.
+            return Ok(json!({
+                "success": true,
+                "executed": false,
+                "proposal_id": proposal_id,
+                "status": "rejected",
+                "amount_refunded": amount_json(amount),
+                "message": format!(
+                    "Proposal did not pass: {}. Escrow refunded to proposer.",
+                    reason
+                )
+            }));
         }
 
         if amount > 0 && proposal.recipient.is_none() {

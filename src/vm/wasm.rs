@@ -294,6 +294,40 @@ impl WasmVM {
         format!("wasm_{:x}", h.finalize())
     }
 
+    /// Batch 23: full deploy validation WITHOUT mutating —
+    /// size/magic, wasmtime compile, `nusa.*` import allowlist,
+    /// and the crafted-collision check — returning
+    /// `(contract_id, already_deployed)`. Deploy routes run this
+    /// BEFORE charging any fee, so invalid bytecode and
+    /// idempotent re-deploys are never charged; a fee is only
+    /// taken for a deploy that validation says will store.
+    pub fn preview_deploy(&self, code: &[u8]) -> Result<(String, bool), String> {
+        if code.len() < 4 {
+            return Err("WASM code too small (minimum 4 bytes)".to_string());
+        }
+        if code.len() > MAX_WASM_BYTECODE_BYTES {
+            return Err(format!(
+                "WASM bytecode exceeds maximum size ({} > {} bytes)",
+                code.len(),
+                MAX_WASM_BYTECODE_BYTES
+            ));
+        }
+        if &code[0..4] != b"\x00asm" {
+            return Err("Invalid WASM magic number".to_string());
+        }
+        let module = Module::from_binary(&self.engine, code)
+            .map_err(|err| format!("wasm module error: {err}"))?;
+        validate_contract_imports(&module)?;
+        let contract_id = Self::contract_id_for_code(code);
+        match self.instances.get(&contract_id) {
+            Some(existing) if existing.as_slice() == code => Ok((contract_id, true)),
+            Some(_) => Err(format!(
+                "contract id {contract_id} already exists with different bytecode"
+            )),
+            None => Ok((contract_id, false)),
+        }
+    }
+
     /// Deploy, returning `(contract_id, already_existed)`.
     /// Re-deploying identical bytecode is idempotent: same id,
     /// storage preserved, nothing changes — so a duplicate op
@@ -340,10 +374,6 @@ impl WasmVM {
             Ok((id, _)) => id,
             Err(_) => Self::contract_id_for_code(&code),
         }
-    }
-
-    pub fn has_contract(&self, contract_id: &str) -> bool {
-        self.instances.contains_key(contract_id)
     }
 
     pub fn load_contract(&mut self, contract_id: String, code: Vec<u8>, commitment: Vec<u8>) {
@@ -1683,6 +1713,27 @@ mod tests {
         assert!(validate_contract_imports(&module).is_ok());
         wasm.clear();
         assert!(Module::from_binary(&engine, &wasm).is_err());
+    }
+
+    /// Batch 23: preview_deploy is the fee gate — invalid
+    /// bytecode (bad magic, uncompilable, foreign imports) and
+    /// crafted collisions are rejected before any fee, valid
+    /// modules preview as fresh/already-deployed.
+    #[test]
+    fn batch23_preview_deploy_validates_before_fee() {
+        let mut vm = WasmVM::new(1_000_000);
+        assert!(vm.preview_deploy(&[1, 2, 3]).is_err(), "too small");
+        assert!(vm.preview_deploy(b"notwasm!").is_err(), "bad magic");
+        // Magic + version only, truncated sections: uncompilable.
+        assert!(vm.preview_deploy(&[0x00, 0x61, 0x73, 0x6d, 0x01]).is_err());
+        let empty = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let (cid, already) = vm.preview_deploy(&empty).unwrap();
+        assert!(!already);
+        assert_eq!(vm.get_contract_count(), 0, "preview does not store");
+        vm.deploy_contract(empty.clone());
+        let (cid2, already) = vm.preview_deploy(&empty).unwrap();
+        assert_eq!(cid, cid2);
+        assert!(already, "duplicate previews as already deployed");
     }
 
     #[test]
