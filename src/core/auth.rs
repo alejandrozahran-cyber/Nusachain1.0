@@ -500,6 +500,14 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         // enforces the allowance itself).
         "token/approve" => "owner",
         "token/transfer-from" => "spender",
+        // Batch 15 ERC-721-like approval: the caller approving a
+        // single token must sign (registry then requires caller ==
+        // owner or operator); only the owner may setApprovalForAll;
+        // only the named spender may transferFrom (registry then
+        // enforces owner/approved/operator).
+        "nft/approve" => "caller",
+        "nft/set-approval-for-all" => "owner",
+        "nft/transfer-from" => "spender",
         "gamefi/nft/mint" => "owner",
         "marketplace/mint" | "token/create" => "creator",
         "marketplace/list" | "marketplace/auction/create" | "gamefi/marketplace/list" => "seller",
@@ -1136,6 +1144,21 @@ mod tests {
             ),
             ("/nft/mint", json!({"owner": "nusa1b"}), Some("nusa1b")),
             (
+                "/nft/approve",
+                json!({"caller": "nusa1own", "spender": "nusa1sp"}),
+                Some("nusa1own"),
+            ),
+            (
+                "/nft/set-approval-for-all",
+                json!({"owner": "nusa1own", "operator": "nusa1op"}),
+                Some("nusa1own"),
+            ),
+            (
+                "/nft/transfer-from",
+                json!({"spender": "nusa1sp", "from": "nusa1own"}),
+                Some("nusa1sp"),
+            ),
+            (
                 "/marketplace/mint",
                 json!({"creator": "nusa1c"}),
                 Some("nusa1c"),
@@ -1292,6 +1315,9 @@ mod tests {
             "/token/transfer-from",
             "/token/create",
             "/nft/mint",
+            "/nft/approve",
+            "/nft/set-approval-for-all",
+            "/nft/transfer-from",
             "/marketplace/buy",
             "/dex/swap",
             "/lending/borrow",

@@ -75,6 +75,46 @@ pub struct TransferFromTokenRequest {
     pub amount: u128,
 }
 
+/// ERC-721-like per-token approve (batch 15, roadmap 2.20). The
+/// signed request actor for `POST /nft/approve` is `caller`: the
+/// registry additionally requires `caller` to be the token's current
+/// owner or an operator approved-for-all by that owner. `spender:
+/// None` clears/revokes the per-token approval (the ERC-721
+/// approve-to-zero-address equivalent; the zero account itself is
+/// rejected as a spender).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproveNFTRequest {
+    pub token_address: String,
+    pub caller: String,
+    pub token_id: u128,
+    #[serde(default)]
+    pub spender: Option<String>,
+}
+
+/// ERC-721-like setApprovalForAll (batch 15). The signed request
+/// actor for `POST /nft/set-approval-for-all` is `owner`, so only
+/// the owner can grant/revoke their own operators.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetApprovalForAllNFTRequest {
+    pub token_address: String,
+    pub owner: String,
+    pub operator: String,
+    pub approved: bool,
+}
+
+/// ERC-721-like transferFrom (batch 15). The signed request actor
+/// for `POST /nft/transfer-from` is `spender`: the registry
+/// additionally requires `spender` to be the current owner, the
+/// per-token approved spender, or an operator of `from`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferFromNFTRequest {
+    pub token_address: String,
+    pub spender: String,
+    pub from: String,
+    pub to: String,
+    pub token_id: u128,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MintNFTRequest {
     pub token_address: String,
@@ -98,7 +138,7 @@ pub struct MintNFTRequest {
 ///
 /// Lock ordering (never acquire in a different order):
 /// `erc20_tokens` -> `erc721_tokens` -> `erc20_balances` -> `erc721_owners`
-/// -> `erc20_allowances`.
+/// -> `erc20_allowances` -> `erc721_approvals` -> `erc721_operators`.
 pub struct TokenRegistry {
     /// World state handle, stored for parity with the other phase-2
     /// modules and future native-balance effects. Token/NFT ledgers
@@ -117,6 +157,15 @@ pub struct TokenRegistry {
     /// allowance concept), persisted via the same snapshot/restore
     /// shadow pattern as balances. Zero allowances are pruned.
     erc20_allowances: Arc<RwLock<HashMap<String, HashMap<String, HashMap<String, u128>>>>>,
+    /// token_address -> token_id -> approved spender (batch 15).
+    /// Approvals live only in this registry (the core ERC721 token
+    /// has no approval concept), persisted via the same
+    /// snapshot/restore shadow pattern as owners. Cleared on every
+    /// transfer of the token (plain or transferFrom).
+    erc721_approvals: Arc<RwLock<HashMap<String, HashMap<u128, String>>>>,
+    /// token_address -> owner -> operator -> approved (batch 15).
+    /// Only `true` entries are stored; revoking prunes the entry.
+    erc721_operators: Arc<RwLock<HashMap<String, HashMap<String, HashMap<String, bool>>>>>,
 }
 
 impl Clone for TokenRegistry {
@@ -128,6 +177,8 @@ impl Clone for TokenRegistry {
             erc20_balances: self.erc20_balances.clone(),
             erc721_owners: self.erc721_owners.clone(),
             erc20_allowances: self.erc20_allowances.clone(),
+            erc721_approvals: self.erc721_approvals.clone(),
+            erc721_operators: self.erc721_operators.clone(),
         }
     }
 }
@@ -191,6 +242,16 @@ struct Erc721SnapshotV1 {
     creator: Option<String>,
     #[serde(default)]
     owners: HashMap<String, String>,
+    /// token_id (decimal string) -> approved spender. Added batch 15;
+    /// `default` keeps pre-batch-15 snapshots restorable and
+    /// `skip_serializing_if` keeps snapshot bytes identical to the old
+    /// format while no approvals exist.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    approvals: HashMap<String, String>,
+    /// owner -> approved operators. Added batch 15; same legacy
+    /// compat as `approvals`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    operators: HashMap<String, Vec<String>>,
 }
 
 fn parse_u128(s: &str, what: &str) -> Result<u128, String> {
@@ -207,6 +268,8 @@ impl TokenRegistry {
             erc20_balances: Arc::new(RwLock::new(HashMap::new())),
             erc721_owners: Arc::new(RwLock::new(HashMap::new())),
             erc20_allowances: Arc::new(RwLock::new(HashMap::new())),
+            erc721_approvals: Arc::new(RwLock::new(HashMap::new())),
+            erc721_operators: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -220,6 +283,8 @@ impl TokenRegistry {
         let erc20_balances = self.erc20_balances.read().await;
         let erc721_owners = self.erc721_owners.read().await;
         let erc20_allowances = self.erc20_allowances.read().await;
+        let erc721_approvals = self.erc721_approvals.read().await;
+        let erc721_operators = self.erc721_operators.read().await;
 
         let erc20 = erc20_tokens
             .iter()
@@ -278,6 +343,35 @@ impl TokenRegistry {
                             .collect()
                     })
                     .unwrap_or_default();
+                let approvals = erc721_approvals
+                    .get(address)
+                    .map(|approvals| {
+                        approvals
+                            .iter()
+                            .map(|(token_id, spender)| (token_id.to_string(), spender.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let operators = erc721_operators
+                    .get(address)
+                    .map(|owners| {
+                        owners
+                            .iter()
+                            .filter_map(|(owner, ops)| {
+                                let approved: Vec<String> = ops
+                                    .iter()
+                                    .filter(|(_, approved)| **approved)
+                                    .map(|(operator, _)| operator.clone())
+                                    .collect();
+                                if approved.is_empty() {
+                                    None
+                                } else {
+                                    Some((owner.clone(), approved))
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 (
                     address.clone(),
                     Erc721SnapshotV1 {
@@ -285,6 +379,8 @@ impl TokenRegistry {
                         symbol: token.symbol().to_string(),
                         creator: token.creator().map(|s| s.to_string()),
                         owners,
+                        approvals,
+                        operators,
                     },
                 )
             })
@@ -396,7 +492,13 @@ impl TokenRegistry {
 
         let mut new_erc721_tokens: HashMap<String, Arc<ERC721Token>> = HashMap::new();
         let mut new_erc721_owners: HashMap<String, HashMap<u128, String>> = HashMap::new();
+        let mut new_erc721_approvals: HashMap<String, HashMap<u128, String>> = HashMap::new();
+        let mut new_erc721_operators: HashMap<
+            String,
+            HashMap<String, HashMap<String, bool>>,
+        > = HashMap::new();
         for (address, entry) in snap.erc721 {
+            let reserved = Self::is_reserved_symbol(&entry.symbol);
             let token = ERC721Token::new_with_creator(entry.name, entry.symbol, entry.creator);
             let mut owners: HashMap<u128, String> = HashMap::new();
             for (token_id, owner) in &entry.owners {
@@ -406,7 +508,69 @@ impl TokenRegistry {
                 })?;
                 owners.insert(token_id, owner.clone());
             }
+            // Approvals/operators (batch 15): parse strictly against
+            // the same invariants the live paths enforce; anything the
+            // live paths could never have produced rejects the whole
+            // restore, like a malformed balance does.
+            if reserved && (!entry.approvals.is_empty() || !entry.operators.is_empty()) {
+                return Err(format!(
+                    "ERC721 snapshot for {}: protocol-reserved collection cannot carry approvals/operators",
+                    address
+                ));
+            }
+            let mut approvals: HashMap<u128, String> = HashMap::new();
+            for (token_id, spender) in &entry.approvals {
+                let token_id = parse_u128(token_id, "erc721 approval token_id")?;
+                let owner = owners.get(&token_id).ok_or_else(|| {
+                    format!(
+                        "ERC721 snapshot for {}: approval for nonexistent token {}",
+                        address, token_id
+                    )
+                })?;
+                Self::check_nft_delegator(owner).map_err(|e| {
+                    format!("ERC721 snapshot for {} token {}: {}", address, token_id, e)
+                })?;
+                Self::check_nft_delegatee(spender, "spender").map_err(|e| {
+                    format!("ERC721 snapshot for {} token {}: {}", address, token_id, e)
+                })?;
+                if spender == owner {
+                    return Err(format!(
+                        "ERC721 snapshot for {} token {}: spender is the current owner",
+                        address, token_id
+                    ));
+                }
+                approvals.insert(token_id, spender.clone());
+            }
+            let mut operators: HashMap<String, HashMap<String, bool>> = HashMap::new();
+            for (owner, ops) in &entry.operators {
+                Self::check_nft_delegator(owner).map_err(|e| {
+                    format!("ERC721 snapshot for {}: {}", address, e)
+                })?;
+                let mut parsed: HashMap<String, bool> = HashMap::new();
+                for operator in ops {
+                    Self::check_nft_delegatee(operator, "operator").map_err(|e| {
+                        format!("ERC721 snapshot for {}: {}", address, e)
+                    })?;
+                    if operator == owner {
+                        return Err(format!(
+                            "ERC721 snapshot for {}: operator is the owner {}",
+                            address, owner
+                        ));
+                    }
+                    if parsed.insert(operator.clone(), true).is_some() {
+                        return Err(format!(
+                            "ERC721 snapshot for {}: duplicate operator {} for {}",
+                            address, operator, owner
+                        ));
+                    }
+                }
+                if !parsed.is_empty() {
+                    operators.insert(owner.clone(), parsed);
+                }
+            }
             new_erc721_tokens.insert(address.clone(), Arc::new(token));
+            new_erc721_approvals.insert(address.clone(), approvals);
+            new_erc721_operators.insert(address.clone(), operators);
             new_erc721_owners.insert(address, owners);
         }
 
@@ -417,11 +581,15 @@ impl TokenRegistry {
         let mut erc20_balances = self.erc20_balances.write().await;
         let mut erc721_owners = self.erc721_owners.write().await;
         let mut erc20_allowances = self.erc20_allowances.write().await;
+        let mut erc721_approvals = self.erc721_approvals.write().await;
+        let mut erc721_operators = self.erc721_operators.write().await;
         *erc20_tokens = new_erc20_tokens;
         *erc721_tokens = new_erc721_tokens;
         *erc20_balances = new_erc20_balances;
         *erc721_owners = new_erc721_owners;
         *erc20_allowances = new_erc20_allowances;
+        *erc721_approvals = new_erc721_approvals;
+        *erc721_operators = new_erc721_operators;
         Ok(())
     }
 
@@ -522,6 +690,10 @@ impl TokenRegistry {
 
                 let mut owners = self.erc721_owners.write().await;
                 owners.insert(token_address.clone(), HashMap::new());
+                let mut approvals = self.erc721_approvals.write().await;
+                approvals.insert(token_address.clone(), HashMap::new());
+                let mut operators = self.erc721_operators.write().await;
+                operators.insert(token_address.clone(), HashMap::new());
 
                 Ok(json!({
                     "success": true,
@@ -1011,6 +1183,10 @@ impl TokenRegistry {
     }
 
     /// Transfer NFT after verifying `from` is the current owner.
+    /// Any per-token approval is cleared (ERC-721 semantics, batch
+    /// 15): a spender approved by the previous owner must not retain
+    /// rights over the new owner's token. Operator approvals are
+    /// per-owner and unaffected.
     pub async fn transfer_nft(
         &self,
         token_address: &str,
@@ -1025,11 +1201,15 @@ impl TokenRegistry {
             .clone();
 
         let mut owners = self.erc721_owners.write().await;
+        let mut approvals = self.erc721_approvals.write().await;
         token.transfer(token_id, from, to.clone()).await?;
         owners
             .entry(token_address.to_string())
             .or_default()
             .insert(token_id, to.clone());
+        if let Some(collection) = approvals.get_mut(token_address) {
+            collection.remove(&token_id);
+        }
 
         Ok(json!({
             "success": true,
@@ -1038,6 +1218,332 @@ impl TokenRegistry {
             "from": from,
             "new_owner": to,
             "message": "NFT transferred successfully"
+        }))
+    }
+
+    /// Guard for the batch-15 NFT approval path, mirroring the
+    /// batch-14 allowance guard: plain `transfer_nft` deliberately
+    /// has no reserved-symbol guard (internal escrow moves stay
+    /// possible), but approve/setApprovalForAll/transferFrom is a
+    /// new user-facing delegation path, so protocol-reserved
+    /// collections are excluded from it entirely. Stricter than the
+    /// plain transfer path, never weaker.
+    fn check_nft_approval_path_allowed(
+        token: &ERC721Token,
+        token_address: &str,
+    ) -> Result<(), String> {
+        if Self::is_reserved_symbol(token.symbol()) {
+            return Err(format!(
+                "403: token {} ({}) is protocol-reserved and cannot be approved or spent via NFT approval",
+                token_address,
+                token.symbol()
+            ));
+        }
+        Ok(())
+    }
+
+    /// The delegating owner must be a real user account: system
+    /// escrow / zero supply-holder accounts can never delegate
+    /// (mirrors `check_allowance_path_allowed`).
+    fn check_nft_delegator(owner: &str) -> Result<(), String> {
+        if owner.trim().is_empty() {
+            return Err("owner must not be empty".to_string());
+        }
+        if owner.starts_with("system:") || owner == ERC20_SUPPLY_HOLDER {
+            return Err(format!(
+                "403: account {} cannot delegate via NFT approval",
+                owner
+            ));
+        }
+        Ok(())
+    }
+
+    /// A spender/operator/recipient on the approval path must be a
+    /// real user account, never empty, a system escrow, or the zero
+    /// supply-holder (approving/transferring into those would strand
+    /// or silently escrow the token).
+    fn check_nft_delegatee(account: &str, what: &str) -> Result<(), String> {
+        if account.trim().is_empty() {
+            return Err(format!("{} must not be empty", what));
+        }
+        if account.starts_with("system:") || account == ERC20_SUPPLY_HOLDER {
+            return Err(format!(
+                "403: account {} cannot be {} via NFT approval",
+                account, what
+            ));
+        }
+        Ok(())
+    }
+
+    /// ERC-721-like approve: set (replace) the approved spender for
+    /// one token, or clear it with `spender: None`. Only the current
+    /// owner or an operator approved-for-all by the owner may call
+    /// this (`caller` is bound to the signed-request signer by
+    /// `core::auth::actor_for_path` for `POST /nft/approve`).
+    /// Nonexistent tokens and non-owner/non-operator callers are
+    /// rejected with no state change.
+    pub async fn approve_nft(
+        &self,
+        token_address: &str,
+        caller: &str,
+        token_id: u128,
+        spender: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        if let Some(spender) = spender {
+            Self::check_nft_delegatee(spender, "spender")?;
+        }
+        let tokens = self.erc721_tokens.read().await;
+        let token = tokens
+            .get(token_address)
+            .ok_or_else(|| format!("ERC721 token not found: {}", token_address))?
+            .clone();
+        Self::check_nft_approval_path_allowed(&token, token_address)?;
+
+        // Owners write lock serializes against transfers/approvals
+        // of the same token, so the ownership check and the approval
+        // write are atomic with respect to registry operations.
+        let owners = self.erc721_owners.write().await;
+        let owner = owners
+            .get(token_address)
+            .and_then(|collection| collection.get(&token_id))
+            .cloned()
+            .ok_or_else(|| format!("NFT #{} not found", token_id))?;
+        Self::check_nft_delegator(&owner)?;
+        if let Some(spender) = spender {
+            if spender == owner {
+                return Err(format!(
+                    "spender {} is already the owner of NFT #{}",
+                    spender, token_id
+                ));
+            }
+        }
+
+        let mut approvals = self.erc721_approvals.write().await;
+        let operators = self.erc721_operators.read().await;
+        let caller_is_operator = operators
+            .get(token_address)
+            .and_then(|by_owner| by_owner.get(&owner))
+            .and_then(|ops| ops.get(caller))
+            .copied()
+            .unwrap_or(false);
+        if caller != owner && !caller_is_operator {
+            return Err(format!(
+                "403: caller {} is neither the owner ({}) nor an approved operator for NFT #{}",
+                caller, owner, token_id
+            ));
+        }
+
+        let collection = approvals.entry(token_address.to_string()).or_default();
+        match spender {
+            Some(spender) => {
+                collection.insert(token_id, spender.to_string());
+            }
+            None => {
+                collection.remove(&token_id);
+            }
+        }
+
+        Ok(json!({
+            "success": true,
+            "token_address": token_address,
+            "token_id": token_id,
+            "owner": owner,
+            "caller": caller,
+            "approved": spender,
+            "message": "NFT approve successful"
+        }))
+    }
+
+    /// Currently approved spender for one token (`null` if none).
+    /// Read-only; nonexistent tokens are an error, mirroring
+    /// `get_nft_owner`.
+    pub async fn get_nft_approved(
+        &self,
+        token_address: &str,
+        token_id: u128,
+    ) -> Result<serde_json::Value, String> {
+        let tokens = self.erc721_tokens.read().await;
+        if !tokens.contains_key(token_address) {
+            return Err(format!("ERC721 token not found: {}", token_address));
+        }
+        let owners = self.erc721_owners.read().await;
+        if !owners
+            .get(token_address)
+            .map(|collection| collection.contains_key(&token_id))
+            .unwrap_or(false)
+        {
+            return Err(format!("NFT #{} not found", token_id));
+        }
+        let approvals = self.erc721_approvals.read().await;
+        let approved = approvals
+            .get(token_address)
+            .and_then(|collection| collection.get(&token_id))
+            .cloned();
+        Ok(json!({
+            "token_address": token_address,
+            "token_id": token_id,
+            "approved": approved
+        }))
+    }
+
+    /// ERC-721-like setApprovalForAll: grant/revoke `operator` over
+    /// all of `owner`'s tokens in this collection. `owner` is bound
+    /// to the signed-request signer (`POST /nft/set-approval-for-all`),
+    /// so nobody can grant operators over someone else's tokens.
+    pub async fn set_approval_for_all_nft(
+        &self,
+        token_address: &str,
+        owner: &str,
+        operator: &str,
+        approved: bool,
+    ) -> Result<serde_json::Value, String> {
+        Self::check_nft_delegator(owner)?;
+        Self::check_nft_delegatee(operator, "operator")?;
+        if operator == owner {
+            return Err(format!(
+                "operator {} is the owner; self-approval-for-all is not allowed",
+                operator
+            ));
+        }
+        let tokens = self.erc721_tokens.read().await;
+        let token = tokens
+            .get(token_address)
+            .ok_or_else(|| format!("ERC721 token not found: {}", token_address))?
+            .clone();
+        Self::check_nft_approval_path_allowed(&token, token_address)?;
+
+        let mut operators = self.erc721_operators.write().await;
+        let by_owner = operators.entry(token_address.to_string()).or_default();
+        if approved {
+            by_owner
+                .entry(owner.to_string())
+                .or_default()
+                .insert(operator.to_string(), true);
+        } else if let Some(ops) = by_owner.get_mut(owner) {
+            ops.remove(operator);
+            if ops.is_empty() {
+                by_owner.remove(owner);
+            }
+        }
+
+        Ok(json!({
+            "success": true,
+            "token_address": token_address,
+            "owner": owner,
+            "operator": operator,
+            "approved": approved,
+            "message": "NFT setApprovalForAll successful"
+        }))
+    }
+
+    /// Whether `operator` is approved-for-all by `owner`. Read-only.
+    pub async fn is_approved_for_all_nft(
+        &self,
+        token_address: &str,
+        owner: &str,
+        operator: &str,
+    ) -> Result<serde_json::Value, String> {
+        let tokens = self.erc721_tokens.read().await;
+        if !tokens.contains_key(token_address) {
+            return Err(format!("ERC721 token not found: {}", token_address));
+        }
+        let operators = self.erc721_operators.read().await;
+        let approved = operators
+            .get(token_address)
+            .and_then(|by_owner| by_owner.get(owner))
+            .and_then(|ops| ops.get(operator))
+            .copied()
+            .unwrap_or(false);
+        Ok(json!({
+            "token_address": token_address,
+            "owner": owner,
+            "operator": operator,
+            "approved": approved
+        }))
+    }
+
+    /// ERC-721-like transferFrom: `spender` moves token `token_id`
+    /// from `from` to `to`. Requires the token to exist, `from` to
+    /// be its current owner, and `spender` to be the owner, the
+    /// per-token approved spender, or an operator of `from`
+    /// (`spender` is bound to the signed-request signer for
+    /// `POST /nft/transfer-from`). The per-token approval is cleared
+    /// on success; operator approvals persist. Any failure changes
+    /// nothing: all checks run under the owners/approvals write
+    /// locks (serializing concurrent spends of the same approval)
+    /// before the core transfer, which re-verifies ownership.
+    pub async fn transfer_from_nft(
+        &self,
+        token_address: &str,
+        spender: &str,
+        from: &str,
+        to: &str,
+        token_id: u128,
+    ) -> Result<serde_json::Value, String> {
+        Self::check_nft_delegatee(spender, "spender")?;
+        Self::check_nft_delegatee(to, "recipient")?;
+        Self::check_nft_delegator(from)?;
+        let tokens = self.erc721_tokens.read().await;
+        let token = tokens
+            .get(token_address)
+            .ok_or_else(|| format!("ERC721 token not found: {}", token_address))?
+            .clone();
+        Self::check_nft_approval_path_allowed(&token, token_address)?;
+
+        let mut owners = self.erc721_owners.write().await;
+        let owner = owners
+            .get(token_address)
+            .and_then(|collection| collection.get(&token_id))
+            .cloned()
+            .ok_or_else(|| format!("NFT #{} not found", token_id))?;
+        if owner != from {
+            return Err(format!(
+                "403: from {} is not the owner ({}) of NFT #{}",
+                from, owner, token_id
+            ));
+        }
+
+        let mut approvals = self.erc721_approvals.write().await;
+        let operators = self.erc721_operators.read().await;
+        let approved_spender = approvals
+            .get(token_address)
+            .and_then(|collection| collection.get(&token_id))
+            .cloned();
+        let spender_is_operator = operators
+            .get(token_address)
+            .and_then(|by_owner| by_owner.get(from))
+            .and_then(|ops| ops.get(spender))
+            .copied()
+            .unwrap_or(false);
+        if spender != from
+            && approved_spender.as_deref() != Some(spender)
+            && !spender_is_operator
+        {
+            return Err(format!(
+                "403: spender {} is neither the owner, the approved spender, nor an operator for NFT #{}",
+                spender, token_id
+            ));
+        }
+
+        // Core re-verifies existence + ownership; on error neither
+        // the shadow owner nor the approval has changed.
+        token.transfer(token_id, from, to.to_string()).await?;
+        owners
+            .entry(token_address.to_string())
+            .or_default()
+            .insert(token_id, to.to_string());
+        if let Some(collection) = approvals.get_mut(token_address) {
+            collection.remove(&token_id);
+        }
+
+        Ok(json!({
+            "success": true,
+            "token_address": token_address,
+            "token_id": token_id,
+            "spender": spender,
+            "from": from,
+            "new_owner": to,
+            "message": "NFT transferFrom successful"
         }))
     }
 
@@ -1755,4 +2261,280 @@ mod tests {
             .await
             .is_err());
     }
+
+    // ---- Batch 15: ERC-721-like approve/operator/transferFrom ----
+
+    async fn nft_fixture() -> TokenRegistry {
+        let reg = registry();
+        reg.create_token(CreateTokenRequest {
+            creator: Some("alice".into()),
+            name: "Approval NFTs".into(),
+            symbol: "ANFT".into(),
+            total_supply: 0,
+            token_type: "ERC721".into(),
+            decimals: None,
+        })
+        .await
+        .unwrap();
+        for (token_id, owner) in [(1u128, "alice"), (2, "alice"), (3, "alice")] {
+            reg.mint_nft(MintNFTRequest {
+                token_address: "0xNFT_ANFT".into(),
+                token_id,
+                owner: owner.into(),
+                creator: Some("alice".into()),
+            })
+            .await
+            .unwrap();
+        }
+        reg
+    }
+
+    async fn nft_owner(reg: &TokenRegistry, token_id: u128) -> serde_json::Value {
+        reg.get_nft_owner("0xNFT_ANFT", token_id).await.unwrap()["owner"].clone()
+    }
+
+    async fn nft_approved(reg: &TokenRegistry, token_id: u128) -> serde_json::Value {
+        reg.get_nft_approved("0xNFT_ANFT", token_id).await.unwrap()["approved"].clone()
+    }
+
+    #[tokio::test]
+    async fn batch15_approved_transfer_works_once_then_cleared() {
+        let reg = nft_fixture().await;
+        assert_eq!(nft_approved(&reg, 1).await, json!(null));
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob")).await.unwrap();
+        assert_eq!(nft_approved(&reg, 1).await, json!("bob"));
+
+        // Approved spender moves it; approval is cleared on transfer.
+        reg.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "carol", 1).await.unwrap();
+        assert_eq!(nft_owner(&reg, 1).await, json!("carol"));
+        assert_eq!(nft_approved(&reg, 1).await, json!(null));
+
+        // Second spend of the same approval must fail, state unchanged.
+        assert!(reg.transfer_from_nft("0xNFT_ANFT", "bob", "carol", "bob", 1).await.is_err());
+        assert_eq!(nft_owner(&reg, 1).await, json!("carol"));
+
+        // Plain owner transfer also clears a live approval.
+        reg.approve_nft("0xNFT_ANFT", "alice", 2, Some("bob")).await.unwrap();
+        reg.transfer_nft("0xNFT_ANFT", "alice", 2, "dave".into()).await.unwrap();
+        assert_eq!(nft_approved(&reg, 2).await, json!(null));
+        assert!(reg.transfer_from_nft("0xNFT_ANFT", "bob", "dave", "bob", 2).await.is_err());
+        assert_eq!(nft_owner(&reg, 2).await, json!("dave"));
+    }
+
+    #[tokio::test]
+    async fn batch15_operator_all_approve_and_revoke() {
+        let reg = nft_fixture().await;
+        assert_eq!(
+            reg.is_approved_for_all_nft("0xNFT_ANFT", "alice", "op").await.unwrap()["approved"],
+            json!(false)
+        );
+        reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", "op", true).await.unwrap();
+        assert_eq!(
+            reg.is_approved_for_all_nft("0xNFT_ANFT", "alice", "op").await.unwrap()["approved"],
+            json!(true)
+        );
+
+        // Operator transfers any of alice's tokens; operator grant
+        // persists across transfers (per-owner, not per-token).
+        reg.transfer_from_nft("0xNFT_ANFT", "op", "alice", "carol", 1).await.unwrap();
+        reg.transfer_from_nft("0xNFT_ANFT", "op", "alice", "carol", 2).await.unwrap();
+        assert_eq!(nft_owner(&reg, 2).await, json!("carol"));
+
+        // Operator may also approve a spender on alice's behalf.
+        reg.approve_nft("0xNFT_ANFT", "op", 3, Some("bob")).await.unwrap();
+        reg.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "dave", 3).await.unwrap();
+        assert_eq!(nft_owner(&reg, 3).await, json!("dave"));
+
+        // Revoked operator can no longer transfer or approve.
+        reg.mint_nft(MintNFTRequest {
+            token_address: "0xNFT_ANFT".into(),
+            token_id: 4,
+            owner: "alice".into(),
+            creator: Some("alice".into()),
+        })
+        .await
+        .unwrap();
+        reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", "op", false).await.unwrap();
+        assert!(reg.transfer_from_nft("0xNFT_ANFT", "op", "alice", "op", 4).await.is_err());
+        assert!(reg.approve_nft("0xNFT_ANFT", "op", 4, Some("op")).await.is_err());
+        assert_eq!(nft_owner(&reg, 4).await, json!("alice"));
+        assert_eq!(nft_approved(&reg, 4).await, json!(null));
+    }
+
+    #[tokio::test]
+    async fn batch15_revoke_and_replace_per_token_approval() {
+        let reg = nft_fixture().await;
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob")).await.unwrap();
+        // Replace: old spender loses rights immediately.
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("carol")).await.unwrap();
+        assert!(reg.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "bob", 1).await.is_err());
+        assert_eq!(nft_owner(&reg, 1).await, json!("alice"));
+        // Revoke with None.
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, None).await.unwrap();
+        assert_eq!(nft_approved(&reg, 1).await, json!(null));
+        assert!(reg.transfer_from_nft("0xNFT_ANFT", "carol", "alice", "carol", 1).await.is_err());
+        assert_eq!(nft_owner(&reg, 1).await, json!("alice"));
+    }
+
+    #[tokio::test]
+    async fn batch15_unauthorized_rejected_no_state_change() {
+        let reg = nft_fixture().await;
+        // Approve by non-owner/non-operator.
+        assert!(reg.approve_nft("0xNFT_ANFT", "mallory", 1, Some("mallory")).await.is_err());
+        assert_eq!(nft_approved(&reg, 1).await, json!(null));
+        // TransferFrom by stranger.
+        assert!(reg.transfer_from_nft("0xNFT_ANFT", "mallory", "alice", "mallory", 1).await.is_err());
+        assert_eq!(nft_owner(&reg, 1).await, json!("alice"));
+        // Approved spender but wrong `from`.
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob")).await.unwrap();
+        assert!(reg.transfer_from_nft("0xNFT_ANFT", "bob", "carol", "bob", 1).await.is_err());
+        assert_eq!(nft_owner(&reg, 1).await, json!("alice"));
+        assert_eq!(nft_approved(&reg, 1).await, json!("bob"));
+        // Nonexistent token: approve / transferFrom / query all reject.
+        assert!(reg.approve_nft("0xNFT_ANFT", "alice", 99, Some("bob")).await.is_err());
+        assert!(reg.transfer_from_nft("0xNFT_ANFT", "alice", "alice", "bob", 99).await.is_err());
+        assert!(reg.get_nft_approved("0xNFT_ANFT", 99).await.is_err());
+        // Unknown collection.
+        assert!(reg.approve_nft("0xNFT_NOPE", "alice", 1, Some("bob")).await.is_err());
+        assert!(reg.set_approval_for_all_nft("0xNFT_NOPE", "alice", "op", true).await.is_err());
+        // Approve spender == current owner; setApprovalForAll self.
+        assert!(reg.approve_nft("0xNFT_ANFT", "alice", 2, Some("alice")).await.is_err());
+        assert_eq!(nft_approved(&reg, 2).await, json!(null));
+        assert!(reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", "alice", true).await.is_err());
+        // Owner self-transferFrom still works (standard ERC-721).
+        reg.transfer_from_nft("0xNFT_ANFT", "alice", "alice", "carol", 2).await.unwrap();
+        assert_eq!(nft_owner(&reg, 2).await, json!("carol"));
+    }
+
+    #[tokio::test]
+    async fn batch15_reserved_and_system_accounts_blocked() {
+        let reg = nft_fixture().await;
+        // Zero/system/empty delegatees rejected, nothing recorded.
+        for bad in ["", "system:escrow", ERC20_SUPPLY_HOLDER] {
+            assert!(reg.approve_nft("0xNFT_ANFT", "alice", 1, Some(bad)).await.is_err(), "spender {:?}", bad);
+            assert!(reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", bad, true).await.is_err(), "operator {:?}", bad);
+            assert!(reg.transfer_from_nft("0xNFT_ANFT", "alice", "alice", bad, 1).await.is_err(), "to {:?}", bad);
+        }
+        assert_eq!(nft_approved(&reg, 1).await, json!(null));
+        assert_eq!(nft_owner(&reg, 1).await, json!("alice"));
+
+        // System-escrow-owned NFT cannot delegate via approval path,
+        // but the plain transfer path is unchanged (internal moves).
+        reg.mint_nft(MintNFTRequest {
+            token_address: "0xNFT_ANFT".into(),
+            token_id: 9,
+            owner: "system:escrow".into(),
+            creator: Some("alice".into()),
+        })
+        .await
+        .unwrap();
+        assert!(reg.approve_nft("0xNFT_ANFT", "system:escrow", 9, Some("bob")).await.is_err());
+        assert!(reg.set_approval_for_all_nft("0xNFT_ANFT", "system:escrow", "bob", true).await.is_err());
+        assert!(reg.transfer_from_nft("0xNFT_ANFT", "system:escrow", "system:escrow", "bob", 9).await.is_err());
+        reg.transfer_nft("0xNFT_ANFT", "system:escrow", 9, "alice".into()).await.unwrap();
+        assert_eq!(nft_owner(&reg, 9).await, json!("alice"));
+
+        // Protocol-reserved collection (system-created) excluded from
+        // the approval path entirely; plain transfer still works.
+        reg.create_system_token(CreateTokenRequest {
+            creator: Some("alice".into()),
+            name: "Reserved NFTs".into(),
+            symbol: "NUSD".into(),
+            total_supply: 0,
+            token_type: "ERC721".into(),
+            decimals: None,
+        })
+        .await
+        .unwrap();
+        reg.mint_nft(MintNFTRequest {
+            token_address: "0xNFT_NUSD".into(),
+            token_id: 1,
+            owner: "alice".into(),
+            creator: Some("alice".into()),
+        })
+        .await
+        .unwrap();
+        assert!(reg.approve_nft("0xNFT_NUSD", "alice", 1, Some("bob")).await.is_err());
+        assert!(reg.set_approval_for_all_nft("0xNFT_NUSD", "alice", "bob", true).await.is_err());
+        assert!(reg.transfer_from_nft("0xNFT_NUSD", "alice", "alice", "bob", 1).await.is_err());
+        reg.transfer_nft("0xNFT_NUSD", "alice", 1, "bob".into()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch15_snapshot_restore_legacy_and_corrupt() {
+        let reg = nft_fixture().await;
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob")).await.unwrap();
+        reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", "op", true).await.unwrap();
+        let snap = reg.snapshot().await;
+
+        let reg2 = registry();
+        reg2.restore(snap.clone()).await.unwrap();
+        assert_eq!(nft_approved(&reg2, 1).await, json!("bob"));
+        assert_eq!(
+            reg2.is_approved_for_all_nft("0xNFT_ANFT", "alice", "op").await.unwrap()["approved"],
+            json!(true)
+        );
+        // Restored approval is spendable exactly once.
+        reg2.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "carol", 1).await.unwrap();
+        assert!(reg2.transfer_from_nft("0xNFT_ANFT", "bob", "carol", "bob", 1).await.is_err());
+
+        // Legacy snapshot without approval fields restores fine.
+        let legacy = json!({
+            "v": 1,
+            "erc20": {},
+            "erc721": {
+                "0xNFT_ANFT": {
+                    "name": "Approval NFTs", "symbol": "ANFT", "creator": "alice",
+                    "owners": {"1": "alice"}
+                }
+            }
+        });
+        let reg3 = registry();
+        reg3.restore(legacy).await.unwrap();
+        assert_eq!(nft_approved(&reg3, 1).await, json!(null));
+        // No approvals -> snapshot emits no approval fields (old bytes).
+        let legacy_snap = reg3.snapshot().await;
+        assert!(legacy_snap["erc721"]["0xNFT_ANFT"].get("approvals").is_none());
+        assert!(legacy_snap["erc721"]["0xNFT_ANFT"].get("operators").is_none());
+
+        // Corrupt approval data rejects the whole restore and leaves
+        // existing state untouched.
+        for bad_entry in [
+            json!({"name": "A", "symbol": "ANFT", "owners": {"1": "alice"},
+                   "approvals": {"99": "bob"}}),
+            json!({"name": "A", "symbol": "ANFT", "owners": {"1": "alice"},
+                   "approvals": {"1": ""}}),
+            json!({"name": "A", "symbol": "ANFT", "owners": {"1": "alice"},
+                   "approvals": {"1": "alice"}}),
+            json!({"name": "A", "symbol": "ANFT", "owners": {"1": "system:escrow"},
+                   "approvals": {"1": "bob"}}),
+            json!({"name": "A", "symbol": "ANFT", "owners": {"1": "alice"},
+                   "operators": {"alice": ["alice"]}}),
+            json!({"name": "A", "symbol": "ANFT", "owners": {"1": "alice"},
+                   "operators": {"alice": ["op", "op"]}}),
+            json!({"name": "A", "symbol": "ANFT", "owners": {"1": "alice"},
+                   "operators": {"system:escrow": ["op"]}}),
+            json!({"name": "A", "symbol": "NUSD", "owners": {"1": "alice"},
+                   "approvals": {"1": "bob"}}),
+        ] {
+            let bad = json!({"v": 1, "erc20": {}, "erc721": {"0xNFT_ANFT": bad_entry}});
+            assert!(reg3.restore(bad).await.is_err());
+            assert_eq!(nft_owner(&reg3, 1).await, json!("alice"));
+        }
+    }
+
+    #[tokio::test]
+    async fn batch15_concurrent_transfer_from_cannot_double_spend_approval() {
+        let reg = nft_fixture().await;
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob")).await.unwrap();
+        let reg_a = reg.clone();
+        let reg_b = reg.clone();
+        let (r1, r2) = tokio::join!(
+            reg_a.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "carol", 1),
+            reg_b.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "dave", 1),
+        );
+        assert_ne!(r1.is_ok(), r2.is_ok(), "r1={:?} r2={:?}", r1, r2);
+        assert_eq!(nft_approved(&reg, 1).await, json!(null));
+    }
+
 }

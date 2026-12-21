@@ -21,7 +21,7 @@ use crate::rpc::eth::{
 use crate::core::contract::ContractEngine;
 use crate::vm::WasmVM;
 use crate::rpc::governance::{GovernanceRpc, CreateProposalRequest, VoteRequest};
-use crate::rpc::token::{TokenRegistry, CreateTokenRequest, TransferTokenRequest, MintNFTRequest, ApproveTokenRequest, TransferFromTokenRequest};
+use crate::rpc::token::{TokenRegistry, CreateTokenRequest, TransferTokenRequest, MintNFTRequest, ApproveTokenRequest, TransferFromTokenRequest, ApproveNFTRequest, SetApprovalForAllNFTRequest, TransferFromNFTRequest};
 use crate::rpc::marketplace::{NFTMarketplace, MintNFTRequest as MarketplaceMintRequest, ListNFTRequest, BuyNFTRequest, CreateAuctionRequest, PlaceBidRequest};
 use crate::rpc::dex::{DEX, CreatePoolRequest, AddLiquidityRequest, RemoveLiquidityRequest, SwapRequest};
 use crate::rpc::lending::{LendingProtocol, CreatePoolRequest as LendingCreatePoolRequest, SupplyRequest, WithdrawRequest, BorrowRequest, DepositCollateralRequest, WithdrawCollateralRequest, RepayRequest, FlashLoanRequest, LiquidateRequest};
@@ -2707,6 +2707,83 @@ impl RpcServer {
                 }
             });
 
+        // Batch 15: ERC-721-like approve/setApprovalForAll/transferFrom.
+        // POST routes are signed-request protected via the "nft/"
+        // prefix (core::auth::is_protected_path) with actor binding
+        // caller (approve) / owner (set-approval-for-all) / spender
+        // (transfer-from); replicated via the module log and
+        // persisted via the token snapshot, same as /nft/transfer.
+        let nft_reg_approve = self.token_registry.clone();
+        let nft_approve = warp::path!("nft" / "approve")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |body: ApproveNFTRequest| {
+                let reg = nft_reg_approve.clone();
+                async move {
+                    match reg.approve_nft(&body.token_address, &body.caller, body.token_id, body.spender.as_deref()).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
+        let nft_reg_approved = self.token_registry.clone();
+        let nft_approved = warp::path!("nft" / "approved" / String / String)
+            .and(warp::get())
+            .and_then(move |token_address: String, token_id: String| {
+                let reg = nft_reg_approved.clone();
+                async move {
+                    match token_id.parse::<u128>() {
+                        Ok(id) => match reg.get_nft_approved(&token_address, id).await {
+                            Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                            Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                        },
+                        Err(_) => Ok(warp::reply::json(&json!({"error": "invalid token_id"}))),
+                    }
+                }
+            });
+
+        let nft_reg_set_approval = self.token_registry.clone();
+        let nft_set_approval = warp::path!("nft" / "set-approval-for-all")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |body: SetApprovalForAllNFTRequest| {
+                let reg = nft_reg_set_approval.clone();
+                async move {
+                    match reg.set_approval_for_all_nft(&body.token_address, &body.owner, &body.operator, body.approved).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
+        let nft_reg_is_approved = self.token_registry.clone();
+        let nft_is_approved = warp::path!("nft" / "is-approved-for-all" / String / String / String)
+            .and(warp::get())
+            .and_then(move |token_address: String, owner: String, operator: String| {
+                let reg = nft_reg_is_approved.clone();
+                async move {
+                    match reg.is_approved_for_all_nft(&token_address, &owner, &operator).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
+        let nft_reg_transfer_from = self.token_registry.clone();
+        let nft_transfer_from = warp::path!("nft" / "transfer-from")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |body: TransferFromNFTRequest| {
+                let reg = nft_reg_transfer_from.clone();
+                async move {
+                    match reg.transfer_from_nft(&body.token_address, &body.spender, &body.from, &body.to, body.token_id).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
         let nft_reg_list = self.token_registry.clone();
         let nft_list = warp::path!("nft" / "collections")
             .and(warp::get())
@@ -3334,6 +3411,11 @@ impl RpcServer {
         let nft_routes = nft_mint
             .or(nft_owner)
             .or(nft_transfer)
+            .or(nft_approve)
+            .or(nft_approved)
+            .or(nft_set_approval)
+            .or(nft_is_approved)
+            .or(nft_transfer_from)
             .or(nft_list);
         
         // Group marketplace routes
