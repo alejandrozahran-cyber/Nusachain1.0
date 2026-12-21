@@ -478,14 +478,14 @@ impl UbiState {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct MemAccount {
     balance: u128,
     nonce: u128,
     sequence: u64,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct MemoryDb {
     accounts: HashMap<String, MemAccount>,
     blocks: Vec<BlockInfo>,
@@ -516,7 +516,7 @@ struct MemoryDb {
 /// Batch 20: one governance proposal (mirrors the
 /// `governance_proposals` PG row; timestamps as epoch seconds,
 /// pinned to the deterministic execution clock at creation).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GovernanceProposalRecord {
     pub id: i64,
     pub title: String,
@@ -534,7 +534,7 @@ pub struct GovernanceProposalRecord {
 
 /// Batch 20: one governance vote (mirrors `governance_votes`;
 /// UNIQUE(proposal_id, voter) enforced by the insert path).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GovernanceVoteRecord {
     pub id: i64,
     pub proposal_id: i64,
@@ -582,7 +582,7 @@ pub fn parse_pg_text_epoch(text: &str) -> Result<i64, String> {
 /// phase 6 (unsuspend then falls back to `updated_height`, the
 /// slash height unless the validator topped up while suspended —
 /// a later, hence conservative, cooldown start).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ValidatorStake {
     pub validator: String,
     pub stake: u128,
@@ -606,7 +606,7 @@ pub struct ValidatorStake {
 /// the recorder); `suspended` lists validators suspended at the
 /// boundary (excluded from `validators`/`weights` by derivation,
 /// recorded for status/audit and tally filtering).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ValidatorEpochRecord {
     pub epoch: u64,
     pub validators: Vec<String>,
@@ -617,7 +617,7 @@ pub struct ValidatorEpochRecord {
 
 /// Phase 5: stake withdrawn via validator/unstake, credited back to
 /// the account when a block at height >= `release_height` applies.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnbondingEntry {
     pub validator: String,
     pub amount: u128,
@@ -629,6 +629,239 @@ pub struct UnbondingEntry {
 enum Backend {
     Pg(PgPool),
     Memory(Arc<Mutex<MemoryDb>>),
+    /// Batch 27: embedded KV (redb behind the `kv_store::KvStore`
+    /// trait; `NUSA_STORAGE=rocksdb|kv|redb`). The working set is
+    /// the same `MemoryDb` the in-memory backend uses — every
+    /// `mem()` branch in this file therefore serves the KV
+    /// backend with identical semantics — and durability comes
+    /// from atomic batch commits of the changed collections to
+    /// the KV store at block-commit / op-savepoint-release /
+    /// background-flush points (see `KvBackend`).
+    Kv(Arc<KvBackend>),
+}
+
+/// Batch 27 embedded-KV backend state.
+///
+/// Durability model (honest v1): state lives in `db` (RAM) and is
+/// persisted to `store` as one key per collection
+/// (`col/<name>` -> versioned, checksummed bincode blob; see
+/// `kv_encode_collections`). A persist computes every collection
+/// blob, diffs against `last_persisted`, and writes only the
+/// changed collections in ONE atomic KV batch — that batch is
+/// the commit point. Persist points:
+/// - ambient block-transaction commit (atomic per block),
+/// - module-op savepoint release outside a block transaction,
+/// - a background flusher (250 ms) for direct mutations outside
+///   any transaction (auth-nonce claims, pending-op admission,
+///   consensus WAL, local module-state saves),
+/// - explicit `WorldState::persist_kv`.
+///
+/// `gate` prevents the flusher (or any persist) from ever
+/// writing uncommitted state: it is held for the whole ambient
+/// block transaction and for a non-ambient op savepoint, and the
+/// flusher only persists when it can take the gate without
+/// waiting. A crash therefore reopens at the last committed
+/// batch — never a partial block/op. Known v1 cost: persist
+/// serializes O(state) to compute the diff (writes are
+/// diff-only); per-record keys are future work, noted in
+/// CHANGES-BATCH27-21DES.md.
+struct KvBackend {
+    db: Arc<Mutex<MemoryDb>>,
+    store: Arc<dyn super::kv_store::KvStore>,
+    last_persisted: Mutex<HashMap<String, Vec<u8>>>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl KvBackend {
+    /// Serialize + diff + one atomic batch write of the changed
+    /// collections. Caller must hold `gate` (or be in a context
+    /// where no ambient tx / op savepoint can be open, e.g.
+    /// boot). On error `last_persisted` is left unchanged so the
+    /// next persist retries the same diff.
+    fn persist_locked(&self) -> Result<usize, String> {
+        let collections = {
+            let db = self.db.lock().unwrap();
+            kv_encode_collections(&db)?
+        };
+        let mut last = self.last_persisted.lock().unwrap();
+        let mut batch: super::kv_store::KvBatch = Vec::new();
+        for (name, blob) in &collections {
+            if last.get(name) != Some(blob) {
+                batch.push((format!("col/{}", name).into_bytes(), Some(blob.clone())));
+            }
+        }
+        let written = batch.len();
+        if written > 0 {
+            self.store.write_batch(&batch)?;
+            for (name, blob) in collections {
+                last.insert(name, blob);
+            }
+        }
+        Ok(written)
+    }
+}
+
+/// KV collection codec version. Bump + migrate on layout change;
+/// a mismatch at open fails closed instead of misreading state.
+const KV_CODEC_VERSION: u8 = 1;
+
+/// Encode every MemoryDb collection as
+/// `[version: u8][blake3(payload): 32 bytes][bincode payload]`.
+/// The checksum makes silent on-disk corruption a loud startup
+/// failure, not divergent state.
+fn kv_encode_collections(db: &MemoryDb) -> Result<Vec<(String, Vec<u8>)>, String> {
+    fn enc<T: serde::Serialize>(name: &str, value: &T) -> Result<(String, Vec<u8>), String> {
+        let payload =
+            bincode::serialize(value).map_err(|e| format!("kv encode {}: {}", name, e))?;
+        let mut blob = Vec::with_capacity(33 + payload.len());
+        blob.push(KV_CODEC_VERSION);
+        blob.extend_from_slice(blake3::hash(&payload).as_bytes());
+        blob.extend_from_slice(&payload);
+        Ok((name.to_string(), blob))
+    }
+    Ok(vec![
+        enc("accounts", &db.accounts)?,
+        enc("blocks", &db.blocks)?,
+        enc("transactions", &db.transactions)?,
+        enc("wasm_contracts", &db.wasm_contracts)?,
+        // serde_json::Value cannot round-trip through bincode
+        // (deserialize_any), so Value-bearing collections are
+        // stored as JSON strings inside the bincode blob.
+        enc("module_state", &json_string_map(&db.module_state))?,
+        enc("auth_nonces", &db.auth_nonces)?,
+        enc(
+            "block_data",
+            &db.block_data
+                .iter()
+                .map(|(h, v)| (*h, v.to_string()))
+                .collect::<HashMap<u128, String>>(),
+        )?,
+        enc("pending_ops", &db.pending_ops)?,
+        enc(
+            "module_receipts",
+            &db.module_receipts
+                .iter()
+                .map(|(id, r)| {
+                    serde_json::to_string(r)
+                        .map(|json| (id.clone(), json))
+                        .map_err(|e| format!("kv encode module_receipts: {}", e))
+                })
+                .collect::<Result<HashMap<String, String>, String>>()?,
+        )?,
+        enc("validator_stakes", &db.validator_stakes)?,
+        enc("unbonding", &db.unbonding)?,
+        enc("slashed_evidence", &db.slashed_evidence)?,
+        enc("validator_epochs", &db.validator_epochs)?,
+        enc("consensus_wal", &json_string_map(&db.consensus_wal))?,
+        enc("governance_proposals", &db.governance_proposals)?,
+        enc("governance_votes", &db.governance_votes)?,
+        enc(
+            "governance_counters",
+            &(db.next_governance_proposal_id, db.next_governance_vote_id),
+        )?,
+    ])
+}
+
+fn json_string_map(
+    map: &HashMap<String, serde_json::Value>,
+) -> HashMap<String, String> {
+    map.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()
+}
+
+fn parse_json_string_map(
+    name: &str,
+    map: HashMap<String, String>,
+) -> Result<HashMap<String, serde_json::Value>, String> {
+    map.into_iter()
+        .map(|(k, v)| {
+            serde_json::from_str(&v)
+                .map(|parsed| (k.clone(), parsed))
+                .map_err(|e| format!("kv decode {}[{}]: {}", name, k, e))
+        })
+        .collect()
+}
+
+fn kv_decode_collection<T: serde::de::DeserializeOwned>(
+    name: &str,
+    blob: &[u8],
+) -> Result<T, String> {
+    if blob.len() < 33 {
+        return Err(format!("kv: collection {} blob too short", name));
+    }
+    if blob[0] != KV_CODEC_VERSION {
+        return Err(format!(
+            "kv: collection {} codec version {} != {} (refusing to misread state)",
+            name, blob[0], KV_CODEC_VERSION
+        ));
+    }
+    let payload = &blob[33..];
+    if blake3::hash(payload).as_bytes() != &blob[1..33] {
+        return Err(format!(
+            "kv: collection {} checksum mismatch (on-disk corruption; refusing to start)",
+            name
+        ));
+    }
+    bincode::deserialize(payload).map_err(|e| format!("kv decode {}: {}", name, e))
+}
+
+/// Rebuild a MemoryDb from the KV store. Missing collections
+/// decode as empty (fresh database); present-but-corrupt ones
+/// fail closed.
+fn kv_load_memory_db(
+    store: &dyn super::kv_store::KvStore,
+) -> Result<(MemoryDb, HashMap<String, Vec<u8>>), String> {
+    let rows = store.scan_prefix(b"col/")?;
+    let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    for (key, value) in rows {
+        let name = String::from_utf8_lossy(&key[4..]).into_owned();
+        blobs.insert(name, value);
+    }
+    fn get<T: serde::de::DeserializeOwned + Default>(
+        blobs: &HashMap<String, Vec<u8>>,
+        name: &str,
+    ) -> Result<T, String> {
+        match blobs.get(name) {
+            Some(blob) => kv_decode_collection(name, blob),
+            None => Ok(T::default()),
+        }
+    }
+    let (next_governance_proposal_id, next_governance_vote_id): (i64, i64) =
+        get(&blobs, "governance_counters")?;
+    let db = MemoryDb {
+        accounts: get(&blobs, "accounts")?,
+        blocks: get(&blobs, "blocks")?,
+        transactions: get(&blobs, "transactions")?,
+        wasm_contracts: get(&blobs, "wasm_contracts")?,
+        module_state: parse_json_string_map("module_state", get(&blobs, "module_state")?)?,
+        auth_nonces: get(&blobs, "auth_nonces")?,
+        block_data: get::<HashMap<u128, String>>(&blobs, "block_data")?
+            .into_iter()
+            .map(|(h, v)| {
+                serde_json::from_str(&v)
+                    .map(|parsed| (h, parsed))
+                    .map_err(|e| format!("kv decode block_data[{}]: {}", h, e))
+            })
+            .collect::<Result<_, _>>()?,
+        pending_ops: get(&blobs, "pending_ops")?,
+        module_receipts: get::<HashMap<String, String>>(&blobs, "module_receipts")?
+            .into_iter()
+            .map(|(id, json)| {
+                serde_json::from_str(&json)
+                    .map(|receipt| (id.clone(), receipt))
+                    .map_err(|e| format!("kv decode module_receipts[{}]: {}", id, e))
+            })
+            .collect::<Result<_, _>>()?,
+        validator_stakes: get(&blobs, "validator_stakes")?,
+        unbonding: get(&blobs, "unbonding")?,
+        slashed_evidence: get(&blobs, "slashed_evidence")?,
+        validator_epochs: get(&blobs, "validator_epochs")?,
+        consensus_wal: parse_json_string_map("consensus_wal", get(&blobs, "consensus_wal")?)?,
+        governance_proposals: get(&blobs, "governance_proposals")?,
+        governance_votes: get(&blobs, "governance_votes")?,
+        next_governance_proposal_id,
+        next_governance_vote_id,
+    };
+    Ok((db, blobs))
 }
 
 /// Phase 6: ambient block transaction. Exactly one block apply /
@@ -667,6 +900,15 @@ enum AmbientTx {
     /// single-transaction mechanism; the memory backend has no
     /// transaction log to roll back, so it still clones.
     Memory(Box<MemoryDb>),
+    /// Embedded-KV backend: pre-transaction clone (restored on
+    /// rollback, exactly like Memory) plus the persist gate held
+    /// for the whole block transaction so the background flusher
+    /// can never persist uncommitted block state. Commit = one
+    /// atomic KV batch of the changed collections.
+    Kv {
+        snapshot: Box<MemoryDb>,
+        _gate: tokio::sync::OwnedMutexGuard<()>,
+    },
 }
 
 #[derive(Clone)]
@@ -708,11 +950,20 @@ impl Drop for AmbientTxGuard {
         self.state.tx_ctx.active.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.state.tx_ctx.inner.try_lock() {
             if let Some(ambient) = guard.take() {
-                if let AmbientTx::Memory(snapshot) = ambient {
-                    if let Backend::Memory(db) = &self.state.backend {
-                        let mut live = db.lock().unwrap_or_else(|e| e.into_inner());
-                        *live = *snapshot;
+                match ambient {
+                    AmbientTx::Memory(snapshot) => {
+                        if let Backend::Memory(db) = &self.state.backend {
+                            let mut live = db.lock().unwrap_or_else(|e| e.into_inner());
+                            *live = *snapshot;
+                        }
                     }
+                    AmbientTx::Kv { snapshot, .. } => {
+                        if let Backend::Kv(kv) = &self.state.backend {
+                            let mut live = kv.db.lock().unwrap_or_else(|e| e.into_inner());
+                            *live = *snapshot;
+                        }
+                    }
+                    AmbientTx::Pg(_) => {}
                 }
                 // AmbientTx::Pg(tx): dropping sqlx::Transaction schedules
                 // rollback on connection return/drop.
@@ -794,6 +1045,17 @@ impl WorldState {
                 let snapshot = db.lock().unwrap().clone();
                 *guard = Some(AmbientTx::Memory(Box::new(snapshot)));
             }
+            Backend::Kv(kv) => {
+                // Hold the persist gate for the whole block
+                // transaction: the background flusher must never
+                // write uncommitted block state to disk.
+                let gate = kv.gate.clone().lock_owned().await;
+                let snapshot = kv.db.lock().unwrap().clone();
+                *guard = Some(AmbientTx::Kv {
+                    snapshot: Box::new(snapshot),
+                    _gate: gate,
+                });
+            }
             Backend::Pg(pool) => {
                 let mut tx = pool
                     .begin()
@@ -840,6 +1102,18 @@ impl WorldState {
                 .await
                 .map_err(|e| format!("commit ambient tx: {}", e)),
             Some(AmbientTx::Memory(_)) => Ok(()),
+            Some(AmbientTx::Kv { _gate, .. }) => match &self.backend {
+                // One atomic KV batch = the block commit point.
+                // On error the in-memory state is ahead of disk;
+                // last_persisted is unchanged so the flusher /
+                // next commit retries the same diff, and the
+                // caller sees the error (never a silent loss).
+                Backend::Kv(kv) => kv
+                    .persist_locked()
+                    .map(|_| ())
+                    .map_err(|e| format!("commit ambient tx (kv): {}", e)),
+                _ => Err("ambient kv tx on non-kv backend".to_string()),
+            },
             None => Err("commit with no ambient transaction active".to_string()),
         };
         // Committed (or ambiguously committed) block effects may
@@ -866,6 +1140,15 @@ impl WorldState {
             Some(AmbientTx::Memory(snapshot)) => {
                 if let Backend::Memory(db) = &self.backend {
                     *db.lock().unwrap() = *snapshot;
+                }
+                Ok(())
+            }
+            Some(AmbientTx::Kv { snapshot, .. }) => {
+                // Disk was never touched during the transaction
+                // (gate held, persist only on commit): restoring
+                // the in-memory clone is the full rollback.
+                if let Backend::Kv(kv) = &self.backend {
+                    *kv.db.lock().unwrap() = *snapshot;
                 }
                 Ok(())
             }
@@ -972,6 +1255,24 @@ impl WorldState {
             Backend::Memory(db) => Ok(OpSavepoint {
                 kind: OpSavepointKind::Memory(Box::new(db.lock().unwrap().clone())),
             }),
+            Backend::Kv(kv) => {
+                // Inside an ambient block transaction the ambient
+                // gate is already held and commit persists
+                // everything atomically; outside one, take the
+                // gate so the flusher cannot persist a partial op,
+                // and release = persist (atomic batch).
+                let gate = if self.ambient_tx_active() {
+                    None
+                } else {
+                    Some(kv.gate.clone().lock_owned().await)
+                };
+                Ok(OpSavepoint {
+                    kind: OpSavepointKind::Kv {
+                        snapshot: Box::new(kv.db.lock().unwrap().clone()),
+                        gate,
+                    },
+                })
+            }
             Backend::Pg(_) => {
                 if self.ambient_tx_active() {
                     let sp = format!(
@@ -1006,6 +1307,17 @@ impl WorldState {
     pub async fn release_op_savepoint(&self, sp: OpSavepoint) -> Result<(), String> {
         match sp.kind {
             OpSavepointKind::Memory(_) => Ok(()),
+            OpSavepointKind::Kv { gate, .. } => {
+                if gate.is_some() {
+                    // Non-ambient op: persist its effects as one
+                    // atomic batch before releasing the gate.
+                    if let Backend::Kv(kv) = &self.backend {
+                        kv.persist_locked()
+                            .map_err(|e| format!("release op savepoint (kv): {}", e))?;
+                    }
+                }
+                Ok(())
+            }
             OpSavepointKind::PgOwnedTx => self.commit_ambient_tx().await,
             OpSavepointKind::PgSavepoint(name) => {
                 let mut guard = self.tx_ctx.inner.lock().await;
@@ -1031,6 +1343,12 @@ impl WorldState {
             OpSavepointKind::Memory(snapshot) => {
                 if let Backend::Memory(db) = &self.backend {
                     *db.lock().unwrap() = *snapshot;
+                }
+                Ok(())
+            }
+            OpSavepointKind::Kv { snapshot, .. } => {
+                if let Backend::Kv(kv) = &self.backend {
+                    *kv.db.lock().unwrap() = *snapshot;
                 }
                 Ok(())
             }
@@ -1065,6 +1383,10 @@ pub struct OpSavepoint {
 
 enum OpSavepointKind {
     Memory(Box<MemoryDb>),
+    Kv {
+        snapshot: Box<MemoryDb>,
+        gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+    },
     PgSavepoint(String),
     PgOwnedTx,
 }
@@ -1899,7 +2221,7 @@ struct WasmContractRow {
     commitment: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BlockInfo {
     pub height: u128,
     pub hash: String,
@@ -1908,7 +2230,7 @@ pub struct BlockInfo {
     pub tx_count: i32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TxInfo {
     pub hash: String,
     pub height: u128,
@@ -1921,15 +2243,140 @@ pub struct TxInfo {
     pub ts: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WasmContractInfo {
     pub contract_id: String,
     pub bytecode: Vec<u8>,
     pub commitment: Vec<u8>,
 }
 
+/// Batch 27: which storage backend `WorldState::new` opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageSelection {
+    Postgres,
+    EmbeddedKv,
+}
+
+/// Batch 27 storage selection (architecture change authorized
+/// by Zahran, 21 Dec 2026: Postgres -> embedded KV).
+///
+/// - `NUSA_STORAGE=postgres` -> Postgres (legacy, rollback path).
+/// - `NUSA_STORAGE=rocksdb|kv|redb|embedded` -> embedded KV
+///   (redb today; `rocksdb` accepted as the authorized name).
+/// - Unset: a node with `DATABASE_URL` configured is an existing
+///   Postgres node and stays on Postgres (never silently reset
+///   its chain by opening an empty KV file); a fresh node with
+///   no `DATABASE_URL` defaults to embedded KV.
+/// - Anything else fails closed.
+pub fn resolve_storage_selection(
+    nusa_storage: Option<&str>,
+    database_url: Option<&str>,
+) -> Result<StorageSelection, String> {
+    match nusa_storage.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if v == "postgres" || v == "pg" => Ok(StorageSelection::Postgres),
+        Some(v) if ["rocksdb", "kv", "redb", "embedded"].contains(&v.as_str()) => {
+            Ok(StorageSelection::EmbeddedKv)
+        }
+        Some(v) if v.is_empty() => resolve_storage_selection(None, database_url),
+        Some(v) => Err(format!(
+            "NUSA_STORAGE={:?} tidak dikenal (pakai postgres|rocksdb|kv|redb)",
+            v
+        )),
+        None => match database_url {
+            Some(url) if !url.trim().is_empty() => Ok(StorageSelection::Postgres),
+            _ => Ok(StorageSelection::EmbeddedKv),
+        },
+    }
+}
+
+/// Default embedded-KV file path (`NUSA_KV_PATH` overrides).
+pub fn default_kv_path() -> std::path::PathBuf {
+    std::env::var("NUSA_KV_PATH")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("data/nusa-kv.redb"))
+}
+
 impl WorldState {
+    /// Open the configured storage backend (batch 27):
+    /// `NUSA_STORAGE=postgres|rocksdb|kv|redb`, defaulting to
+    /// Postgres for existing nodes (DATABASE_URL set) and to
+    /// embedded KV for fresh nodes. See
+    /// [`resolve_storage_selection`].
     pub async fn new() -> Self {
+        let selection = resolve_storage_selection(
+            std::env::var("NUSA_STORAGE").ok().as_deref(),
+            std::env::var("DATABASE_URL").ok().as_deref(),
+        )
+        .unwrap_or_else(|e| panic!("{}", e));
+        match selection {
+            StorageSelection::Postgres => Self::new_postgres().await,
+            StorageSelection::EmbeddedKv => {
+                let path = default_kv_path();
+                println!(
+                    "🗄️  Storage: embedded KV (redb) at {}",
+                    path.display()
+                );
+                Self::new_kv(&path)
+                    .await
+                    .unwrap_or_else(|e| panic!("gagal membuka embedded KV: {}", e))
+            }
+        }
+    }
+
+    /// Batch 27: open (creating if absent) the embedded-KV
+    /// backend at `path`. Loads the persisted collections
+    /// (checksum-verified, fail-closed on corruption), ensures
+    /// the genesis block, runs the partial-block check, and
+    /// spawns the background flusher that persists direct
+    /// (non-transactional) mutations within ~250 ms.
+    pub async fn new_kv(path: &std::path::Path) -> Result<Self, String> {
+        let store = crate::core::kv_store::open_kv_store(path)?;
+        let (db, last_persisted) = kv_load_memory_db(store.as_ref())?;
+        let kv = Arc::new(KvBackend {
+            db: Arc::new(Mutex::new(db)),
+            store,
+            last_persisted: Mutex::new(last_persisted),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+        });
+        let state = Self {
+            backend: Backend::Kv(kv.clone()),
+            tx_ctx: Arc::new(TxContext::default()),
+            account_cache: Arc::new(super::state_cache::AccountReadCache::from_env()),
+        };
+        state.ensure_genesis_block().await;
+        state.check_no_partial_block().await;
+        state.persist_kv().await?;
+        // Background flusher: persists direct mutations made
+        // outside a block transaction / op savepoint (auth-nonce
+        // claims, pending-op admission, consensus WAL, local
+        // module-state saves). It only runs when it can take the
+        // persist gate without waiting, so it can never write
+        // uncommitted block/op state. Weak ref: the task ends
+        // when the last WorldState clone is dropped.
+        let weak = Arc::downgrade(&kv);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Some(kv) = weak.upgrade() else { break };
+                if let Ok(_gate) = kv.gate.clone().try_lock_owned() {
+                    if let Err(e) = kv.persist_locked() {
+                        eprintln!("⚠️ kv background flush gagal (akan dicoba lagi): {}", e);
+                    }
+                }
+            }
+        });
+        Ok(state)
+    }
+
+    /// Legacy Postgres backend (`NUSA_STORAGE=postgres`):
+    /// unchanged pre-batch-27 behavior, kept as the rollback
+    /// path and for existing nodes until they migrate with the
+    /// `migrate-storage` tool.
+    pub async fn new_postgres() -> Self {
         let database_url =
             std::env::var("DATABASE_URL").expect("DATABASE_URL tidak ketemu. Pastikan .env ada");
 
@@ -3178,14 +3625,45 @@ impl WorldState {
     fn pg(&self) -> Option<&PgPool> {
         match &self.backend {
             Backend::Pg(db) => Some(db),
-            Backend::Memory(_) => None,
+            Backend::Memory(_) | Backend::Kv(_) => None,
         }
     }
 
     fn mem(&self) -> Option<&Arc<Mutex<MemoryDb>>> {
         match &self.backend {
             Backend::Memory(db) => Some(db),
+            // Batch 27: the KV backend's working set IS a
+            // MemoryDb, so every mem() branch serves it with
+            // identical semantics; durability is layered under
+            // it by KvBackend::persist_locked.
+            Backend::Kv(kv) => Some(&kv.db),
             Backend::Pg(_) => None,
+        }
+    }
+
+    /// Batch 27: storage backend name for logs/status
+    /// ("postgres" | "memory" | "redb (embedded KV)").
+    pub fn storage_backend_name(&self) -> &'static str {
+        match &self.backend {
+            Backend::Pg(_) => "postgres",
+            Backend::Memory(_) => "memory",
+            Backend::Kv(kv) => kv.store.backend_name(),
+        }
+    }
+
+    /// Batch 27: explicitly persist the KV backend now (one
+    /// atomic batch of changed collections). No-op on
+    /// Postgres/memory. Refused inside an ambient block
+    /// transaction, where commit is the only persist point.
+    pub async fn persist_kv(&self) -> Result<(), String> {
+        if let Backend::Kv(kv) = &self.backend {
+            if self.ambient_tx_active() {
+                return Err("persist_kv inside ambient block transaction".to_string());
+            }
+            let _gate = kv.gate.clone().lock_owned().await;
+            kv.persist_locked().map(|_| ())
+        } else {
+            Ok(())
         }
     }
 
@@ -4242,6 +4720,15 @@ impl WorldState {
                 *db.lock().unwrap() = (**saved).clone();
                 Ok(())
             }
+            (Backend::Kv(kv), SnapshotInner::Memory(saved)) => {
+                // Snapshot import / restore onto the KV backend:
+                // swap the working set, then persist atomically.
+                // This is also the Postgres -> KV migration path
+                // (export snapshot on PG, import here).
+                let _gate = kv.gate.clone().lock_owned().await;
+                *kv.db.lock().unwrap() = (**saved).clone();
+                kv.persist_locked().map(|_| ())
+            }
             (Backend::Pg(db), SnapshotInner::Pg(s)) => {
                 let mut tx = db.begin().await.map_err(|e| e.to_string())?;
                 macro_rules! exec {
@@ -5269,6 +5756,10 @@ impl WorldState {
                     snap.module_state_hash_post, recomputed
                 ));
             }
+            // Batch 27: on the KV backend the import must be
+            // durable before returning (migration tool / state
+            // sync), not left to the background flusher.
+            self.persist_kv().await?;
             return Ok(recomputed);
         }
 
@@ -8125,4 +8616,245 @@ mod gate4_supply_tests {
         assert_ne!(state.module_state_hash().await.unwrap(), hash_before);
     }
 
+}
+
+#[cfg(test)]
+mod batch27_kv_tests {
+    use super::*;
+
+    fn temp_kv_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "nusa-batch27-{}-{}-{}.redb",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        p
+    }
+
+    #[test]
+    fn storage_selection_rules() {
+        // Explicit selections.
+        assert_eq!(
+            resolve_storage_selection(Some("postgres"), None).unwrap(),
+            StorageSelection::Postgres
+        );
+        for alias in ["rocksdb", "kv", "redb", "embedded", " RocksDB "] {
+            assert_eq!(
+                resolve_storage_selection(Some(alias), Some("postgres://x")).unwrap(),
+                StorageSelection::EmbeddedKv,
+                "alias {}",
+                alias
+            );
+        }
+        // Unset: existing PG node (DATABASE_URL) stays PG; fresh
+        // node defaults to embedded KV.
+        assert_eq!(
+            resolve_storage_selection(None, Some("postgres://x")).unwrap(),
+            StorageSelection::Postgres
+        );
+        assert_eq!(
+            resolve_storage_selection(None, None).unwrap(),
+            StorageSelection::EmbeddedKv
+        );
+        assert_eq!(
+            resolve_storage_selection(Some(""), Some("")).unwrap(),
+            StorageSelection::EmbeddedKv
+        );
+        // Unknown fails closed.
+        assert!(resolve_storage_selection(Some("sqlite"), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn kv_persists_across_reopen() {
+        let path = temp_kv_path("reopen");
+        {
+            let state = WorldState::new_kv(&path).await.unwrap();
+            assert_eq!(state.storage_backend_name(), "redb (embedded KV)");
+            state.create_account("nusa1alice".to_string(), 1_000).await;
+            state.create_account("nusa1bob".to_string(), 0).await;
+            state
+                .save_module_state("token", &serde_json::json!({"v": 1, "supply": "42"}))
+                .await
+                .unwrap();
+            assert!(state.claim_auth_nonce("nusa1alice", 7).await.unwrap());
+            state.persist_kv().await.unwrap();
+        }
+        {
+            let state = WorldState::new_kv(&path).await.unwrap();
+            assert_eq!(state.get_balance("nusa1alice").await, Some(1_000));
+            assert_eq!(
+                state.load_module_state("token").await.unwrap(),
+                Some(serde_json::json!({"v": 1, "supply": "42"}))
+            );
+            assert!(state.auth_nonce_claimed("nusa1alice", 7).await.unwrap());
+            assert!(state.latest_block().await.is_some(), "genesis survives");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_ambient_commit_persists_rollback_does_not() {
+        let path = temp_kv_path("ambient");
+        let state = WorldState::new_kv(&path).await.unwrap();
+        state.create_account("nusa1alice".to_string(), 100).await;
+        state.persist_kv().await.unwrap();
+
+        // Rollback: balance change inside the block tx is undone
+        // in memory and never reaches disk.
+        state.begin_ambient_tx().await.unwrap();
+        state.set_balance("nusa1alice", 999).await;
+        state.rollback_ambient_tx().await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(100));
+
+        // Commit: one atomic batch; survives reopen.
+        state.begin_ambient_tx().await.unwrap();
+        state.set_balance("nusa1alice", 555).await;
+        state.commit_ambient_tx().await.unwrap();
+        drop(state);
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(555));
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_crash_mid_ambient_leaves_last_commit() {
+        // Simulate kill -9 mid-block: open the ambient tx, mutate,
+        // then drop the whole state without commit/rollback (the
+        // guard-less path). Disk must still hold the last commit.
+        let path = temp_kv_path("crash");
+        let path = {
+            let state = WorldState::new_kv(&path).await.unwrap();
+            state.create_account("nusa1alice".to_string(), 100).await;
+            state.persist_kv().await.unwrap();
+            state.begin_ambient_tx().await.unwrap();
+            state.set_balance("nusa1alice", 999_999).await;
+            // No commit. Give the background flusher several
+            // ticks: the persist gate must stop it from writing
+            // the uncommitted balance.
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            // "Crash": copy the on-disk file exactly as a kill -9
+            // would leave it (redb locks the live file, so the
+            // copy is the crash image), then abandon the state
+            // without commit/rollback.
+            let crash_image = path.with_extension("crash.redb");
+            std::fs::copy(&path, &crash_image).unwrap();
+            std::mem::forget(state);
+            crash_image
+        };
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(
+            state.get_balance("nusa1alice").await,
+            Some(100),
+            "uncommitted block state must never reach disk"
+        );
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_op_savepoint_rollback_and_release() {
+        let path = temp_kv_path("savepoint");
+        let state = WorldState::new_kv(&path).await.unwrap();
+        state.create_account("nusa1alice".to_string(), 100).await;
+        state.persist_kv().await.unwrap();
+
+        let sp = state.begin_op_savepoint().await.unwrap();
+        state.set_balance("nusa1alice", 1).await;
+        state.rollback_op_savepoint(sp).await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(100));
+
+        let sp = state.begin_op_savepoint().await.unwrap();
+        state.set_balance("nusa1alice", 200).await;
+        state.release_op_savepoint(sp).await.unwrap();
+        drop(state);
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(200));
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_snapshot_import_equivalence() {
+        // Migration equivalence: build replicated state on the
+        // in-memory backend (same semantics as Postgres), export
+        // the state snapshot, import into a fresh KV backend,
+        // and require identical state hash, balances, nonces and
+        // module registry. This is the exact path the
+        // migrate-storage tool uses for Postgres -> KV.
+        let src = WorldState::new_in_memory();
+        src.create_account("nusa1alice".to_string(), 12_345).await;
+        src.create_account("nusa1bob".to_string(), 678).await;
+        src.set_balance("nusa1alice", 12_000).await;
+        src.save_module_state(
+            WASM_RPC_REGISTRY_STATE_KEY,
+            &serde_json::json!({"v": 1, "contracts": [{"id": "c1", "hash": "ab"}]}),
+        )
+        .await
+        .unwrap();
+        src.save_module_state("token", &serde_json::json!({"v": 1, "supply": "999"}))
+            .await
+            .unwrap();
+        assert!(src.claim_auth_nonce("nusa1alice", 3).await.unwrap());
+        let src_hash = src.module_state_hash().await.unwrap();
+        let snap = src.export_state_snapshot(Vec::new()).await.unwrap();
+        assert_eq!(snap.module_state_hash_post, src_hash);
+
+        let path = temp_kv_path("equiv");
+        let dst = WorldState::new_kv(&path).await.unwrap();
+        let imported_hash = dst.import_state_snapshot(&snap).await.unwrap();
+        assert_eq!(imported_hash, src_hash);
+        assert_eq!(dst.module_state_hash().await.unwrap(), src_hash);
+        assert_eq!(dst.get_balance("nusa1alice").await, Some(12_000));
+        assert_eq!(dst.get_balance("nusa1bob").await, Some(678));
+        assert_eq!(
+            dst.get_nonce("nusa1alice").await,
+            src.get_nonce("nusa1alice").await
+        );
+        assert_eq!(
+            dst.load_module_state(WASM_RPC_REGISTRY_STATE_KEY)
+                .await
+                .unwrap(),
+            src.load_module_state(WASM_RPC_REGISTRY_STATE_KEY)
+                .await
+                .unwrap(),
+            "module registry identical after migration"
+        );
+        assert!(dst.auth_nonce_claimed("nusa1alice", 3).await.unwrap());
+        drop(dst);
+        // And it is durable: reopen keeps the migrated state.
+        let dst = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(dst.module_state_hash().await.unwrap(), src_hash);
+        drop(dst);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_corrupt_collection_fails_closed() {
+        let path = temp_kv_path("corrupt");
+        {
+            let state = WorldState::new_kv(&path).await.unwrap();
+            state.create_account("nusa1alice".to_string(), 100).await;
+            state.persist_kv().await.unwrap();
+        }
+        // Tamper with the accounts blob directly in the KV store.
+        {
+            let store = crate::core::kv_store::open_kv_store(&path).unwrap();
+            let blob = store.get(b"col/accounts").unwrap().unwrap();
+            let mut bad = blob.clone();
+            let last = bad.len() - 1;
+            bad[last] ^= 0xFF;
+            store
+                .write_batch(&vec![(b"col/accounts".to_vec(), Some(bad))])
+                .unwrap();
+        }
+        let err = WorldState::new_kv(&path).await.err().unwrap();
+        assert!(err.contains("checksum"), "unexpected error: {}", err);
+        let _ = std::fs::remove_file(&path);
+    }
 }

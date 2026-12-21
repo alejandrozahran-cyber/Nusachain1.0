@@ -30,6 +30,9 @@ wasmtime = "14.0"
 mime_guess = "2.0"
 lru = "0.12"
 bincode = "1.3"
+# Batch 27: embedded KV storage (pure-Rust ACID; RocksDB-equivalent
+# chosen over the native rocksdb crate — see src/core/kv_store.rs).
+redb = "2"
 http-body-util = "0.1"
 tower-service = "0.3"
 hyper = { version = "1", features = ["server", "http1"] }

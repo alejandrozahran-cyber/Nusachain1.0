@@ -1104,6 +1104,20 @@ impl RpcServer {
                     "status": row.try_get::<String, _>("status").unwrap_or_default(),
                 }));
             }
+        } else if let Ok(rows) = self.state.txs_at_height(height as u64).await {
+            // Batch 27: embedded-KV / in-memory backend — same
+            // data via the WorldState accessor instead of raw SQL.
+            for row in rows {
+                txs.push(json!({
+                    "hash": row.hash,
+                    "from": row.from_addr,
+                    "to": row.to_addr,
+                    "amount": row.amount,
+                    "fee": row.fee,
+                    "sequence": row.sequence,
+                    "status": row.status,
+                }));
+            }
         }
 
         // Module ops from the stored block payload + receipt success
@@ -1128,6 +1142,16 @@ impl RpcServer {
                         ) {
                             success_by_op.insert(op_id, success);
                         }
+                    }
+                }
+            } else if let Ok(ops) = self.state.ops_at_height(height as u64).await {
+                // Batch 27: embedded-KV / in-memory receipt success.
+                for op in ops {
+                    if let (Some(id), Some(success)) = (
+                        op.get("op_id").and_then(|v| v.as_str()),
+                        op.get("success").and_then(|v| v.as_bool()),
+                    ) {
+                        success_by_op.insert(id.to_string(), success);
                     }
                 }
             }
@@ -1237,7 +1261,34 @@ impl RpcServer {
                 }
             }
         } else {
-            // In-memory backend (tests): scan stored payloads.
+            // Batch 27: embedded-KV / in-memory native txs via
+            // the WorldState accessor (was Postgres-only).
+            if let Ok(hist) = self.state.address_history(addr, 200).await {
+                if let Some(txs) = hist.get("txs").and_then(|v| v.as_array()) {
+                    for tx in txs {
+                        let from = tx.get("from").and_then(|v| v.as_str()).unwrap_or_default();
+                        let to = tx.get("to").and_then(|v| v.as_str()).unwrap_or_default();
+                        let direction = if from == addr && to == addr {
+                            "self"
+                        } else if from == addr {
+                            "out"
+                        } else {
+                            "in"
+                        };
+                        history.push(json!({
+                            "height": tx.get("height").and_then(|v| v.as_str())
+                                .and_then(|h| h.parse::<u64>().ok()).unwrap_or_default(),
+                            "kind": "tx",
+                            "hash": tx.get("hash").cloned().unwrap_or_default(),
+                            "counterparty": if direction == "out" { to } else { from },
+                            "amount": tx.get("amount").cloned().unwrap_or_default(),
+                            "direction": direction,
+                            "status": tx.get("status").cloned().unwrap_or_default(),
+                        }));
+                    }
+                }
+            }
+            // Scan stored payloads for module ops.
             if let Ok(payloads) = self.state.load_block_payloads(0, 1000).await {
                 for (height, payload) in payloads {
                     if let Some(ops) = payload.get("module_ops").and_then(|v| v.as_array()) {

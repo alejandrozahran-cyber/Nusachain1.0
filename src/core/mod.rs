@@ -6,6 +6,7 @@ pub mod module_log;
 pub mod eth_tx;
 pub mod nusa_tx;
 pub mod state;
+pub mod kv_store;
 pub mod block_stm;
 pub mod block_stm_optimized;
 pub mod state_cache;
@@ -38,7 +39,10 @@ pub use executor::{ExecutorMode, TransactionExecutor};
 pub use mempool::Mempool;
 pub use eth_tx::decode_eth_transfer;
 pub use nusa_tx::{sign_nusa_tx, NusaTxReceipt, NusaTxV1};
-pub use state::{StateSnapshot, UnbondingEntry, ValidatorStake, WorldState};
+pub use state::{
+    resolve_storage_selection, StateSnapshot, StorageSelection, UnbondingEntry, ValidatorStake,
+    WorldState,
+};
 pub mod token;
 pub mod governance;
 pub mod abi;

@@ -59,6 +59,7 @@ async fn async_main() {
 
     // inisialisasi world state
     let state = Arc::new(WorldState::new().await);
+    println!("🗄️  Storage backend: {}", state.storage_backend_name());
 
 
     // Genesis allocations for real (bech32) accounts, configured via env:

@@ -100,6 +100,98 @@ async fn main() {
         );
     }
 
+    // Batch 27 storage comparison: SAME finalized-block harness
+    // (verify + execute_block_effects + insert_transactions
+    // inside one ambient block transaction + commit) on the
+    // in-memory backend (no durability — the pre-batch-27
+    // in-process baseline) vs the embedded-KV backend (redb;
+    // commit = one atomic durable batch). Postgres is not
+    // measured here: no PG server in this harness, and claiming
+    // a number without running it would be dishonest. Numbers
+    // are in-process on this machine only, not a public TPS
+    // claim.
+    {
+        let blocks = 5usize;
+        let per_block = 1_000usize;
+        for backend in ["memory", "kv"] {
+            let (sender_addr, recipient_addr, _) = build_ed25519_batch(1, 7);
+            let kv_path = std::env::temp_dir().join(format!(
+                "nusa-tps-bench-kv-{}.redb",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&kv_path);
+            let state = Arc::new(if backend == "kv" {
+                WorldState::new_kv(&kv_path).await.expect("kv open")
+            } else {
+                WorldState::new_in_memory()
+            });
+            state
+                .create_account(sender_addr.clone(), 10_000_000_000)
+                .await;
+            state.create_account(recipient_addr.clone(), 0).await;
+            state.persist_kv().await.expect("persist genesis");
+
+            let mut commit_total = std::time::Duration::ZERO;
+            let t_all = Instant::now();
+            for block in 0..blocks {
+                // Fresh signed batch with continuing sequences.
+                let sender = SigningKey::from_bytes(&[7u8; 32]);
+                let raw_txs: Vec<String> = (0..per_block as u64)
+                    .map(|i| {
+                        let seq = (block * per_block) as u64 + i;
+                        let tx = sign_nusa_tx(
+                            &sender,
+                            recipient_addr.clone(),
+                            10,
+                            1,
+                            seq,
+                            Vec::new(),
+                            NUSA_CHAIN_ID,
+                        );
+                        format!("0x{}", hex::encode(tx.encode_signed()))
+                    })
+                    .collect();
+                let verified =
+                    NusaTxV1::decode_and_verify_batch(&raw_txs).expect("par verify");
+                state.begin_ambient_tx().await.expect("begin ambient");
+                let outcome = execute_block_effects(
+                    &state,
+                    None,
+                    &verified,
+                    &[],
+                    (block + 1) as u64,
+                    1_700_000_001 + block as i64,
+                )
+                .await
+                .expect("block execution");
+                state
+                    .insert_transactions((block + 1) as u128, &verified, &outcome.tx_receipts)
+                    .await
+                    .expect("insert transactions");
+                let t_commit = Instant::now();
+                state.commit_ambient_tx().await.expect("commit ambient");
+                commit_total += t_commit.elapsed();
+            }
+            let elapsed = t_all.elapsed();
+            let total = blocks * per_block;
+            assert_eq!(
+                state.get_balance(&recipient_addr).await,
+                Some((total as u128) * 10)
+            );
+            println!(
+                "[storage={}] finalized {} blocks x {} tx: {:.0} tx/s ({:.2?} total, avg commit {:.2?}/block)",
+                backend,
+                blocks,
+                per_block,
+                total as f64 / elapsed.as_secs_f64().max(1e-9),
+                elapsed,
+                commit_total / blocks as u32
+            );
+            drop(state);
+            let _ = std::fs::remove_file(&kv_path);
+        }
+    }
+
     // Hybrid PQ (Ed25519 + Dilithium2) parallel verification benchmark.
     let pq_count = 250usize;
     let ed = SigningKey::from_bytes(&[99u8; 32]);

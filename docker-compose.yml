@@ -7,6 +7,16 @@ services:
     environment:
       # Secrets come from .env (copy .env.example); never hardcode them here.
       DATABASE_URL: "postgres://${POSTGRES_USER:-nusa}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required - copy .env.example to .env and set a strong password}@postgres:5432/${POSTGRES_DB:-nusa_chain}"
+      # Batch 27 storage: unset = existing Postgres node stays on
+      # Postgres (DATABASE_URL above), fresh binary-only node
+      # defaults to embedded KV. After running migrate-storage
+      # (postgres -> kv), set NUSA_STORAGE=rocksdb in .env; the
+      # KV file lives on the ./data volume below. Rollback:
+      # migrate-storage --from kv --to postgres, then
+      # NUSA_STORAGE=postgres. The postgres service is kept for
+      # existing deployments / rollback.
+      NUSA_STORAGE: "${NUSA_STORAGE:-}"
+      NUSA_KV_PATH: "${NUSA_KV_PATH:-/var/lib/nusa/nusa-kv.redb}"
       TRUSTED_RPC: "${TRUSTED_RPC:-false}"
       FAUCET_ENABLED: "${FAUCET_ENABLED:-false}"
       NUSA_NETWORK: "${NUSA_NETWORK:-mainnet}"
@@ -48,6 +58,8 @@ services:
     networks:
       - nusa-network
 
+  # Legacy storage (pre-batch-27) + rollback target. New nodes
+  # use embedded KV (NUSA_STORAGE=rocksdb); see CHANGES-BATCH27-21DES.md.
   postgres:
     image: postgres:15-alpine
     container_name: nusa-postgres
