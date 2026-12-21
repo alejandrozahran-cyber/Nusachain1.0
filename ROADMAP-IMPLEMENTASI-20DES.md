@@ -55,8 +55,8 @@ tidak boleh diputuskan sepihak.
 | 2.10 | PQ selaras di L3/wallet | Dilithium2 tx v2 + signed module request, default OFF | Signing PQ di L3 Python + web wallet; kebijakan `NUSA_REQUIRE_PQ` konsisten sejak batch 5: default OFF di semua permukaan; signing PQ L3/wallet tetap kurang | M | Kebijakan: PQ wajib atau opsional |
 | 2.11 | ~~Block-STM / parallel executor aman~~ SELESAI batch 7 | Semua mode executor ter-wire di jalur produksi via `NUSA_EXECUTOR_MODE` (default sequential), ekuivalensi teruji, parallel executor ditulis ulang deterministik, benchmark in-memory 8 mode | Benchmark finalized per mode di jaringan multi-validator hidup sebelum mode non-sequential jadi default | L | — |
 | 2.12 | ~~State/ultra cache + MiningPool + core/governance.rs yatim~~ SELESAI batch 7 | Cache dua level di read path WorldState (bypass ambient, invalidasi commit/rollback/mutasi, tes stale-read), MiningPool ter-wire ke miner di balik flag default off, duplikat core/governance diganti tally tunggal yang dipakai RPC, Go sidecar jadi service compose, pq-ffi punya konsumen CLI operator | Verifikasi stack Docker hidup; keputusan miner PoW tetap menunggu | S–M | Miner PoW dipertahankan/dimatikan |
-| 2.13 | Explorer indexer + API Pages | Backend proxy RPC + cache (A17), frontend jujur (Wave 1) | Indexer nyata (proposer asli dari backend), konfigurasi API agar GitHub Pages tidak offline default | M | Hosting API explorer (domain/server) |
-| 2.14 | Web wallet eth_*/Add Network teruji live | Native signing nyata, chain-id diverifikasi (Wave 1); adapter `eth_*` di node (A8) | Uji Add Network + transfer dari MetaMask/Trust ke RPC testnet hidup; wallet eth_* penuh | M | RPC testnet hidup (lihat 3.5) |
+| 2.13 | Explorer indexer SELESAI batch 10 (21 Des); API Pages tersisa | Indexer nyata: poller RPC fail-closed, store JSONL persisten, reorg rollback, API dari index + /api/stats, tes mock-node 13/13 -race | Deploy publik + konfigurasi API agar GitHub Pages tidak offline default; verifikasi vs node live | M | Hosting API explorer (domain/server) |
+| 2.14 | Web wallet eth_*/Add Network SELESAI batch 10 (21 Des), uji live tersisa | EIP-3085 Add Network mainnet/testnet, saldo eth_getBalance, kirim via injected wallet (tx v3), chain-id mismatch penolakan keras, tes 16/16; signing eth lokal honest-disabled (Ed25519 bukan secp256k1) | Uji Add Network + transfer dari MetaMask/Trust ke RPC testnet hidup | M | RPC testnet hidup (lihat 3.5) |
 | 2.15 | ~~CI lengkap~~ SELESAI batch 9 (21 Des) | 6 job: cargo --workspace, Go explorer/l1-core/kms vet+test, Python L3, Node + web3-client + monitoring, docker build 4 Dockerfile, boot-test Postgres service | Bukti hijau di GitHub Actions setelah push (docker build belum terverifikasi lokal, tidak ada Docker di VM) | S | Izin workflows bila push workflow ditolak |
 | 2.16 | ~~Grafana/Prometheus~~ SELESAI de-karantina batch 1 | Prometheus scrape `/metrics` node, Grafana datasource+dashboard seri nyata, tes wiring statis | Verifikasi stack hidup saat Docker tersedia | S | — |
 | 2.17 | GameFi achievement | Struct `Achievement` + `Player.achievements` (C12) | Tidak ada route buat, kriteria unlock, sumber dana reward | S (setelah keputusan) | (a) siapa buat achievement + set reward, (b) apa yang meng-unlock, (c) sumber payout + cap |
@@ -105,3 +105,14 @@ tidak boleh diputuskan sepihak.
 7. EVM dibangun atau WASM-only resmi (3.1); BLS/sharding/IPFS/IBC (3.3/3.7).
 8. Server/domain/operator untuk testnet publik (3.5) dan budget audit
    eksternal (3.8).
+
+## Gerbang publikasi (Zahran, 21 Des 2026)
+
+1. 10 validator independen state root identik — belum (baru replikasi in-process).
+2. Aman saat sebagian validator offline/equivocation — belum terbukti end-to-end.
+3. Fraud proof tidak bisa me-revert transaksi valid — **LULUS batch 10**
+   (9 tes adversarial; batas: re-eksekusi node bukan proof trustless,
+   snapshot tanpa MAC, liveness sequencer tunggal — lihat
+   CHANGES-BATCH10-21DES.md).
+4. Satu invariant suplai semua jalur mint/genesis/faucet/reward/burn —
+   belum, hard cap parsial (keputusan hard cap 5jt vs 19jt).
