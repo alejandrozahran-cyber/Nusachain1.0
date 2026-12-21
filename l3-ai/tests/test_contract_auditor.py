@@ -490,5 +490,329 @@ class ApiCompatibilityTests(unittest.TestCase):
         self.assertFalse(result.is_safe)
 
 
+
+class WatCorpusTests(unittest.TestCase):
+    """WAT structural parser + rules NUSA101-113 (batch 18).
+
+    Host-import ground truth: src/vm/wasm.rs allows only nusa.input_* /
+    storage_* (contract route) and nusa.balance/.../transfer/flash_loan
+    (flash-loan route) with exact signatures.
+    """
+
+    def assertWatClean(self, code):
+        result = audit(code)
+        self.assertEqual(result.language, "wat")
+        self.assertTrue(result.analyzed)
+        self.assertEqual(result.findings, [],
+                         f"unexpected findings: {result.vulnerabilities}")
+        self.assertTrue(result.is_safe)
+
+    # -- safe / false-positive guards -------------------------------------
+    def test_safe_nusa_contract_module(self):
+        self.assertWatClean("""(module
+  (memory (export "memory") 1 4)
+  (import "nusa" "storage_set" (func $set (param i32 i32 i32 i32) (result i32)))
+  (import "nusa" "input_len" (func $len (result i32)))
+  (func (export "nusa_execute") (result i32)
+    (if (i32.eqz (call $len)) (then (return (i32.const -1))))
+    (call $set (i32.const 0) (i32.const 1) (i32.const 2) (i32.const 1))))""")
+
+    def test_patterns_in_wat_comments_and_data_strings_ignored(self):
+        self.assertWatClean("""(module
+  ;; (memory 1) (global (export "x") (mut i32)) mint selfdestruct
+  (; block (; nested (memory 1) ;) still comment ;)
+  (memory (export "memory") 1 2)
+  (data (i32.const 0) "(memory 1) mint selfdestruct delegatecall")
+  (func (export "run")))""")
+
+    def test_solidity_mentioning_module_is_not_wat(self):
+        result = audit(HEADER + """// (module (memory 1))
+contract C { function f() public pure returns (uint256) { return 1; } }""")
+        self.assertEqual(result.language, "solidity")
+        self.assertEqual(result.findings, [])
+
+    def test_plain_and_folded_bounded_loop_clean(self):
+        self.assertWatClean("""(module (func (export "run") (local $i i32)
+  block $done
+    loop $l
+      local.get $i i32.const 10 i32.ge_s br_if $done
+      local.get $i i32.const 1 i32.add local.set $i
+      br $l
+    end
+  end))""")
+        self.assertWatClean("""(module (func (export "run") (local $i i32)
+  (block $done (loop $l
+    (br_if $done (i32.ge_s (local.get $i) (i32.const 10)))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br $l)))))""")
+
+    def test_numeric_and_simd_constructs_recognized(self):
+        self.assertWatClean("""(module (memory (export "memory") 1 2)
+  (func (export "run") (result v128)
+    (v128.add (v128.const i32x4 1 2 3 4) (v128.load (i32.const 0))))
+  (func (export "calc") (result i64)
+    (i64.mul (i64.extend_i32_s (i32.const 3)) (i64.const 4))))""")
+
+    def test_readonly_sensitive_name_and_settings_not_flagged(self):
+        self.assertWatClean("""(module (global $g (i32.const 0))
+  (func (export "minted") (result i32) (global.get $g)))""")
+        self.assertWatClean("""(module (global $g (mut i32) (i32.const 0))
+  (func (export "settings") (global.set $g (i32.const 1))))""")
+
+    def test_auth_checked_sensitive_export_not_flagged_104(self):
+        result = audit("""(module
+  (import "env" "check_owner" (func $auth (result i32)))
+  (global $g (mut i32) (i32.const 0))
+  (func (export "mint")
+    (if (i32.eqz (call $auth)) (then (unreachable)))
+    (global.set $g (i32.const 1))))""")
+        self.assertNotIn("NUSA104", rule_ids(result))
+        self.assertIn("NUSA103", rule_ids(result))  # env.* still unknown host
+
+    # -- memory / globals / tables -----------------------------------------
+    def test_imported_unbounded_memory_and_mutable_global(self):
+        result = audit("""(module
+  (import "env" "mem" (memory 1))
+  (import "env" "counter" (global $c (mut i32)))
+  (export "counter" (global $c))
+  (func (export "run")))""")
+        self.assertIn("NUSA101", rule_ids(result))
+        self.assertEqual(severities(result, "NUSA102"), ["medium"])
+        self.assertGreaterEqual(rule_ids(result).count("NUSA103"), 2)
+        self.assertFalse(result.is_safe)
+
+    def test_memory_variants(self):
+        # inline-data memory has no maximum; huge maximum is flagged low;
+        # memory64 with a bound is clean.
+        self.assertIn("NUSA101", rule_ids(audit(
+            '(module (memory (export "memory") (data "hello"))'
+            ' (func (export "run")))')))
+        self.assertIn("NUSA101", rule_ids(audit(
+            '(module (memory (export "memory") 1 65536)'
+            ' (func (export "run")))')))
+        self.assertWatClean(
+            '(module (memory i64 1 10) (func (export "run")))')
+
+    def test_exported_global_by_numeric_index(self):
+        result = audit("""(module (global (mut i32) (i32.const 0))
+  (export "g" (global 0)) (func (export "run")))""")
+        self.assertEqual(severities(result, "NUSA102"), ["medium"])
+
+    # -- imports -------------------------------------------------------------
+    def test_unknown_and_sensitive_imports(self):
+        benign = audit("""(module
+  (import "env" "log" (func $log (param i32)))
+  (func (export "run") (call $log (i32.const 0))))""")
+        self.assertEqual(severities(benign, "NUSA103"), ["medium"])
+        for name in ("selfdestruct", "mint", "kill"):
+            with self.subTest(name=name):
+                result = audit(f"""(module
+  (import "env" "{name}" (func $k (param i32)))
+  (func (export "run") (call $k (i32.const 0))))""")
+                self.assertEqual(severities(result, "NUSA103"), ["high"])
+                self.assertFalse(result.is_safe)
+        # inline-import abbreviation, escaped sensitive name
+        result = audit(r"""(module
+  (func $k (import "env" "ki\6c\6c") (param i32))
+  (func (export "run") (call $k (i32.const 0))))""")
+        self.assertEqual(severities(result, "NUSA103"), ["high"])
+
+    def test_nusa_import_signature_mismatch_and_missing_memory(self):
+        mismatch = audit("""(module (memory (export "memory") 1 2)
+  (import "nusa" "storage_set" (func $s (param i32) (result i32)))
+  (func (export "run")))""")
+        self.assertIn("NUSA103", rule_ids(mismatch))
+        no_mem = audit("""(module (memory 1 2)
+  (import "nusa" "input_read" (func $r (param i32) (result i32)))
+  (func (export "run") (result i32) (call $r (i32.const 0))))""")
+        self.assertIn("NUSA112", rule_ids(no_mem))
+        self.assertNotIn("NUSA103", rule_ids(no_mem))
+
+    # -- sensitive exports ---------------------------------------------------
+    def test_sensitive_export_mutation_obfuscations(self):
+        samples = [
+            # escaped export name decodes to "mint"
+            r'(func (export "mi\6et") (global.set $g (i32.const 1)))',
+            # camelCase
+            '(func (export "setFee") (global.set $g (i32.const 1)))',
+            # innocuous export name, sensitive $id
+            '(func $mint (export "f") (global.set $g (i32.const 1)))',
+            # mutation nested in block/if
+            '(func (export "pause") (block (if (i32.const 1) '
+            '(then (global.set $g (i32.const 1))))))',
+            # mutation via internal helper (transitive)
+            '(func $helper (global.set $g (i32.const 1)))'
+            '(func (export "upgrade") (call $helper))',
+            # mutation via host storage write
+            '(func (export "withdraw_all") (drop (call $set '
+            '(i32.const 0) (i32.const 1) (i32.const 2) (i32.const 1))))',
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample[:50]):
+                code = f"""(module (memory (export "memory") 1 2)
+  (import "nusa" "storage_set" (func $set (param i32 i32 i32 i32) (result i32)))
+  (global $g (mut i32) (i32.const 0))
+  {sample})"""
+                result = audit(code)
+                self.assertIn("NUSA104", rule_ids(result))
+                self.assertFalse(result.is_safe)
+
+    def test_auth_result_dropped_still_flags_104(self):
+        result = audit("""(module
+  (import "env" "check_owner" (func $auth (result i32)))
+  (global $g (mut i32) (i32.const 0))
+  (func (export "mint") (drop (call $auth))
+    (global.set $g (i32.const 1))))""")
+        self.assertIn("NUSA104", rule_ids(result))
+
+    def test_elem_reachable_sensitive_func_via_exported_table(self):
+        result = audit("""(module (type (func))
+  (table (export "t") 1 funcref)
+  (elem (i32.const 0) $mint)
+  (global $g (mut i32) (i32.const 0))
+  (func $mint (global.set $g (i32.const 1)))
+  (func (export "run") (call_indirect (type 0) (i32.const 0))))""")
+        self.assertIn("NUSA104", rule_ids(result))
+        self.assertEqual(severities(result, "NUSA107"), ["medium"])
+        self.assertEqual(severities(result, "NUSA108"), ["medium"])
+        self.assertFalse(result.is_safe)
+
+    # -- CEI / unchecked returns / indirect ----------------------------------
+    def test_cei_write_after_value_transfer(self):
+        result = audit("""(module (memory (export "memory") 1 2)
+  (import "nusa" "transfer" (func $t (param i32 i32 i64) (result i32)))
+  (global $bal (mut i64) (i64.const 0))
+  (func (export "on_flash_loan") (result i32)
+    (drop (call $t (i32.const 0) (i32.const 1) (i64.const 5)))
+    (global.set $bal (i64.const 0))
+    (i32.const 0)))""")
+        self.assertEqual(severities(result, "NUSA105"), ["high"])
+        self.assertEqual(severities(result, "NUSA106"), ["medium"])
+        self.assertFalse(result.is_safe)
+
+    def test_cei_not_flagged_for_host_storage_or_write_first(self):
+        result = audit("""(module (memory (export "memory") 1 2)
+  (import "nusa" "storage_set" (func $s (param i32 i32 i32 i32) (result i32)))
+  (global $g (mut i32) (i32.const 0))
+  (func (export "nusa_execute") (result i32)
+    (global.set $g (i32.const 1))
+    (call $s (i32.const 0) (i32.const 1) (i32.const 2) (i32.const 1))))""")
+        self.assertNotIn("NUSA105", rule_ids(result))
+        self.assertNotIn("NUSA106", rule_ids(result))
+
+    def test_unchecked_returns_and_memory_grow(self):
+        result = audit("""(module (memory (export "memory") 1 4)
+  (type $t (func (result i32))) (table 1 funcref)
+  (func (export "run")
+    (drop (memory.grow (i32.const 1)))
+    (drop (call_indirect (type $t) (i32.const 0)))))""")
+        self.assertGreaterEqual(rule_ids(result).count("NUSA106"), 2)
+        self.assertEqual(severities(result, "NUSA107"), ["low"])
+
+    def test_call_ref_flagged_medium(self):
+        result = audit("""(module (type $t (func))
+  (func (export "run") (param $f (ref null $t))
+    (call_ref $t (local.get $f))))""")
+        self.assertEqual(severities(result, "NUSA107"), ["medium"])
+
+    # -- start / loops / segments ---------------------------------------------
+    def test_start_section_side_effects(self):
+        mutating = audit("""(module (global $g (mut i32) (i32.const 0))
+  (func $init (global.set $g (i32.const 1))) (start $init))""")
+        self.assertEqual(severities(mutating, "NUSA109"), ["medium"])
+        benign = audit('(module (func $init) (start $init))')
+        self.assertEqual(severities(benign, "NUSA109"), ["low"])
+
+    def test_unbounded_loops(self):
+        for code in (
+            '(module (func (export "run") (loop $l (br $l))))',
+            '(module (func (export "run") loop $l br $l end))',
+            # constant-false exit is not an exit
+            '(module (func (export "run") (block $d (loop $l '
+            '(br_if $d (i32.const 0)) (br $l)))))',
+            # constant-true repeat
+            '(module (func (export "run") (loop $l '
+            '(br_if $l (i32.const 1)))))',
+            # numeric label depth
+            '(module (func (export "run") (loop (br 0))))',
+        ):
+            with self.subTest(code=code[:60]):
+                self.assertIn("NUSA110", rule_ids(audit(code)))
+
+    def test_active_segment_out_of_bounds(self):
+        data = audit('(module (memory (export "memory") 1 2) '
+                     '(data (i32.const 65535) "abcd") (func (export "run")))')
+        self.assertIn("NUSA111", rule_ids(data))
+        elem = audit('(module (table 1 funcref) (elem (i32.const 1) $f) '
+                     '(func $f) (func (export "run")))')
+        self.assertIn("NUSA111", rule_ids(elem))
+        passive = audit("""(module (memory (export "memory") 1 2)
+  (data $d "abc")
+  (func (export "run")
+    (memory.init $d (i32.const 0) (i32.const 0) (i32.const 3))))""")
+        self.assertNotIn("NUSA111", rule_ids(passive))
+
+    # -- coverage / confidence --------------------------------------------------
+    def test_unknown_opcode_and_partial_constructs_lower_confidence(self):
+        clean = audit('(module (func (export "run") (nop)))')
+        unknown = audit('(module (func (export "run") '
+                        '(frobnicate_op (i32.const 1))))')
+        self.assertIn("NUSA113", rule_ids(unknown))
+        self.assertLess(unknown.confidence, clean.confidence)
+        self.assertLessEqual(clean.confidence, 70.0)  # heuristics, not proof
+        gc = audit('(module (rec (type $s (struct (field i32)))) '
+                   '(func (export "run")))')
+        self.assertIn("NUSA113", rule_ids(gc))
+        self.assertTrue(gc.analyzed)
+        self.assertLess(gc.confidence, clean.confidence)
+
+    def test_empty_module_low_confidence(self):
+        result = audit("(module)")
+        self.assertTrue(result.analyzed)
+        self.assertLess(result.confidence, 50.0)
+
+    # -- fail closed -------------------------------------------------------------
+    def test_malformed_wat_fails_closed(self):
+        samples = [
+            '(module (func (export "run")',                    # unbalanced
+            '(module (func (export "run"))))',                 # extra close
+            '(module (frobnicate 1) (func (export "run")))',  # unknown field
+            '(module (func (export "run") (call $nope)))',    # undefined ref
+            '(module (func (export "run")) (func (export "run")))',  # dup export
+            '(module (func $f) (func $f))',                    # dup id
+            r'(module binary "\00asm\01\00\00\00")',           # binary module
+            '(module (memory) (func (export "run")))',        # no limits
+            '(module (start $missing))',                       # undefined start
+            ';; only a comment\n(module (func (export "run") (loop (br 0))',
+            '(module (data (i32.const 0) "unterminated))',
+            '(module (; unterminated comment',
+        ]
+        for code in samples:
+            with self.subTest(code=code[:50]):
+                result = audit(code)
+                self.assertFalse(result.analyzed)
+                self.assertFalse(result.is_safe)
+                self.assertIn("NUSA000", rule_ids(result))
+                self.assertLess(result.confidence, 50.0)
+
+    def test_malformed_but_dangerous_still_flags_rules(self):
+        result = audit("""(module (memory 1)
+  (global $g (mut i32) (i32.const 0))
+  (func (export "mint") (global.set $g (i32.const 1)))
+  (frobnicate))""")
+        self.assertFalse(result.analyzed)
+        self.assertFalse(result.is_safe)
+        self.assertIn("NUSA000", rule_ids(result))
+        self.assertIn("NUSA104", rule_ids(result))
+        self.assertIn("NUSA101", rule_ids(result))
+
+    def test_deep_nesting_fails_closed_not_crashes(self):
+        code = ('(module (func (export "run") ' + '(block ' * 300
+                + '(nop)' + ')' * 300 + '))')
+        result = audit(code)
+        self.assertFalse(result.analyzed)
+        self.assertFalse(result.is_safe)
+
+
 if __name__ == "__main__":
     unittest.main()

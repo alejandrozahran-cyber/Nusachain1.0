@@ -98,9 +98,10 @@ class AuditResult:
 # contains no .sol/.wat samples; the previous 3 regexes were Solidity-shaped
 # (selfdestruct / onlyOwner / _mint), and Nusa contracts themselves are WASM
 # modules (src/vm/wasm.rs). So this engine analyzes Solidity-like source in
-# depth and WAT module text for the few generic properties that can be
-# checked honestly without inventing a host API. Binary/hex/unrecognized
-# input is reported as unanalyzable (fail closed) instead of "safe".
+# depth and WAT module text with a structural s-expression parser (see
+# the WAT section below; host-import ground truth is src/vm/wasm.rs).
+# Binary/hex/unrecognized/malformed input is reported as unanalyzable
+# (fail closed) instead of "safe".
 #
 # Method: strip comments/strings (preserving offsets/lines), parse contract
 # / state-variable / function / modifier structure with brace matching, then
@@ -131,6 +132,17 @@ _RULE_RECOMMENDATIONS = {
     "NUSA016": "Multiply before dividing to avoid precision loss (with overflow checks).",
     "NUSA101": "Declare a maximum memory size so the module cannot grow memory without bound.",
     "NUSA102": "Do not export mutable globals; expose state through checked functions instead.",
+    "NUSA103": "Import only the documented nusa.* host functions with their exact signatures; unknown imports are rejected at deploy and imply unknown host capability.",
+    "NUSA104": "Gate sensitive exported functions with a caller/owner check before any state mutation, or do not export them.",
+    "NUSA105": "Write state before calling host/indirect targets (checks-effects-interactions) so a callback cannot observe stale state.",
+    "NUSA106": "Check the returned status (host imports return -1/-2 on failure; memory.grow returns -1) instead of dropping it.",
+    "NUSA107": "Prefer direct calls; if indirect dispatch is needed, keep the table private and validate indices.",
+    "NUSA108": "Do not export the function table; the host can inspect and replace dispatch targets.",
+    "NUSA109": "Keep instantiation side-effect free; move setup into an explicitly called, gated initializer.",
+    "NUSA110": "Give the loop a reachable exit condition; an unconditional repeat burns all fuel.",
+    "NUSA111": "Size active data/elem segments to the declared memory/table minimum so instantiation cannot trap.",
+    "NUSA112": "Export the memory as \"memory\" when importing host functions that read/write it.",
+    "NUSA113": "This construct was only partially modeled; review it manually — confidence was reduced, not hidden.",
 }
 
 _ACCESS_MODIFIER_RE = re.compile(
@@ -512,6 +524,1101 @@ class _SourceModel:
         return False
 
 
+# ---------------------------------------------------------------------------
+# WAT (WebAssembly text) analysis.
+#
+# A real s-expression parser (WAT comments ;; and nested (; ;) block
+# comments, string escapes incl. \hh and \u{...}, folded and plain
+# instructions, inline import/export abbreviations) builds a structural
+# model: types, imports, functions, memories, tables, globals, exports,
+# start, elem and data segments. Rules then run over resolved references
+# (by $id or index) and flattened instruction streams, so dangerous
+# patterns hidden behind nesting, folding, numeric indices or escaped
+# names are still seen, while patterns inside comments/data strings are
+# not. Anything the parser cannot understand (unbalanced input,
+# unterminated string/comment, unknown module field, undefined or
+# duplicate reference, binary/quote module) fails closed: analyzed=False
+# with NUSA000, never "safe". Recognized-but-partially-modeled constructs
+# (GC/rec/tag types, unknown opcodes) lower the coverage-derived
+# confidence instead of being silently skipped.
+#
+# Host-import ground truth is src/vm/wasm.rs: Nusa contracts may import
+# only nusa.input_len/input_read/storage_* and flash-loan borrowers only
+# nusa.balance/loan_amount/fee_amount/repay_amount/transfer/
+# callback_data_len/callback_data/flash_loan, with exact signatures.
+# Any other import is rejected at deploy validation and is flagged here
+# as unknown host capability. This remains heuristic static analysis,
+# not a proof of (in)security: e.g. access control performed inside the
+# host or via caller identity the module cannot see is not modeled.
+# ---------------------------------------------------------------------------
+
+_WAT_KNOWN_IMPORTS: Dict[str, Tuple[List[str], List[str]]] = {
+    # Contract route (contract_import_signature in src/vm/wasm.rs).
+    "input_len": ([], ["i32"]),
+    "input_read": (["i32"], ["i32"]),
+    "storage_len": (["i32", "i32"], ["i32"]),
+    "storage_delete": (["i32", "i32"], ["i32"]),
+    "storage_get": (["i32", "i32", "i32"], ["i32"]),
+    "storage_set": (["i32", "i32", "i32", "i32"], ["i32"]),
+    # Flash-loan borrower route (flash_import_signature).
+    "balance": ([], ["i64"]),
+    "loan_amount": ([], ["i64"]),
+    "fee_amount": ([], ["i64"]),
+    "repay_amount": ([], ["i64"]),
+    "transfer": (["i32", "i32", "i64"], ["i32"]),
+    "callback_data_len": ([], ["i32"]),
+    "callback_data": (["i32"], ["i32"]),
+    "flash_loan": (["i64"], ["i32"]),
+}
+# Imports that read/write the exported "memory" (host requirement).
+_WAT_MEMORY_IMPORTS = {
+    "input_read", "storage_len", "storage_get", "storage_set",
+    "storage_delete", "transfer", "callback_data",
+}
+_WAT_ENTRYPOINTS = {"nusa_execute", "run", "_start", "on_flash_loan"}
+_WAT_SENSITIVE_RE = re.compile(
+    r"^(mint|burn|pause|unpause|set|update|change|upgrade|sweep|rescue|"
+    r"withdraw|drain|destroy|kill|grant|revoke|initialize|reinitialize|"
+    r"transfer|selfdestruct|suicide|delegatecall|admin|owner)(_|$)"
+)
+_WAT_AUTH_RE = re.compile(
+    r"(caller|msg_sender|sender|check_owner|only_owner|require_owner|"
+    r"is_owner|auth|verify_owner|check_admin|only_admin)"
+)
+_WAT_MUTATING_IMPORTS = {"storage_set", "storage_delete", "transfer"}
+_WAT_VALUE_IMPORTS = {"transfer", "flash_loan"}
+
+
+class _WatParseError(Exception):
+    def __init__(self, offset: int, message: str) -> None:
+        super().__init__(message)
+        self.offset = offset
+        self.message = message
+
+
+@dataclass
+class _WatNode:
+    kind: str  # list | atom | string
+    value: str = ""
+    offset: int = 0
+    children: List["_WatNode"] = field(default_factory=list)
+    data_bytes: bytes = b""
+
+    @property
+    def head(self) -> str:
+        if self.kind == "list" and self.children and self.children[0].kind == "atom":
+            return self.children[0].value
+        return ""
+
+
+def _wat_tokenize(code: str) -> List[_WatNode]:
+    """Tokenize WAT into '(' / ')' / atom / string nodes (flat list)."""
+    tokens: List[_WatNode] = []
+    i, n = 0, len(code)
+    while i < n:
+        ch = code[i]
+        if ch in " \t\r\n\x0c":
+            i += 1
+        elif code.startswith(";;", i):
+            j = code.find("\n", i)
+            i = n if j == -1 else j
+        elif code.startswith("(;", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if code.startswith("(;", j):
+                    depth += 1
+                    j += 2
+                elif code.startswith(";)", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            if depth:
+                raise _WatParseError(i, "unterminated block comment")
+            i = j
+        elif ch in "()":
+            tokens.append(_WatNode("atom", ch, i))
+            i += 1
+        elif ch == '"':
+            start = i
+            i += 1
+            raw = bytearray()
+            closed = False
+            while i < n:
+                c = code[i]
+                if c == '"':
+                    i += 1
+                    closed = True
+                    break
+                if c == "\n" or ord(c) < 0x20:
+                    raise _WatParseError(i, "control character in string literal")
+                if c == "\\":
+                    esc = code[i + 1 : i + 2]
+                    simple = {"t": 9, "n": 10, "r": 13, '"': 34, "'": 39, "\\": 92}
+                    if esc in simple:
+                        raw.append(simple[esc])
+                        i += 2
+                    elif esc == "u" and code[i + 2 : i + 3] == "{":
+                        end = code.find("}", i + 3)
+                        if end == -1:
+                            raise _WatParseError(i, "unterminated \\u{...} escape")
+                        try:
+                            cp = int(code[i + 3 : end].replace("_", ""), 16)
+                            raw.extend(chr(cp).encode("utf-8"))
+                        except (ValueError, OverflowError):
+                            raise _WatParseError(i, "invalid \\u{...} escape")
+                        i = end + 1
+                    elif re.fullmatch(r"[0-9a-fA-F]{2}", code[i + 1 : i + 3] or ""):
+                        raw.append(int(code[i + 1 : i + 3], 16))
+                        i += 3
+                    else:
+                        raise _WatParseError(i, f"invalid string escape '\\{esc}'")
+                else:
+                    raw.extend(c.encode("utf-8"))
+                    i += 1
+            if not closed:
+                raise _WatParseError(start, "unterminated string literal")
+            tokens.append(_WatNode(
+                "string", bytes(raw).decode("utf-8", "surrogateescape"),
+                start, data_bytes=bytes(raw)))
+        else:
+            start = i
+            while i < n and code[i] not in " \t\r\n\x0c()\"":
+                if code.startswith(";;", i) or code.startswith("(;", i):
+                    break
+                i += 1
+            if i == start:  # lone ';' etc.
+                raise _WatParseError(i, f"unexpected character {code[i]!r}")
+            tokens.append(_WatNode("atom", code[start:i], start))
+    return tokens
+
+
+def _wat_parse_sexprs(tokens: List[_WatNode]) -> List[_WatNode]:
+    pos = 0
+
+    def parse_one(depth: int) -> _WatNode:
+        nonlocal pos
+        if depth > 256:
+            raise _WatParseError(tokens[pos].offset, "nesting too deep")
+        tok = tokens[pos]
+        pos += 1
+        if tok.value == "(" and tok.kind == "atom":
+            node = _WatNode("list", "", tok.offset)
+            while True:
+                if pos >= len(tokens):
+                    raise _WatParseError(tok.offset, "unbalanced '(' (missing ')')")
+                if tokens[pos].kind == "atom" and tokens[pos].value == ")":
+                    pos += 1
+                    return node
+                node.children.append(parse_one(depth + 1))
+        if tok.kind == "atom" and tok.value == ")":
+            raise _WatParseError(tok.offset, "unbalanced ')'")
+        return tok
+
+    out = []
+    while pos < len(tokens):
+        out.append(parse_one(0))
+    return out
+
+
+def _wat_int(text: str) -> Optional[int]:
+    try:
+        return int(text.replace("_", ""), 0)
+    except ValueError:
+        return None
+
+
+def _wat_norm_name(name: str) -> str:
+    """Normalize an export/import/id name for sensitive-name matching."""
+    name = name.lstrip("$")
+    # camelCase / PascalCase -> snake_case, then drop other separators.
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+    name = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_").lower()
+    return name
+
+
+@dataclass
+class _WatInstr:
+    op: str
+    offset: int
+    operands: List[str] = field(default_factory=list)
+    children: List["_WatInstr"] = field(default_factory=list)  # folded operands / condition
+    body: List["_WatInstr"] = field(default_factory=list)      # block/loop/if/try then-body
+    else_body: List["_WatInstr"] = field(default_factory=list)
+    label: Optional[str] = None
+    type_ref: Optional[str] = None
+    result_count: Optional[int] = None
+    unknown: bool = False
+
+
+_WAT_PLAIN_ONE_OPERAND = {
+    "call", "return_call", "local.get", "local.set", "local.tee",
+    "global.get", "global.set", "br", "br_if", "ref.func", "throw",
+    "rethrow", "data.drop", "elem.drop", "return_call_ref", "call_ref",
+}
+_WAT_PLAIN_OPT_OPERAND = {
+    "memory.grow", "memory.size", "memory.fill", "table.get", "table.set",
+    "table.size", "table.grow", "table.fill",
+}
+_WAT_NUMERIC_SUFFIXES = {
+    "const", "add", "sub", "mul", "div_s", "div_u", "div", "rem_s", "rem_u",
+    "and", "or", "xor", "shl", "shr_s", "shr_u", "rotl", "rotr", "clz",
+    "ctz", "popcnt", "eqz", "eq", "ne", "lt_s", "lt_u", "lt", "gt_s",
+    "gt_u", "gt", "le_s", "le_u", "le", "ge_s", "ge_u", "ge", "abs", "neg",
+    "ceil", "floor", "trunc", "nearest", "sqrt", "min", "max", "copysign",
+    "extend8_s", "extend16_s", "extend32_s", "wrap_i64", "extend_i32_s",
+    "extend_i32_u", "convert_i32_s", "convert_i32_u", "convert_i64_s",
+    "convert_i64_u", "demote_f64", "promote_f32", "reinterpret_f32",
+    "reinterpret_f64", "reinterpret_i32", "reinterpret_i64",
+    "trunc_f32_s", "trunc_f32_u", "trunc_f64_s", "trunc_f64_u",
+    "trunc_sat_f32_s", "trunc_sat_f32_u", "trunc_sat_f64_s",
+    "trunc_sat_f64_u",
+}
+_WAT_SIMPLE_OPS = {
+    "unreachable", "nop", "return", "drop", "select", "ref.is_null",
+    "ref.eq", "memory.copy", "memory.init", "table.init", "table.copy",
+    "memory.discard", "struct.new", "struct.get", "struct.set",
+    "array.new", "array.get", "array.set", "array.len", "array.copy",
+    "array.fill", "array.init_data", "array.init_elem",
+}
+
+
+def _wat_known_op(op: str) -> bool:
+    if op in _WAT_PLAIN_ONE_OPERAND or op in _WAT_PLAIN_OPT_OPERAND or op in _WAT_SIMPLE_OPS:
+        return True
+    if op in ("block", "loop", "if", "try", "br_table", "call_indirect",
+              "return_call_indirect", "ref.null", "v128.const"):
+        return True
+    m = re.fullmatch(r"(i32|i64|f32|f64)\.([a-z0-9_]+)", op)
+    if m and (m.group(2) in _WAT_NUMERIC_SUFFIXES
+              or re.fullmatch(r"(load|store)\d*(_[su])?", m.group(2))):
+        return True
+    if re.fullmatch(r"(i32|i64)\.atomic\.(load|store|rmw\.[a-z]+)\d*(_[su])?", op):
+        return True
+    if re.fullmatch(r"memory\.atomic\.(notify|wait32|wait64)", op):
+        return True
+    if re.fullmatch(r"atomic\.fence", op):
+        return True
+    if op.startswith("v128.") or re.fullmatch(r"i(8|16|32|64)x(2|4|8|16)\.[a-z0-9_]+", op) \
+            or re.fullmatch(r"f(32|64)x(2|4)\.[a-z0-9_]+", op):
+        return True
+    return False
+
+
+def _wat_is_mutation_op(op: str) -> bool:
+    if op in ("global.set", "memory.grow", "memory.fill", "memory.copy",
+              "memory.init", "table.set", "table.grow", "table.fill",
+              "table.copy", "table.init", "struct.set", "array.set",
+              "array.fill", "array.copy", "array.init_data", "array.init_elem"):
+        return True
+    if re.fullmatch(r"(i32|i64|f32|f64|v128)\.store\d*(_[su])?", op):
+        return True
+    if re.fullmatch(r"(i32|i64)\.atomic\.(store|rmw\.[a-z]+)\d*(_[su])?", op):
+        return True
+    return False
+
+
+@dataclass
+class _WatFunc:
+    index: int
+    offset: int
+    ident: Optional[str] = None
+    import_mod: Optional[str] = None
+    import_name: Optional[str] = None
+    exports: List[str] = field(default_factory=list)
+    params: Optional[List[str]] = None
+    results: Optional[List[str]] = None
+    type_ref: Optional[str] = None
+    body_items: List[_WatNode] = field(default_factory=list)
+    instrs: List[_WatInstr] = field(default_factory=list)       # tree
+    flat: List[_WatInstr] = field(default_factory=list)         # execution order
+    calls_external: bool = False
+    cei_external: bool = False
+    mutates: bool = False
+
+    @property
+    def display(self) -> str:
+        if self.exports:
+            return self.exports[0]
+        if self.ident:
+            return self.ident
+        if self.import_name:
+            return f"{self.import_mod}.{self.import_name}"
+        return f"func {self.index}"
+
+
+@dataclass
+class _WatEntity:
+    """Memory / table / global."""
+    kind: str
+    index: int
+    offset: int
+    ident: Optional[str] = None
+    import_mod: Optional[str] = None
+    import_name: Optional[str] = None
+    exports: List[str] = field(default_factory=list)
+    minimum: Optional[int] = None
+    maximum: Optional[int] = None
+    shared: bool = False
+    mutable: bool = False
+    inline_elem_funcs: List[str] = field(default_factory=list)
+
+
+class _WatModule:
+    def __init__(self, code: str) -> None:
+        self.code = code
+        self.errors: List[Tuple[int, str]] = []
+        self.partial: List[Tuple[int, str]] = []  # recognized, not fully modeled
+        self.types: List[Tuple[Optional[str], Optional[List[str]], Optional[List[str]]]] = []
+        self.funcs: List[_WatFunc] = []
+        self.memories: List[_WatEntity] = []
+        self.tables: List[_WatEntity] = []
+        self.globals: List[_WatEntity] = []
+        self.tags: List[Optional[str]] = []
+        self.data_ids: List[Optional[str]] = []
+        self.elem_ids: List[Optional[str]] = []
+        self.exports: List[Tuple[str, str, str, int]] = []  # name, kind, ref, offset
+        self.start_ref: Optional[Tuple[str, int]] = None
+        self.elems: List[Dict[str, Any]] = []
+        self.datas: List[Dict[str, Any]] = []
+        self.fields_total = 0
+        self.fields_known = 0
+        self.instr_total = 0
+        self.instr_known = 0
+        self._parse()
+
+    # -- helpers ------------------------------------------------------------
+    def error(self, offset: int, message: str) -> None:
+        self.errors.append((offset, message))
+
+    @staticmethod
+    def _atoms(node: _WatNode) -> List[_WatNode]:
+        return [c for c in node.children[1:] if c.kind == "atom"]
+
+    @staticmethod
+    def _nodes(node: _WatNode, head: Optional[str] = None) -> List[_WatNode]:
+        return [c for c in node.children[1:]
+                if c.kind == "list" and (head is None or c.head == head)]
+
+    def _inline_exports_import(self, node: _WatNode):
+        exports, imp = [], None
+        for child in self._nodes(node):
+            if child.head == "export":
+                if len(child.children) == 2 and child.children[1].kind == "string":
+                    exports.append(child.children[1].value)
+                else:
+                    self.error(child.offset, "malformed inline export")
+            elif child.head == "import":
+                if len(child.children) == 3 and all(
+                        c.kind == "string" for c in child.children[1:]):
+                    imp = (child.children[1].value, child.children[2].value)
+                else:
+                    self.error(child.offset, "malformed inline import")
+        return exports, imp
+
+    @staticmethod
+    def _ident(node: _WatNode) -> Optional[str]:
+        if len(node.children) > 1 and node.children[1].kind == "atom" \
+                and node.children[1].value.startswith("$"):
+            return node.children[1].value
+        return None
+
+    def _sig_parts(self, node: _WatNode):
+        """(type_ref, params|None, results|None) from a func/type-use node."""
+        type_ref, params, results = None, None, None
+        for child in self._nodes(node):
+            if child.head == "type" and len(child.children) >= 2:
+                type_ref = child.children[1].value
+            elif child.head in ("param", "result"):
+                types = [c.value for c in child.children[1:]
+                         if c.kind == "atom" and not c.value.startswith("$")]
+                # (param $x (ref null $t)) style: count ref nodes too.
+                types += ["ref"] * sum(1 for c in child.children[1:] if c.kind == "list")
+                if child.head == "param":
+                    params = (params or []) + types
+                else:
+                    results = (results or []) + types
+        return type_ref, params, results
+
+    # -- module fields --------------------------------------------------------
+    def _parse(self) -> None:
+        try:
+            top = _wat_parse_sexprs(_wat_tokenize(self.code))
+        except _WatParseError as exc:
+            self.error(exc.offset, exc.message)
+            return
+        if len(top) != 1 or top[0].kind != "list" or top[0].head != "module":
+            self.error(top[0].offset if top else 0,
+                       "expected exactly one (module ...) form")
+            return
+        module = top[0]
+        fields = module.children[1:]
+        if fields and fields[0].kind == "atom" and fields[0].value.startswith("$"):
+            fields = fields[1:]
+        if fields and fields[0].kind == "atom" and fields[0].value in ("binary", "quote"):
+            self.error(fields[0].offset,
+                       f"(module {fields[0].value} ...) cannot be source-audited")
+            return
+        for field_node in fields:
+            self.fields_total += 1
+            if field_node.kind != "list" or not field_node.head:
+                self.error(field_node.offset, "malformed module field")
+                continue
+            handler = {
+                "type": self._field_type, "import": self._field_import,
+                "func": self._field_func, "memory": self._field_memory,
+                "table": self._field_table, "global": self._field_global,
+                "export": self._field_export, "start": self._field_start,
+                "elem": self._field_elem, "data": self._field_data,
+                "tag": self._field_tag, "rec": self._field_rec,
+            }.get(field_node.head)
+            if handler is None:
+                self.error(field_node.offset,
+                           f"unrecognized module field '({field_node.head} ...)'")
+                continue
+            self.fields_known += 1
+            handler(field_node)
+        self._resolve()
+
+    def _field_rec(self, node: _WatNode) -> None:
+        self.partial.append((node.offset, "GC (rec ...) type group parsed for types only"))
+        for child in self._nodes(node, "type"):
+            self._field_type(child)
+
+    def _field_type(self, node: _WatNode) -> None:
+        ident = self._ident(node)
+        inner = [c for c in self._nodes(node)]
+        if inner and inner[0].head == "func":
+            _t, params, results = self._sig_parts(inner[0])
+            self.types.append((ident, params or [], results or []))
+        else:
+            self.partial.append((node.offset, "non-function (GC) type not modeled"))
+            self.types.append((ident, None, None))
+
+    def _field_tag(self, node: _WatNode) -> None:
+        self.partial.append((node.offset, "exception tag not modeled"))
+        self.tags.append(self._ident(node))
+
+    def _make_func(self, node: _WatNode, imp) -> _WatFunc:
+        exports, inline_imp = self._inline_exports_import(node)
+        if imp is None:
+            imp = inline_imp
+        type_ref, params, results = self._sig_parts(node)
+        fn = _WatFunc(
+            index=len(self.funcs), offset=node.offset, ident=self._ident(node),
+            import_mod=imp[0] if imp else None,
+            import_name=imp[1] if imp else None,
+            exports=exports, params=params, results=results, type_ref=type_ref)
+        if imp is None:
+            items = list(node.children[1:])
+            if items and items[0].kind == "atom" \
+                    and items[0].value.startswith("$"):
+                items = items[1:]  # function identifier only
+            fn.body_items = [
+                c for c in items
+                if not (c.kind == "list" and c.head in
+                         ("export", "import", "type", "param", "result", "local"))
+            ]
+        self.funcs.append(fn)
+        return fn
+
+    def _field_func(self, node: _WatNode) -> None:
+        self._make_func(node, None)
+
+    def _make_entity(self, kind: str, node: _WatNode, imp) -> _WatEntity:
+        exports, inline_imp = self._inline_exports_import(node)
+        if imp is None:
+            imp = inline_imp
+        ent = _WatEntity(
+            kind=kind, index=0, offset=node.offset, ident=self._ident(node),
+            import_mod=imp[0] if imp else None,
+            import_name=imp[1] if imp else None, exports=exports)
+        atoms = [c.value for c in self._atoms(node)
+                 if not c.value.startswith("$")]
+        if kind in ("memory", "table"):
+            numbers = [v for v in (_wat_int(a) for a in atoms) if v is not None]
+            ent.shared = "shared" in atoms
+            inline_data = self._nodes(node, "data")
+            inline_elem = self._nodes(node, "elem")
+            if inline_data:
+                total = sum(len(s.data_bytes) for d in inline_data
+                            for s in d.children[1:] if s.kind == "string")
+                ent.minimum = (total + 65535) // 65536
+            elif inline_elem:
+                ent.inline_elem_funcs = [
+                    c.value for e in inline_elem for c in e.children[1:]
+                    if c.kind == "atom" and c.value != "func"]
+                ent.minimum = len(ent.inline_elem_funcs)
+            elif numbers:
+                ent.minimum = numbers[0]
+                ent.maximum = numbers[1] if len(numbers) > 1 else None
+                if len(numbers) > 2:
+                    self.error(node.offset, f"malformed {kind} limits")
+            elif imp is None:
+                self.error(node.offset, f"{kind} without limits")
+            if ent.shared and ent.maximum is None:
+                self.error(node.offset, "shared memory without maximum (invalid)")
+        elif kind == "global":
+            mut_nodes = self._nodes(node, "mut")
+            ent.mutable = bool(mut_nodes)
+            if imp is None and not self._global_init_items(node):
+                self.error(node.offset, "defined global without initializer")
+        bucket = {"memory": self.memories, "table": self.tables,
+                  "global": self.globals}[kind]
+        ent.index = len(bucket)
+        bucket.append(ent)
+        return ent
+
+    def _global_init_items(self, node: _WatNode) -> List[_WatNode]:
+        items, seen_type = [], False
+        children = list(node.children[1:])
+        if children and children[0].kind == "atom" \
+                and children[0].value.startswith("$"):
+            children = children[1:]
+        for child in children:
+            if child.kind == "list" and child.head in ("export", "import"):
+                continue
+            if not seen_type and (child.kind == "atom" or child.head in ("mut", "ref")):
+                seen_type = True
+                continue
+            items.append(child)
+        return items
+
+    def _field_memory(self, node: _WatNode) -> None:
+        self._make_entity("memory", node, None)
+
+    def _field_table(self, node: _WatNode) -> None:
+        self._make_entity("table", node, None)
+
+    def _field_global(self, node: _WatNode) -> None:
+        ent = self._make_entity("global", node, None)
+        # Initializer expressions can hide calls (global.get of an import
+        # is the only legal form, but scan anyway for coverage/refs).
+        init = self._global_init_items(node)
+        if init and ent.import_mod is None:
+            instrs, _ = self._parse_instr_seq(init, 0, ())
+            for ins in self._flatten(instrs):
+                self._check_instr_refs(ins, None)
+
+    def _field_import(self, node: _WatNode) -> None:
+        if len(node.children) != 4 or node.children[1].kind != "string" \
+                or node.children[2].kind != "string" \
+                or node.children[3].kind != "list":
+            self.error(node.offset, "malformed (import \"mod\" \"name\" (...))")
+            return
+        imp = (node.children[1].value, node.children[2].value)
+        inner = node.children[3]
+        if inner.head == "func":
+            self._make_func(inner, imp)
+        elif inner.head in ("memory", "table", "global"):
+            self._make_entity(inner.head, inner, imp)
+        elif inner.head == "tag":
+            self._field_tag(inner)
+        else:
+            self.error(inner.offset, f"unrecognized import kind '({inner.head} ...)'")
+
+    def _field_export(self, node: _WatNode) -> None:
+        if len(node.children) != 3 or node.children[1].kind != "string" \
+                or node.children[2].kind != "list" \
+                or node.children[2].head not in ("func", "memory", "table", "global", "tag") \
+                or len(node.children[2].children) != 2:
+            self.error(node.offset, "malformed (export \"name\" (kind ref))")
+            return
+        self.exports.append((node.children[1].value, node.children[2].head,
+                             node.children[2].children[1].value, node.offset))
+
+    def _field_start(self, node: _WatNode) -> None:
+        if len(node.children) != 2 or node.children[1].kind != "atom":
+            self.error(node.offset, "malformed (start ref)")
+            return
+        if self.start_ref is not None:
+            self.error(node.offset, "duplicate (start ...) section")
+        self.start_ref = (node.children[1].value, node.offset)
+
+    @staticmethod
+    def _const_offset(items: List[_WatNode]) -> Optional[int]:
+        """Constant offset from (offset (i32.const N)) / (i32.const N)."""
+        for item in items:
+            node = item
+            if node.kind == "list" and node.head == "offset" and len(node.children) > 1:
+                node = node.children[1]
+            if node.kind == "list" and node.head in ("i32.const", "i64.const") \
+                    and len(node.children) > 1:
+                return _wat_int(node.children[1].value)
+        return None
+
+    def _field_elem(self, node: _WatNode) -> None:
+        self.elem_ids.append(self._ident(node))
+        atoms = [c.value for c in self._atoms(node) if not c.value.startswith("$")]
+        table_ref, offset_items, func_refs = None, [], []
+        for child in self._nodes(node):
+            if child.head == "table" and len(child.children) > 1:
+                table_ref = child.children[1].value
+            elif child.head == "offset" or child.head in ("i32.const", "i64.const", "global.get"):
+                offset_items.append(child)
+            elif child.head == "item":
+                for sub in child.children[1:]:
+                    if sub.kind == "list" and sub.head == "ref.func" \
+                            and len(sub.children) > 1:
+                        func_refs.append(sub.children[1].value)
+        raw_atoms = [c.value for c in self._atoms(node)]
+        if self._ident(node) is not None and raw_atoms:
+            raw_atoms = raw_atoms[1:]  # elem identifier, not a func ref
+        func_refs += [a for a in raw_atoms
+                      if a not in ("passive", "declare", "func", "funcref", "externref")]
+        active = bool(offset_items)
+        self.elems.append({
+            "offset": node.offset, "active": active, "table_ref": table_ref,
+            "const_offset": self._const_offset(offset_items),
+            "func_refs": func_refs,
+            "declare": "declare" in atoms,
+        })
+
+    def _field_data(self, node: _WatNode) -> None:
+        self.data_ids.append(self._ident(node))
+        memory_ref, offset_items, total = None, [], 0
+        for child in node.children[1:]:
+            if child.kind == "string":
+                total += len(child.data_bytes)
+            elif child.kind == "list" and child.head == "memory" \
+                    and len(child.children) > 1:
+                memory_ref = child.children[1].value
+            elif child.kind == "list":
+                offset_items.append(child)
+        self.datas.append({
+            "offset": node.offset, "active": bool(offset_items),
+            "memory_ref": memory_ref,
+            "const_offset": self._const_offset(offset_items),
+            "byte_len": total,
+        })
+
+    # -- instruction parsing --------------------------------------------------
+    def _parse_instr_seq(self, items: List[_WatNode], pos: int,
+                         terminators: Tuple[str, ...]):
+        instrs: List[_WatInstr] = []
+        while pos < len(items):
+            item = items[pos]
+            if item.kind == "atom" and item.value in terminators:
+                break
+            if item.kind == "list":
+                if item.head in ("param", "result", "local", "type"):
+                    pos += 1
+                    continue
+                instr, pos = self._parse_folded(item), pos + 1
+                instrs.append(instr)
+                continue
+            if item.kind != "atom":
+                self.instr_total += 1
+                instrs.append(_WatInstr("?", item.offset, unknown=True))
+                pos += 1
+                continue
+            op = item.value
+            pos += 1
+            if op in ("block", "loop", "if", "try"):
+                instr, pos = self._parse_plain_block(op, item, items, pos)
+                instrs.append(instr)
+                continue
+            instr = _WatInstr(op, item.offset, unknown=not _wat_known_op(op))
+            self.instr_total += 1
+            if not instr.unknown:
+                self.instr_known += 1
+            pos = self._consume_plain_operands(instr, items, pos)
+            instrs.append(instr)
+        return instrs, pos
+
+    def _consume_plain_operands(self, instr: _WatInstr,
+                                items: List[_WatNode], pos: int) -> int:
+        op = instr.op
+
+        def next_atom() -> Optional[str]:
+            nonlocal pos
+            if pos < len(items) and items[pos].kind == "atom":
+                value = items[pos].value
+                pos += 1
+                return value
+            return None
+
+        def peek_atom() -> Optional[str]:
+            if pos < len(items) and items[pos].kind == "atom":
+                return items[pos].value
+            return None
+
+        if op in _WAT_PLAIN_ONE_OPERAND or op == "ref.null" \
+                or op in ("i32.const", "i64.const", "f32.const", "f64.const"):
+            value = next_atom()
+            if value is not None:
+                instr.operands.append(value)
+        elif op in _WAT_PLAIN_OPT_OPERAND:
+            value = peek_atom()
+            if value is not None and (value.startswith("$") or _wat_int(value) is not None):
+                instr.operands.append(next_atom())
+        elif op == "br_table":
+            while True:
+                value = peek_atom()
+                if value is None or not (value.startswith("$") or _wat_int(value) is not None):
+                    break
+                instr.operands.append(next_atom())
+        elif op in ("call_indirect", "return_call_indirect"):
+            value = peek_atom()
+            if value is not None and (value.startswith("$") or _wat_int(value) is not None):
+                instr.operands.append(next_atom())  # table index
+            while pos < len(items) and items[pos].kind == "list" \
+                    and items[pos].head in ("type", "param", "result"):
+                node = items[pos]
+                pos += 1
+                if node.head == "type" and len(node.children) > 1:
+                    instr.type_ref = node.children[1].value
+                elif node.head == "result":
+                    instr.result_count = (instr.result_count or 0) + sum(
+                        1 for c in node.children[1:] if c.kind == "atom")
+        elif op == "select":
+            if pos < len(items) and items[pos].kind == "list" \
+                    and items[pos].head == "result":
+                pos += 1
+        elif op in ("memory.init", "table.init"):
+            value = next_atom()
+            if value is not None:
+                instr.operands.append(value)
+            value = peek_atom()
+            if value is not None and (value.startswith("$") or _wat_int(value) is not None):
+                instr.operands.append(next_atom())
+        elif op in ("memory.copy", "table.copy"):
+            for _ in range(2):
+                value = peek_atom()
+                if value is not None and (value.startswith("$") or _wat_int(value) is not None):
+                    instr.operands.append(next_atom())
+        elif op == "v128.const":
+            while True:
+                value = peek_atom()
+                if value is None or not re.fullmatch(
+                        r"(i8x16|i16x8|i32x4|i64x2|f32x4|f64x2|[+-]?[0-9][0-9a-fA-Fx._eEpP+-]*)",
+                        value):
+                    break
+                instr.operands.append(next_atom())
+        elif re.search(r"\.(load|store)", op) or ".atomic." in op:
+            while True:
+                value = peek_atom()
+                if value is None or not re.match(r"(align|offset)=", value):
+                    break
+                instr.operands.append(next_atom())
+        return pos
+
+    def _block_header(self, items: List[_WatNode], pos: int, instr: _WatInstr) -> int:
+        if pos < len(items) and items[pos].kind == "atom" \
+                and items[pos].value.startswith("$"):
+            instr.label = items[pos].value
+            pos += 1
+        while pos < len(items) and items[pos].kind == "list" \
+                and items[pos].head in ("type", "param", "result"):
+            node = items[pos]
+            if node.head == "type" and len(node.children) > 1:
+                instr.type_ref = node.children[1].value
+            pos += 1
+        return pos
+
+    def _parse_plain_block(self, op: str, item: _WatNode,
+                           items: List[_WatNode], pos: int):
+        instr = _WatInstr(op, item.offset)
+        self.instr_total += 1
+        self.instr_known += 1
+        pos = self._block_header(items, pos, instr)
+        terms = ("else", "end") if op == "if" else \
+            ("catch", "catch_all", "delegate", "end") if op == "try" else ("end",)
+        instr.body, pos = self._parse_instr_seq(items, pos, terms)
+        while pos < len(items) and items[pos].kind == "atom" \
+                and items[pos].value in ("else", "catch", "catch_all"):
+            marker = items[pos].value
+            pos += 1
+            if marker == "catch" and pos < len(items) and items[pos].kind == "atom":
+                pos += 1  # tag reference
+            branch, pos = self._parse_instr_seq(items, pos, terms)
+            instr.else_body.extend(branch)
+        if pos < len(items) and items[pos].kind == "atom" \
+                and items[pos].value == "delegate":
+            pos += 1
+            if pos < len(items) and items[pos].kind == "atom":
+                pos += 1
+        if pos < len(items) and items[pos].kind == "atom" \
+                and items[pos].value == "end":
+            pos += 1
+            if pos < len(items) and items[pos].kind == "atom" \
+                    and items[pos].value.startswith("$"):
+                pos += 1  # optional end label
+        else:
+            self.error(item.offset, f"plain '{op}' without matching 'end'")
+        return instr, pos
+
+    def _parse_folded(self, node: _WatNode) -> _WatInstr:
+        op = node.head or "?"
+        instr = _WatInstr(op, node.offset, unknown=not _wat_known_op(op))
+        self.instr_total += 1
+        if not instr.unknown:
+            self.instr_known += 1
+        items = node.children[1:]
+        if op in ("block", "loop", "if", "try"):
+            pos = self._block_header(items, 0, instr)
+            rest = items[pos:]
+            if op == "if":
+                cond_items = []
+                for child in rest:
+                    if child.kind == "list" and child.head in ("then", "else"):
+                        branch, _ = self._parse_instr_seq(child.children[1:], 0, ())
+                        if child.head == "then":
+                            instr.body = branch
+                        else:
+                            instr.else_body = branch
+                    else:
+                        cond_items.append(child)
+                instr.children, _ = self._parse_instr_seq(cond_items, 0, ())
+            elif op == "try":
+                for child in rest:
+                    if child.kind == "list" and child.head == "do":
+                        instr.body, _ = self._parse_instr_seq(child.children[1:], 0, ())
+                    elif child.kind == "list" and child.head in ("catch", "catch_all"):
+                        items = child.children[1:]
+                        if child.head == "catch" and items \
+                                and items[0].kind == "atom":
+                            items = items[1:]  # tag reference
+                        branch, _ = self._parse_instr_seq(items, 0, ())
+                        instr.else_body.extend(branch)
+                    elif child.kind == "list" and child.head == "delegate":
+                        continue
+                    else:
+                        branch, _ = self._parse_instr_seq([child], 0, ())
+                        instr.body.extend(branch)
+            else:
+                instr.body, _ = self._parse_instr_seq(rest, 0, ())
+            return instr
+        for child in items:
+            if child.kind == "atom":
+                instr.operands.append(child.value)
+            elif child.kind == "list" and child.head in ("type", "param", "result"):
+                if child.head == "type" and len(child.children) > 1:
+                    instr.type_ref = child.children[1].value
+                elif child.head == "result":
+                    instr.result_count = (instr.result_count or 0) + sum(
+                        1 for c in child.children[1:] if c.kind == "atom")
+            elif child.kind == "list":
+                instr.children.append(self._parse_folded(child))
+            # string children (should not occur in instructions) ignored
+        return instr
+
+    @classmethod
+    def _flatten(cls, instrs: List[_WatInstr]) -> List[_WatInstr]:
+        out: List[_WatInstr] = []
+        for ins in instrs:
+            out.extend(cls._flatten(ins.children))
+            out.append(ins)
+            out.extend(cls._flatten(ins.body))
+            out.extend(cls._flatten(ins.else_body))
+        return out
+
+    # -- resolution -----------------------------------------------------------
+    def _index_map(self, entities, kind: str) -> Dict[str, Any]:
+        mapping: Dict[str, Any] = {}
+        for ent in entities:
+            ident = ent.ident if not isinstance(ent, tuple) else ent[0]
+            if ident:
+                if ident in mapping:
+                    self.error(ent.offset if not isinstance(ent, tuple) else 0,
+                               f"duplicate {kind} id '{ident}'")
+                mapping[ident] = ent
+        return mapping
+
+    def resolve(self, ref: str, kind: str):
+        bucket = {"func": self.funcs, "memory": self.memories,
+                  "table": self.tables, "global": self.globals}.get(kind)
+        if bucket is None:
+            return None
+        if ref.startswith("$"):
+            for ent in bucket:
+                if ent.ident == ref:
+                    return ent
+            return None
+        idx = _wat_int(ref)
+        if idx is not None and 0 <= idx < len(bucket):
+            return bucket[idx]
+        return None
+
+    def _resolve_type(self, ref: Optional[str]):
+        if ref is None:
+            return None
+        if ref.startswith("$"):
+            for ident, params, results in self.types:
+                if ident == ref:
+                    return params, results
+            return None
+        idx = _wat_int(ref)
+        if idx is not None and 0 <= idx < len(self.types):
+            _i, params, results = self.types[idx]
+            return params, results
+        return None
+
+    def _check_ref(self, ref: str, kind: str, offset: int, what: str):
+        ent = self.resolve(ref, kind)
+        if ent is None:
+            self.error(offset, f"{what} references undefined {kind} '{ref}'")
+        return ent
+
+    def _check_instr_refs(self, ins: _WatInstr, fn: Optional[_WatFunc]) -> None:
+        if ins.op in ("call", "return_call", "ref.func") and ins.operands:
+            self._check_ref(ins.operands[0], "func", ins.offset, ins.op)
+        elif ins.op in ("global.get", "global.set") and ins.operands:
+            self._check_ref(ins.operands[0], "global", ins.offset, ins.op)
+        elif ins.op in ("memory.grow", "memory.size", "memory.fill") and ins.operands:
+            self._check_ref(ins.operands[0], "memory", ins.offset, ins.op)
+        elif ins.op in ("table.get", "table.set", "table.size",
+                        "table.grow", "table.fill") and ins.operands:
+            self._check_ref(ins.operands[0], "table", ins.offset, ins.op)
+        elif ins.op in ("call_indirect", "return_call_indirect"):
+            if ins.operands:
+                self._check_ref(ins.operands[0], "table", ins.offset, ins.op)
+            if ins.type_ref and self._resolve_type(ins.type_ref) is None:
+                self.error(ins.offset, f"{ins.op} references undefined type '{ins.type_ref}'")
+        if ins.type_ref and ins.op in ("block", "loop", "if", "try") \
+                and self._resolve_type(ins.type_ref) is None:
+            self.error(ins.offset, f"{ins.op} references undefined type '{ins.type_ref}'")
+
+    def _resolve(self) -> None:
+        for entities, kind in ((self.funcs, "func"), (self.memories, "memory"),
+                               (self.tables, "table"), (self.globals, "global")):
+            self._index_map(entities, kind)
+        seen_types: Set[str] = set()
+        for ident, _p, _r in self.types:
+            if ident:
+                if ident in seen_types:
+                    self.error(0, f"duplicate type id '{ident}'")
+                seen_types.add(ident)
+        # Function signatures via type references.
+        for fn in self.funcs:
+            if fn.type_ref:
+                resolved = self._resolve_type(fn.type_ref)
+                if resolved is None:
+                    self.error(fn.offset, f"function references undefined type '{fn.type_ref}'")
+                else:
+                    if fn.params is None:
+                        fn.params = resolved[0]
+                    if fn.results is None:
+                        fn.results = resolved[1]
+        # Exports: attach + duplicate-name check.
+        seen_exports: Set[str] = set()
+        all_entities = list(self.funcs) + list(self.memories) \
+            + list(self.tables) + list(self.globals)
+        for ent in all_entities:
+            for name in ent.exports:
+                if name in seen_exports:
+                    self.error(ent.offset, f"duplicate export name '{name}'")
+                seen_exports.add(name)
+        for name, kind, ref, offset in self.exports:
+            if name in seen_exports:
+                self.error(offset, f"duplicate export name '{name}'")
+            seen_exports.add(name)
+            ent = self._check_ref(ref, kind, offset, f"export '{name}'") \
+                if kind != "tag" else None
+            if ent is not None and name not in ent.exports:
+                ent.exports.append(name)
+        if self.start_ref:
+            ref, offset = self.start_ref
+            fn = self._check_ref(ref, "func", offset, "start")
+            if fn is not None and (fn.params or fn.results):
+                self.error(offset, "start function must have type [] -> []")
+        for elem in self.elems:
+            if elem["active"]:
+                self._check_ref(elem["table_ref"] or "0", "table",
+                                elem["offset"], "elem segment")
+            for ref in elem["func_refs"]:
+                self._check_ref(ref, "func", elem["offset"], "elem segment")
+        for table in self.tables:
+            for ref in table.inline_elem_funcs:
+                self._check_ref(ref, "func", table.offset, "inline elem")
+        for data in self.datas:
+            if data["active"]:
+                self._check_ref(data["memory_ref"] or "0", "memory",
+                                data["offset"], "data segment")
+        # Function bodies.
+        for fn in self.funcs:
+            if fn.import_mod is not None:
+                continue
+            fn.instrs, _ = self._parse_instr_seq(fn.body_items, 0, ())
+            fn.flat = self._flatten(fn.instrs)
+            for ins in fn.flat:
+                self._check_instr_refs(ins, fn)
+        self._compute_call_graph()
+
+    def _callee(self, ins: _WatInstr) -> Optional[_WatFunc]:
+        if ins.op in ("call", "return_call") and ins.operands:
+            return self.resolve(ins.operands[0], "func")
+        return None
+
+    def _instr_is_external(self, ins: _WatInstr) -> bool:
+        if ins.op in ("call_indirect", "return_call_indirect", "call_ref",
+                      "return_call_ref"):
+            return True
+        callee = self._callee(ins)
+        return bool(callee and (callee.import_mod is not None or callee.calls_external))
+
+    # Known nusa.* host calls that cannot call back into the contract
+    # (reads and host-side storage writes); value-moving or unknown
+    # imports can, so only those create a CEI/reentrancy shape.
+    _CEI_SAFE_IMPORTS = {
+        "input_len", "input_read", "storage_len", "storage_get",
+        "storage_set", "storage_delete", "balance", "loan_amount",
+        "fee_amount", "repay_amount", "callback_data_len", "callback_data",
+    }
+
+    def _instr_is_cei_external(self, ins: _WatInstr) -> bool:
+        if ins.op in ("call_indirect", "return_call_indirect", "call_ref",
+                      "return_call_ref"):
+            return True
+        callee = self._callee(ins)
+        if callee is None:
+            return False
+        if callee.import_mod is not None:
+            if callee.import_mod == "nusa" \
+                    and callee.import_name in self._CEI_SAFE_IMPORTS:
+                return False
+            if _WAT_AUTH_RE.search(_wat_norm_name(callee.import_name or "")):
+                return False  # an access check, not a value transfer
+            return True
+        return callee.cei_external
+
+    def _instr_mutates(self, ins: _WatInstr) -> bool:
+        if _wat_is_mutation_op(ins.op):
+            return True
+        callee = self._callee(ins)
+        return bool(callee and callee.import_name in _WAT_MUTATING_IMPORTS)
+
+    def _compute_call_graph(self) -> None:
+        changed = True
+        while changed:
+            changed = False
+            for fn in self.funcs:
+                if fn.import_mod is not None:
+                    continue
+                external = any(self._instr_is_external(i) for i in fn.flat)
+                cei = any(self._instr_is_cei_external(i) for i in fn.flat)
+                mutates = any(self._instr_mutates(i) or
+                              (self._callee(i) is not None
+                               and self._callee(i).mutates
+                               and self._callee(i).import_mod is None)
+                              for i in fn.flat)
+                if external != fn.calls_external or mutates != fn.mutates \
+                        or cei != fn.cei_external:
+                    fn.calls_external, fn.mutates = external, mutates
+                    fn.cei_external = cei
+                    changed = True
+
+    def coverage(self) -> float:
+        parts = []
+        if self.fields_total:
+            parts.append(self.fields_known / self.fields_total)
+        if self.instr_total:
+            parts.append(self.instr_known / self.instr_total)
+        if not parts:
+            return 0.5
+        return sum(parts) / len(parts)
+
+
 class AIContractAuditor:
     """Heuristic static auditor over contract source text (see rule notes)."""
 
@@ -527,8 +1634,9 @@ class AIContractAuditor:
     def audit_contract(self, contract_code: str, address: str) -> AuditResult:
         code = contract_code or ""
         if self._looks_like_wat(code):
-            findings, confidence = self._audit_wat(code)
-            return self._result(address, findings, confidence, "wat", analyzed=True)
+            findings, confidence, analyzed = self._audit_wat(code)
+            return self._result(address, findings, confidence, "wat",
+                                analyzed=analyzed)
         model = _SourceModel(code)
         has_body = any(f.body_start != -1 for f in model.functions)
         if not model.contracts and not has_body:
@@ -591,30 +1699,405 @@ class AIContractAuditor:
     # -- WAT ----------------------------------------------------------------
     @staticmethod
     def _looks_like_wat(code: str) -> bool:
-        stripped = _strip_comments_and_strings(code).strip()
-        return stripped.startswith("(module") or bool(
-            re.search(r"\(\s*module\b", stripped[:200])
-        )
+        # Only a leading (module ...) after WAT comments counts; a Solidity
+        # file merely mentioning "(module" in a comment/string is Solidity.
+        i, n = 0, len(code)
+        while i < n:
+            if code[i] in " \t\r\n\x0c":
+                i += 1
+            elif code.startswith(";;", i):
+                j = code.find("\n", i)
+                i = n if j == -1 else j
+            elif code.startswith("(;", i):
+                depth, j = 1, i + 2
+                while j < n and depth:
+                    if code.startswith("(;", j):
+                        depth += 1
+                        j += 2
+                    elif code.startswith(";)", j):
+                        depth -= 1
+                        j += 2
+                    else:
+                        j += 1
+                if depth:
+                    return True  # unterminated comment: WAT route fails closed
+                i = j
+            else:
+                break
+        return bool(re.match(r"\(\s*module(?=[\s()$]|$)", code[i:]))
 
-    def _audit_wat(self, code: str) -> Tuple[List[Finding], float]:
+    def _audit_wat(self, code: str) -> Tuple[List[Finding], float, bool]:
         model = _SourceModel(code)
+        module = _WatModule(code)
         findings: List[Finding] = []
-        src = model.stripped
-        for m in re.finditer(r"\(\s*memory\b", src):
-            close = _match_delim(src, m.start(), "(", ")")
-            chunk = src[m.start() : close + 1] if close != -1 else src[m.start():]
-            chunk = re.sub(r"\(\s*export\b[^)]*\)", " ", chunk)
-            numbers = re.findall(r"\b\d+\b", chunk)
-            if len(numbers) < 2:  # initial pages only, no maximum
-                findings.append(self._finding(
-                    model, "NUSA101", "WASM memory has no declared maximum", "low", m.start()))
-        for m in re.finditer(r"\(\s*global\b[^)]*\(\s*export\b[^)]*\)\s*\(\s*mut\b", src):
-            findings.append(self._finding(
-                model, "NUSA102", "Mutable global is exported", "medium", m.start()))
-        for m in re.finditer(r"\(\s*export\b[^)]*\(\s*global\b", src):
-            findings.append(self._finding(
-                model, "NUSA102", "Global is exported (check mutability)", "low", m.start()))
-        return findings, 50.0
+
+        def add(rule_id, title, severity, offset, function=None):
+            findings.append(self._finding(model, rule_id, title, severity,
+                                          offset, function))
+
+        # NUSA101: unbounded / oversized memory (defined, imported, inline data).
+        for mem in module.memories:
+            where = "imported memory" if mem.import_mod else "memory"
+            if mem.maximum is None:
+                add("NUSA101", f"WASM {where} has no declared maximum"
+                    + (" (shared)" if mem.shared else ""), "low", mem.offset)
+            elif mem.maximum > 1024:
+                add("NUSA101",
+                    f"WASM {where} maximum is {mem.maximum} pages "
+                    f"({mem.maximum * 64} KiB) — very large declared bound",
+                    "low", mem.offset)
+        # NUSA102: exported globals (inline or separate export, by id/index).
+        for glob in module.globals:
+            for name in glob.exports:
+                if glob.mutable:
+                    add("NUSA102",
+                        f"Mutable global exported as '{name}' (host can rewrite state)",
+                        "medium", glob.offset)
+                else:
+                    add("NUSA102",
+                        f"Global exported as '{name}' (check mutability)",
+                        "low", glob.offset)
+        # NUSA108: exported tables (host can read/replace dispatch targets).
+        exported_tables = [t for t in module.tables if t.exports]
+        has_indirect = any(ins.op in ("call_indirect", "return_call_indirect")
+                           for fn in module.funcs for ins in fn.flat)
+        for table in exported_tables:
+            add("NUSA108",
+                f"Table exported as '{table.exports[0]}'"
+                + (" and used by call_indirect (host-mutable dispatch)"
+                   if has_indirect else " (host can inspect/replace entries)"),
+                "medium" if has_indirect else "low", table.offset)
+        # NUSA103: imports outside the nusa.* host allowlist / wrong signature.
+        memory_exported = any("memory" in m.exports for m in module.memories)
+        for fn in module.funcs:
+            if fn.import_mod is None:
+                continue
+            name = fn.import_name or ""
+            sensitive = bool(_WAT_SENSITIVE_RE.match(_wat_norm_name(name)))
+            if fn.import_mod != "nusa":
+                add("NUSA103",
+                    f"Import {fn.import_mod}.{name} is outside the nusa.* host "
+                    "allowlist (unknown host capability; deploy validation rejects it)",
+                    "high" if sensitive else "medium", fn.offset)
+            elif name not in _WAT_KNOWN_IMPORTS:
+                add("NUSA103",
+                    f"Import nusa.{name} is not a known Nusa host function "
+                    "(deploy validation rejects it)",
+                    "high" if sensitive else "medium", fn.offset)
+            else:
+                want_params, want_results = _WAT_KNOWN_IMPORTS[name]
+                if fn.params is not None and fn.results is not None and (
+                        list(fn.params) != want_params
+                        or list(fn.results) != want_results):
+                    add("NUSA103",
+                        f"Import nusa.{name} signature "
+                        f"({', '.join(fn.params)}) -> ({', '.join(fn.results)}) "
+                        f"does not match host signature "
+                        f"({', '.join(want_params)}) -> ({', '.join(want_results)})",
+                        "medium", fn.offset)
+                if name in _WAT_MEMORY_IMPORTS and not memory_exported:
+                    add("NUSA112",
+                        f"Import nusa.{name} requires an exported \"memory\", "
+                        "but the module exports none under that name",
+                        "medium", fn.offset)
+        for ent in list(module.memories) + list(module.tables) + list(module.globals):
+            if ent.import_mod is not None:
+                add("NUSA103",
+                    f"Imported {ent.kind} {ent.import_mod}.{ent.import_name} is "
+                    "host-controlled state the Nusa host does not provide",
+                    "medium", ent.offset)
+        # Functions reachable from outside: exports, plus elem entries of an
+        # exported table (host can fetch and call them).
+        reachable: Dict[int, str] = {}
+        for fn in module.funcs:
+            if fn.exports:
+                reachable[fn.index] = fn.exports[0]
+        for elem in module.elems:
+            table = module.resolve(elem["table_ref"] or "0", "table") \
+                if elem["active"] else None
+            if table is not None and table.exports:
+                for ref in elem["func_refs"]:
+                    fn = module.resolve(ref, "func")
+                    if fn is not None:
+                        reachable.setdefault(fn.index, fn.display)
+        for table in exported_tables:
+            for ref in table.inline_elem_funcs:
+                fn = module.resolve(ref, "func")
+                if fn is not None:
+                    reachable.setdefault(fn.index, fn.display)
+        # NUSA104: sensitive exported function mutating state with no visible
+        # access-control check before the first mutation.
+        for fn in module.funcs:
+            if fn.import_mod is not None or fn.index not in reachable:
+                continue
+            names = [reachable[fn.index]] + ([fn.ident] if fn.ident else [])
+            sensitive_name = next(
+                (nm for nm in names
+                 if _wat_norm_name(nm) not in _WAT_ENTRYPOINTS
+                 and _WAT_SENSITIVE_RE.match(_wat_norm_name(nm))), None)
+            if sensitive_name is None or not fn.mutates:
+                continue
+            auth_before_mutation = False
+            for pos, ins in enumerate(fn.flat):
+                callee = module._callee(ins)
+                callee_names = []
+                if callee is not None:
+                    callee_names = [callee.import_name or "", callee.ident or ""] \
+                        + callee.exports
+                if any(_WAT_AUTH_RE.search(_wat_norm_name(cn))
+                       for cn in callee_names if cn):
+                    dropped = pos + 1 < len(fn.flat) \
+                        and fn.flat[pos + 1].op == "drop"
+                    if not dropped:
+                        auth_before_mutation = True
+                    break
+                if module._instr_mutates(ins) or (
+                        callee is not None and callee.mutates
+                        and callee.import_mod is None):
+                    break
+            if not auth_before_mutation:
+                add("NUSA104",
+                    f"Exported '{sensitive_name}' mutates state with no visible "
+                    "access-control check (no caller/owner check before mutation)",
+                    "high", fn.offset, fn.display)
+        # Per-function instruction rules.
+        for fn in module.funcs:
+            if fn.import_mod is not None:
+                continue
+            self._wat_rule_cei(module, fn, add)
+            self._wat_rule_unchecked(module, fn, add)
+            self._wat_rule_indirect(module, fn, add, exported_tables)
+            self._wat_rule_loops(fn, add)
+        # NUSA109: start section side effects at instantiation.
+        if module.start_ref:
+            ref, offset = module.start_ref
+            fn = module.resolve(ref, "func")
+            if fn is not None:
+                if fn.calls_external and fn.mutates:
+                    severity, why = "high", "calls host imports and mutates state"
+                elif fn.calls_external or fn.mutates:
+                    severity, why = "medium", \
+                        "calls host imports" if fn.calls_external else "mutates state"
+                else:
+                    severity, why = "low", "runs at instantiation"
+                add("NUSA109", f"Start function '{fn.display}' {why} "
+                    "(side effects at deploy/instantiation time)",
+                    severity, offset, fn.display)
+        # NUSA111: active segments that trap at instantiation.
+        for data in module.datas:
+            if not data["active"] or data["const_offset"] is None:
+                continue
+            mem = module.resolve(data["memory_ref"] or "0", "memory")
+            if mem is not None and mem.minimum is not None and \
+                    data["const_offset"] + data["byte_len"] > mem.minimum * 65536:
+                add("NUSA111",
+                    f"Active data segment ({data['byte_len']} bytes at "
+                    f"{data['const_offset']}) exceeds declared memory "
+                    f"({mem.minimum} pages) — instantiation traps",
+                    "low", data["offset"])
+        for elem in module.elems:
+            if not elem["active"] or elem["const_offset"] is None:
+                continue
+            table = module.resolve(elem["table_ref"] or "0", "table")
+            if table is not None and table.minimum is not None and \
+                    elem["const_offset"] + len(elem["func_refs"]) > table.minimum:
+                add("NUSA111",
+                    f"Active elem segment ({len(elem['func_refs'])} entries at "
+                    f"{elem['const_offset']}) exceeds declared table size "
+                    f"({table.minimum}) — instantiation traps",
+                    "low", elem["offset"])
+        # NUSA113: recognized but only partially modeled constructs.
+        for offset, note in module.partial:
+            add("NUSA113", f"Partial WAT coverage: {note}", "info", offset)
+        unknown_ops = [ins for fn in module.funcs for ins in fn.flat if ins.unknown]
+        for ins in unknown_ops[:5]:
+            add("NUSA113",
+                f"Unrecognized instruction '{ins.op}' not analyzed "
+                "(coverage reduced)", "low", ins.offset)
+        # Fail closed on anything structurally unintelligible.
+        analyzed = not module.errors
+        for offset, message in module.errors:
+            add("NUSA000", f"WAT not fully analyzable: {message}", "medium", offset)
+        if not analyzed:
+            return findings, 10.0, False
+        confidence = 20.0 + 50.0 * module.coverage()
+        if not any(fn.import_mod is None for fn in module.funcs):
+            confidence = min(confidence, 45.0)  # declarations only, no bodies
+        if module.partial:
+            confidence -= 5.0
+        return findings, round(max(10.0, min(70.0, confidence)), 1), True
+
+    @staticmethod
+    def _wat_rule_cei(module: _WatModule, fn: _WatFunc, add) -> None:
+        """NUSA105: state write after an external/host/indirect call."""
+        external_at: Optional[Tuple[int, _WatInstr]] = None
+        for pos, ins in enumerate(fn.flat):
+            if external_at is not None and module._instr_mutates(ins):
+                call_pos, call_ins = external_at
+                callee = module._callee(call_ins)
+                value_call = bool(callee and callee.import_name in _WAT_VALUE_IMPORTS)
+                add("NUSA105",
+                    f"State write ({ins.op}) after external call "
+                    f"({call_ins.op}) — checks-effects-interactions / "
+                    "reentrancy shape",
+                    "high" if value_call else "medium",
+                    ins.offset, fn.display)
+                return
+            if module._instr_is_cei_external(ins):
+                external_at = (pos, ins)
+
+    @staticmethod
+    def _wat_rule_unchecked(module: _WatModule, fn: _WatFunc, add) -> None:
+        """NUSA106: call/memory.grow result immediately dropped."""
+        for pos, ins in enumerate(fn.flat[:-1]):
+            if fn.flat[pos + 1].op != "drop":
+                continue
+            if ins.op == "memory.grow":
+                add("NUSA106",
+                    "memory.grow result dropped (failure returns -1 and is "
+                    "not checked)", "medium", ins.offset, fn.display)
+                continue
+            if ins.op not in ("call", "return_call", "call_indirect",
+                              "return_call_indirect", "call_ref"):
+                continue
+            callee = module._callee(ins)
+            if callee is not None:
+                results = callee.results
+                label = callee.display
+                serious = callee.import_name in (
+                    _WAT_MUTATING_IMPORTS | _WAT_VALUE_IMPORTS)
+            else:
+                results = ["?"] * ins.result_count if ins.result_count else None
+                if results is None and ins.type_ref:
+                    resolved = module._resolve_type(ins.type_ref)
+                    results = resolved[1] if resolved else None
+                label = ins.op
+                serious = False
+            if results:
+                add("NUSA106",
+                    f"Return value of {label} dropped without being checked",
+                    "medium" if serious else "low", ins.offset, fn.display)
+
+    @staticmethod
+    def _wat_rule_indirect(module: _WatModule, fn: _WatFunc, add,
+                           exported_tables: List[_WatEntity]) -> None:
+        """NUSA107: indirect dispatch through table / funcref."""
+        for ins in fn.flat:
+            if ins.op in ("call_indirect", "return_call_indirect"):
+                table = module.resolve(ins.operands[0], "table") \
+                    if ins.operands else (module.tables[0] if module.tables else None)
+                exposed = table is not None and (
+                    bool(table.exports) or table.import_mod is not None)
+                add("NUSA107",
+                    "call_indirect dispatch"
+                    + (" through an exported/imported table "
+                       "(host-mutable target)" if exposed
+                       else " (target chosen at runtime from table)"),
+                    "medium" if exposed else "low", ins.offset, fn.display)
+            elif ins.op in ("call_ref", "return_call_ref"):
+                add("NUSA107",
+                    "call_ref dispatch through a runtime funcref "
+                    "(target not statically known)",
+                    "medium", ins.offset, fn.display)
+
+    @classmethod
+    def _wat_rule_loops(cls, fn: _WatFunc, add) -> None:
+        """NUSA110: loop with unconditional repeat and no effective exit."""
+        def const_value(ins: Optional[_WatInstr]) -> Optional[int]:
+            if ins is not None and ins.op in ("i32.const", "i64.const") \
+                    and ins.operands:
+                return _wat_int(ins.operands[0])
+            return None
+
+        def walk(instrs, stack):
+            for ins in instrs:
+                if ins.op in ("block", "loop", "if", "try"):
+                    if ins.op == "loop":
+                        cls._wat_check_loop(ins, stack, const_value, add, fn)
+                    walk(ins.children, stack)
+                    walk(ins.body, stack + [(ins.op, ins.label)])
+                    walk(ins.else_body, stack + [(ins.op, ins.label)])
+                else:
+                    walk(ins.children, stack)
+
+        walk(fn.instrs, [])
+
+    @staticmethod
+    def _wat_check_loop(loop: _WatInstr, outer_stack, const_value, add,
+                        fn: _WatFunc) -> None:
+        # Collect descendant branches with their label stack, guard state
+        # (inside if/else/catch) and flat position inside the loop body.
+        branches = []  # (pos, instr, stack, guarded, prev_instr)
+        counter = [0]
+
+        def collect(instrs, stack, guarded):
+            prev = None
+            for ins in instrs:
+                pos = counter[0]
+                counter[0] += 1
+                if ins.op in ("br", "br_if", "br_table", "return",
+                              "unreachable", "throw", "rethrow"):
+                    branches.append((pos, ins, list(stack), guarded, prev))
+                collect(ins.children, stack, guarded)
+                inner_guarded = guarded or ins.op in ("if", "try")
+                # try body itself executes unconditionally; only its
+                # catch branches are guarded. if branches are guarded.
+                collect(ins.body, stack + [(ins.op, ins.label)],
+                        guarded or ins.op == "if")
+                collect(ins.else_body, stack + [(ins.op, ins.label)], True)
+                prev = ins
+
+        collect(loop.body, outer_stack + [("loop", loop.label)], False)
+
+        def target_depth(ins, stack) -> Optional[int]:
+            """Label-stack index a branch targets, or None."""
+            if not ins.operands:
+                return None
+            ref = ins.operands[0]
+            if ref.startswith("$"):
+                for idx in range(len(stack) - 1, -1, -1):
+                    if stack[idx][1] == ref:
+                        return idx
+                return None
+            depth = _wat_int(ref)
+            if depth is None or depth >= len(stack):
+                return None
+            return len(stack) - 1 - depth
+
+        loop_depth = len(outer_stack)  # index of this loop in the stack
+        repeat_at = None
+        exits = []
+        for pos, ins, stack, guarded, prev in branches:
+            if ins.op in ("return", "unreachable", "throw", "rethrow"):
+                if not guarded:
+                    exits.append(pos)
+                continue
+            targets = [target_depth(
+                _WatInstr(ins.op, ins.offset, [ref]), stack)
+                for ref in ins.operands] if ins.op == "br_table" \
+                else [target_depth(ins, stack)]
+            cond = const_value(ins.children[-1]) if ins.children else const_value(prev)
+            for target in targets:
+                if target is None:
+                    continue
+                if target == loop_depth:
+                    # Repeat: unconditional br, or br_if with constant-true.
+                    if ins.op == "br" and not guarded:
+                        repeat_at = pos if repeat_at is None else min(repeat_at, pos)
+                    elif ins.op == "br_if" and cond not in (None, 0) and not guarded:
+                        repeat_at = pos if repeat_at is None else min(repeat_at, pos)
+                elif target < loop_depth:
+                    # Exit: unconditional br, or conditional branch whose
+                    # condition is not constant-false.
+                    if ins.op == "br" and not guarded:
+                        exits.append(pos)
+                    elif ins.op in ("br_if", "br_table") and cond != 0:
+                        exits.append(pos)
+        if repeat_at is not None and not any(pos < repeat_at for pos in exits):
+            add("NUSA110",
+                "Loop repeats unconditionally with no effective exit "
+                "(burns all fuel / DoS shape)",
+                "medium", loop.offset, fn.display)
 
     # -- Solidity-like rules --------------------------------------------------
     def _run_rules(self, model: _SourceModel) -> List[Finding]:
