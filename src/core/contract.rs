@@ -54,8 +54,12 @@
 //! Honest limits: `/v1/contract/deploy` is a local RPC, not a
 //! replicated module op, so this persistence is per-node —
 //! validators do not converge on the same contract set through
-//! consensus. Contract `storage` is persisted as-is, but nothing
-//! currently writes it during execution.
+//! consensus. Contract `storage` is written during execution
+//! through the `nusa.storage_*` host imports (batch 16): each
+//! call runs against a working copy of that contract's map and
+//! commits it — in memory and to the file store, when configured
+//! — only after the whole call succeeds (for typed calls, after
+//! the return blob also decodes), so traps roll writes back.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -68,7 +72,8 @@ use wasmtime::{Config, Engine, Module};
 
 use crate::core::abi::{decode_call, decode_return, encode_call, AbiError, AbiValue, ContractAbi};
 use crate::vm::wasm::{
-    validate_contract_imports, WasmVM, DEFAULT_WASM_FUEL, MAX_WASM_BYTECODE_BYTES,
+    validate_contract_imports, validate_storage, ContractStorage, WasmVM, DEFAULT_WASM_FUEL,
+    MAX_WASM_BYTECODE_BYTES,
 };
 
 /// Entrypoints in the resolution order used by `WasmVM` execution.
@@ -138,7 +143,9 @@ impl std::error::Error for ContractError {}
 pub struct Contract {
     pub address: String,
     pub code: Vec<u8>,
-    pub storage: HashMap<String, Vec<u8>>,
+    /// Per-contract key-value storage, written only via the
+    /// `nusa.storage_*` host imports during a successful call.
+    pub storage: ContractStorage,
     /// ABI registered at deploy time; empty = legacy
     /// zero-parameter behaviour.
     pub abi: ContractAbi,
@@ -169,6 +176,11 @@ pub struct ContractEngine {
     /// JSON snapshot file rewritten on every deploy/restore;
     /// `None` = in-memory only.
     store_path: Option<PathBuf>,
+    /// Serializes contract execution so two concurrent calls
+    /// cannot clone the same storage, diverge, and lose one
+    /// call's writes at commit (last-writer-wins). Deploy /
+    /// restore / reads are not serialized by this lock.
+    exec_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for ContractEngine {
@@ -264,6 +276,7 @@ impl ContractEngine {
                 fuel_limit
             },
             store_path,
+            exec_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -310,7 +323,7 @@ impl ContractEngine {
             Contract {
                 address: address.clone(),
                 code,
-                storage: HashMap::new(),
+                storage: ContractStorage::new(),
                 abi,
             },
         );
@@ -342,13 +355,17 @@ impl ContractEngine {
         let mut contracts: Vec<&Contract> = state.contracts.values().collect();
         contracts.sort_by(|a, b| a.address.cmp(&b.address));
         serde_json::json!({
-            "v": 1,
+            // v2 (batch 16): storage keys are raw bytes, so the
+            // map is [[key_hex, value_hex], ...] sorted by key.
+            // v1 snapshots (storage object, plain-string keys)
+            // are still accepted by parse_snapshot.
+            "v": 2,
             "next_id": state.next_id,
             "contracts": contracts.iter().map(|c| {
-                let storage: serde_json::Map<String, serde_json::Value> = c
+                let storage: Vec<Vec<String>> = c
                     .storage
                     .iter()
-                    .map(|(k, v)| (k.clone(), serde_json::json!(hex::encode(v))))
+                    .map(|(k, v)| vec![hex::encode(k), hex::encode(v)])
                     .collect();
                 serde_json::json!({
                     "address": c.address,
@@ -384,7 +401,8 @@ impl ContractEngine {
         let obj = v
             .as_object()
             .ok_or("contract registry snapshot must be a JSON object")?;
-        if obj.get("v").and_then(|x| x.as_u64()) != Some(1) {
+        let version = obj.get("v").and_then(|x| x.as_u64());
+        if version != Some(1) && version != Some(2) {
             return Err("unsupported contract registry snapshot version".to_string());
         }
         let next_id = obj
@@ -451,21 +469,49 @@ impl ContractEngine {
                     "contract {address} ABI declares return values but the module only exports _start"
                 ));
             }
-            let mut storage = HashMap::new();
+            let mut storage = ContractStorage::new();
             if let Some(storage_v) = entry.get("storage") {
-                let storage_obj = storage_v
-                    .as_object()
-                    .ok_or_else(|| format!("contract {address} 'storage' must be an object"))?;
-                for (key, value) in storage_obj {
-                    let value_hex = value
-                        .as_str()
-                        .ok_or_else(|| format!("contract {address} storage {key:?} must be hex"))?;
-                    let bytes = hex::decode(value_hex.strip_prefix("0x").unwrap_or(value_hex))
-                        .map_err(|e| {
-                            format!("contract {address} storage {key:?} has invalid hex: {e}")
+                if version == Some(2) {
+                    let pairs = storage_v.as_array().ok_or_else(|| {
+                        format!("contract {address} 'storage' must be an array of [key_hex, value_hex]")
+                    })?;
+                    for pair in pairs {
+                        let pair = pair
+                            .as_array()
+                            .filter(|a| a.len() == 2)
+                            .ok_or_else(|| format!("contract {address} storage entry must be [key_hex, value_hex]"))?;
+                        let key = hex::decode(
+                            pair[0].as_str().ok_or_else(|| format!("contract {address} storage key must be hex"))?,
+                        )
+                        .map_err(|e| format!("contract {address} storage key invalid hex: {e}"))?;
+                        let value = hex::decode(
+                            pair[1].as_str().ok_or_else(|| format!("contract {address} storage value must be hex"))?,
+                        )
+                        .map_err(|e| format!("contract {address} storage value invalid hex: {e}"))?;
+                        if storage.insert(key, value).is_some() {
+                            return Err(format!("contract {address} storage has a duplicate key"));
+                        }
+                    }
+                } else {
+                    // v1: object with plain-string keys. Nothing
+                    // ever wrote storage before batch 16, so this
+                    // is empty in practice; keys become raw bytes.
+                    let storage_obj = storage_v.as_object().ok_or_else(|| {
+                        format!("contract {address} 'storage' must be an object")
+                    })?;
+                    for (key, value) in storage_obj {
+                        let value_hex = value.as_str().ok_or_else(|| {
+                            format!("contract {address} storage {key:?} must be hex")
                         })?;
-                    storage.insert(key.clone(), bytes);
+                        let bytes = hex::decode(value_hex.strip_prefix("0x").unwrap_or(value_hex))
+                            .map_err(|e| {
+                                format!("contract {address} storage {key:?} has invalid hex: {e}")
+                            })?;
+                        storage.insert(key.clone().into_bytes(), bytes);
+                    }
                 }
+                validate_storage(&storage)
+                    .map_err(|e| format!("contract {address}: {e}"))?;
             }
             if contracts
                 .insert(
@@ -547,8 +593,9 @@ impl ContractEngine {
         }
         let module = Module::from_binary(&self.engine, code)
             .map_err(|e| ContractError::UnsupportedCode(format!("wasm module error: {e}")))?;
-        // Only the nusa.input_* host imports exist; reject other
-        // imports at deploy instead of failing every call.
+        // Only the nusa.input_* / nusa.storage_* host imports
+        // exist; reject other imports at deploy instead of
+        // failing every call.
         validate_contract_imports(&module).map_err(ContractError::UnsupportedCode)?;
         let exports: Vec<String> = module.exports().map(|e| e.name().to_string()).collect();
         if !ENTRYPOINTS
@@ -563,22 +610,59 @@ impl ContractEngine {
         Ok(exports)
     }
 
-    async fn lookup(&self, address: &str) -> Result<(Vec<u8>, ContractAbi), ContractError> {
+    async fn lookup(
+        &self,
+        address: &str,
+    ) -> Result<(Vec<u8>, ContractAbi, ContractStorage), ContractError> {
         let state = self.state.read().await;
         state
             .contracts
             .get(address)
-            .map(|c| (c.code.clone(), c.abi.clone()))
+            .map(|c| (c.code.clone(), c.abi.clone(), c.storage.clone()))
             .ok_or_else(|| ContractError::NotFound(address.to_string()))
     }
 
+    /// Commit a successful call's storage working copy. No-op
+    /// when unchanged (read-only calls never touch the file
+    /// store). On persistence failure the in-memory map is
+    /// rolled back and the call reports an error instead of
+    /// claiming a durable write that would vanish on restart.
+    async fn commit_storage(
+        &self,
+        address: &str,
+        updated: ContractStorage,
+    ) -> Result<(), ContractError> {
+        let mut state = self.state.write().await;
+        let contract = state
+            .contracts
+            .get_mut(address)
+            .ok_or_else(|| ContractError::NotFound(address.to_string()))?;
+        if contract.storage == updated {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut contract.storage, updated);
+        if let Err(e) = self.persist_locked(&state) {
+            if let Some(contract) = state.contracts.get_mut(address) {
+                contract.storage = previous;
+            }
+            return Err(ContractError::Persistence(e));
+        }
+        Ok(())
+    }
+
+    /// Run the contract against a working copy of its storage.
+    /// Returns the output plus the *uncommitted* updated map;
+    /// the caller commits via `commit_storage` only once the
+    /// whole call is known to have succeeded. Caller must hold
+    /// `exec_lock`.
     async fn execute(
         &self,
         address: &str,
         code: Vec<u8>,
         method: &str,
         params: Vec<u8>,
-    ) -> Result<Vec<u8>, ContractError> {
+        storage: ContractStorage,
+    ) -> Result<(Vec<u8>, ContractStorage), ContractError> {
         // WASM execution is CPU-bound; keep it off the async workers
         // (same pattern as the /v1/wasm/execute route).
         let engine = self.engine.clone();
@@ -586,13 +670,14 @@ impl ContractEngine {
         let method_owned = method.to_string();
         let fuel = self.fuel_limit;
         tokio::task::spawn_blocking(move || {
-            WasmVM::execute_code_with_fuel(
+            WasmVM::execute_code_with_storage(
                 &engine,
                 &address_owned,
                 &code,
                 &method_owned,
                 params,
                 fuel,
+                storage,
             )
         })
         .await
@@ -619,7 +704,8 @@ impl ContractEngine {
         method: &str,
         params: Vec<u8>,
     ) -> Result<Vec<u8>, ContractError> {
-        let (code, abi) = self.lookup(address).await?;
+        let _exec_guard = self.exec_lock.lock().await;
+        let (code, abi, storage) = self.lookup(address).await?;
 
         if !params.is_empty() {
             if abi.is_empty() {
@@ -638,9 +724,11 @@ impl ContractEngine {
                     return Err(ContractError::UnknownMethod(method.to_string()));
                 }
             }
-            return self
-                .execute(address, code, &abi_method.name.clone(), params)
-                .await;
+            let (bytes, updated) = self
+                .execute(address, code, &abi_method.name.clone(), params, storage)
+                .await?;
+            self.commit_storage(address, updated).await?;
+            return Ok(bytes);
         }
 
         // Method honesty: "call" = default resolution. A named
@@ -662,7 +750,9 @@ impl ContractEngine {
             }
         }
 
-        self.execute(address, code, method, params).await
+        let (bytes, updated) = self.execute(address, code, method, params, storage).await?;
+        self.commit_storage(address, updated).await?;
+        Ok(bytes)
     }
 
     /// Typed ABI call: look `method` up in the ABI registered at
@@ -678,14 +768,20 @@ impl ContractEngine {
         method: &str,
         args: Vec<AbiValue>,
     ) -> Result<Option<AbiValue>, ContractError> {
-        let (code, abi) = self.lookup(address).await?;
+        let _exec_guard = self.exec_lock.lock().await;
+        let (code, abi, storage) = self.lookup(address).await?;
         let abi_method = abi
             .method(method)
             .ok_or_else(|| ContractError::Abi(AbiError::UnknownMethod(method.to_string())))?
             .clone();
         let calldata = encode_call(&abi_method, &args)?;
-        let raw = self.execute(address, code, method, calldata).await?;
-        Ok(decode_return(abi_method.returns, &raw)?)
+        let (raw, updated) = self.execute(address, code, method, calldata, storage).await?;
+        // Decode first: a return blob that does not match the
+        // declared type fails the call, so its writes roll back
+        // with it instead of committing under an error.
+        let decoded = decode_return(abi_method.returns, &raw)?;
+        self.commit_storage(address, updated).await?;
+        Ok(decoded)
     }
 
     /// JSON variant of [`ContractEngine::call_typed`] for RPC:
@@ -698,7 +794,7 @@ impl ContractEngine {
         method: &str,
         args: &[serde_json::Value],
     ) -> Result<serde_json::Value, ContractError> {
-        let (_code, abi) = self.lookup(address).await?;
+        let (_code, abi, _storage) = self.lookup(address).await?;
         let abi_method = abi
             .method(method)
             .ok_or_else(|| ContractError::Abi(AbiError::UnknownMethod(method.to_string())))?;
@@ -732,6 +828,13 @@ impl ContractEngine {
     pub async fn get_abi(&self, address: &str) -> Option<ContractAbi> {
         let state = self.state.read().await;
         state.contracts.get(address).map(|c| c.abi.clone())
+    }
+
+    /// Committed storage of a contract (`None` = no such
+    /// contract).
+    pub async fn get_storage(&self, address: &str) -> Option<ContractStorage> {
+        let state = self.state.read().await;
+        state.contracts.get(address).map(|c| c.storage.clone())
     }
 
     pub async fn get_code(&self, address: &str) -> Option<Vec<u8>> {
@@ -1315,5 +1418,123 @@ mod tests {
             engine.call(&addr, "run", vec![]).await,
             Err(ContractError::Execution(_))
         ));
+    }
+    #[tokio::test]
+    async fn storage_writes_commit_on_success_and_roll_back_on_trap() {
+        use crate::vm::wasm::test_support::*;
+        let engine = ContractEngine::new();
+        let writer = engine.deploy(storage_module(&set_body())).await.unwrap();
+        let other = engine
+            .deploy(storage_module(&get_byte_body()))
+            .await
+            .unwrap();
+        assert_eq!(engine.call(&writer, "call", vec![]).await.unwrap(), b"ok:0");
+        assert_eq!(
+            engine
+                .get_storage(&writer)
+                .await
+                .unwrap()
+                .get(b"counter".as_slice()),
+            Some(&b"abc".to_vec())
+        );
+        // Isolation: the other contract sees nothing.
+        assert_eq!(engine.call(&other, "call", vec![]).await.unwrap(), b"ok:0");
+        assert!(engine.get_storage(&other).await.unwrap().is_empty());
+
+        // Trap after set: error, and no write commits.
+        let trapper = engine
+            .deploy(storage_module(&trap_after_set_body()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            engine.call(&trapper, "call", vec![]).await,
+            Err(ContractError::Execution(_))
+        ));
+        assert!(engine.get_storage(&trapper).await.unwrap().is_empty());
+
+        // Storage survives snapshot/restore (v2) exactly.
+        let snap = engine.snapshot().await;
+        assert_eq!(snap["v"], 2);
+        let restored = ContractEngine::new();
+        restored.restore(snap.clone()).await.unwrap();
+        assert_eq!(
+            restored.get_storage(&writer).await,
+            engine.get_storage(&writer).await
+        );
+        assert_eq!(restored.snapshot().await, snap);
+
+        // v1 snapshot (plain-string storage keys) still restores.
+        let mut v1 = snap.clone();
+        v1["v"] = serde_json::json!(1);
+        for entry in v1["contracts"].as_array_mut().unwrap() {
+            entry["storage"] = serde_json::json!({});
+        }
+        v1["contracts"][0]["storage"] = serde_json::json!({"counter": "616263"});
+        let restored_v1 = ContractEngine::new();
+        restored_v1.restore(v1).await.unwrap();
+        assert_eq!(
+            restored_v1
+                .get_storage(&writer)
+                .await
+                .unwrap()
+                .get(b"counter".as_slice()),
+            Some(&b"abc".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_call_return_mismatch_rolls_back_storage() {
+        use crate::core::abi::{AbiType, MethodAbi};
+        use crate::vm::wasm::test_support::*;
+        // Module writes storage and returns i32 0 ("ok:0" bytes),
+        // which is not a valid U64 return blob: the typed call
+        // fails, so the write must not commit.
+        let engine = ContractEngine::new();
+        let abi = ContractAbi::new(vec![MethodAbi::new("set", vec![], Some(AbiType::U64))]);
+        let addr = engine
+            .deploy_with_abi(storage_module(&set_body()), abi)
+            .await
+            .unwrap();
+        assert!(matches!(
+            engine.call_typed(&addr, "set", vec![]).await,
+            Err(ContractError::Abi(_))
+        ));
+        assert!(engine.get_storage(&addr).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn storage_survives_file_store_restart_and_persist_failure_rolls_back() {
+        use crate::vm::wasm::test_support::*;
+        let path = temp_store("storage");
+        let engine = ContractEngine::open_store(&path).unwrap();
+        let addr = engine.deploy(storage_module(&set_body())).await.unwrap();
+        engine.call(&addr, "call", vec![]).await.unwrap();
+        drop(engine);
+
+        let engine = ContractEngine::open_store(&path).unwrap();
+        assert_eq!(
+            engine
+                .get_storage(&addr)
+                .await
+                .unwrap()
+                .get(b"counter".as_slice()),
+            Some(&b"abc".to_vec()),
+            "storage must survive restart via the file store"
+        );
+        // Break the store, then delete via a second contract is
+        // not possible (code fixed) — instead verify a write
+        // that cannot persist reports Persistence and rolls back:
+        // deploy a fresh writer first while store works.
+        let writer2 = engine.deploy(storage_module(&set_body())).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let err = engine.call(&writer2, "call", vec![]).await.unwrap_err();
+        assert!(matches!(err, ContractError::Persistence(_)), "got {err:?}");
+        assert!(
+            engine.get_storage(&writer2).await.unwrap().is_empty(),
+            "unpersistable write must roll back in memory too"
+        );
+        std::fs::remove_dir(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

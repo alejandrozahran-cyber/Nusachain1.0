@@ -76,8 +76,10 @@
 //! like other modules) — all signed mutating endpoints under those
 //! prefixes. Excluded, still executed locally under phase 3 auth
 //! only: `wasm/`, `v1/wasm/`, `v1/contract/`, `zkvm/` —
-//! their state is not part of the persisted module snapshots (wasm
-//! contracts live in a separate table / in-memory engines, zkvm
+//! their state is not part of the replicated module snapshots
+//! (wasm bytecode lives in a separate table; since batch 16
+//! per-contract host storage persists node-locally in
+//! `module_state` under keys excluded from the state hash, zkvm
 //! execute/prove/verify/compress are stateless apart from
 //! counters), so replicating the requests
 //! would not replicate their state and is not claimed.

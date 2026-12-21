@@ -3,7 +3,12 @@ use tokio::sync::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::core::state::WorldState;
 use crate::vm::wasm::{WasmVM, MAX_WASM_BYTECODE_BYTES};
+
+/// `module_state` key holding this route's registry snapshot
+/// (bytecode + commitment + per-contract host storage).
+pub const WASM_RPC_REGISTRY_KEY: &str = crate::core::state::WASM_RPC_REGISTRY_STATE_KEY;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployRequest {
@@ -31,12 +36,56 @@ pub struct CallRequest {
 #[derive(Clone)]
 pub struct WasmRpc {
     vm: Arc<RwLock<WasmVM>>,
+    /// When set, the registry (bytecode + host storage) is
+    /// persisted to `module_state` after every deploy and every
+    /// storage-changing execute, and restored at boot via
+    /// `load_persisted`. `None` = in-memory only (tests).
+    state: Option<Arc<WorldState>>,
 }
 
 impl WasmRpc {
     pub fn new(gas_limit: u64) -> Self {
         WasmRpc {
             vm: Arc::new(RwLock::new(WasmVM::new(gas_limit))),
+            state: None,
+        }
+    }
+
+    pub fn with_state(gas_limit: u64, state: Arc<WorldState>) -> Self {
+        WasmRpc {
+            vm: Arc::new(RwLock::new(WasmVM::new(gas_limit))),
+            state: Some(state),
+        }
+    }
+
+    /// Restore the persisted registry, if any. Fail-closed: a
+    /// malformed snapshot is an error and changes nothing, so
+    /// the node never serves (and then overwrites) empty state
+    /// over real contracts/storage.
+    pub async fn load_persisted(&self) -> Result<usize, String> {
+        let Some(state) = &self.state else {
+            return Ok(0);
+        };
+        let Some(value) = state.load_module_state(WASM_RPC_REGISTRY_KEY).await? else {
+            return Ok(0);
+        };
+        let mut vm = self.vm.write().await;
+        vm.restore_registry(&value)
+            .map_err(|e| format!("restore {WASM_RPC_REGISTRY_KEY} failed: {e}"))?;
+        Ok(vm.get_contract_count())
+    }
+
+    /// Persist the registry snapshot. Caller holds the vm write
+    /// lock so concurrent deploys/executes cannot persist out
+    /// of order.
+    async fn persist_locked(&self, vm: &WasmVM) -> Result<(), String> {
+        match &self.state {
+            Some(state) => {
+                state
+                    .save_module_state(WASM_RPC_REGISTRY_KEY, &vm.registry_snapshot())
+                    .await
+            }
+            None => Ok(()),
         }
     }
 
@@ -68,7 +117,11 @@ impl WasmRpc {
 
         let mut vm = self.vm.write().await;
         let contract_id = vm.deploy_contract(code);
-        
+        if let Err(e) = self.persist_locked(&vm).await {
+            vm.remove_contract(&contract_id);
+            return Err(format!("failed to persist WASM contract deploy: {e}"));
+        }
+
         let commitment = vm.get_contract_commitment(&contract_id)
             .map(hex::encode)
             .unwrap_or_else(|| "none".to_string());
@@ -96,18 +149,39 @@ impl WasmRpc {
             vec![]
         };
 
-        let (engine, code, gas_limit) = {
-            let vm = self.vm.read().await;
-            let (engine, code) = vm.get_contract_code_and_engine(&contract_id)?;
-            (engine, code, vm.gas_limit())
-        };
+        // Hold the write lock across execution + commit +
+        // persist: storage writes are atomic w.r.t. other
+        // executes/deploys, and a persistence failure rolls the
+        // in-memory commit back instead of reporting a durable
+        // write that would vanish on restart. Fuel-bounded, so
+        // the lock is never held unboundedly.
+        let mut vm = self.vm.write().await;
+        let (engine, code) = vm.get_contract_code_and_engine(&contract_id)?;
+        let gas_limit = vm.gas_limit();
+        let previous = vm.get_contract_storage(&contract_id).unwrap_or_default();
+        let working = previous.clone();
         let cid_exec = contract_id.clone();
         let method_exec = method.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            WasmVM::execute_code_with_fuel(&engine, &cid_exec, &code, &method_exec, params_bytes, gas_limit)
+        let (result, updated) = tokio::task::spawn_blocking(move || {
+            WasmVM::execute_code_with_storage(
+                &engine,
+                &cid_exec,
+                &code,
+                &method_exec,
+                params_bytes,
+                gas_limit,
+                working,
+            )
         })
         .await
         .map_err(|e| format!("wasm execution task failed: {e}"))??;
+        if updated != previous {
+            vm.commit_storage(&contract_id, updated)?;
+            if let Err(e) = self.persist_locked(&vm).await {
+                let _ = vm.commit_storage(&contract_id, previous);
+                return Err(format!("failed to persist WASM contract storage: {e}"));
+            }
+        }
 
         // Try to interpret result as string, otherwise return hex
         let result_str = String::from_utf8(result.clone())
@@ -122,15 +196,52 @@ impl WasmRpc {
         }))
     }
 
-    /// Call a WASM contract method (read-only, no state change)
+    /// Call a WASM contract method (read-only, no state change).
+    /// Runs against committed storage but discards any writes —
+    /// previously this silently executed statefully.
     pub async fn call_contract(
         &self,
         contract_id: String,
         method: String,
         params: Option<String>,
     ) -> Result<serde_json::Value, String> {
-        // For read-only calls, we use the same execution but don't persist state
-        self.execute_contract(contract_id, method, params).await
+        let params_bytes = if let Some(p) = params {
+            hex::decode(&p)
+                .or_else(|_| base64::decode(&p))
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        let (engine, code, gas_limit, storage) = {
+            let vm = self.vm.read().await;
+            let (engine, code) = vm.get_contract_code_and_engine(&contract_id)?;
+            let storage = vm.get_contract_storage(&contract_id).unwrap_or_default();
+            (engine, code, vm.gas_limit(), storage)
+        };
+        let cid_exec = contract_id.clone();
+        let method_exec = method.clone();
+        let (result, _discarded) = tokio::task::spawn_blocking(move || {
+            WasmVM::execute_code_with_storage(
+                &engine,
+                &cid_exec,
+                &code,
+                &method_exec,
+                params_bytes,
+                gas_limit,
+                storage,
+            )
+        })
+        .await
+        .map_err(|e| format!("wasm execution task failed: {e}"))??;
+        let result_str = String::from_utf8(result.clone())
+            .unwrap_or_else(|_| hex::encode(&result));
+        Ok(json!({
+            "success": true,
+            "contract_id": contract_id,
+            "method": method,
+            "result": result_str,
+            "result_hex": hex::encode(&result),
+        }))
     }
 
     /// Get contract information
@@ -178,6 +289,7 @@ impl WasmRpc {
                 "kzg_commitments": true,
                 "gas_metering": true,
                 "sandboxing": true,
+                "host_storage": true,
             }
         }))
     }
@@ -310,5 +422,80 @@ mod tests {
         let json = result.unwrap();
         assert_eq!(json["success"], true);
         assert_eq!(json["vm_status"], "operational");
+    }
+    #[tokio::test]
+    async fn host_storage_persists_across_restart_and_call_is_readonly() {
+        use crate::vm::wasm::test_support::*;
+        let state = Arc::new(WorldState::new_in_memory());
+        let rpc = WasmRpc::with_state(1_000_000, state.clone());
+        let deployed = rpc
+            .deploy_contract(hex::encode(storage_module(&set_body())))
+            .await
+            .unwrap();
+        let cid = deployed["contract_id"].as_str().unwrap().to_string();
+
+        // Read-only call runs the set but must not commit it.
+        let called = rpc
+            .call_contract(cid.clone(), "run".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(called["result"], "ok:0");
+        let snap = state
+            .load_module_state(WASM_RPC_REGISTRY_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snap["contracts"][0]["storage"],
+            json!([]),
+            "call must not write"
+        );
+
+        // Stateful execute commits + persists.
+        let executed = rpc
+            .execute_contract(cid.clone(), "run".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(executed["result"], "ok:0");
+        let snap = state
+            .load_module_state(WASM_RPC_REGISTRY_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snap["contracts"][0]["storage"],
+            json!([[hex::encode(b"counter"), hex::encode(b"abc")]])
+        );
+
+        // Restart: fresh RPC over the same state restores code+storage.
+        let rpc2 = WasmRpc::with_state(1_000_000, state.clone());
+        assert_eq!(rpc2.load_persisted().await.unwrap(), 1);
+        let info = rpc2.get_contract(cid.clone()).await.unwrap();
+        assert_eq!(info["exists"], true);
+        // Trap-after-set contract: execute errors, storage stays empty.
+        let trap = rpc2
+            .deploy_contract(hex::encode(storage_module(&trap_after_set_body())))
+            .await
+            .unwrap();
+        let trap_id = trap["contract_id"].as_str().unwrap().to_string();
+        assert!(rpc2
+            .execute_contract(trap_id, "run".into(), None)
+            .await
+            .is_err());
+        let snap = state
+            .load_module_state(WASM_RPC_REGISTRY_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snap["contracts"][1]["storage"],
+            json!([]),
+            "trap writes roll back"
+        );
+        // First contract's storage untouched by the second.
+        assert_eq!(
+            snap["contracts"][0]["storage"],
+            json!([[hex::encode(b"counter"), hex::encode(b"abc")]])
+        );
     }
 }

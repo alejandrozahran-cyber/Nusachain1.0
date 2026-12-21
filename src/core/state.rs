@@ -81,6 +81,17 @@ pub const UBI_CLAIM_AMOUNT: u128 = 5 * NUSA_UNIT;
 pub const UBI_COOLDOWN_SECS: i64 = 86_400;
 pub const TOKENOMICS_STATE_KEY: &str = "system:tokenomics";
 pub const UBI_STATE_KEY: &str = "system:ubi";
+/// `module_state` keys for the local-only WASM routes (batch 16):
+/// `/v1/wasm` host storage and the `/wasm` registry (bytecode +
+/// storage). These routes are excluded from replication, so
+/// their rows are node-local and MUST stay out of
+/// `module_state_hash` — otherwise a local contract write would
+/// look like replicated-state divergence to other validators
+/// (same reason auth nonces are excluded).
+pub const WASM_STORAGE_STATE_KEY: &str = "wasm-storage";
+pub const WASM_RPC_REGISTRY_STATE_KEY: &str = "wasm-rpc-registry";
+pub const LOCAL_ONLY_MODULE_STATE_KEYS: &[&str] =
+    &[WASM_STORAGE_STATE_KEY, WASM_RPC_REGISTRY_STATE_KEY];
 
 /// Overflow-safe percentage `(amount * pct) / 100`.
 pub fn pct_of(amount: u128, pct: u128) -> u128 {
@@ -2600,12 +2611,15 @@ impl WorldState {
     /// snapshots first. Auth nonces are deliberately excluded:
     /// excluded endpoints (wasm/zkvm) claim nonces locally,
     /// which must not look like replicated-state divergence.
+    /// Local-only WASM rows (`LOCAL_ONLY_MODULE_STATE_KEYS`) are
+    /// excluded for the same reason.
     pub async fn module_state_hash(&self) -> Result<String, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
             let mut snapshots: Vec<(String, serde_json::Value)> = db
                 .module_state
                 .iter()
+                .filter(|(k, _)| !LOCAL_ONLY_MODULE_STATE_KEYS.contains(&k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             snapshots.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -2640,6 +2654,7 @@ impl WorldState {
         .fetch_all_on(self)
         .await
         .map_err(|e| format!("module_state_hash snapshots: {}", e))?;
+        snapshots.retain(|(k, _)| !LOCAL_ONLY_MODULE_STATE_KEYS.contains(&k.as_str()));
         snapshots.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         // Timestamps as epoch seconds: canonical regardless of the DB
         // session timezone (created/ends/executed are pinned to the
@@ -7387,4 +7402,25 @@ mod gate4_supply_tests {
         assert!(loaded.genesis_allocations.is_empty());
         assert_eq!(loaded.total_minted, DEV_FUND_GENESIS_ALLOCATION);
     }
+    #[tokio::test]
+    async fn module_state_hash_excludes_local_only_wasm_rows() {
+        // Batch 16: /v1/wasm host storage + /wasm registry rows
+        // are node-local; they must not move the replicated
+        // state hash, while a replicated module row must.
+        let state = WorldState::new_in_memory();
+        let hash_before = state.module_state_hash().await.unwrap();
+        for key in LOCAL_ONLY_MODULE_STATE_KEYS {
+            state
+                .save_module_state(key, &serde_json::json!({"v": 1, "contracts": {}}))
+                .await
+                .unwrap();
+        }
+        assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
+        state
+            .save_module_state("token", &serde_json::json!({"v": 1}))
+            .await
+            .unwrap();
+        assert_ne!(state.module_state_hash().await.unwrap(), hash_before);
+    }
+
 }

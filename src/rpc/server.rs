@@ -172,6 +172,14 @@ pub struct RpcServer {
     upgrade: crate::rpc::upgrade::UpgradeService,
 }
 
+/// `module_state` key for `/v1/wasm` host storage (batch 16).
+/// Bytecode for that route lives in the `wasm_contracts` table;
+/// per-contract storage snapshots here, saved directly on each
+/// storage-changing execute (like the tokenomics/UBI keys), not
+/// via the dirty-module batch: the route is local, not a
+/// replicated module op.
+pub const WASM_STORAGE_KEY: &str = crate::core::state::WASM_STORAGE_STATE_KEY;
+
 pub const ALL_PERSISTED_MODULES: &[&str] = &[
     "token",
     "marketplace",
@@ -238,7 +246,7 @@ impl RpcServer {
         let zkvm = ZkVmService::new();
         let l2_vm = Arc::new(nusa_vm::NusaVM::new());
         let rollups = Arc::new(RollupService::with_vm(state.clone(), l2_vm));
-        let wasm_rpc = WasmRpc::new(1_000_000);
+        let wasm_rpc = WasmRpc::with_state(1_000_000, state.clone());
         let gamefi = Arc::new(GameFiService::new(state.clone()));
         let mut faucet_enabled = std::env::var("FAUCET_ENABLED")
             .map(|v| v.eq_ignore_ascii_case("true"))
@@ -409,14 +417,26 @@ impl RpcServer {
 
     pub async fn load_wasm_from_db(&self) -> Result<usize, String> {
         let contracts = self.state.load_wasm_contracts().await?;
-        let mut vm = self.wasm_vm.lock().await;
-        for contract in &contracts {
-            vm.load_contract(
-                contract.contract_id.clone(),
-                contract.bytecode.clone(),
-                contract.commitment.clone(),
-            );
+        {
+            let mut vm = self.wasm_vm.lock().await;
+            for contract in &contracts {
+                vm.load_contract(
+                    contract.contract_id.clone(),
+                    contract.bytecode.clone(),
+                    contract.commitment.clone(),
+                );
+            }
+            // Host storage for the /v1/wasm route. Fail-closed:
+            // a malformed snapshot errors instead of serving
+            // empty storage and overwriting the real one on the
+            // next execute.
+            if let Some(value) = self.state.load_module_state(WASM_STORAGE_KEY).await? {
+                vm.restore_storage(&value)
+                    .map_err(|e| format!("restore {WASM_STORAGE_KEY} failed: {e}"))?;
+            }
         }
+        // /wasm route registry (bytecode + storage).
+        self.wasm_rpc.load_persisted().await?;
         Ok(contracts.len())
     }
 
@@ -2065,12 +2085,14 @@ impl RpcServer {
             });
 
         let wasm_vm_exec = self.wasm_vm.clone();
+        let wasm_exec_state = self.state.clone();
         let wasm_exec_sem = self.compute_semaphore.clone();
         let wasm_execute = warp::path!("v1" / "wasm" / "execute")
             .and(warp::post())
             .and(warp::body::json())
             .and_then(move |body: serde_json::Value| {
                 let wasm_vm = wasm_vm_exec.clone();
+                let wasm_state = wasm_exec_state.clone();
                 let sem = wasm_exec_sem.clone();
                 async move {
                     let contract_id = body
@@ -2111,26 +2133,37 @@ impl RpcServer {
                             ))
                         }
                     };
-                    let (engine, code) = {
-                        let vm = wasm_vm.lock().await;
-                        match vm.get_contract_code_and_engine(&contract_id) {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                                    warp::reply::json(&json!({"error": err})),
-                                    warp::http::StatusCode::BAD_REQUEST,
-                                ))
-                            }
+                    // Hold the VM lock across execution + storage
+                    // commit + persist so writes are atomic and a
+                    // persistence failure rolls them back.
+                    let mut vm = wasm_vm.lock().await;
+                    let (engine, code) = match vm.get_contract_code_and_engine(&contract_id) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": err})),
+                                warp::http::StatusCode::BAD_REQUEST,
+                            ))
                         }
                     };
+                    let previous = vm.get_contract_storage(&contract_id).unwrap_or_default();
+                    let working = previous.clone();
                     let cid_for_exec = contract_id.clone();
                     let method_for_exec = method.clone();
                     let exec_res = tokio::task::spawn_blocking(move || {
-                        WasmVM::execute_code(&engine, &cid_for_exec, &code, &method_for_exec, params)
+                        WasmVM::execute_code_with_storage(
+                            &engine,
+                            &cid_for_exec,
+                            &code,
+                            &method_for_exec,
+                            params,
+                            crate::vm::wasm::DEFAULT_WASM_FUEL,
+                            working,
+                        )
                     })
                     .await;
-                    let result = match exec_res {
-                        Ok(Ok(bytes)) => bytes,
+                    let (result, updated) = match exec_res {
+                        Ok(Ok(pair)) => pair,
                         Ok(Err(err)) => {
                             return Ok::<_, warp::Rejection>(warp::reply::with_status(
                                 warp::reply::json(&json!({"error": err})),
@@ -2144,6 +2177,25 @@ impl RpcServer {
                             ))
                         }
                     };
+                    if updated != previous {
+                        if let Err(err) = vm.commit_storage(&contract_id, updated) {
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": err})),
+                                warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            ));
+                        }
+                        if let Err(err) = wasm_state
+                            .save_module_state(WASM_STORAGE_KEY, &vm.storage_snapshot())
+                            .await
+                        {
+                            let _ = vm.commit_storage(&contract_id, previous);
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({ "error": format!("failed to persist WASM contract storage: {}", err) })),
+                                warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            ));
+                        }
+                    }
+                    drop(vm);
                     let utf8 = String::from_utf8(result.clone()).ok();
                     Ok::<_, warp::Rejection>(warp::reply::with_status(
                         warp::reply::json(&json!({
@@ -4564,7 +4616,7 @@ impl RpcServer {
                             }
                             // Phase 6 local-mutation guard: only actual state-mutating
                             // non-replicated endpoints hold EXECUTION_LOCK; read/CPU-only
-                            // endpoints (/zkvm/prove, /v1/wasm/execute, GETs) do not.
+                            // endpoints (/zkvm/prove, /wasm/call, GETs) do not.
                             let local_mutation = needs_local_mutation_guard(
                                 &method,
                                 &path,
@@ -4961,6 +5013,11 @@ pub(crate) fn needs_local_mutation_guard(
     let trimmed = path.trim_start_matches('/');
     trimmed == "wasm/deploy"
         || trimmed == "v1/wasm/deploy"
+        // Batch 16: executes commit per-contract host storage to
+        // module_state, so they are local mutations now, not
+        // read/CPU-only. `wasm/call` stays read-only.
+        || trimmed == "wasm/execute"
+        || trimmed == "v1/wasm/execute"
         || trimmed.starts_with("v1/contract/")
         || trimmed == "state/snapshot/import"
 }
@@ -5240,7 +5297,11 @@ mod wave1_p0_regression_tests {
         // Compute endpoints must NOT take EXECUTION_LOCK.
         assert!(!needs_local_mutation_guard("POST", "/zkvm/prove", false, false));
         assert!(!needs_local_mutation_guard("POST", "/zkvm/execute", false, false));
-        assert!(!needs_local_mutation_guard("POST", "/v1/wasm/execute", false, false));
+        // Batch 16: wasm executes persist host storage, so they
+        // take the guard; the read-only call does not.
+        assert!(needs_local_mutation_guard("POST", "/v1/wasm/execute", false, false));
+        assert!(needs_local_mutation_guard("POST", "/wasm/execute", false, false));
+        assert!(!needs_local_mutation_guard("POST", "/wasm/call", false, false));
         assert!(needs_local_mutation_guard("POST", "/v1/wasm/deploy", false, false));
 
         // Prove compute_semaphore + spawn_blocking can execute while execution_guard is held.

@@ -262,9 +262,15 @@ async fn async_main() {
         p2p.start().await;
     }
 
+    // Fail closed (batch 16): serving executes with contracts /
+    // host storage missing would let the next storage write
+    // overwrite the persisted snapshot with near-empty state.
     match server.load_wasm_from_db().await {
         Ok(count) => println!("✅ Loaded {} WASM contract(s) from DB", count),
-        Err(err) => eprintln!("⚠️  Failed to load WASM contracts: {}", err),
+        Err(err) => {
+            eprintln!("❌ Failed to load WASM contracts/storage: {}", err);
+            std::process::exit(1);
+        }
     }
 
     println!("🚀 NUSA Chain RPC Server starting...");
