@@ -1,14 +1,11 @@
 //! Batch 28: binary Merkle tree over canonical state entries,
 //! with inclusion proofs (light-client foundation).
 //!
-//! Honest scope: this root is **not yet the consensus-committed
-//! state hash** — proposals/votes still commit to
-//! `module_state_hash` (full-scan canonical JSON). Switching the
-//! committed hash is a consensus-breaking change that must land
-//! together with genesis/config binding and a coordinated
-//! upgrade, so batch 28 ships the tree + proofs, exposes the
-//! root read-only (`GET /module/state-hash` -> `merkle_root`),
-//! and proves determinism/proof soundness in tests. Leaves are
+//! Batch 34: this root IS the consensus-committed state hash
+//! (`WorldState::module_state_hash` == `state_merkle_root`),
+//! bound to scheme/chain/genesis via a dedicated leaf and to
+//! the consensus `config_hash`, so pre-34 nodes are rejected
+//! at handshake. Proofs verify against the committed hash. Leaves are
 //! domain-separated (`nusa-merkle-leaf-v1` / `-node-v1`) so a
 //! leaf can never be reinterpreted as an internal node; odd
 //! levels duplicate the last node (documented, proof carries

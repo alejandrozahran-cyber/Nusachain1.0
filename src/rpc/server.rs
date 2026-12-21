@@ -3635,8 +3635,9 @@ impl RpcServer {
                 async move {
                     let tip = server.state.latest_block().await;
                     let hash = server.state.module_state_hash().await.ok();
-                    // Batch 28: Merkle root (not yet consensus-
-                    // committed; see core::merkle docs).
+                    // Batch 34: the Merkle root IS the committed
+                    // module_state_hash (same value, exposed under
+                    // both names for light-client proof checks).
                     let merkle_root = server.state.state_merkle_root().await.ok();
                     let stored = match &tip {
                         Some(t) => server
@@ -3658,7 +3659,8 @@ impl RpcServer {
                         "tip_hash": tip.as_ref().map(|t| t.hash.clone()),
                         "module_state_hash": hash,
                         "merkle_root": merkle_root,
-                        "merkle_root_committed": false,
+                        "merkle_root_committed": true,
+                        "state_hash_scheme": crate::core::state::STATE_HASH_SCHEME,
                         "stored_module_state_hash": stored,
                         "pending_module_ops": server.module_mempool.size().await,
                     })))

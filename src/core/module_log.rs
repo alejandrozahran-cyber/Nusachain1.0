@@ -37,7 +37,7 @@
 //!   (bridge/stablecoin/rollups/gamefi timestamps, governance
 //!   created/ends/executed, cooldown checks, lootbox rarity) therefore
 //!   produce identical state on every node and during replay.
-//! - **State hash.** [`compute_module_state_hash`] hashes canonical
+//! - **State hash.** the Merkle root over canonical
 //!   JSON of the persisted module snapshots + governance tables +
 //!   account balances/nonces/sequences. The hash at the tip is
 //!   committed as `module_state_hash_prev` in proposals (voters reject
@@ -2880,49 +2880,6 @@ fn write_canonical(value: &serde_json::Value, out: &mut String) {
 /// Inputs must already be sorted by the caller (module name, account
 /// address); governance is a canonical JSON value built by
 /// `WorldState::module_state_hash`.
-pub fn compute_module_state_hash(
-    snapshots: &[(String, serde_json::Value)],
-    governance: &serde_json::Value,
-    accounts: &[(String, String, String, i64)],
-    validators: &serde_json::Value,
-) -> String {
-    let mut sorted_snaps: Vec<&(String, serde_json::Value)> = snapshots.iter().collect();
-    sorted_snaps.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    let mut sorted_accounts: Vec<&(String, String, String, i64)> = accounts.iter().collect();
-    sorted_accounts.sort_by(|a, b| {
-        a.0.as_bytes()
-            .cmp(b.0.as_bytes())
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.cmp(&b.3))
-    });
-
-    let mut h = Sha256::new();
-    h.update(b"nusa-module-state:v1");
-    for (module, state) in sorted_snaps {
-        h.update(b"\nmodule:");
-        h.update(module.as_bytes());
-        h.update(b"\n");
-        h.update(canonical_json(state).as_bytes());
-    }
-    h.update(b"\ngovernance:\n");
-    h.update(canonical_json(governance).as_bytes());
-    for (address, balance, nonce, sequence) in sorted_accounts {
-        h.update(b"\naccount:");
-        h.update(address.as_bytes());
-        h.update(b"=");
-        h.update(balance.as_bytes());
-        h.update(b":");
-        h.update(nonce.as_bytes());
-        h.update(b":");
-        h.update(sequence.to_string().as_bytes());
-    }
-    // Phase 5: validator stakes/unbonding/slashed evidence.
-    h.update(b"\nvalidators:\n");
-    h.update(canonical_json(validators).as_bytes());
-    format!("0x{:x}", h.finalize())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3080,23 +3037,6 @@ mod tests {
         assert_ne!(canonical_json(&a), canonical_json(&c));
     }
 
-    #[test]
-    fn state_hash_determinism_and_sensitivity() {
-        let snaps = vec![
-            ("dex".to_string(), json!({"pools": {"A-B": {"reserve_a": "10"}}})),
-            ("token".to_string(), json!({"erc20": {}})),
-        ];
-        let gov = json!({"proposals": [], "votes": []});
-        let accounts = vec![("nusa1a".to_string(), "100".to_string(), "1".to_string(), 0)];
-        let h1 = compute_module_state_hash(&snaps, &gov, &accounts, &json!({"stakes": []}));
-        let h2 = compute_module_state_hash(&snaps, &gov, &accounts, &json!({"stakes": []}));
-        assert_eq!(h1, h2);
-        let mut accounts2 = accounts.clone();
-        accounts2[0].1 = "101".to_string();
-        assert_ne!(h1, compute_module_state_hash(&snaps, &gov, &accounts2, &json!({"stakes": []})));
-        let gov2 = json!({"proposals": [{"id": 1}], "votes": []});
-        assert_ne!(h1, compute_module_state_hash(&snaps, &gov2, &accounts, &json!({"stakes": []})));
-    }
 
     #[tokio::test]
     async fn mempool_dedupe_and_receipt_wait() {
@@ -4017,32 +3957,28 @@ mod tests {
     }
 
     #[test]
-    fn compute_module_state_hash_is_order_independent_utf8_byte_order() {
-        let snaps_a = vec![
-            ("system:ubi".to_string(), json!({"v": 1})),
-            ("0xabc".to_string(), json!({"v": 2})),
-            ("token".to_string(), json!({"v": 3})),
+    fn merkle_committed_root_is_order_independent_utf8_byte_order() {
+        // Batch 34: the committed state hash is the Merkle root
+        // over canonical entries; entry insertion order (HashMap
+        // iteration differs per node) must not move the root.
+        let entries_a: Vec<(String, Vec<u8>)> = vec![
+            ("module/system:ubi".into(), canonical_json(&json!({"v": 1})).into_bytes()),
+            ("module/0xabc".into(), canonical_json(&json!({"v": 2})).into_bytes()),
+            ("account/system:dev-fund".into(), b"10|0|1".to_vec()),
+            ("account/0x123".into(), b"30|0|3".to_vec()),
         ];
-        let snaps_b = vec![
-            ("token".to_string(), json!({"v": 3})),
-            ("system:ubi".to_string(), json!({"v": 1})),
-            ("0xabc".to_string(), json!({"v": 2})),
-        ];
-        let acc_a = vec![
-            ("system:dev-fund".to_string(), "10".to_string(), "0".to_string(), 1),
-            ("nusa1abc".to_string(), "20".to_string(), "0".to_string(), 2),
-            ("0x123".to_string(), "30".to_string(), "0".to_string(), 3),
-        ];
-        let acc_b = vec![
-            ("0x123".to_string(), "30".to_string(), "0".to_string(), 3),
-            ("system:dev-fund".to_string(), "10".to_string(), "0".to_string(), 1),
-            ("nusa1abc".to_string(), "20".to_string(), "0".to_string(), 2),
-        ];
-        let gov = json!({"proposals": [], "votes": []});
-        let vals = json!({});
+        let mut entries_b = entries_a.clone();
+        entries_b.reverse();
         assert_eq!(
-            compute_module_state_hash(&snaps_a, &gov, &acc_a, &vals),
-            compute_module_state_hash(&snaps_b, &gov, &acc_b, &vals),
+            crate::core::merkle::MerkleTree::build(&entries_a).root_hex(),
+            crate::core::merkle::MerkleTree::build(&entries_b).root_hex(),
+        );
+        // Sensitivity: one balance digit moves the root.
+        let mut entries_c = entries_a.clone();
+        entries_c[2].1 = b"11|0|1".to_vec();
+        assert_ne!(
+            crate::core::merkle::MerkleTree::build(&entries_a).root_hex(),
+            crate::core::merkle::MerkleTree::build(&entries_c).root_hex(),
         );
     }
 

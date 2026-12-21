@@ -572,6 +572,14 @@ impl ConsensusConfig {
         let mut material = String::from("nusa-consensus-config:v1\n");
         material.push_str(&format!("chain_id={}\n", crate::core::nusa_tx::active_chain_id()));
         material.push_str(&format!("genesis_hash={}\n", genesis_block_hash()));
+        // Batch 34: committed state-hash scheme. A pre-34 node
+        // (full-scan hash) computes a different config_hash and
+        // is rejected at handshake, fail-closed, instead of
+        // voting on state hashes it cannot reproduce.
+        material.push_str(&format!(
+            "state_hash_scheme={}\n",
+            crate::core::state::STATE_HASH_SCHEME
+        ));
         material.push_str(&format!("validators={}\n", self.validators.join(",")));
         material.push_str(&format!("epoch_blocks={}\n", self.epoch_blocks));
         material.push_str(&format!("min_validator_stake={}\n", self.min_validator_stake));

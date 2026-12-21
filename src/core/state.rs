@@ -33,6 +33,12 @@ pub fn liveness_max_missed_pct() -> u64 {
 }
 
 /// prev_hash of the genesis block (height 0).
+/// Batch 34: committed state-hash scheme identifier, bound
+/// into the Merkle tree (scheme leaf) and the consensus
+/// `config_hash`. Changing it is a coordinated-upgrade
+/// break: old nodes mismatch at handshake, fail-closed.
+pub const STATE_HASH_SCHEME: &str = "merkle-v1";
+
 pub const GENESIS_PREV_HASH: &str =
     "0x0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -3556,27 +3562,71 @@ impl WorldState {
         Ok(row.is_some())
     }
 
-    /// Phase 4: deterministic hash of replicated module state —
-    /// persisted module snapshots (module_state table) + governance
-    /// proposals/votes + account balances/nonces/sequences (escrow
-    /// effects included). Computed from the persisted form so it is
-    /// identical across restarts; callers should persist in-memory
-    /// snapshots first. Auth nonces are deliberately excluded:
-    /// excluded endpoints (wasm/zkvm) claim nonces locally,
-    /// which must not look like replicated-state divergence.
-    /// Local-only WASM rows (`LOCAL_ONLY_MODULE_STATE_KEYS`) are
-    /// excluded for the same reason.
+    /// Batch 34: committed state-hash scheme. The Merkle root
+    /// (batch 28 tree) IS the consensus-committed
+    /// `module_state_hash` from this batch on — proposals,
+    /// votes, block payloads and snapshots commit to it, and
+    /// inclusion proofs verify against the committed hash.
+    /// The scheme string is bound into the tree as a leaf
+    /// (with chain_id + genesis hash) AND into the consensus
+    /// `config_hash`, so a pre-batch-34 node (old full-scan
+    /// hash) mismatches at the hello handshake and is rejected
+    /// fail-closed before it can vote on a diverged hash.
+    /// Coordinated upgrade: all validators upgrade together;
+    /// pre-34 block payloads/snapshots carry the old hash and
+    /// are not replayable/importable under this scheme
+    /// (snapshot version bumped 1 -> 2, import rejects v1
+    /// explicitly instead of a confusing hash mismatch).
     pub async fn module_state_hash(&self) -> Result<String, String> {
+        Ok(self.state_merkle_root().await?)
+    }
+
+    /// Merkle root over canonical state entries (accounts,
+    /// module snapshots excluding local-only keys, validator
+    /// set, governance proposals/votes, scheme/genesis
+    /// binding leaf) — the same replicated inputs the old
+    /// full-scan hash covered, tree-structured so inclusion
+    /// proofs are O(log n). Identical entry construction on
+    /// the memory/KV and Postgres backends (canonical JSON
+    /// for structured values), so both backends commit to
+    /// the identical root. Auth nonces and local-only WASM
+    /// rows are excluded: local claims must not look like
+    /// replicated-state divergence.
+    pub async fn state_merkle_root(&self) -> Result<String, String> {
+        let entries = self.state_merkle_entries().await?;
+        Ok(format!(
+            "0x{}",
+            super::merkle::MerkleTree::build(&entries).root_hex()
+        ))
+    }
+
+    /// Inclusion proof for one canonical entry key
+    /// (e.g. `account/<addr>`, `module/<name>`, `validators`,
+    /// `governance/proposal/<id>`,
+    /// `governance/vote/<id>/<escaped voter>`, `scheme`);
+    /// `Ok(None)` if absent. Verifies against the committed
+    /// `module_state_hash` (strip the `0x` prefix).
+    pub async fn state_merkle_proof(
+        &self,
+        key: &str,
+    ) -> Result<Option<super::merkle::InclusionProof>, String> {
+        let entries = self.state_merkle_entries().await?;
+        Ok(super::merkle::MerkleTree::build(&entries).proof(key))
+    }
+
+    async fn state_merkle_entries(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+        // Component tuples shared by both backends so the entry
+        // construction below is literally one code path.
+        let (snapshots, proposals, votes, accounts, validators);
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
-            let mut snapshots: Vec<(String, serde_json::Value)> = db
+            snapshots = db
                 .module_state
                 .iter()
                 .filter(|(k, _)| !LOCAL_ONLY_MODULE_STATE_KEYS.contains(&k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            snapshots.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            let mut accounts: Vec<(String, String, String, i64)> = db
+                .collect::<Vec<_>>();
+            accounts = db
                 .accounts
                 .iter()
                 .map(|(addr, a)| {
@@ -3587,216 +3637,165 @@ impl WorldState {
                         a.sequence as i64,
                     )
                 })
-                .collect();
-            accounts.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            let validators = validators_hash_json(
+                .collect::<Vec<_>>();
+            validators = validators_hash_json(
                 &db.validator_stakes.values().cloned().collect::<Vec<_>>(),
                 &db.unbonding,
                 &db.slashed_evidence.iter().cloned().collect::<Vec<_>>(),
             );
-            // Batch 20: real governance component, byte-identical
-            // structure to the Postgres branch below (proposals by
-            // id, votes by (proposal_id, voter), amount as decimal
-            // text, timestamps as epoch seconds).
-            let mut proposals = db.governance_proposals.clone();
-            proposals.sort_by_key(|p| p.id);
-            let mut votes = db.governance_votes.clone();
-            votes.sort_by(|a, b| {
-                a.proposal_id
-                    .cmp(&b.proposal_id)
-                    .then_with(|| a.voter.as_bytes().cmp(b.voter.as_bytes()))
+            proposals = db
+                .governance_proposals
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.id, "title": p.title, "description": p.description,
+                        "proposer": p.proposer, "amount": p.amount.to_string(),
+                        "recipient": p.recipient, "votes_for": p.votes_for,
+                        "votes_against": p.votes_against, "status": p.status,
+                        "created_at": p.created_epoch,
+                        "voting_ends_at": p.voting_ends_epoch,
+                        "executed_at": p.executed_epoch,
+                    })
+                })
+                .collect::<Vec<_>>();
+            votes = db
+                .governance_votes
+                .iter()
+                .map(|v| (v.proposal_id, v.voter.clone(), v.vote_for))
+                .collect::<Vec<_>>();
+        } else {
+            let mut snaps: Vec<(String, serde_json::Value)> = sqlx::query_as(
+                "SELECT module, state FROM module_state ORDER BY module COLLATE \"C\" ASC",
+            )
+            .fetch_all_on(self)
+            .await
+            .map_err(|e| format!("state_merkle_entries snapshots: {}", e))?;
+            snaps.retain(|(k, _)| !LOCAL_ONLY_MODULE_STATE_KEYS.contains(&k.as_str()));
+            snapshots = snaps;
+            #[derive(FromRow)]
+            struct ProposalHashRow {
+                id: i64,
+                title: String,
+                description: String,
+                proposer: String,
+                amount: String,
+                recipient: Option<String>,
+                votes_for: i64,
+                votes_against: i64,
+                status: String,
+                created_epoch: i64,
+                ends_epoch: i64,
+                executed_epoch: Option<i64>,
+            }
+            // Timestamps as epoch seconds: canonical regardless
+            // of the DB session timezone.
+            let rows: Vec<ProposalHashRow> = sqlx::query_as(
+                "SELECT id, title, description, proposer, amount::text AS amount, \
+                 recipient, votes_for, votes_against, status, \
+                 EXTRACT(EPOCH FROM created_at)::bigint AS created_epoch, \
+                 EXTRACT(EPOCH FROM voting_ends_at)::bigint AS ends_epoch, \
+                 EXTRACT(EPOCH FROM executed_at)::bigint AS executed_epoch \
+                 FROM governance_proposals ORDER BY id ASC",
+            )
+            .fetch_all_on(self)
+            .await
+            .map_err(|e| format!("state_merkle_entries proposals: {}", e))?;
+            proposals = rows
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.id, "title": p.title, "description": p.description,
+                        "proposer": p.proposer, "amount": p.amount,
+                        "recipient": p.recipient, "votes_for": p.votes_for,
+                        "votes_against": p.votes_against, "status": p.status,
+                        "created_at": p.created_epoch,
+                        "voting_ends_at": p.ends_epoch,
+                        "executed_at": p.executed_epoch,
+                    })
+                })
+                .collect();
+            votes = sqlx::query_as(
+                "SELECT proposal_id, voter, vote_for FROM governance_votes \
+                 ORDER BY proposal_id ASC, voter COLLATE \"C\" ASC",
+            )
+            .fetch_all_on(self)
+            .await
+            .map_err(|e| format!("state_merkle_entries votes: {}", e))?;
+            accounts = sqlx::query_as(
+                "SELECT address, balance::text, nonce::text, sequence \
+                 FROM accounts ORDER BY address COLLATE \"C\" ASC",
+            )
+            .fetch_all_on(self)
+            .await
+            .map_err(|e| format!("state_merkle_entries accounts: {}", e))?;
+            let mut stakes = self.list_validator_stakes().await?;
+            stakes.sort_by(|a, b| a.validator.as_bytes().cmp(b.validator.as_bytes()));
+            let mut unbonding = self.list_unbonding().await?;
+            unbonding.sort_by(|a, b| {
+                a.validator
+                    .as_bytes()
+                    .cmp(b.validator.as_bytes())
+                    .then_with(|| a.release_height.cmp(&b.release_height))
+                    .then_with(|| a.amount.cmp(&b.amount))
             });
-            let governance = serde_json::json!({
-                "proposals": proposals.iter().map(|p| serde_json::json!({
-                    "id": p.id, "title": p.title, "description": p.description,
-                    "proposer": p.proposer, "amount": p.amount.to_string(),
-                    "recipient": p.recipient, "votes_for": p.votes_for,
-                    "votes_against": p.votes_against, "status": p.status,
-                    "created_at": p.created_epoch, "voting_ends_at": p.voting_ends_epoch,
-                    "executed_at": p.executed_epoch,
-                })).collect::<Vec<_>>(),
-                "votes": votes.iter().map(|v| serde_json::json!({
-                    "proposal_id": v.proposal_id, "voter": v.voter, "vote_for": v.vote_for,
-                })).collect::<Vec<_>>(),
-            });
-            return Ok(crate::core::module_log::compute_module_state_hash(
-                &snapshots,
-                &governance,
-                &accounts,
-                &validators,
-            ));
+            let mut evidence: Vec<String> = sqlx::query_scalar(
+                "SELECT evidence_hash FROM slashed_evidence ORDER BY evidence_hash COLLATE \"C\" ASC",
+            )
+            .fetch_all_on(self)
+            .await
+            .map_err(|e| format!("state_merkle_entries evidence: {}", e))?;
+            evidence.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            validators = validators_hash_json(&stakes, &unbonding, &evidence);
         }
-        let mut snapshots: Vec<(String, serde_json::Value)> = sqlx::query_as(
-            "SELECT module, state FROM module_state ORDER BY module COLLATE \"C\" ASC",
-        )
-        .fetch_all_on(self)
-        .await
-        .map_err(|e| format!("module_state_hash snapshots: {}", e))?;
-        snapshots.retain(|(k, _)| !LOCAL_ONLY_MODULE_STATE_KEYS.contains(&k.as_str()));
-        snapshots.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        // Timestamps as epoch seconds: canonical regardless of the DB
-        // session timezone (created/ends/executed are pinned to the
-        // block timestamp at execution, phase 4).
-        #[derive(FromRow)]
-        struct ProposalHashRow {
-            id: i64,
-            title: String,
-            description: String,
-            proposer: String,
-            amount: String,
-            recipient: Option<String>,
-            votes_for: i64,
-            votes_against: i64,
-            status: String,
-            created_epoch: i64,
-            ends_epoch: i64,
-            executed_epoch: Option<i64>,
-        }
-        let mut proposals: Vec<ProposalHashRow> = sqlx::query_as(
-            "SELECT id, title, description, proposer, amount::text AS amount, \
-             recipient, votes_for, votes_against, status, \
-             EXTRACT(EPOCH FROM created_at)::bigint AS created_epoch, \
-             EXTRACT(EPOCH FROM voting_ends_at)::bigint AS ends_epoch, \
-             EXTRACT(EPOCH FROM executed_at)::bigint AS executed_epoch \
-             FROM governance_proposals ORDER BY id ASC",
-        )
-        .fetch_all_on(self)
-        .await
-        .map_err(|e| format!("module_state_hash proposals: {}", e))?;
-        proposals.sort_by_key(|p| p.id);
-        let mut votes: Vec<(i64, String, bool)> = sqlx::query_as(
-            "SELECT proposal_id, voter, vote_for FROM governance_votes \
-             ORDER BY proposal_id ASC, voter COLLATE \"C\" ASC",
-        )
-        .fetch_all_on(self)
-        .await
-        .map_err(|e| format!("module_state_hash votes: {}", e))?;
-        votes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_bytes().cmp(b.1.as_bytes())));
-        let governance = serde_json::json!({
-            "proposals": proposals.iter().map(|p| serde_json::json!({
-                "id": p.id, "title": p.title, "description": p.description,
-                "proposer": p.proposer, "amount": p.amount,
-                "recipient": p.recipient, "votes_for": p.votes_for,
-                "votes_against": p.votes_against, "status": p.status,
-                "created_at": p.created_epoch, "voting_ends_at": p.ends_epoch,
-                "executed_at": p.executed_epoch,
-            })).collect::<Vec<_>>(),
-            "votes": votes.iter().map(|(pid, voter, vote_for)| serde_json::json!({
-                "proposal_id": pid, "voter": voter, "vote_for": vote_for,
-            })).collect::<Vec<_>>(),
-        });
-        let mut accounts: Vec<(String, String, String, i64)> = sqlx::query_as(
-            "SELECT address, balance::text, nonce::text, sequence \
-             FROM accounts ORDER BY address COLLATE \"C\" ASC",
-        )
-        .fetch_all_on(self)
-        .await
-        .map_err(|e| format!("module_state_hash accounts: {}", e))?;
-        accounts.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        // Phase 5: validator stakes/unbonding/slashed-evidence are
-        // replicated state and part of the committed hash.
-        let mut stakes = self.list_validator_stakes().await?;
-        stakes.sort_by(|a, b| a.validator.as_bytes().cmp(b.validator.as_bytes()));
-        let mut unbonding = self.list_unbonding().await?;
-        unbonding.sort_by(|a, b| {
-            a.validator
-                .as_bytes()
-                .cmp(b.validator.as_bytes())
-                .then_with(|| a.release_height.cmp(&b.release_height))
-                .then_with(|| a.amount.cmp(&b.amount))
-        });
-        let mut evidence: Vec<String> = sqlx::query_scalar(
-            "SELECT evidence_hash FROM slashed_evidence ORDER BY evidence_hash COLLATE \"C\" ASC",
-        )
-        .fetch_all_on(self)
-        .await
-        .map_err(|e| format!("module_state_hash evidence: {}", e))?;
-        evidence.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-        let validators = validators_hash_json(&stakes, &unbonding, &evidence);
-        Ok(crate::core::module_log::compute_module_state_hash(
-            &snapshots,
-            &governance,
-            &accounts,
-            &validators,
-        ))
-    }
-
-    /// Batch 28: Merkle root over canonical state entries
-    /// (accounts, module snapshots excluding local-only keys,
-    /// validator set, governance) — same inputs as
-    /// `module_state_hash`, tree-structured so inclusion
-    /// proofs are O(log n). NOT yet the consensus-committed
-    /// hash (that switch is consensus-breaking and gated on
-    /// genesis/config binding + coordinated upgrade); exposed
-    /// read-only for light-client development. In-memory/KV
-    /// backend only for now; Postgres returns an honest error
-    /// instead of a fabricated root.
-    pub async fn state_merkle_root(&self) -> Result<String, String> {
-        let tree = self.state_merkle_tree()?;
-        Ok(tree.root_hex())
-    }
-
-    /// Inclusion proof for one canonical entry key
-    /// (e.g. `account/<addr>`); `Ok(None)` if absent.
-    pub async fn state_merkle_proof(
-        &self,
-        key: &str,
-    ) -> Result<Option<super::merkle::InclusionProof>, String> {
-        let tree = self.state_merkle_tree()?;
-        Ok(tree.proof(key))
-    }
-
-    fn state_merkle_tree(&self) -> Result<super::merkle::MerkleTree, String> {
-        let Some(db) = self.mem() else {
-            return Err(
-                "state_merkle_root: not implemented on Postgres backend yet".to_string(),
-            );
-        };
-        let db = db.lock().unwrap();
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-        for (addr, a) in &db.accounts {
+        // Scheme + chain/genesis binding leaf: a root from a
+        // different scheme, chain or genesis can never collide
+        // with this chain's committed hash, even over identical
+        // account/module contents.
+        entries.push((
+            "scheme".to_string(),
+            format!(
+                "{}|chain_id={}|genesis={}",
+                STATE_HASH_SCHEME,
+                crate::core::nusa_tx::active_chain_id(),
+                genesis_block_hash()
+            )
+            .into_bytes(),
+        ));
+        for (addr, balance, nonce, sequence) in &accounts {
             entries.push((
                 format!("account/{}", addr),
-                format!("{}|{}|{}", a.balance, a.nonce, a.sequence).into_bytes(),
+                format!("{}|{}|{}", balance, nonce, sequence).into_bytes(),
             ));
         }
-        for (k, v) in &db.module_state {
-            if LOCAL_ONLY_MODULE_STATE_KEYS.contains(&k.as_str()) {
-                continue;
-            }
-            entries.push((format!("module/{}", k), v.to_string().into_bytes()));
+        for (k, v) in &snapshots {
+            entries.push((
+                format!("module/{}", k),
+                crate::core::module_log::canonical_json(v).into_bytes(),
+            ));
         }
-        let validators = validators_hash_json(
-            &db.validator_stakes.values().cloned().collect::<Vec<_>>(),
-            &db.unbonding,
-            &db.slashed_evidence.iter().cloned().collect::<Vec<_>>(),
-        );
-        entries.push(("validators".to_string(), validators.to_string().into_bytes()));
-        let mut proposals = db.governance_proposals.clone();
-        proposals.sort_by_key(|p| p.id);
+        entries.push((
+            "validators".to_string(),
+            crate::core::module_log::canonical_json(&validators).into_bytes(),
+        ));
         for p in &proposals {
+            let id = p.get("id").and_then(|v| v.as_i64()).unwrap_or_default();
             entries.push((
-                format!("governance/proposal/{}", p.id),
-                serde_json::json!({
-                    "title": p.title, "description": p.description,
-                    "proposer": p.proposer, "amount": p.amount.to_string(),
-                    "recipient": p.recipient, "votes_for": p.votes_for,
-                    "votes_against": p.votes_against, "status": p.status,
-                    "created_at": p.created_epoch,
-                    "voting_ends_at": p.voting_ends_epoch,
-                    "executed_at": p.executed_epoch,
-                })
-                .to_string()
-                .into_bytes(),
+                format!("governance/proposal/{}", id),
+                crate::core::module_log::canonical_json(p).into_bytes(),
             ));
         }
-        for v in &db.governance_votes {
+        for (proposal_id, voter, vote_for) in &votes {
             entries.push((
-                format!("governance/vote/{}/{}", v.proposal_id, v.voter),
-                v.vote_for.to_string().into_bytes(),
+                format!(
+                    "governance/vote/{}/{}",
+                    proposal_id,
+                    kv_escape_key(voter)
+                ),
+                vote_for.to_string().into_bytes(),
             ));
         }
-        Ok(super::merkle::MerkleTree::build(&entries))
+        Ok(entries)
     }
 
     /// Persist the full JSON payload of the block at `height`
@@ -5650,7 +5649,7 @@ impl WorldState {
             validator_epochs.sort_by_key(|e| e.epoch);
 
             let mut snap = ExportedStateSnapshot {
-                version: 1,
+                version: 2,
                 chain_id,
                 height: tip.height as u64,
                 block_hash: tip.hash,
@@ -5831,7 +5830,7 @@ impl WorldState {
             .collect();
 
         let mut snap = ExportedStateSnapshot {
-            version: 1,
+            version: 2,
             chain_id,
             height: tip.height as u64,
             block_hash: tip.hash,
@@ -5869,8 +5868,17 @@ impl WorldState {
         if self.ambient_tx_active() {
             return Err("import_state_snapshot refused inside ambient block tx".to_string());
         }
-        if snap.version != 1 {
-            return Err(format!("unsupported state snapshot version {}", snap.version));
+        // Batch 34: snapshot v2 commits to the Merkle-root
+        // state hash (STATE_HASH_SCHEME). A v1 snapshot carries
+        // the pre-34 full-scan hash; reject it explicitly
+        // (coordinated upgrade: re-export from an upgraded
+        // node) instead of failing later as a hash mismatch.
+        if snap.version != 2 {
+            return Err(format!(
+                "unsupported state snapshot version {} (this node requires version 2, \
+                 state-hash scheme {}; re-export the snapshot from an upgraded node)",
+                snap.version, STATE_HASH_SCHEME
+            ));
         }
         let expected_chain = crate::core::nusa_tx::active_chain_id();
         if snap.chain_id != expected_chain {
@@ -9289,7 +9297,7 @@ mod batch27_kv_tests {
         let root_a = a.state_merkle_root().await.unwrap();
         assert_eq!(root_a, b.state_merkle_root().await.unwrap());
         let proof = a.state_merkle_proof("account/nusa1alice").await.unwrap().unwrap();
-        let root_bytes: [u8; 32] = hex::decode(&root_a).unwrap().try_into().unwrap();
+        let root_bytes: [u8; 32] = hex::decode(root_a.strip_prefix("0x").unwrap()).unwrap().try_into().unwrap();
         // Canonical account leaf value: balance|nonce|sequence.
         let nonce = a.get_nonce("nusa1alice").await.unwrap_or(0);
         let value = format!("500|{}|0", nonce);
@@ -9309,5 +9317,70 @@ mod batch27_kv_tests {
         // Balance change moves the root.
         a.set_balance("nusa1alice", 501).await;
         assert_ne!(a.state_merkle_root().await.unwrap(), root_a);
+    }
+
+    #[tokio::test]
+    async fn batch34_committed_hash_is_merkle_root_with_scheme_binding() {
+        let s = WorldState::new_in_memory();
+        s.create_account("nusa1alice".to_string(), 500).await;
+        s.save_module_state("token", &serde_json::json!({"supply": "500"}))
+            .await
+            .unwrap();
+        // Committed hash == Merkle root, 0x-prefixed.
+        let committed = s.module_state_hash().await.unwrap();
+        assert_eq!(committed, s.state_merkle_root().await.unwrap());
+        assert!(committed.starts_with("0x") && committed.len() == 66);
+        // Inclusion proof verifies against the COMMITTED hash.
+        let proof = s.state_merkle_proof("module/token").await.unwrap().unwrap();
+        let root_bytes: [u8; 32] =
+            hex::decode(committed.strip_prefix("0x").unwrap()).unwrap().try_into().unwrap();
+        let value = crate::core::module_log::canonical_json(
+            &serde_json::json!({"supply": "500"}),
+        );
+        assert!(crate::core::merkle::verify_proof(
+            &root_bytes, "module/token", value.as_bytes(), &proof
+        ));
+        // Scheme leaf is present and bound to chain/genesis.
+        let scheme_proof = s.state_merkle_proof("scheme").await.unwrap().unwrap();
+        let scheme_value = format!(
+            "{}|chain_id={}|genesis={}",
+            STATE_HASH_SCHEME,
+            crate::core::nusa_tx::active_chain_id(),
+            genesis_block_hash()
+        );
+        assert!(crate::core::merkle::verify_proof(
+            &root_bytes, "scheme", scheme_value.as_bytes(), &scheme_proof
+        ));
+        // A different scheme string cannot verify (old-scheme
+        // root over the same contents would differ).
+        assert!(!crate::core::merkle::verify_proof(
+            &root_bytes,
+            "scheme",
+            b"full-scan-v1|chain_id=1|genesis=0x0",
+            &scheme_proof
+        ));
+    }
+
+    #[tokio::test]
+    async fn batch34_snapshot_v1_rejected_v2_round_trips() {
+        let src = WorldState::new_in_memory();
+        src.create_account("nusa1alice".to_string(), 500).await;
+        // Export needs a tip block.
+        src.insert_block(1, "0xblock1", &genesis_block_hash(), 1_700_000_000, 0)
+            .await
+            .unwrap();
+        let snap = src.export_state_snapshot(Vec::new()).await.unwrap();
+        assert_eq!(snap.version, 2);
+        assert_eq!(snap.module_state_hash_post, src.module_state_hash().await.unwrap());
+        // v1 (pre-34 full-scan hash) rejected explicitly.
+        let mut old = snap.clone();
+        old.version = 1;
+        let dst = WorldState::new_in_memory();
+        let err = dst.import_state_snapshot(&old).await.unwrap_err();
+        assert!(err.contains("version 2") && err.contains(STATE_HASH_SCHEME), "{}", err);
+        // v2 imports and reproduces the committed Merkle root.
+        let hash = dst.import_state_snapshot(&snap).await.unwrap();
+        assert_eq!(hash, snap.module_state_hash_post);
+        assert_eq!(dst.module_state_hash().await.unwrap(), hash);
     }
 }
