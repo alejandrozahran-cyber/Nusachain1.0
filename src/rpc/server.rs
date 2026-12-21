@@ -612,13 +612,21 @@ impl RpcServer {
             return Err(format!("Fee too low: {}, minimum {}", tx.fee, MIN_FEE));
         }
         // Perf (20 Dec): balance + sequence in one query.
-        let (balance_opt, expected_sequence) =
-            match state.get_balance_and_sequence(&tx.from).await {
-                Some((bal, seq)) => (bal, seq),
-                None if strict_sender => return Err("Sender not found".to_string()),
-                // EVM wallets expect a fresh address to read as nonce 0 /
-                // balance 0 rather than an error.
-                None => (Some(0), 0),
+        // Batch 41: fallible read — a corrupt sender row is
+        // an error, NOT a fresh address. The old wrapper
+        // read corrupt as absent, and the non-strict (eth)
+        // path then admitted sequence 0 / balance 0: a
+        // replay window batch 40 closed for nusa_sendTx
+        // but missed here (raw + eth admission).
+        let (balance, expected_sequence) =
+            match state.try_get_balance_and_sequence(&tx.from).await? {
+                Some(pair) => pair,
+                None if strict_sender => {
+                    return Err("Sender not found".to_string())
+                }
+                // EVM wallets expect a fresh address to read
+                // as nonce 0 / balance 0 rather than an error.
+                None => (0, 0),
             };
         if expected_sequence != tx.sequence {
             return Err(format!(
@@ -626,11 +634,6 @@ impl RpcServer {
                 expected_sequence, tx.sequence
             ));
         }
-        let balance = match balance_opt {
-            Some(bal) => bal,
-            None if strict_sender => return Err("Sender not found".to_string()),
-            None => 0,
-        };
         let total_cost = tx
             .amount
             .checked_add(tx.fee)
@@ -664,11 +667,12 @@ impl RpcServer {
         state: &Arc<WorldState>,
         block: &crate::core::state::BlockInfo,
         full_txs: bool,
-    ) -> serde_json::Value {
-        let txs = state
-            .txs_at_height(block.height as u64)
-            .await
-            .unwrap_or_default();
+    ) -> Result<serde_json::Value, String> {
+        // Batch 41: a tx-load failure is an internal error,
+        // never a block that silently shows zero txs.
+        let height_u64 = u64::try_from(block.height)
+            .map_err(|_| format!("block height {} out of range", block.height))?;
+        let txs = state.txs_at_height(height_u64).await?;
         let hashes: Vec<String> = txs.iter().map(|t| t.hash.clone()).collect();
         let full = if full_txs {
             Some(
@@ -679,7 +683,7 @@ impl RpcServer {
         } else {
             None
         };
-        format_block(block, &hashes, full)
+        Ok(format_block(block, &hashes, full))
     }
 
     /// Ethereum JSON-RPC adapter (MetaMask / Trust / Rabby).
@@ -698,10 +702,15 @@ impl RpcServer {
             "net_listening" => (json!(true), None),
             "eth_syncing" => (json!(false), None),
             "eth_accounts" => (json!([]), None),
-            "eth_blockNumber" => {
-                let height = state.latest_block().await.map(|b| b.height).unwrap_or(0);
-                (json!(hex_quantity(height)), None)
-            }
+            "eth_blockNumber" => match state.try_latest_block().await {
+                // Empty chain reads 0; corrupt tip is an
+                // internal error, not a fake genesis height.
+                Ok(tip) => (
+                    json!(hex_quantity(tip.map(|b| b.height).unwrap_or(0))),
+                    None,
+                ),
+                Err(e) => err(-32603, e),
+            },
             "eth_gasPrice" | "eth_maxPriorityFeePerGas" => {
                 (json!(hex_quantity(WALLET_GAS_PRICE_WEI)), None)
             }
@@ -712,7 +721,10 @@ impl RpcServer {
                     None => return err(-32602, "Missing address".to_string()),
                 };
                 if let BlockTag::Number(n) = parse_block_tag(params, 1) {
-                    let latest = state.latest_block().await.map(|b| b.height).unwrap_or(0);
+                    let latest = match state.try_latest_block().await {
+                        Ok(tip) => tip.map(|b| b.height).unwrap_or(0),
+                        Err(e) => return err(-32603, e),
+                    };
                     if n < latest {
                         return err(
                             -32000,
@@ -720,7 +732,12 @@ impl RpcServer {
                         );
                     }
                 }
-                let balance = state.get_balance(&address).await.unwrap_or(0);
+                // Absent = fresh address = 0 (eth semantics);
+                // corrupt row = internal error, not 0.
+                let balance = match state.try_get_balance(&address).await {
+                    Ok(bal) => bal.unwrap_or(0),
+                    Err(e) => return err(-32603, e),
+                };
                 match native_to_wei(balance) {
                     Ok(wei) => (json!(hex_quantity(wei)), None),
                     Err(e) => err(-32000, e),
@@ -732,7 +749,10 @@ impl RpcServer {
                     Some(Err(e)) => return err(-32602, e),
                     None => return err(-32602, "Missing address".to_string()),
                 };
-                let mut sequence = state.get_sequence(&address).await.unwrap_or(0);
+                let mut sequence = match state.try_get_sequence(&address).await {
+                    Ok(seq) => seq.unwrap_or(0),
+                    Err(e) => return err(-32603, e),
+                };
                 if parse_block_tag(params, 1) == BlockTag::Pending {
                     let pending = self.mempool.peek_transactions(10_000).await;
                     sequence += pending
@@ -789,8 +809,15 @@ impl RpcServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_lowercase();
-                if let Some(row) = state.get_tx(&hash).await {
-                    let block_hash = state.get_block(row.height).await.map(|b| b.hash);
+                let stored = match state.try_get_tx(&hash).await {
+                    Ok(row) => row,
+                    Err(e) => return err(-32603, e),
+                };
+                if let Some(row) = stored {
+                    let block_hash = match state.try_get_block(row.height).await {
+                        Ok(b) => b.map(|b| b.hash),
+                        Err(e) => return err(-32603, e),
+                    };
                     (format_tx(&row, block_hash.as_deref(), self.chain_id), None)
                 } else if let Some(tx) = self
                     .mempool
@@ -810,25 +837,39 @@ impl RpcServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_lowercase();
-                match state.get_tx(&hash).await {
-                    Some(row) => {
-                        let block_hash = state.get_block(row.height).await.map(|b| b.hash);
+                match state.try_get_tx(&hash).await {
+                    Ok(Some(row)) => {
+                        let block_hash =
+                            match state.try_get_block(row.height).await {
+                                Ok(b) => b.map(|b| b.hash),
+                                Err(e) => return err(-32603, e),
+                            };
                         (format_receipt(&row, block_hash.as_deref()), None)
                     }
                     // Pending or unknown: Ethereum semantics.
-                    None => (serde_json::Value::Null, None),
+                    Ok(None) => (serde_json::Value::Null, None),
+                    Err(e) => err(-32603, e),
                 }
             }
             "eth_getBlockByNumber" => {
                 let full_txs = params.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
                 let block = match parse_block_tag(params, 0) {
-                    BlockTag::Earliest => state.get_block(0).await,
-                    BlockTag::Number(n) => state.get_block(n).await,
-                    BlockTag::Latest | BlockTag::Pending => state.latest_block().await,
+                    BlockTag::Earliest => state.try_get_block(0).await,
+                    BlockTag::Number(n) => state.try_get_block(n).await,
+                    BlockTag::Latest | BlockTag::Pending => {
+                        state.try_latest_block().await
+                    }
                 };
                 match block {
-                    Some(block) => (self.eth_block_object(&state, &block, full_txs).await, None),
-                    None => (serde_json::Value::Null, None),
+                    Ok(Some(block)) => {
+                        match self.eth_block_object(&state, &block, full_txs).await {
+                            Ok(obj) => (obj, None),
+                            Err(e) => err(-32603, e),
+                        }
+                    }
+                    // Unknown block: null (eth semantics).
+                    Ok(None) => (serde_json::Value::Null, None),
+                    Err(e) => err(-32603, e),
                 }
             }
             "eth_getBlockByHash" => {
@@ -838,9 +879,15 @@ impl RpcServer {
                     .unwrap_or("")
                     .to_lowercase();
                 let full_txs = params.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
-                match state.get_block_by_hash(&hash).await {
-                    Some(block) => (self.eth_block_object(&state, &block, full_txs).await, None),
-                    None => (serde_json::Value::Null, None),
+                match state.try_get_block_by_hash(&hash).await {
+                    Ok(Some(block)) => {
+                        match self.eth_block_object(&state, &block, full_txs).await {
+                            Ok(obj) => (obj, None),
+                            Err(e) => err(-32603, e),
+                        }
+                    }
+                    Ok(None) => (serde_json::Value::Null, None),
+                    Err(e) => err(-32603, e),
                 }
             }
             "eth_getCode" => {
@@ -865,8 +912,10 @@ impl RpcServer {
                 if NusaTxV1::address_to_bytes(address).is_err() {
                     (serde_json::Value::Null, Some(json!({"code": -32000, "message": "Invalid address"})))
                 } else {
-                    let bal = state.get_balance(address).await.unwrap_or(0);
-                    (json!(bal.to_string()), None)
+                    match state.try_get_balance(address).await {
+                        Ok(bal) => (json!(bal.unwrap_or(0).to_string()), None),
+                        Err(e) => (serde_json::Value::Null, Some(json!({"code": -32603, "message": e}))),
+                    }
                 }
             }
             "nusa_getSequence" => {
@@ -877,8 +926,10 @@ impl RpcServer {
                 if NusaTxV1::address_to_bytes(address).is_err() {
                     (serde_json::Value::Null, Some(json!({"code": -32000, "message": "Invalid address"})))
                 } else {
-                    let seq = state.get_sequence(address).await.unwrap_or(0);
-                    (json!(seq.to_string()), None)
+                    match state.try_get_sequence(address).await {
+                        Ok(seq) => (json!(seq.unwrap_or(0).to_string()), None),
+                        Err(e) => (serde_json::Value::Null, Some(json!({"code": -32603, "message": e}))),
+                    }
                 }
             }
             "nusa_getMempoolSize" => {
@@ -912,8 +963,8 @@ impl RpcServer {
                     serde_json::Value::Array(arr) if !arr.is_empty() => arr[0].as_str().unwrap_or(""),
                     _ => "",
                 };
-                match state.get_tx(hash).await {
-                    Some(row) => (json!({
+                match state.try_get_tx(hash).await {
+                    Ok(Some(row)) => (json!({
                         "hash": row.hash,
                         "height": row.height,
                         "from": row.from_addr,
@@ -924,7 +975,8 @@ impl RpcServer {
                         "status": row.status,
                         "ts": row.ts,
                     }), None),
-                    None => (serde_json::Value::Null, None),
+                    Ok(None) => (serde_json::Value::Null, None),
+                    Err(e) => (serde_json::Value::Null, Some(json!({"code": -32603, "message": e}))),
                 }
             }
             "nusa_getBlock" => {
@@ -938,27 +990,29 @@ impl RpcServer {
                     }
                     _ => 0,
                 };
-                match state.get_block(height_val as u128).await {
-                    Some(row) => (json!({
+                match state.try_get_block(height_val as u128).await {
+                    Ok(Some(row)) => (json!({
                         "height": row.height,
                         "hash": row.hash,
                         "prev_hash": row.prev_hash,
                         "ts": row.ts,
                         "tx_count": row.tx_count,
                     }), None),
-                    None => (serde_json::Value::Null, None),
+                    Ok(None) => (serde_json::Value::Null, None),
+                    Err(e) => (serde_json::Value::Null, Some(json!({"code": -32603, "message": e}))),
                 }
             }
             "nusa_getLatestBlock" => {
-                match state.latest_block().await {
-                    Some(row) => (json!({
+                match state.try_latest_block().await {
+                    Ok(Some(row)) => (json!({
                         "height": row.height,
                         "hash": row.hash,
                         "prev_hash": row.prev_hash,
                         "ts": row.ts,
                         "tx_count": row.tx_count,
                     }), None),
-                    None => (serde_json::Value::Null, None),
+                    Ok(None) => (serde_json::Value::Null, None),
+                    Err(e) => (serde_json::Value::Null, Some(json!({"code": -32603, "message": e}))),
                 }
             }
             "nusa_faucet" => {
@@ -1017,7 +1071,22 @@ impl RpcServer {
                                 // dev-only / forced off on mainnet+validators).
                                 match state.mint_with_cap(&address, amount, "faucet").await {
                                     Ok(_) => {
-                                        let balance = state.get_balance(&address).await.unwrap_or(0);
+                                        // Mint succeeded; a failed
+                                        // balance re-read reports
+                                        // the error instead of a
+                                        // fake 0 balance.
+                                        let balance = match state.try_get_balance(&address).await {
+                                            Ok(bal) => bal.unwrap_or(0),
+                                            Err(e) => {
+                                                self.faucet_last_claim.lock().await.remove(&address);
+                                                return JsonRpcResponse {
+                                                    jsonrpc: "2.0".to_string(),
+                                                    result: serde_json::Value::Null,
+                                                    error: Some(json!({"code": -32603, "message": format!("faucet minted {} but balance re-read failed: {}", amount, e)})),
+                                                    id: req.id,
+                                                };
+                                            }
+                                        };
                                         (json!({
                                             "address": address,
                                             "amount": amount.to_string(),
@@ -1075,9 +1144,16 @@ impl RpcServer {
     //   Newest first, capped at 200 entries. Module ops are those
     //   whose signer is the address (from block payloads).
     // Errors are JSON {"error": "..."} with 400 (invalid input) /
-    // 404 (unknown block) — never plain-text.
+    // 404 (unknown block) / 500 (corrupt row or DB error,
+    // batch 41) — never plain-text, never a fake empty result.
 
     async fn explorer_block(&self, height_raw: &str) -> (u16, serde_json::Value) {
+        // Batch 41: 404 = block absent, 500 = corrupt row /
+        // DB error. The old code folded both into 404 (via
+        // the Option wrapper) and folded tx/payload query
+        // failures into an empty list — an explorer showing
+        // a healthy empty block over a broken DB.
+        let err500 = |e: String| (500, json!({"error": e}));
         let height: u128 = match height_raw.trim().parse() {
             Ok(h) => h,
             Err(_) => {
@@ -1087,89 +1163,161 @@ impl RpcServer {
                 )
             }
         };
-        let block = match self.state.get_block(height).await {
-            Some(b) => b,
-            None => {
+        let block = match self.state.try_get_block(height).await {
+            Ok(Some(b)) => b,
+            Ok(None) => {
                 return (
                     404,
                     json!({"error": format!("block {} not found", height)}),
                 )
             }
+            Err(e) => return err500(e),
+        };
+        // Checked binds: `height as i64` wrapped a huge
+        // height into a negative one and queried the wrong
+        // rows (batch 40 fixed this in state.rs; the raw
+        // SQL here still cast).
+        let height_i64 = match i64::try_from(height) {
+            Ok(h) => h,
+            Err(_) => return err500(format!("block height {} out of range", height)),
+        };
+        let height_u64 = match u64::try_from(height) {
+            Ok(h) => h,
+            Err(_) => return err500(format!("block height {} out of range", height)),
         };
 
         // Native txs in this block (transactions table).
         let mut txs: Vec<serde_json::Value> = Vec::new();
         if let Some(pool) = self.state.pool() {
             use sqlx::Row;
-            let rows = sqlx::query(
+            let rows = match sqlx::query(
                 "SELECT hash, from_addr, to_addr, amount::text AS amount, \
                         fee::text AS fee, sequence, status \
                  FROM transactions WHERE height = $1 ORDER BY sequence, hash",
             )
-            .bind(height as i64)
+            .bind(height_i64)
             .fetch_all(&pool)
             .await
-            .unwrap_or_default();
+            {
+                Ok(rows) => rows,
+                Err(e) => return err500(format!("explorer tx query: {}", e)),
+            };
             for row in rows {
-                txs.push(json!({
-                    "hash": row.try_get::<String, _>("hash").unwrap_or_default(),
-                    "from": row.try_get::<String, _>("from_addr").unwrap_or_default(),
-                    "to": row.try_get::<String, _>("to_addr").unwrap_or_default(),
-                    "amount": row.try_get::<String, _>("amount").unwrap_or_default(),
-                    "fee": row.try_get::<String, _>("fee").unwrap_or_default(),
-                    "sequence": row.try_get::<i64, _>("sequence").unwrap_or_default(),
-                    "status": row.try_get::<String, _>("status").unwrap_or_default(),
-                }));
+                let decoded = (
+                    row.try_get::<String, _>("hash"),
+                    row.try_get::<String, _>("from_addr"),
+                    row.try_get::<String, _>("to_addr"),
+                    row.try_get::<String, _>("amount"),
+                    row.try_get::<String, _>("fee"),
+                    row.try_get::<i64, _>("sequence"),
+                    row.try_get::<String, _>("status"),
+                );
+                match decoded {
+                    (Ok(hash), Ok(from), Ok(to), Ok(amount), Ok(fee), Ok(sequence), Ok(status)) => {
+                        if sequence < 0 {
+                            return err500(format!(
+                                "corrupt tx row at height {}: negative sequence",
+                                height
+                            ));
+                        }
+                        txs.push(json!({
+                            "hash": hash,
+                            "from": from,
+                            "to": to,
+                            "amount": amount,
+                            "fee": fee,
+                            "sequence": sequence,
+                            "status": status,
+                        }));
+                    }
+                    _ => {
+                        return err500(format!(
+                            "corrupt tx row at height {}: undecodable column",
+                            height
+                        ))
+                    }
+                }
             }
-        } else if let Ok(rows) = self.state.txs_at_height(height as u64).await {
+        } else {
             // Batch 27: embedded-KV / in-memory backend — same
             // data via the WorldState accessor instead of raw SQL.
-            for row in rows {
-                txs.push(json!({
-                    "hash": row.hash,
-                    "from": row.from_addr,
-                    "to": row.to_addr,
-                    "amount": row.amount,
-                    "fee": row.fee,
-                    "sequence": row.sequence,
-                    "status": row.status,
-                }));
+            match self.state.txs_at_height(height_u64).await {
+                Ok(rows) => {
+                    for row in rows {
+                        txs.push(json!({
+                            "hash": row.hash,
+                            "from": row.from_addr,
+                            "to": row.to_addr,
+                            "amount": row.amount,
+                            "fee": row.fee,
+                            "sequence": row.sequence,
+                            "status": row.status,
+                        }));
+                    }
+                }
+                Err(e) => return err500(e),
             }
         }
 
-        // Module ops from the stored block payload + receipt success
-        // when the receipts table exists (defensive: absent -> null).
+        // Module ops from the stored block payload + receipt
+        // success. A payload load ERROR is 500; an absent
+        // payload (older block) stays an empty op list, and
+        // a missing receipt row stays `success: null` —
+        // absent vs corrupt, never fabricated either way.
         let mut module_ops: Vec<serde_json::Value> = Vec::new();
-        if let Ok(Some(payload)) = self.state.load_block_payload(height).await {
+        let payload = match self.state.load_block_payload(height).await {
+            Ok(payload) => payload,
+            Err(e) => return err500(e),
+        };
+        if let Some(payload) = payload {
             let mut success_by_op: std::collections::HashMap<String, bool> =
                 std::collections::HashMap::new();
             if let Some(pool) = self.state.pool() {
                 use sqlx::Row;
-                if let Ok(rows) = sqlx::query(
+                // module_receipts is created by schema init,
+                // so a query error here is a real DB error.
+                let rows = match sqlx::query(
                     "SELECT op_id, success FROM module_receipts WHERE height = $1",
                 )
-                .bind(height as i64)
+                .bind(height_i64)
                 .fetch_all(&pool)
                 .await
                 {
-                    for row in rows {
-                        if let (Ok(op_id), Ok(success)) = (
-                            row.try_get::<String, _>("op_id"),
-                            row.try_get::<bool, _>("success"),
-                        ) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        return err500(format!("explorer receipt query: {}", e))
+                    }
+                };
+                for row in rows {
+                    match (
+                        row.try_get::<String, _>("op_id"),
+                        row.try_get::<bool, _>("success"),
+                    ) {
+                        (Ok(op_id), Ok(success)) => {
                             success_by_op.insert(op_id, success);
+                        }
+                        _ => {
+                            return err500(format!(
+                                "corrupt receipt row at height {}",
+                                height
+                            ))
                         }
                     }
                 }
-            } else if let Ok(ops) = self.state.ops_at_height(height as u64).await {
+            } else {
                 // Batch 27: embedded-KV / in-memory receipt success.
-                for op in ops {
-                    if let (Some(id), Some(success)) = (
-                        op.get("op_id").and_then(|v| v.as_str()),
-                        op.get("success").and_then(|v| v.as_bool()),
-                    ) {
-                        success_by_op.insert(id.to_string(), success);
+                match self.state.ops_at_height(height_u64).await {
+                    Ok(ops) => {
+                        for op in ops {
+                            if let (Some(id), Some(success)) = (
+                                op.get("op_id").and_then(|v| v.as_str()),
+                                op.get("success").and_then(|v| v.as_bool()),
+                            ) {
+                                success_by_op.insert(id.to_string(), success);
+                            }
+                        }
                     }
+                    Err(e) => return err500(e),
                 }
             }
             if let Some(ops) = payload.get("module_ops").and_then(|v| v.as_array()) {
@@ -1193,7 +1341,7 @@ impl RpcServer {
         (
             200,
             json!({
-                "height": block.height as u64,
+                "height": height_u64,
                 "hash": block.hash,
                 "prev_hash": block.prev_hash,
                 "timestamp": block.ts,
@@ -1204,17 +1352,25 @@ impl RpcServer {
     }
 
     async fn explorer_address_history(&self, addr: &str) -> (u16, serde_json::Value) {
+        // Batch 41: same absent-vs-corrupt split — absent
+        // account reads balance 0 with empty history (an
+        // address need not exist to be queried), corrupt
+        // row / DB error is 500, never a fake empty history.
+        let err500 = |e: String| (500, json!({"error": e}));
         let addr = addr.trim();
         if addr.is_empty() || addr.len() > 128 || addr.chars().any(|c| c.is_whitespace()) {
             return (400, json!({"error": format!("invalid address: {:?}", addr)}));
         }
-        let balance = self.state.get_balance(addr).await.unwrap_or(0);
+        let balance = match self.state.try_get_balance(addr).await {
+            Ok(bal) => bal.unwrap_or(0),
+            Err(e) => return err500(e),
+        };
         let mut history: Vec<serde_json::Value> = Vec::new();
 
         if let Some(pool) = self.state.pool() {
             use sqlx::Row;
             // Native txs involving the address.
-            let rows = sqlx::query(
+            let rows = match sqlx::query(
                 "SELECT hash, height, from_addr, to_addr, amount::text AS amount, status \
                  FROM transactions WHERE from_addr = $1 OR to_addr = $1 \
                  ORDER BY height DESC LIMIT 200",
@@ -1222,29 +1378,54 @@ impl RpcServer {
             .bind(addr)
             .fetch_all(&pool)
             .await
-            .unwrap_or_default();
+            {
+                Ok(rows) => rows,
+                Err(e) => return err500(format!("explorer history query: {}", e)),
+            };
             for row in rows {
-                let from = row.try_get::<String, _>("from_addr").unwrap_or_default();
-                let to = row.try_get::<String, _>("to_addr").unwrap_or_default();
-                let direction = if from == addr && to == addr {
-                    "self"
-                } else if from == addr {
-                    "out"
-                } else {
-                    "in"
-                };
-                history.push(json!({
-                    "height": row.try_get::<i64, _>("height").unwrap_or_default(),
-                    "kind": "tx",
-                    "hash": row.try_get::<String, _>("hash").unwrap_or_default(),
-                    "counterparty": if direction == "out" { to } else { from },
-                    "amount": row.try_get::<String, _>("amount").unwrap_or_default(),
-                    "direction": direction,
-                    "status": row.try_get::<String, _>("status").unwrap_or_default(),
-                }));
+                let decoded = (
+                    row.try_get::<String, _>("hash"),
+                    row.try_get::<i64, _>("height"),
+                    row.try_get::<String, _>("from_addr"),
+                    row.try_get::<String, _>("to_addr"),
+                    row.try_get::<String, _>("amount"),
+                    row.try_get::<String, _>("status"),
+                );
+                match decoded {
+                    (Ok(hash), Ok(height), Ok(from), Ok(to), Ok(amount), Ok(status)) => {
+                        if height < 0 {
+                            return err500(
+                                "corrupt tx row in history: negative height"
+                                    .to_string(),
+                            );
+                        }
+                        let direction = if from == addr && to == addr {
+                            "self"
+                        } else if from == addr {
+                            "out"
+                        } else {
+                            "in"
+                        };
+                        history.push(json!({
+                            "height": height,
+                            "kind": "tx",
+                            "hash": hash,
+                            "counterparty": if direction == "out" { to } else { from },
+                            "amount": amount,
+                            "direction": direction,
+                            "status": status,
+                        }));
+                    }
+                    _ => {
+                        return err500(
+                            "corrupt tx row in history: undecodable column"
+                                .to_string(),
+                        )
+                    }
+                }
             }
             // Module ops signed by the address, from block payloads.
-            let payload_rows = sqlx::query(
+            let payload_rows = match sqlx::query(
                 "SELECT height, payload FROM block_data \
                  WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(\
                      COALESCE(payload->'module_ops', '[]'::jsonb)) op \
@@ -1254,25 +1435,38 @@ impl RpcServer {
             .bind(addr)
             .fetch_all(&pool)
             .await
-            .unwrap_or_default();
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    return err500(format!("explorer payload query: {}", e))
+                }
+            };
             for row in payload_rows {
-                let height = row.try_get::<i64, _>("height").unwrap_or_default();
-                if let Ok(payload) = row.try_get::<serde_json::Value, _>("payload") {
-                    if let Some(ops) = payload.get("module_ops").and_then(|v| v.as_array()) {
-                        for op in ops {
-                            if op.get("signer").and_then(|v| v.as_str()) == Some(addr) {
-                                let parsed: Option<ModuleOp> =
-                                    serde_json::from_value(op.clone()).ok();
-                                history.push(json!({
-                                    "height": height as u64,
-                                    "kind": "module_op",
-                                    "hash": parsed.as_ref().map(|o| o.id()),
-                                    "counterparty": null,
-                                    "amount": null,
-                                    "direction": "self",
-                                    "path": op.get("path").and_then(|v| v.as_str()).unwrap_or_default(),
-                                }));
-                            }
+                let (height, payload) = match (
+                    row.try_get::<i64, _>("height"),
+                    row.try_get::<serde_json::Value, _>("payload"),
+                ) {
+                    (Ok(h), Ok(p)) if h >= 0 => (h, p),
+                    _ => {
+                        return err500(
+                            "corrupt block_data row in history".to_string(),
+                        )
+                    }
+                };
+                if let Some(ops) = payload.get("module_ops").and_then(|v| v.as_array()) {
+                    for op in ops {
+                        if op.get("signer").and_then(|v| v.as_str()) == Some(addr) {
+                            let parsed: Option<ModuleOp> =
+                                serde_json::from_value(op.clone()).ok();
+                            history.push(json!({
+                                "height": height as u64,
+                                "kind": "module_op",
+                                "hash": parsed.as_ref().map(|o| o.id()),
+                                "counterparty": null,
+                                "amount": null,
+                                "direction": "self",
+                                "path": op.get("path").and_then(|v| v.as_str()).unwrap_or_default(),
+                            }));
                         }
                     }
                 }
@@ -1280,49 +1474,53 @@ impl RpcServer {
         } else {
             // Batch 27: embedded-KV / in-memory native txs via
             // the WorldState accessor (was Postgres-only).
-            if let Ok(hist) = self.state.address_history(addr, 200).await {
-                if let Some(txs) = hist.get("txs").and_then(|v| v.as_array()) {
-                    for tx in txs {
-                        let from = tx.get("from").and_then(|v| v.as_str()).unwrap_or_default();
-                        let to = tx.get("to").and_then(|v| v.as_str()).unwrap_or_default();
-                        let direction = if from == addr && to == addr {
-                            "self"
-                        } else if from == addr {
-                            "out"
-                        } else {
-                            "in"
-                        };
-                        history.push(json!({
-                            "height": tx.get("height").and_then(|v| v.as_str())
-                                .and_then(|h| h.parse::<u64>().ok()).unwrap_or_default(),
-                            "kind": "tx",
-                            "hash": tx.get("hash").cloned().unwrap_or_default(),
-                            "counterparty": if direction == "out" { to } else { from },
-                            "amount": tx.get("amount").cloned().unwrap_or_default(),
-                            "direction": direction,
-                            "status": tx.get("status").cloned().unwrap_or_default(),
-                        }));
-                    }
+            let hist = match self.state.address_history(addr, 200).await {
+                Ok(hist) => hist,
+                Err(e) => return err500(e),
+            };
+            if let Some(txs) = hist.get("txs").and_then(|v| v.as_array()) {
+                for tx in txs {
+                    let from = tx.get("from").and_then(|v| v.as_str()).unwrap_or_default();
+                    let to = tx.get("to").and_then(|v| v.as_str()).unwrap_or_default();
+                    let direction = if from == addr && to == addr {
+                        "self"
+                    } else if from == addr {
+                        "out"
+                    } else {
+                        "in"
+                    };
+                    history.push(json!({
+                        "height": tx.get("height").and_then(|v| v.as_str())
+                            .and_then(|h| h.parse::<u64>().ok()).unwrap_or_default(),
+                        "kind": "tx",
+                        "hash": tx.get("hash").cloned().unwrap_or_default(),
+                        "counterparty": if direction == "out" { to } else { from },
+                        "amount": tx.get("amount").cloned().unwrap_or_default(),
+                        "direction": direction,
+                        "status": tx.get("status").cloned().unwrap_or_default(),
+                    }));
                 }
             }
             // Scan stored payloads for module ops.
-            if let Ok(payloads) = self.state.load_block_payloads(0, 1000).await {
-                for (height, payload) in payloads {
-                    if let Some(ops) = payload.get("module_ops").and_then(|v| v.as_array()) {
-                        for op in ops {
-                            if op.get("signer").and_then(|v| v.as_str()) == Some(addr) {
-                                let parsed: Option<ModuleOp> =
-                                    serde_json::from_value(op.clone()).ok();
-                                history.push(json!({
-                                    "height": height as u64,
-                                    "kind": "module_op",
-                                    "hash": parsed.as_ref().map(|o| o.id()),
-                                    "counterparty": null,
-                                    "amount": null,
-                                    "direction": "self",
-                                    "path": op.get("path").and_then(|v| v.as_str()).unwrap_or_default(),
-                                }));
-                            }
+            let payloads = match self.state.load_block_payloads(0, 1000).await {
+                Ok(payloads) => payloads,
+                Err(e) => return err500(e),
+            };
+            for (height, payload) in payloads {
+                if let Some(ops) = payload.get("module_ops").and_then(|v| v.as_array()) {
+                    for op in ops {
+                        if op.get("signer").and_then(|v| v.as_str()) == Some(addr) {
+                            let parsed: Option<ModuleOp> =
+                                serde_json::from_value(op.clone()).ok();
+                            history.push(json!({
+                                "height": height as u64,
+                                "kind": "module_op",
+                                "hash": parsed.as_ref().map(|o| o.id()),
+                                "counterparty": null,
+                                "amount": null,
+                                "direction": "self",
+                                "path": op.get("path").and_then(|v| v.as_str()).unwrap_or_default(),
+                            }));
                         }
                     }
                 }
@@ -1451,7 +1649,10 @@ impl RpcServer {
                 SHIELDED_CAPACITY
             ));
         }
-        let balance = self.state.get_balance(&from).await.unwrap_or(0);
+        let balance = match self.state.try_get_balance(&from).await {
+            Ok(bal) => bal.unwrap_or(0),
+            Err(e) => return err(format!("shielded deposit balance read failed: {}", e)),
+        };
         if balance < denomination {
             return err(format!(
                 "insufficient balance for shielded deposit: has {}, needs {}",
@@ -1570,11 +1771,19 @@ impl RpcServer {
         let denomination = pool.denomination();
         // Pre-check escrow BEFORE consuming the nullifier: after
         // apply_withdraw succeeds the credit must not fail.
-        let escrow_balance = self
+        let escrow_balance = match self
             .state
-            .get_balance(SHIELDED_ESCROW_ACCOUNT)
+            .try_get_balance(SHIELDED_ESCROW_ACCOUNT)
             .await
-            .unwrap_or(0);
+        {
+            Ok(bal) => bal.unwrap_or(0),
+            Err(e) => {
+                return err(format!(
+                    "shielded escrow balance read failed: {}",
+                    e
+                ))
+            }
+        };
         if escrow_balance < denomination {
             return err(format!(
                 "shielded escrow underfunded: has {}, needs {}",
@@ -1658,11 +1867,18 @@ impl RpcServer {
 
     async fn shielded_stats(&self) -> serde_json::Value {
         let pool = self.shielded.lock().await;
-        let escrow_balance = self
+        // Display read: corrupt escrow row surfaces as an
+        // explicit error field, never a fake 0 balance.
+        let escrow_balance = match self
             .state
-            .get_balance(SHIELDED_ESCROW_ACCOUNT)
+            .try_get_balance(SHIELDED_ESCROW_ACCOUNT)
             .await
-            .unwrap_or(0);
+        {
+            Ok(bal) => bal.unwrap_or(0),
+            Err(e) => {
+                return json!({"success": false, "error": format!("shielded escrow balance read failed: {}", e)})
+            }
+        };
         json!({
             "denomination": pool.denomination().to_string(),
             "leaf_count": pool.leaf_count(),
@@ -3574,8 +3790,20 @@ impl RpcServer {
             .and_then(move || {
                 let lending = lending.clone();
                 async move {
-                    let result = lending.list_pools().await;
-                    Ok::<_, warp::Rejection>(warp::reply::json(&result))
+                    // Batch 41: corrupt tip = 500, not a pool
+                    // list accrued against a fake height 0.
+                    match lending.list_pools().await {
+                        Ok(result) => Ok::<_, warp::Rejection>(
+                            warp::reply::with_status(
+                                warp::reply::json(&result),
+                                warp::http::StatusCode::OK,
+                            ),
+                        ),
+                        Err(err) => Ok(warp::reply::with_status(
+                            warp::reply::json(&json!({"error": err})),
+                            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        )),
+                    }
                 }
             });
         
@@ -3661,37 +3889,57 @@ impl RpcServer {
             .and_then(move || {
                 let server = module_hash_self.clone();
                 async move {
-                    let tip = server.state.latest_block().await;
-                    let hash = server.state.module_state_hash().await.ok();
-                    // Batch 34: the Merkle root IS the committed
-                    // module_state_hash (same value, exposed under
-                    // both names for light-client proof checks).
-                    let merkle_root = server.state.state_merkle_root().await.ok();
+                    // Batch 41: corrupt tip/root/payload is a
+                    // 500, not null fields over a broken DB;
+                    // absent tip (empty chain) stays 200 with
+                    // null height. The root is computed ONCE:
+                    // module_state_hash IS state_merkle_root
+                    // (batch 34) — the old route paid for it
+                    // twice per request.
+                    let err500 = |e: String| {
+                        warp::reply::with_status(
+                            warp::reply::json(&json!({"error": e})),
+                            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        )
+                    };
+                    let tip = match server.state.try_latest_block().await {
+                        Ok(tip) => tip,
+                        Err(e) => return Ok::<_, warp::Rejection>(err500(e)),
+                    };
+                    let merkle_root = match server.state.state_merkle_root().await {
+                        Ok(root) => root,
+                        Err(e) => return Ok(err500(e)),
+                    };
                     let stored = match &tip {
-                        Some(t) => server
+                        Some(t) => match server
                             .state
                             .load_block_payload(t.height)
                             .await
-                            .ok()
-                            .flatten()
-                            .and_then(|v| {
-                                v.get("module_state_hash")
-                                    .and_then(|h| h.as_str())
-                                    .map(|h| h.to_string())
-                            })
-                            .filter(|h| !h.is_empty()),
+                        {
+                            Ok(payload) => payload
+                                .and_then(|v| {
+                                    v.get("module_state_hash")
+                                        .and_then(|h| h.as_str())
+                                        .map(|h| h.to_string())
+                                })
+                                .filter(|h| !h.is_empty()),
+                            Err(e) => return Ok(err500(e)),
+                        },
                         None => None,
                     };
-                    Ok::<_, warp::Rejection>(warp::reply::json(&json!({
-                        "height": tip.as_ref().map(|t| t.height),
-                        "tip_hash": tip.as_ref().map(|t| t.hash.clone()),
-                        "module_state_hash": hash,
-                        "merkle_root": merkle_root,
-                        "merkle_root_committed": true,
-                        "state_hash_scheme": crate::core::state::STATE_HASH_SCHEME,
-                        "stored_module_state_hash": stored,
-                        "pending_module_ops": server.module_mempool.size().await,
-                    })))
+                    Ok(warp::reply::with_status(
+                        warp::reply::json(&json!({
+                            "height": tip.as_ref().map(|t| t.height),
+                            "tip_hash": tip.as_ref().map(|t| t.hash.clone()),
+                            "module_state_hash": merkle_root,
+                            "merkle_root": merkle_root,
+                            "merkle_root_committed": true,
+                            "state_hash_scheme": crate::core::state::STATE_HASH_SCHEME,
+                            "stored_module_state_hash": stored,
+                            "pending_module_ops": server.module_mempool.size().await,
+                        })),
+                        warp::http::StatusCode::OK,
+                    ))
                 }
             });
         let module_op_self = self.clone();
@@ -4788,9 +5036,23 @@ impl RpcServer {
                         .or_else(|| body.get("human_id"))
                         .and_then(|v| v.as_str());
                     let now_ts = crate::core::module_log::deterministic_now_secs();
+                    // Batch 41: corrupt tip must not pin a
+                    // UBI claim to fake height 0.
                     let height = match crate::core::module_log::deterministic_block_height() {
                         Some(h) => h,
-                        None => state.latest_block().await.map(|b| b.height as u64).unwrap_or(0),
+                        None => match state.try_latest_block().await {
+                            Ok(tip) => tip
+                                .map(|b| u64::try_from(b.height).unwrap_or(u64::MAX))
+                                .unwrap_or(0),
+                            Err(e) => {
+                                return Ok::<_, warp::Rejection>(
+                                    warp::reply::with_status(
+                                        warp::reply::json(&json!({"success": false, "error": e})),
+                                        warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    ),
+                                )
+                            }
+                        },
                     };
                     match state.ubi_claim(&address, provider, proof_id, now_ts, height).await {
                         Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
@@ -5301,10 +5563,18 @@ impl RpcServer {
                 "too many concurrent proof requests; retry shortly".to_string(),
             )
         })?;
-        let tip = self.state.latest_block().await.ok_or((
-            StatusCode::CONFLICT,
-            "no committed tip block yet; proof unavailable".to_string(),
-        ))?;
+        // Batch 41: absent tip = 409 (nothing committed
+        // yet), corrupt tip row = 500 — different operator
+        // responses, no longer folded together.
+        let tip = self
+            .state
+            .try_latest_block()
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .ok_or((
+                StatusCode::CONFLICT,
+                "no committed tip block yet; proof unavailable".to_string(),
+            ))?;
         let committed = self
             .state
             .load_block_payload(tip.height)
@@ -6612,5 +6882,100 @@ mod batch36_proof_tests {
             .state_proof_reply("account/nusa1alice")
             .await
             .is_ok());
+    }
+
+    /// Batch 41: absent-vs-corrupt migration must preserve
+    /// absent semantics exactly — explorer unknown block
+    /// 404 (not 500), unknown address 200/0/empty, nusa
+    /// unknown tx/block/latest null with no error, eth
+    /// fresh address balance/nonce 0, unknown eth
+    /// block/tx null. (Corrupt-row 500/-32603 paths need a
+    /// Postgres row to corrupt; conversion-level corrupt
+    /// rejection is unit-tested in state.rs since batch
+    /// 40, and no PG server exists in this harness.)
+    #[tokio::test]
+    async fn batch41_absent_semantics_preserved() {
+        let (state, server) = test_server();
+        async fn rpc(
+            server: &RpcServer,
+            state: &Arc<WorldState>,
+            method: &str,
+            params: serde_json::Value,
+        ) -> JsonRpcResponse {
+            server
+                .handle_request(
+                    JsonRpcRequest {
+                        jsonrpc: "2.0".to_string(),
+                        method: method.to_string(),
+                        params,
+                        id: 1,
+                    },
+                    state.clone(),
+                )
+                .await
+        }
+
+        let (status, body) = server.explorer_block("999").await;
+        assert_eq!(status, 404, "{}", body);
+        let (status, _) = server.explorer_block("not-a-height").await;
+        assert_eq!(status, 400);
+        let (status, body) = server
+            .explorer_address_history("nusa1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+            .await;
+        assert_eq!(status, 200, "{}", body);
+        assert_eq!(body["balance"], json!("0"));
+        assert_eq!(body["history"], json!([]));
+
+        let resp = rpc(&server, &state, "nusa_getTx", json!(["0xdeadbeef"])).await;
+        assert!(resp.error.is_none());
+        assert_eq!(resp.result, serde_json::Value::Null);
+        let resp = rpc(&server, &state, "nusa_getBlock", json!(["999"])).await;
+        assert!(resp.error.is_none());
+        assert_eq!(resp.result, serde_json::Value::Null);
+        // In-memory state auto-creates genesis height 0.
+        let resp = rpc(&server, &state, "nusa_getLatestBlock", json!([])).await;
+        assert!(resp.error.is_none());
+        assert_eq!(resp.result["height"], json!(0));
+        let resp = rpc(&server, &state, "eth_blockNumber", json!([])).await;
+        assert!(resp.error.is_none());
+        assert_eq!(resp.result, json!("0x0"));
+
+        let fresh_eth = "0x000000000000000000000000000000000000dEaD";
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getBalance",
+            json!([fresh_eth, "latest"]),
+        )
+        .await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        assert_eq!(resp.result, json!("0x0"));
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getTransactionCount",
+            json!([fresh_eth, "latest"]),
+        )
+        .await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        assert_eq!(resp.result, json!("0x0"));
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getBlockByNumber",
+            json!(["0x3e7", false]),
+        )
+        .await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        assert_eq!(resp.result, serde_json::Value::Null);
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getTransactionByHash",
+            json!(["0xdeadbeef"]),
+        )
+        .await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        assert_eq!(resp.result, serde_json::Value::Null);
     }
 }

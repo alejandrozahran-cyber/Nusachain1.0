@@ -2105,7 +2105,13 @@ impl BridgeService {
                 WRAPPED_NATIVE_SYMBOL, req.from_address, holder_balance, amount
             ));
         }
-        let escrow_balance = self.state.get_balance(BRIDGE_ESCROW).await.unwrap_or(0);
+        // Batch 41: corrupt escrow row errors distinctly;
+        // absent escrow is genuinely 0.
+        let escrow_balance = self
+            .state
+            .try_get_balance(BRIDGE_ESCROW)
+            .await?
+            .unwrap_or(0);
         if escrow_balance < amount {
             return Err(format!(
                 "insufficient bridge escrow balance to unlock: has {}, needs {}",

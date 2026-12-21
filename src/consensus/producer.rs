@@ -124,12 +124,13 @@ impl BlockProducer {
             println!("🏭 Block producer disabled (MINING_MODE: miner produces blocks)");
             return;
         }
-        match self.executor.state().latest_block().await {
-            Some(tip) => println!(
+        match self.executor.state().try_latest_block().await {
+            Ok(Some(tip)) => println!(
                 "🏭 Block Producer started (batch window: {:?}, max {} ops / {} txs), resuming from tip #{} {}",
                 self.batch.window, self.batch.max_module_ops, self.batch.max_txs, tip.height, tip.hash
             ),
-            None => println!("🏭 Block Producer started (batch window: {:?}), no tip yet", self.batch.window),
+            Ok(None) => println!("🏭 Block Producer started (batch window: {:?}), no tip yet", self.batch.window),
+            Err(e) => eprintln!("⛔ Block Producer: tip unreadable ({}); production will fail closed until the DB is fixed", e),
         }
         // Phase 7: poll mempools, produce when batch full or window elapsed.
         let _ = self.block_time_ms;
@@ -425,14 +426,18 @@ impl BlockProducer {
         true
     }
 
-    /// Current chain height from the stored tip (genesis = 0).
-    pub async fn get_current_block_number(&self) -> u128 {
-        self.executor
+    /// Current chain height from the stored tip (genesis
+    /// = 0). Batch 41: fallible — corrupt tip is an error,
+    /// not a fake genesis height. (No production callers
+    /// at batch 41; kept honest for future ones.)
+    pub async fn get_current_block_number(&self) -> Result<u128, String> {
+        Ok(self
+            .executor
             .state()
-            .latest_block()
-            .await
+            .try_latest_block()
+            .await?
             .map(|tip| tip.height)
-            .unwrap_or(0)
+            .unwrap_or(0))
     }
 
     async fn emit_go_events(

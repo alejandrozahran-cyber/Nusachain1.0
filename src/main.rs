@@ -105,8 +105,12 @@ async fn async_main() {
         _ => println!("🔐 No GENESIS_ALLOCATIONS set (use FAUCET_ENABLED=true + nusa_faucet for local dev funds)"),
     }
 
-    if let Some(tip) = state.latest_block().await {
-        println!("⛓️  Chain tip: block #{} {}", tip.height, tip.hash);
+    match state.try_latest_block().await {
+        Ok(Some(tip)) => {
+            println!("⛓️  Chain tip: block #{} {}", tip.height, tip.hash)
+        }
+        Ok(None) => println!("⛓️  Chain tip: none yet (empty chain)"),
+        Err(e) => eprintln!("⛔ Chain tip unreadable: {}", e),
     }
 
     // 💼 Initialize Development Fund (5% of max supply = 950K NUSA)

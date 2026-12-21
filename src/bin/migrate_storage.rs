@@ -121,7 +121,7 @@ async fn main() -> ExitCode {
         println!(
             "📤 Export dari {} (tip height {:?})...",
             src.storage_backend_name(),
-            src.latest_block().await.map(|b| b.height)
+            src.try_latest_block().await.ok().flatten().map(|b| b.height)
         );
         match src.export_state_snapshot(Vec::new()).await {
             Ok(snap) => snap,
@@ -171,7 +171,19 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let dst_height = dst.latest_block().await.map(|b| b.height).unwrap_or(0);
+    // Batch 41: a corrupt target tip must not read as
+    // height 0 and bypass the refuse-to-clobber guard.
+    let dst_height = match dst.try_latest_block().await {
+        Ok(tip) => tip.map(|b| b.height).unwrap_or(0),
+        Err(e) => {
+            eprintln!(
+                "❌ target {} tip tidak terbaca ({}); menolak migrasi",
+                dst.storage_backend_name(),
+                e
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     if dst_height > 0 && !args.force {
         eprintln!(
             "❌ target {} sudah punya chain di height {} — menolak menimpa tanpa --force",

@@ -587,7 +587,11 @@ impl NFTMarketplace {
         // Fast-path funds check so the common insufficient-balance case
         // fails before any leg moves. transfer_balance re-checks
         // atomically, so a race here cannot overdraw.
-        let buyer_balance = self.state.get_balance(&req.buyer).await.unwrap_or(0);
+        let buyer_balance = self
+            .state
+            .try_get_balance(&req.buyer)
+            .await?
+            .unwrap_or(0);
         if buyer_balance < price {
             return Err(format!(
                 "Insufficient balance: has {}, needs {}",

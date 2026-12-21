@@ -320,6 +320,82 @@ impl IncrementalTree {
     /// [`MerkleTree::build`] over the updated entry set —
     /// proven by the equivalence tests below over mixed
     /// insert/update/delete sequences.
+    /// Batch 41: diff a full entry set against this tree,
+    /// returning exactly the `apply_updates` input that
+    /// turns this tree into `build(entries)` — upserts for
+    /// inserted/changed leaves, deletes for vanished keys,
+    /// nothing for unchanged leaves. Merge-walk over the
+    /// sorted keys: O(n) byte compares, NO hashing of
+    /// unchanged leaves (that is the saving vs a full
+    /// rebuild; the caller's entry scan itself is still
+    /// O(state) — see the Postgres root path). Duplicate
+    /// entry keys: last wins, matching `build`. `None`
+    /// when values were dropped for size: without retained
+    /// values a changed leaf cannot be told from an
+    /// unchanged one without hashing everything, so the
+    /// caller must full-build (fail-closed, never guess).
+    pub fn diff_updates(
+        &self,
+        entries: &[(String, Vec<u8>)],
+    ) -> Option<Vec<(String, Option<Vec<u8>>)>> {
+        let values = self.values.as_ref()?;
+        // Sort entry refs by key bytes; stable sort keeps
+        // original order among duplicates so the LAST of a
+        // duplicate run is the winner, as in `build`.
+        let mut sorted: Vec<&(String, Vec<u8>)> = entries.iter().collect();
+        sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let mut deduped: Vec<&(String, Vec<u8>)> =
+            Vec::with_capacity(sorted.len());
+        for e in sorted {
+            match deduped.last_mut() {
+                Some(last) if last.0 == e.0 => *last = e,
+                _ => deduped.push(e),
+            }
+        }
+        let mut updates = Vec::new();
+        let mut i = 0usize; // tree keys
+        let mut j = 0usize; // deduped entries
+        while i < self.keys.len() && j < deduped.len() {
+            let tree_key = &*self.keys[i];
+            let (entry_key, entry_value) = &deduped[j];
+            match tree_key.as_bytes().cmp(entry_key.as_bytes()) {
+                std::cmp::Ordering::Less => {
+                    updates.push((tree_key.to_string(), None));
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    updates.push((
+                        entry_key.clone(),
+                        Some(entry_value.clone()),
+                    ));
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    if &*values[i] != entry_value.as_slice() {
+                        updates.push((
+                            entry_key.clone(),
+                            Some(entry_value.clone()),
+                        ));
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        while i < self.keys.len() {
+            updates.push((self.keys[i].to_string(), None));
+            i += 1;
+        }
+        while j < deduped.len() {
+            updates.push((
+                deduped[j].0.clone(),
+                Some(deduped[j].1.clone()),
+            ));
+            j += 1;
+        }
+        Some(updates)
+    }
+
     pub fn apply_updates(
         &mut self,
         updates: Vec<(String, Option<Vec<u8>>)>,
@@ -800,6 +876,55 @@ mod tests {
         );
         model.push(("acct/9999".to_string(), b"bal=tail".to_vec()));
         assert_eq!(tree.root(), MerkleTree::build(&model).root());
+    }
+
+    /// Batch 41: diff-then-apply (the Postgres root path)
+    /// lands on exactly the full-build root over mixed
+    /// insert/update/delete/duplicate entry sets, and an
+    /// unchanged entry set diffs to zero updates.
+    #[test]
+    fn diff_updates_then_apply_equals_full_build() {
+        let base = entries(300);
+        let mut tree = IncrementalTree::build(&base);
+        // Unchanged (shuffled input order): no updates.
+        let mut shuffled = base.clone();
+        shuffled.reverse();
+        assert_eq!(tree.diff_updates(&shuffled), Some(Vec::new()));
+
+        // Mixed: delete every 10th, change every 7th,
+        // insert new keys at head/middle/tail, duplicate
+        // one key (last wins).
+        let mut next: Vec<(String, Vec<u8>)> = base
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 10 != 0)
+            .map(|(i, (k, v))| {
+                if i % 7 == 0 {
+                    (k.clone(), b"bal=changed".to_vec())
+                } else {
+                    (k.clone(), v.clone())
+                }
+            })
+            .collect();
+        next.push(("acct/0000a".to_string(), b"bal=head".to_vec()));
+        next.push(("acct/0150a".to_string(), b"bal=mid".to_vec()));
+        next.push(("zzzz".to_string(), b"bal=tail".to_vec()));
+        next.push(("acct/0001".to_string(), b"bal=stale-dup".to_vec()));
+        next.push(("acct/0001".to_string(), b"bal=last-wins".to_vec()));
+        let updates = tree.diff_updates(&next).expect("values retained");
+        assert!(!updates.is_empty());
+        let stats = tree.apply_updates(updates);
+        assert!(stats.keyset_changed);
+        assert_eq!(tree.root(), MerkleTree::build(&next).root());
+        assert_eq!(tree.value("acct/0001"), Some(b"bal=last-wins".as_slice()));
+        assert!(!tree.contains_key("acct/0010"));
+        // Diffing again against the same set is a no-op.
+        assert_eq!(tree.diff_updates(&next), Some(Vec::new()));
+        // Empty next set deletes everything.
+        let updates = tree.diff_updates(&[]).expect("values retained");
+        tree.apply_updates(updates);
+        assert_eq!(tree.root(), empty_root());
+        assert_eq!(tree.leaf_count(), 0);
     }
 
     #[test]

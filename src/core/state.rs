@@ -2616,6 +2616,15 @@ struct MerkleProofCache {
     incremental_updates: u64,
     leaves_changed: u64,
     nodes_recomputed: u64,
+    /// Batch 41: last Postgres-built tree, the diff base
+    /// for the next PG root. Correctness does not depend
+    /// on WHICH prior state it came from (even a rolled
+    /// -back ambient read): the next root diffs it against
+    /// the full current entry scan, so a stale base only
+    /// costs a bigger diff, never a wrong root. `None`
+    /// until the first PG build, and never stored when
+    /// values were dropped for size (diff needs them).
+    pg_tree: Option<Arc<super::merkle::IncrementalTree>>,
 }
 
 /// Batch 37 proof-cache bounds: a handful of recent roots
@@ -5557,14 +5566,81 @@ impl WorldState {
         }
         // Postgres: no dirty tracking over SQL tables, so
         // the full entry scan remains (honest limit; the
-        // default KV backend is incremental). The built
-        // tree is still cached for O(log n) proofs.
+        // default KV backend is fully incremental). Batch
+        // 41: the TREE step is incremental — diff the scan
+        // against the last PG tree and apply only changed
+        // leaves (O(dirty·log n) hashing instead of
+        // re-hashing every leaf+node), root byte-identical
+        // to the full build. Scan + canonicalization stay
+        // O(state); that is the remaining PG cost, stated
+        // plainly rather than hidden.
         let entries = self.state_merkle_entries().await?;
-        let tree = super::merkle::IncrementalTree::build(&entries);
-        let root = format!("0x{}", tree.root_hex());
-        self.record_merkle_full_build();
-        self.cache_proof_tree(&root, Arc::new(tree));
+        let (root, tree) = self.pg_merkle_tree_from_entries(&entries);
+        self.cache_proof_tree(&root, tree);
         Ok(root)
+    }
+
+    /// Batch 41: Postgres tree from a full entry scan,
+    /// reusing the previous PG tree as a diff base when
+    /// one with retained values exists. The diff is
+    /// against the COMPLETE current entry set, so the
+    /// result equals a full build regardless of how stale
+    /// (or rolled-back) the base tree is — a wrong root
+    /// would need `diff_updates`/`apply_updates` to be
+    /// wrong, both equivalence-tested against full build.
+    /// Oversized state (values dropped): full build, and
+    /// no base is stored for next time. Counters record
+    /// which path ran, same as the memory/KV path.
+    fn pg_merkle_tree_from_entries(
+        &self,
+        entries: &[(String, Vec<u8>)],
+    ) -> (String, Arc<super::merkle::IncrementalTree>) {
+        let base = {
+            let cache = self
+                .merkle_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.pg_tree.clone()
+        };
+        let (tree, delta) = match base
+            .and_then(|base| base.diff_updates(entries).map(|u| (base, u)))
+        {
+            Some((base, updates)) => {
+                // Copy-on-write: the proof cache may share
+                // this Arc under its old root; make_mut
+                // clones only then, so the cached tree keeps
+                // serving its own root.
+                let mut arc = base;
+                let stats =
+                    Arc::make_mut(&mut arc).apply_updates(updates);
+                (arc, MerkleRootDelta::Incremental(stats))
+            }
+            None => (
+                Arc::new(super::merkle::IncrementalTree::build(entries)),
+                MerkleRootDelta::FullBuild,
+            ),
+        };
+        let root = format!("0x{}", tree.root_hex());
+        {
+            let mut cache = self
+                .merkle_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match delta {
+                MerkleRootDelta::FullBuild => cache.full_builds += 1,
+                MerkleRootDelta::Incremental(stats) => {
+                    cache.incremental_updates += 1;
+                    cache.leaves_changed += stats.leaves_changed as u64;
+                    cache.nodes_recomputed +=
+                        stats.nodes_recomputed as u64;
+                }
+            }
+            // Only a values-retaining tree can be the next
+            // diff base; storing an oversized one would
+            // just force the full-build fallback anyway.
+            cache.pg_tree = tree.has_values().then(|| tree.clone());
+        }
+        (root, tree)
     }
 
     /// Batch 38: bring the in-`MemoryDb` incremental tree
@@ -5804,13 +5880,6 @@ impl WorldState {
         Some((root, tree))
     }
 
-    fn record_merkle_full_build(&self) {
-        self.merkle_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .full_builds += 1;
-    }
-
     /// Batch 38 measured root counters:
     /// `(full_builds, incremental_updates, leaves_changed,
     /// nodes_recomputed)`. A healthy block path shows one
@@ -5943,14 +6012,16 @@ impl WorldState {
             .state_merkle_entries()
             .await
             .map_err(ProofForRootError::Internal)?;
-        let tree = super::merkle::IncrementalTree::build(&entries);
-        let current = format!("0x{}", tree.root_hex());
+        // Batch 41: diff-incremental tree step (PG path;
+        // memory only reaches here oversized, where the
+        // helper full-builds exactly as before).
+        let (current, tree) = self.pg_merkle_tree_from_entries(&entries);
         if current != root {
             return Err(ProofForRootError::Diverged { current });
         }
         let out = Self::proof_from_entries(&entries, &tree, key)
             .map_err(ProofForRootError::Internal)?;
-        self.cache_proof_tree(root, Arc::new(tree));
+        self.cache_proof_tree(root, tree);
         Ok(out)
     }
 
@@ -6007,7 +6078,8 @@ impl WorldState {
             return Ok(tree.proof(key));
         }
         let entries = self.state_merkle_entries().await?;
-        Ok(super::merkle::IncrementalTree::build(&entries).proof(key))
+        let (_root, tree) = self.pg_merkle_tree_from_entries(&entries);
+        Ok(tree.proof(key))
     }
 
     /// Batch 36: inclusion proof WITH the committed value and
@@ -6037,10 +6109,9 @@ impl WorldState {
             // Oversized: full-entry fallback below.
         }
         let entries = self.state_merkle_entries().await?;
-        let tree = super::merkle::IncrementalTree::build(&entries);
-        let root = format!("0x{}", tree.root_hex());
+        let (root, tree) = self.pg_merkle_tree_from_entries(&entries);
         let found = Self::proof_from_entries(&entries, &tree, key)?;
-        self.cache_proof_tree(&root, Arc::new(tree));
+        self.cache_proof_tree(&root, tree);
         Ok((root, found))
     }
 

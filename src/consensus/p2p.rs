@@ -1110,8 +1110,8 @@ impl P2pNode {
     pub async fn export_certified_snapshot(&self) -> Result<ExportedStateSnapshot, String> {
         let tip = self
             .state
-            .latest_block()
-            .await
+            .try_latest_block()
+            .await?
             .ok_or_else(|| "no finalized tip block to snapshot".to_string())?;
         let raw_payload = self.state.load_block_payload(tip.height).await?;
         let precommits = match &raw_payload {
@@ -1161,7 +1161,9 @@ impl P2pNode {
                 expected_chain, snap.chain_id
             ));
         }
-        if let Some(tip) = self.state.latest_block().await {
+        // Batch 41: a corrupt tip row must not read as "no
+        // tip" and bypass the not-newer-than-tip guard.
+        if let Some(tip) = self.state.try_latest_block().await? {
             if (snap.height as u128) <= tip.height {
                 return Err(format!(
                     "snapshot height {} is not newer than local tip {}",
@@ -1440,7 +1442,12 @@ impl P2pNode {
     }
 
     pub async fn status_json(&self) -> serde_json::Value {
-        let tip = self.state.latest_block().await;
+        // Batch 41: corrupt tip surfaces as tip_error with
+        // null height, distinct from an empty chain.
+        let (tip, tip_error) = match self.state.try_latest_block().await {
+            Ok(tip) => (tip, None),
+            Err(e) => (None, Some(e)),
+        };
         let next_height = tip.as_ref().map(|t| t.height as u64 + 1).unwrap_or(1);
         let (active, weights, suspended) =
             self.active_set_and_weights(next_height).await;
@@ -1489,6 +1496,7 @@ impl P2pNode {
             "peers_connected": self.peer_count().await,
             "height": tip.as_ref().map(|t| t.height),
             "tip_hash": tip.as_ref().map(|t| t.hash.clone()),
+            "tip_error": tip_error,
             "consensus_height": cs.height,
             "round": cs.round,
             "locked_round": cs.lock_state.locked_round,
@@ -1541,11 +1549,14 @@ impl P2pNode {
         };
         let wal: ConsensusWalState =
             serde_json::from_value(raw).map_err(|e| format!("corrupt consensus WAL: {}", e))?;
+        // Batch 41: corrupt tip errors the recovery instead
+        // of reading height 0 and restoring a WAL that may
+        // already be finalized.
         let tip_h = self
             .state
-            .latest_block()
-            .await
-            .map(|t| t.height as u64)
+            .try_latest_block()
+            .await?
+            .map(|t| u64::try_from(t.height).unwrap_or(u64::MAX))
             .unwrap_or(0);
         if wal.height > tip_h {
             let mut cs = self.consensus.lock().await;
@@ -3231,8 +3242,8 @@ impl P2pNode {
         let mut module_ops = self.module_mempool().peek(max_ops).await;
         let tip_ts = self
             .state
-            .latest_block()
-            .await
+            .try_latest_block()
+            .await?
             .map(|t| t.ts)
             .unwrap_or(0);
         // C1-9 + batch 22: positive timestamp at least

@@ -1146,7 +1146,7 @@ impl GameFiService {
         } else {
             REWARDS_ESCROW.to_string()
         };
-        let available = self.state.get_balance(&escrow).await.unwrap_or(0);
+        let available = self.state.try_get_balance(&escrow).await?.unwrap_or(0);
         if total_prize > available {
             return Err(format!(
                 "tournament escrow {} holds {} but total prize is {}; fund/collect first (no partial payout)",
@@ -1488,7 +1488,7 @@ impl GameFiService {
             return Ok(0);
         }
         let escrow = staking_reward_escrow(&pool_id);
-        let available = self.state.get_balance(&escrow).await.unwrap_or(0);
+        let available = self.state.try_get_balance(&escrow).await?.unwrap_or(0);
         if available == 0 {
             return Err(format!(
                 "Staking reward escrow is empty; {} base units of rewards are due but unfunded",
@@ -1606,11 +1606,13 @@ impl GameFiService {
             }
         };
         let _value_guard = self.value_lock.lock().await;
+        // Corrupt tip errors instead of pinning the
+        // purchase to a fake genesis height 0.
         let purchase_height = self
             .state
-            .latest_block()
-            .await
-            .map(|b| b.height as u64)
+            .try_latest_block()
+            .await?
+            .map(|b| u64::try_from(b.height).unwrap_or(u64::MAX))
             .unwrap_or(0);
         let (price, seq) = {
             let lootboxes = self.lootboxes.lock().unwrap();
@@ -1771,7 +1773,7 @@ impl GameFiService {
         // Serialize with other value ops before reading the pool, so
         // concurrent claims cannot both cap against the same balance.
         let _value_guard = self.value_lock.lock().await;
-        let pool_balance = self.state.get_balance(&pool).await.unwrap_or(0);
+        let pool_balance = self.state.try_get_balance(&pool).await?.unwrap_or(0);
         let prize_paid = std::cmp::min(prize_due, pool_balance);
 
         // Mark claimed (with prize) before paying/minting so a retry

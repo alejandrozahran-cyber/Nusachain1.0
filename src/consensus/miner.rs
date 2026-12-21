@@ -241,8 +241,8 @@ impl Miner {
     async fn mine_block_in_tx(&self, fail_at: Option<&str>) -> Result<Block, String> {
         let tip = self
             .state
-            .latest_block()
-            .await
+            .try_latest_block()
+            .await?
             .ok_or_else(|| "No genesis block in DB; cannot mine".to_string())?;
         let block_number = tip.height + 1;
         let parent_hash = tip.hash.clone();

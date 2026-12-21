@@ -799,7 +799,7 @@ impl LendingProtocol {
     /// non-native via TokenRegistry; unknown token assets error).
     async fn asset_balance(&self, asset: &str, holder: &str) -> Result<u128, String> {
         if is_native(asset) {
-            Ok(self.state.get_balance(holder).await.unwrap_or(0))
+            Ok(self.state.try_get_balance(holder).await?.unwrap_or(0))
         } else {
             let addr = self.tokens.resolve_erc20(asset).await?;
             self.tokens.erc20_balance_amount(&addr, holder).await
@@ -1254,15 +1254,20 @@ impl LendingProtocol {
 
     /// Current deterministic block height (pinned during replicated
     /// module execution, else latest stored block height).
-    async fn current_block(&self) -> u64 {
+    /// Batch 41: fallible — a corrupt tip row errors instead
+    /// of reading as genesis height 0 (interest accrual
+    /// against a fake height 0 would under-accrue silently).
+    /// Empty chain still reads 0.
+    async fn current_block(&self) -> Result<u64, String> {
         if let Some(h) = crate::core::module_log::deterministic_block_height() {
-            h
+            Ok(h)
         } else {
-            self.state
-                .latest_block()
-                .await
-                .map(|b| b.height as u64)
-                .unwrap_or(0)
+            Ok(self
+                .state
+                .try_latest_block()
+                .await?
+                .map(|b| u64::try_from(b.height).unwrap_or(u64::MAX))
+                .unwrap_or(0))
         }
     }
 
@@ -1448,7 +1453,7 @@ impl LendingProtocol {
     pub async fn accrue_interest(&self, asset: &str) -> Result<(), String> {
         self.ensure_no_flash_loan_active("accrue_interest")?;
         let asset = canonical_asset(asset)?;
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
         let pool = pools
@@ -1480,7 +1485,7 @@ impl LendingProtocol {
             ));
         }
 
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let mut pools = self.pools.write().await;
         
         // Validation
@@ -1511,7 +1516,7 @@ impl LendingProtocol {
     
     pub async fn get_pool(&self, asset: &str) -> Result<LendingPool, String> {
         let asset = canonical_asset(asset)?;
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let pools = self.pools.read().await;
         let mut pool = pools
             .get(&asset)
@@ -1521,8 +1526,8 @@ impl LendingProtocol {
         Ok(self.pool_to_response(&pool))
     }
     
-    pub async fn list_pools(&self) -> PoolListResponse {
-        let current_block = self.current_block().await;
+    pub async fn list_pools(&self) -> Result<PoolListResponse, String> {
+        let current_block = self.current_block().await?;
         let pools = self.pools.read().await;
         
         let pool_list: Vec<LendingPool> = pools.values()
@@ -1533,10 +1538,10 @@ impl LendingProtocol {
             })
             .collect();
         
-        PoolListResponse {
+        Ok(PoolListResponse {
             count: pool_list.len(),
             pools: pool_list,
-        }
+        })
     }
     
     // ===== Supply & Borrow =====
@@ -1556,7 +1561,7 @@ impl LendingProtocol {
             return Err("Amount must be greater than zero".to_string());
         }
 
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
 
@@ -1666,7 +1671,7 @@ impl LendingProtocol {
             return Err("Amount must be greater than zero".to_string());
         }
 
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
 
@@ -1757,7 +1762,7 @@ impl LendingProtocol {
             return Err("Amount must be greater than zero".to_string());
         }
 
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let min_hf = self.params.read().await.liquidation_threshold;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
@@ -1874,7 +1879,7 @@ impl LendingProtocol {
             return Err("Amount must be greater than zero".to_string());
         }
 
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
 
@@ -1955,7 +1960,7 @@ impl LendingProtocol {
             return Err("Amount must be greater than zero".to_string());
         }
 
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let min_hf = self.params.read().await.liquidation_threshold;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
@@ -2033,7 +2038,7 @@ impl LendingProtocol {
             return Err("Amount must be greater than zero".to_string());
         }
 
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
 
@@ -2194,7 +2199,7 @@ impl LendingProtocol {
             ));
         }
 
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let mut pool = {
             let pools = self.pools.read().await;
             pools
@@ -2426,7 +2431,7 @@ impl LendingProtocol {
             return Err("Self-liquidation is not allowed".to_string());
         }
         let debt_asset = canonical_asset(&req.asset)?;
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let params = *self.params.read().await;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
@@ -2669,7 +2674,7 @@ impl LendingProtocol {
     // ===== User Position =====
     
     pub async fn get_position(&self, user: &str) -> Result<PositionResponse, String> {
-        let current_block = self.current_block().await;
+        let current_block = self.current_block().await?;
         let pools = self.pools.read().await;
         let positions = self.positions.read().await;
 
@@ -3678,7 +3683,7 @@ mod tests {
         // Restore fully replaces; bad snapshot rejected, state unchanged.
         let empty = LendingProtocol::new(state.clone()).snapshot().await;
         lending2.restore(empty).await.unwrap();
-        assert_eq!(lending2.list_pools().await.count, 0);
+        assert_eq!(lending2.list_pools().await.unwrap().count, 0);
         let before = lending.snapshot().await;
         assert!(lending.restore(json!({"v": 99})).await.is_err());
         assert_eq!(lending.snapshot().await, before);
