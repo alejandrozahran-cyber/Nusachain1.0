@@ -36,8 +36,10 @@
 //! transaction (always rolled back for speculation; commit-or-
 //! nothing for apply, crash-safe). Pending module ops/receipts
 //! persist in Postgres and recovered ops are re-gossiped. Validator
-//! set = static VALIDATORS plus staked >= MIN_VALIDATOR_STAKE
-//! (default 1 NUSA = 1_000_000_000_000 units), suspended excluded,
+//! set = static VALIDATORS merged with staked >= MIN_VALIDATOR_STAKE
+//! (batch 22 default 1000 NUSA = 1_000_000_000_000_000 units;
+//! static set is only replaced once >= 4 stakers and at least as
+//! many stakers as static validators qualify), suspended excluded,
 //! taking effect at EPOCH_BLOCKS boundaries (default 100).
 //! Phase 6: quorum is stake-weighted (`bft::vote_tally`, threshold
 //! floor(2*total/3)+1) using weights + suspended set snapshotted
@@ -45,7 +47,12 @@
 //! stakes mid-epoch. Epoch 0 and all-equal weights fall back to
 //! the phase 3-5 ceil(2n/3) count quorum. `GET /p2p/status`
 //! exposes `validator_weights`, `suspended_validators`,
-//! `weighted_quorum`, `total_weight`, `quorum_threshold_weight`.
+//! `weighted_quorum`, `total_weight`, `quorum_threshold_weight`,
+//! plus batch-22 `config_hash` / `min_block_time_secs`.
+//! Batch 22: consensus minimum block time (env
+//! `NUSA_MIN_BLOCK_TIME_SECS`, default 12s, production floor 6s)
+//! bounds emission; the hello handshake carries a config hash
+//! over consensus parameters and mismatched peers are rejected.
 //! Test-only: NUSA_TAMPER_POST_STATE_HASH=1 makes this node propose
 //! a wrong post-state hash; NUSA_FAIL_APPLY_AT injects apply
 //! failures; NUSA_CRASH_APPLY_AT / NUSA_PAUSE_APPLY_AT inject
@@ -103,6 +110,78 @@ pub const MAX_KNOWN_PEERS: usize = 512;
 pub const SNAPSHOT_CHUNK_BYTES: usize = 512 * 1024;
 pub const MAX_SNAPSHOT_CHUNKS: usize = 64;
 pub const FAST_SYNC_LAG_THRESHOLD: u64 = 50;
+/// Batch 22: default consensus minimum block time. TOKENOMICS
+/// assumes 2 min/block (reward 50 NUSA, era 190k blocks); 12s is
+/// the interim conservative parameter pending Zahran's block-time
+/// decision — it bounds emission to <= 7_200 blocks/day
+/// (<= 360_000 NUSA/day in era 0, vs ~4.32M/day at ~1 block/s)
+/// while keeping per-block capacity (2_500 txs) far above the
+/// measured ~149 finalized TPS. Raise toward 120s to match
+/// TOKENOMICS exactly; that is a config-hash change (all peers
+/// must agree) and should be set before genesis/public testnet.
+pub const DEFAULT_MIN_BLOCK_TIME_SECS: i64 = 12;
+/// Batch 22: production/mainnet (and public testnet) fail-closed
+/// floor for `NUSA_MIN_BLOCK_TIME_SECS`: env values below this
+/// are clamped up, never honoured. Dev (no production network
+/// markers) may override lower, including in tests.
+pub const PRODUCTION_MIN_BLOCK_TIME_FLOOR_SECS: i64 = 6;
+/// Batch 22: default minimum validator stake, 1000 NUSA in base
+/// units (matches validator-kit). Env `MIN_VALIDATOR_STAKE`
+/// overrides in dev; production clamps below-default values up.
+pub const DEFAULT_MIN_VALIDATOR_STAKE: u128 = 1_000_000_000_000_000;
+/// Batch 22: minimum number of eligible stakers before the
+/// stake-derived set may replace the static VALIDATORS set (and
+/// it must also be at least the static set size). Below that,
+/// static + stakers are merged, so 1 staker cannot take over.
+pub const MIN_STAKERS_TO_REPLACE_STATIC: usize = 4;
+
+/// Production-like network markers for batch-22 parameter floors:
+/// `NUSA_NETWORK=mainnet|testnet` or `NUSA_PRODUCTION=true|1`.
+/// (Non-empty VALIDATORS alone is not production here, so a local
+/// dev BFT network can still override parameters; the config
+/// hash handshake keeps every peer on identical values.)
+pub fn production_network(get: &impl Fn(&str) -> Option<String>) -> bool {
+    get("NUSA_NETWORK")
+        .map(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("mainnet") || v.eq_ignore_ascii_case("testnet")
+        })
+        .unwrap_or(false)
+        || get("NUSA_PRODUCTION")
+            .map(|v| {
+                let v = v.trim();
+                v.eq_ignore_ascii_case("true") || v == "1"
+            })
+            .unwrap_or(false)
+}
+
+/// Resolve `NUSA_MIN_BLOCK_TIME_SECS`: default 12s; production
+/// clamps to the 6s floor (fail-closed); dev may go lower (>= 0,
+/// timestamps must still strictly increase).
+pub fn resolve_min_block_time_secs(raw: Option<&str>, production: bool) -> i64 {
+    let v = raw
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(DEFAULT_MIN_BLOCK_TIME_SECS)
+        .max(0);
+    if production {
+        v.max(PRODUCTION_MIN_BLOCK_TIME_FLOOR_SECS)
+    } else {
+        v
+    }
+}
+
+/// Resolve `MIN_VALIDATOR_STAKE`: default 1000 NUSA; production
+/// clamps below-default values up to the default.
+pub fn resolve_min_validator_stake(raw: Option<&str>, production: bool) -> u128 {
+    let v = raw
+        .and_then(|v| v.trim().parse::<u128>().ok())
+        .unwrap_or(DEFAULT_MIN_VALIDATOR_STAKE);
+    if production {
+        v.max(DEFAULT_MIN_VALIDATOR_STAKE)
+    } else {
+        v
+    }
+}
 
 pub fn max_txs_per_block() -> usize {
     std::env::var("MAX_TXS_PER_BLOCK")
@@ -186,6 +265,11 @@ enum P2pMessage {
         challenge: String,
         #[serde(default)]
         listen_addr: Option<String>,
+        /// Batch 22: consensus config hash (see
+        /// `ConsensusConfig::config_hash`). Empty = pre-batch-22
+        /// peer; rejected like a mismatch (fail-closed).
+        #[serde(default)]
+        config_hash: String,
     },
     HelloAuth {
         challenge: String,
@@ -254,8 +338,14 @@ pub struct ConsensusConfig {
     pub epoch_blocks: u64,
     /// Phase 5: minimum locked stake (base units) to join the
     /// active set at an epoch boundary. Env MIN_VALIDATOR_STAKE,
-    /// default 1 NUSA.
+    /// batch-22 default 1000 NUSA (production floor = default).
     pub min_validator_stake: u128,
+    /// Batch 22: consensus minimum block time in seconds. A
+    /// proposal/block timestamp must be >= parent + this, and an
+    /// honest proposer waits until wall-clock reaches that bound.
+    /// Env NUSA_MIN_BLOCK_TIME_SECS, default 12, production
+    /// floor 6 (see resolve_min_block_time_secs).
+    pub min_block_time_secs: i64,
     /// Phase 5 test-only: propose a wrong post-state hash.
     pub tamper_post_state_hash: bool,
     /// Maximum total inbound P2P connections.
@@ -347,10 +437,14 @@ impl ConsensusConfig {
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|v| *v > 0)
                 .unwrap_or(100),
-            min_validator_stake: std::env::var("MIN_VALIDATOR_STAKE")
-                .ok()
-                .and_then(|v| v.trim().parse::<u128>().ok())
-                .unwrap_or(1_000_000_000_000),
+            min_validator_stake: resolve_min_validator_stake(
+                std::env::var("MIN_VALIDATOR_STAKE").ok().as_deref(),
+                production_network(&|k| std::env::var(k).ok()),
+            ),
+            min_block_time_secs: resolve_min_block_time_secs(
+                std::env::var("NUSA_MIN_BLOCK_TIME_SECS").ok().as_deref(),
+                production_network(&|k| std::env::var(k).ok()),
+            ),
             tamper_post_state_hash: std::env::var("NUSA_TAMPER_POST_STATE_HASH")
                 .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
@@ -382,6 +476,63 @@ impl ConsensusConfig {
             Some(addr) => self.validators.contains(&addr),
             None => false,
         }
+    }
+
+    /// Batch 22: canonical hash binding every consensus-relevant
+    /// parameter that used to live only in env: chain id, genesis
+    /// hash, static validator set (ordered), epoch length, min
+    /// validator stake, max active validators, min block time,
+    /// auth window, block limits (txs/ops/bytes), governance
+    /// quorum, executor mode and UBI operator-verify flag.
+    /// Exchanged in the hello handshake and exposed in
+    /// `/p2p/status`; a peer whose hash differs (or is empty,
+    /// pre-batch-22) is rejected before authentication completes,
+    /// so parameter divergence is detected at connect time
+    /// instead of as a later state-hash halt. Env-derived values
+    /// are normalized exactly as their consumers parse them.
+    pub fn config_hash(&self) -> String {
+        self.config_hash_with(&|k| std::env::var(k).ok())
+    }
+
+    pub fn config_hash_with(&self, get: &impl Fn(&str) -> Option<String>) -> String {
+        let governance_quorum = get("GOVERNANCE_QUORUM")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|v| *v >= 0)
+            .unwrap_or(1);
+        // Canonical executor mode, mirroring ExecutorMode::parse
+        // + as_str (aliases hash identically; unknown = sequential).
+        let executor_raw = get("NUSA_EXECUTOR_MODE")
+            .map(|v| v.trim().to_ascii_lowercase());
+        let executor_mode = match executor_raw.as_deref() {
+            Some("block-stm" | "block_stm" | "blockstm") => "block-stm",
+            Some("block-stm-optimized" | "block_stm_optimized") => "block-stm-optimized",
+            Some(m @ ("parallel" | "batched" | "fast" | "mega" | "extreme")) => m,
+            _ => "sequential",
+        };
+        // Mirrors state.rs ubi_claim: only "true" enables it.
+        let ubi_require_operator_verify = get("UBI_REQUIRE_OPERATOR_VERIFY")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let mut material = String::from("nusa-consensus-config:v1\n");
+        material.push_str(&format!("chain_id={}\n", crate::core::nusa_tx::active_chain_id()));
+        material.push_str(&format!("genesis_hash={}\n", genesis_block_hash()));
+        material.push_str(&format!("validators={}\n", self.validators.join(",")));
+        material.push_str(&format!("epoch_blocks={}\n", self.epoch_blocks));
+        material.push_str(&format!("min_validator_stake={}\n", self.min_validator_stake));
+        material.push_str(&format!("max_active_validators={}\n", self.max_active_validators));
+        material.push_str(&format!("min_block_time_secs={}\n", self.min_block_time_secs));
+        material.push_str(&format!("auth_window_secs={}\n", self.auth_window_secs));
+        material.push_str(&format!("max_txs_per_block={}\n", max_txs_per_block()));
+        material.push_str(&format!("max_ops_per_block={}\n", max_ops_per_block()));
+        material.push_str(&format!("max_block_bytes={}\n", max_block_bytes()));
+        material.push_str(&format!("governance_quorum={}\n", governance_quorum));
+        material.push_str(&format!("executor_mode={}\n", executor_mode));
+        material.push_str(&format!(
+            "ubi_require_operator_verify={}\n",
+            ubi_require_operator_verify
+        ));
+        use sha2::{Digest, Sha256};
+        format!("0x{:x}", Sha256::digest(material.as_bytes()))
     }
 }
 
@@ -1183,6 +1334,8 @@ impl P2pNode {
             "epoch": next_height / self.config.epoch_blocks.max(1),
             "epoch_blocks": self.config.epoch_blocks,
             "min_validator_stake": self.config.min_validator_stake.to_string(),
+            "min_block_time_secs": self.config.min_block_time_secs,
+            "config_hash": self.config.config_hash(),
             "peers_connected": self.peer_count().await,
             "height": tip.as_ref().map(|t| t.height),
             "tip_hash": tip.as_ref().map(|t| t.hash.clone()),
@@ -1437,6 +1590,7 @@ impl P2pNode {
             pubkey: format!("0x{}", hex::encode(self.identity_key.verifying_key().to_bytes())),
             challenge: local_challenge,
             listen_addr,
+            config_hash: self.config.config_hash(),
         }
     }
 
@@ -1508,12 +1662,23 @@ impl P2pNode {
                             pubkey,
                             challenge,
                             listen_addr,
+                            config_hash,
                         } => {
                             if genesis_hash != genesis_block_hash() {
                                 return Err(format!(
                                     "genesis mismatch (peer {} != ours {})",
                                     genesis_hash,
                                     genesis_block_hash()
+                                ));
+                            }
+                            // Batch 22: reject peers on different
+                            // consensus parameters (or pre-batch-22
+                            // peers with no hash) at handshake time.
+                            if config_hash != self.config.config_hash() {
+                                return Err(format!(
+                                    "consensus config mismatch (peer {} != ours {});                                      align epoch/min-stake/quorum/executor/UBI/block-limit/min-block-time env",
+                                    if config_hash.is_empty() { "<none>".to_string() } else { config_hash },
+                                    self.config.config_hash()
                                 ));
                             }
                             if challenge.trim().len() < 16 {
@@ -1909,6 +2074,7 @@ impl P2pNode {
             proposal.timestamp,
             tip.ts,
             chrono::Utc::now().timestamp(),
+            self.config.min_block_time_secs,
         ) {
             eprintln!("⚠️ Rejecting proposal h{}: {}", proposal.height, e);
             return;
@@ -2556,8 +2722,17 @@ impl P2pNode {
 
             let my_addr = self.config.my_address();
             let proposer = proposer_for_weighted(&active, weights.as_ref(), &suspended, next_height, cs.round);
+            // Batch 22: minimum block time — do not propose a
+            // fresh block until wall-clock reaches
+            // tip_ts + min_block_time_secs. A locked valid
+            // proposal (re-proposal) keeps its original timestamp,
+            // which already satisfied the bound against the parent.
+            let min_block_time_reached = cs.valid_proposal.is_some()
+                || chrono::Utc::now().timestamp()
+                    >= tip.ts.saturating_add(self.config.min_block_time_secs.max(0));
             if cs.proposal.is_none()
                 && (mempool_size > 0 || cs.valid_proposal.is_some())
+                && min_block_time_reached
                 && my_addr.is_some()
                 && proposer.as_deref() == my_addr.as_deref()
                 && cs.proposed_in != Some((next_height, cs.round))
@@ -2889,11 +3064,15 @@ impl P2pNode {
             .await
             .map(|t| t.ts)
             .unwrap_or(0);
-        // C1-9: positive strictly monotonic proposal timestamp.
-        let timestamp = chrono::Utc::now()
-            .timestamp()
-            .max(tip_ts.saturating_add(1))
-            .max(1);
+        // C1-9 + batch 22: positive timestamp at least
+        // tip_ts + min_block_time_secs, and never future-dated to
+        // get there — if wall-clock has not reached the bound yet,
+        // propose nothing this round (consensus_tick also gates).
+        let now_ts = chrono::Utc::now().timestamp();
+        if now_ts < tip_ts.saturating_add(self.config.min_block_time_secs.max(0)) {
+            return Ok(None);
+        }
+        let timestamp = now_ts.max(tip_ts.saturating_add(1)).max(1);
         // Prune ops too old for the proposal timestamp bound voters enforce.
         let max_age = self.config.auth_window_secs + 900;
         let expired: Vec<ModuleOp> = module_ops
@@ -3071,6 +3250,7 @@ impl P2pNode {
                 payload.timestamp,
                 tip.ts,
                 chrono::Utc::now().timestamp(),
+                self.config.min_block_time_secs,
             )?;
             if payload.module_state_hash_prev.is_empty()
                 || payload.module_state_hash_post.is_empty()
@@ -3445,8 +3625,34 @@ pub fn select_top_n_validators(
     });
     eligible.truncate(max_active);
 
-    let mut set: Vec<String> = if !eligible.is_empty() {
+    // Batch 22 bootstrap rule: the stake-derived set replaces
+    // the static set only once at least
+    // MIN_STAKERS_TO_REPLACE_STATIC stakers qualify AND there are
+    // at least as many eligible stakers as (non-excluded) static
+    // validators. Below that threshold static + stakers merge
+    // (static first, env order; then stakers, stake order), so a
+    // single staker — even at the raised 1000 NUSA minimum — can
+    // never discard the static set and finalize alone. With no
+    // static set, eligible stakers are the set (dev/bootstrap).
+    let static_live: Vec<String> = static_genesis
+        .iter()
+        .filter(|v| !excluded.contains(v.as_str()))
+        .cloned()
+        .collect();
+    let stake_set_replaces_static = !static_live.is_empty()
+        && eligible.len() >= MIN_STAKERS_TO_REPLACE_STATIC
+        && eligible.len() >= static_live.len();
+    let mut set: Vec<String> = if stake_set_replaces_static || static_live.is_empty() {
         eligible.iter().map(|s| s.validator.clone()).collect()
+    } else if !eligible.is_empty() {
+        let mut merged = static_live.clone();
+        for s in &eligible {
+            if !merged.contains(&s.validator) {
+                merged.push(s.validator.clone());
+            }
+        }
+        merged.truncate(max_active);
+        merged
     } else {
         let mut fallback: Vec<String> = static_genesis
             .iter()
@@ -3518,6 +3724,7 @@ pub(crate) fn validate_proposal_timestamp(
     proposal_ts: i64,
     tip_ts: i64,
     now_ts: i64,
+    min_block_time_secs: i64,
 ) -> Result<(), String> {
     if proposal_ts <= 0 {
         return Err(format!("proposal timestamp {} must be positive", proposal_ts));
@@ -3526,6 +3733,17 @@ pub(crate) fn validate_proposal_timestamp(
         return Err(format!(
             "proposal timestamp {} must be strictly greater than tip timestamp {}",
             proposal_ts, tip_ts
+        ));
+    }
+    // Batch 22: consensus minimum block time (emission bound).
+    // Deterministic: depends only on parent + proposal timestamps
+    // and the config-hash-bound parameter, never on local clocks
+    // beyond the pre-existing future-drift bound below.
+    let earliest = tip_ts.saturating_add(min_block_time_secs.max(0));
+    if proposal_ts < earliest {
+        return Err(format!(
+            "proposal timestamp {} violates minimum block time {}s after tip timestamp {} (earliest {})",
+            proposal_ts, min_block_time_secs, tip_ts, earliest
         ));
     }
     if proposal_ts > now_ts.saturating_add(MAX_PROPOSAL_TIME_DRIFT_SECS) {
@@ -3566,6 +3784,7 @@ mod phase6_weights_tests {
                 auth_window_secs: 300,
                 epoch_blocks: 100,
                 min_validator_stake: 1_000,
+                min_block_time_secs: 1,
                 tamper_post_state_hash: false,
                 max_peers: MAX_P2P_PEERS,
                 max_peers_per_ip: MAX_P2P_PEERS_PER_IP,
@@ -3686,6 +3905,7 @@ mod wave2_p0_regression_tests {
                 auth_window_secs: 300,
                 epoch_blocks: 100,
                 min_validator_stake: 1_000,
+                min_block_time_secs: 1,
                 tamper_post_state_hash: false,
                 max_peers: MAX_P2P_PEERS,
                 max_peers_per_ip: MAX_P2P_PEERS_PER_IP,
@@ -4061,17 +4281,161 @@ mod wave2_p0_regression_tests {
         assert_eq!(node.module_mempool().size().await, 0);
     }
 
+
+    // ---- Batch 22 adversarial tests ----
+
+    fn stake_row(validator: &str, stake: u128) -> ValidatorStake {
+        ValidatorStake {
+            validator: validator.to_string(),
+            stake,
+            status: "active".to_string(),
+            updated_height: 1,
+            suspended_at_height: None,
+            jailed: false,
+            jailed_at_height: None,
+            signed_blocks_window: 0,
+            missed_blocks_window: 0,
+        }
+    }
+
+    #[test]
+    fn batch22_min_block_time_bounds_emission() {
+        // Default 12s, production floor 6s, dev override allowed.
+        assert_eq!(resolve_min_block_time_secs(None, false), 12);
+        assert_eq!(resolve_min_block_time_secs(None, true), 12);
+        assert_eq!(resolve_min_block_time_secs(Some("1"), true), 6);
+        assert_eq!(resolve_min_block_time_secs(Some("0"), true), 6);
+        assert_eq!(resolve_min_block_time_secs(Some("1"), false), 1);
+        assert_eq!(resolve_min_block_time_secs(Some("120"), true), 120);
+        assert_eq!(resolve_min_block_time_secs(Some("junk"), true), 12);
+        // A block 1s after its parent is rejected at the default;
+        // exactly parent+12 is the earliest valid timestamp, so
+        // era-0 emission is bounded to 50 NUSA per >=12s.
+        let tip = 1_700_000_000;
+        assert!(validate_proposal_timestamp(tip + 1, tip, tip + 1, 12).is_err());
+        assert!(validate_proposal_timestamp(tip + 11, tip, tip + 11, 12).is_err());
+        assert!(validate_proposal_timestamp(tip + 12, tip, tip + 12, 12).is_ok());
+        // Even a future-dated proposal cannot beat the bound for
+        // long: drift cap keeps it within 60s of wall clock.
+        assert!(validate_proposal_timestamp(tip + 12, tip, tip - 100, 12).is_err());
+    }
+
+    #[test]
+    fn batch22_min_validator_stake_default_and_production_floor() {
+        assert_eq!(resolve_min_validator_stake(None, false), 1_000_000_000_000_000);
+        // 1 NUSA in production is clamped up to 1000 NUSA.
+        assert_eq!(
+            resolve_min_validator_stake(Some("1000000000000"), true),
+            1_000_000_000_000_000
+        );
+        assert_eq!(resolve_min_validator_stake(Some("1000"), false), 1_000);
+    }
+
+    #[test]
+    fn batch22_single_staker_cannot_discard_static_set() {
+        let static_set = vec![
+            "nusa1static_a".to_string(),
+            "nusa1static_b".to_string(),
+            "nusa1static_c".to_string(),
+        ];
+        // Attacker stakes exactly the new minimum (1000 NUSA).
+        let stakes = vec![stake_row("nusa1attacker", DEFAULT_MIN_VALIDATOR_STAKE)];
+        let (set, weights, _) =
+            select_top_n_validators(&stakes, &static_set, DEFAULT_MIN_VALIDATOR_STAKE, 50);
+        assert_eq!(set.len(), 4, "static set must survive 1 staker: {:?}", set);
+        for v in &static_set {
+            assert!(set.contains(v));
+        }
+        assert!(set.contains(&"nusa1attacker".to_string()));
+        // Attacker weight capped at 1/3 of effective total even
+        // though static validators only carry base weight.
+        let total: u128 = weights.values().sum();
+        assert!(weights["nusa1attacker"] * 3 <= total);
+        // 1 NUSA staker is not even eligible at the new default.
+        let stakes = vec![stake_row("nusa1attacker", 1_000_000_000_000)];
+        let (set, _, _) =
+            select_top_n_validators(&stakes, &static_set, DEFAULT_MIN_VALIDATOR_STAKE, 50);
+        assert_eq!(set, static_set);
+        // Replacement only at >=4 stakers and >= static count.
+        let stakes: Vec<ValidatorStake> = (0..4)
+            .map(|i| stake_row(&format!("nusa1staker{}", i), DEFAULT_MIN_VALIDATOR_STAKE))
+            .collect();
+        let (set, _, _) =
+            select_top_n_validators(&stakes, &static_set, DEFAULT_MIN_VALIDATOR_STAKE, 50);
+        assert_eq!(set.len(), 4);
+        assert!(!set.contains(&"nusa1static_a".to_string()));
+        // 4 stakers do not replace a larger static set.
+        let big_static: Vec<String> = (0..10).map(|i| format!("nusa1static{}", i)).collect();
+        let (set, _, _) =
+            select_top_n_validators(&stakes, &big_static, DEFAULT_MIN_VALIDATOR_STAKE, 50);
+        assert_eq!(set.len(), 14);
+    }
+
+    #[test]
+    fn batch22_config_hash_detects_parameter_mismatch() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let node = mk_node(state, vec![val_addr(1), val_addr(2)], None, "cfg");
+        let base = node.config().clone();
+        let no_env = |_: &str| -> Option<String> { None };
+        let h = base.config_hash_with(&no_env);
+        assert_eq!(h, base.clone().config_hash_with(&no_env));
+        // Each bound parameter changes the hash.
+        let mut other = base.clone();
+        other.min_block_time_secs = 6;
+        assert_ne!(h, other.config_hash_with(&no_env));
+        let mut other = base.clone();
+        other.epoch_blocks = 50;
+        assert_ne!(h, other.config_hash_with(&no_env));
+        let mut other = base.clone();
+        other.min_validator_stake = 1_000_000_000_000;
+        assert_ne!(h, other.config_hash_with(&no_env));
+        let mut other = base.clone();
+        other.validators = vec![val_addr(2), val_addr(1)];
+        assert_ne!(h, other.config_hash_with(&no_env));
+        // Env-bound parameters: governance quorum, executor, UBI.
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "GOVERNANCE_QUORUM" => Some("5".to_string()),
+                _ => None,
+            }
+        };
+        assert_ne!(h, base.config_hash_with(&env));
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "NUSA_EXECUTOR_MODE" => Some("parallel".to_string()),
+                _ => None,
+            }
+        };
+        assert_ne!(h, base.config_hash_with(&env));
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "UBI_REQUIRE_OPERATOR_VERIFY" => Some("true".to_string()),
+                _ => None,
+            }
+        };
+        assert_ne!(h, base.config_hash_with(&env));
+        // Aliases/defaults normalize identically.
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "NUSA_EXECUTOR_MODE" => Some("seq".to_string()),
+                "GOVERNANCE_QUORUM" => Some("1".to_string()),
+                _ => None,
+            }
+        };
+        assert_eq!(h, base.config_hash_with(&env));
+    }
+
     #[tokio::test]
     async fn c1_9_and_h1_1_proposal_timestamp_and_empty_state_hash_rejected() {
         let now = chrono::Utc::now().timestamp().max(1_000);
-        assert!(validate_proposal_timestamp(0, 0, now).is_err());
-        assert!(validate_proposal_timestamp(-5, 0, now).is_err());
-        assert!(validate_proposal_timestamp(100, 100, now).is_err());
-        assert!(validate_proposal_timestamp(99, 100, now).is_err());
+        assert!(validate_proposal_timestamp(0, 0, now, 1).is_err());
+        assert!(validate_proposal_timestamp(-5, 0, now, 1).is_err());
+        assert!(validate_proposal_timestamp(100, 100, now, 1).is_err());
+        assert!(validate_proposal_timestamp(99, 100, now, 1).is_err());
         assert!(
-            validate_proposal_timestamp(now + MAX_PROPOSAL_TIME_DRIFT_SECS + 10, 0, now).is_err()
+            validate_proposal_timestamp(now + MAX_PROPOSAL_TIME_DRIFT_SECS + 10, 0, now, 1).is_err()
         );
-        assert!(validate_proposal_timestamp(now, 100, now).is_ok());
+        assert!(validate_proposal_timestamp(now, 100, now, 1).is_ok());
 
         let state = Arc::new(WorldState::new_in_memory());
         let vals = vec![val_addr(1), val_addr(2), val_addr(3)];
@@ -4344,6 +4708,7 @@ mod wave2_p0_regression_tests {
             auth_window_secs: 300,
             epoch_blocks: 100,
             min_validator_stake: 1_000,
+                min_block_time_secs: 1,
             tamper_post_state_hash: false,
             max_peers: MAX_P2P_PEERS,
             max_peers_per_ip: MAX_P2P_PEERS_PER_IP,

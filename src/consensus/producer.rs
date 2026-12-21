@@ -68,10 +68,12 @@ impl BlockProducer {
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|v| *v > 0)
                 .unwrap_or(100),
-            min_validator_stake: std::env::var("MIN_VALIDATOR_STAKE")
-                .ok()
-                .and_then(|v| v.trim().parse::<u128>().ok())
-                .unwrap_or(1_000_000_000_000),
+            // Batch 22: same resolution (default 1000 NUSA,
+            // production floor) as ConsensusConfig.
+            min_validator_stake: crate::consensus::p2p::resolve_min_validator_stake(
+                std::env::var("MIN_VALIDATOR_STAKE").ok().as_deref(),
+                crate::consensus::p2p::production_network(&|k| std::env::var(k).ok()),
+            ),
             batch: BatchConfig::from_env(),
         }
     }

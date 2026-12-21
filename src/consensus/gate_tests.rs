@@ -149,6 +149,7 @@ fn make_replica(idx: usize, validators: &[String]) -> Replica {
             // Stay in epoch 0 for these heights: equal-weight quorum.
             epoch_blocks: 1_000,
             min_validator_stake: 1_000,
+            min_block_time_secs: 1,
             tamper_post_state_hash: false,
             max_peers: MAX_P2P_PEERS,
             max_peers_per_ip: MAX_P2P_PEERS_PER_IP,
@@ -1610,17 +1611,17 @@ async fn gate1_diverged_replica_and_tampered_payload_rejected() {
 // apply_block_payload weighted quorum):
 // - identical epoch snapshot (set order, weights, suspended) and
 //   identical state root on all 10 replicas at every height;
-// - weight-majority/count-minority finalizes (4 validators, weight
-//   70; later 2 validators, weight 145/200);
+// - weight-majority/count-minority finalizes (5 validators, capped
+//   weight 65/90; later 4 validators, capped weight 107.5/142.5);
 // - count-majority/weight-minority cannot finalize (9 of 10 online
-//   but whale offline = weight 60 < 67: offline heavy validator
+//   but whale offline = weight 60 < 61: offline heavy validator
 //   halts safely, state untouched);
 // - precommits bound to a wrong post-state hash do not count
 //   toward the weighted quorum at apply (batch-20 fix);
 // - framed/invented last_commit_signers are rejected at apply:
 //   the signer list must be backed by carried prev precommits
 //   forming a prev-height quorum (batch-20 fix);
-// - minority-weight equivocation (weight 30 < 1/3) cannot finalize
+// - minority-weight equivocation (weight 30 = 1/3 capped) cannot finalize
 //   a conflicting block, evidence is detected, and the worst
 //   honest split still leaves the conflict below threshold;
 // - mid-epoch stake changes only take effect at the next epoch.
@@ -1649,6 +1650,7 @@ fn make_replica_epoch(idx: usize, validators: &[String], epoch_blocks: u64) -> R
             auth_window_secs: 300,
             epoch_blocks,
             min_validator_stake: 1_000,
+            min_block_time_secs: 1,
             tamper_post_state_hash: false,
             max_peers: MAX_P2P_PEERS,
             max_peers_per_ip: MAX_P2P_PEERS_PER_IP,
@@ -2008,18 +2010,21 @@ async fn gate_weighted_epoch_execution_end_to_end() {
     .await;
 
     // Epoch-1 snapshot identical everywhere: whale first (stake
-    // desc), weights exactly the staked amounts, none suspended.
+    // desc), weights = staked amounts with the batch-22 1/3
+    // effective cap applied (whale 40 -> 30, total 90), none
+    // suspended.
     let (active_e1, weights_e1, suspended_e1) = agreed_epoch(&replicas, 3).await;
     assert_eq!(active_e1[0], validators[0], "whale heads epoch-1 set");
     assert_eq!(active_e1.len(), N);
     assert!(suspended_e1.is_empty());
     let weights_e1 = weights_e1.expect("epoch 1 must be weighted");
     for i in 0..N {
-        assert_eq!(weights_e1[&validators[i]], STAKES[i] * STAKE_UNIT);
+        let expected = if i == 0 { 30 } else { STAKES[i] } * STAKE_UNIT;
+        assert_eq!(weights_e1[&validators[i]], expected);
     }
-    // Threshold is in base units: floor(2*100e9/3)+1, so weight
-    // 70 units clears it and 60 units does not.
-    assert_eq!(weighted_quorum_threshold(100 * STAKE_UNIT), 66_666_666_667);
+    // Threshold over capped total 90: floor(2*90e9/3)+1, so
+    // weight 65 units clears it and 60 units does not.
+    assert_eq!(weighted_quorum_threshold(90 * STAKE_UNIT), 60_000_000_001);
     for replica in &replicas {
         let record = replica
             .state
@@ -2063,10 +2068,11 @@ async fn gate_weighted_epoch_execution_end_to_end() {
     }
 
     // h3 (epoch 1, weighted): only weight-majority validators vote
-    // (whale + three 10s = 70 >= 67, count 4-5 of 10) and v9 stakes
-    // +100 mid-epoch. Finalizes on weight, not count.
+    // (capped whale 30 + three 10s + one 5 = 65 >= 61, count 5-6
+    // of 10) and v9 stakes +100 mid-epoch. Finalizes on weight,
+    // not count.
     let proposer3 = weighted_proposer_idx(&replicas, &validators, 3).await;
-    let mut voters3 = vec![0usize, 1, 2, 3];
+    let mut voters3 = vec![0usize, 1, 2, 3, 4];
     if !voters3.contains(&proposer3) {
         voters3.push(proposer3);
     }
@@ -2089,7 +2095,7 @@ async fn gate_weighted_epoch_execution_end_to_end() {
     // h4 negatives before the genuine block:
     // (a) framed last_commit_signers (one honest h3 signer omitted)
     //     rejected at apply even with a full weighted quorum;
-    // (b) 9-of-10 precommits without the whale (weight 60 < 67)
+    // (b) 9-of-10 precommits without the whale (weight 60 < 61)
     //     cannot finalize — offline heavy validator halts safely;
     // (c) full-weight precommits bound to a wrong post-state hash
     //     do not count (certified tally at apply).
@@ -2160,8 +2166,8 @@ async fn gate_weighted_epoch_execution_end_to_end() {
         .await
         .unwrap_err();
     assert!(err.contains("insufficient precommit quorum"), "{}", err);
-    // (a) framed signers: claim only the whale signed h3 (weight
-    // 40 < threshold) — carried votes cannot reach prev quorum.
+    // (a) framed signers: claim only the whale signed h3 (capped
+    // weight 30 < threshold) — carried votes cannot reach prev quorum.
     let framed_signers: Vec<String> = vec![validators[0].clone()];
     let framed = build_proposal_weighted(
         &replicas,
@@ -2255,7 +2261,7 @@ async fn gate_weighted_epoch_execution_end_to_end() {
     assert_eq!(state_hash(&replicas[0]).await, hash_before4);
 
     // Genuine h4: snapshot isolation — v9's live stake is 105 but
-    // epoch-1 weights/threshold are still 100/67.
+    // epoch-1 capped weights/threshold are still 90/61.
     let (_active4, weights4, _susp4) = agreed_epoch(&replicas, 4).await;
     assert_eq!(weights4.as_ref().unwrap()[&validators[9]], 5 * STAKE_UNIT);
     let (_p, _payload, signers4, active4) = run_weighted_height(
@@ -2273,9 +2279,10 @@ async fn gate_weighted_epoch_execution_end_to_end() {
     .await;
 
     // h5 equivocation: Byzantine static {3,4,5,6,7} = weight 30
-    // (< 1/3) double-precommit a conflicting block B. Honest weight
-    // 70 finalizes A; B reaches only 30 and cannot apply. Worst
-    // honest split (whale alone for A, rest for B) is 70 vs 60.
+    // (1/3 of capped total 90) double-precommit a conflicting
+    // block B. Honest+Byzantine weight 90 finalizes A; B reaches
+    // only 30 and cannot apply. Worst honest split (whale alone
+    // for A, rest for B) is 60 vs 60 — neither reaches 61.
     let txs5 = height_txs(5, &mut sequences);
     let proposal_a = build_proposal_weighted(
         &replicas,
@@ -2347,9 +2354,9 @@ async fn gate_weighted_epoch_execution_end_to_end() {
     );
     assert!(tally_b.weighted && !tally_b.quorum_reached);
     assert_eq!(tally_b.weight, 30 * STAKE_UNIT);
-    assert_eq!(tally_b.threshold_weight, 66_666_666_667);
-    // Worst honest split cannot put both over threshold:
-    // A = whale(40)+byz(30) = 70, B = rest(30)+byz(30) = 60.
+    assert_eq!(tally_b.threshold_weight, 60_000_000_001);
+    // Worst honest split cannot put either over threshold:
+    // A = capped whale(30)+byz(30) = 60, B = rest(30)+byz(30) = 60.
     let mut split_a = votes_for(
         &[0],
         VotePhase::Precommit,
@@ -2370,8 +2377,8 @@ async fn gate_weighted_epoch_execution_end_to_end() {
     split_b.extend(pre_b.iter().cloned());
     let ta = vote_tally_certified(&split_a, &active5, weights5.as_ref(), &suspended5, VotePhase::Precommit, 5, 0, &proposal_a.block_hash, Some(&proposal_a.module_state_hash_post));
     let tb = vote_tally_certified(&split_b, &active5, weights5.as_ref(), &suspended5, VotePhase::Precommit, 5, 0, &proposal_b.block_hash, Some(&proposal_b.module_state_hash_post));
-    assert!(ta.quorum_reached && !tb.quorum_reached);
-    assert_eq!(ta.weight, 70 * STAKE_UNIT);
+    assert!(!ta.quorum_reached && !tb.quorum_reached);
+    assert_eq!(ta.weight, 60 * STAKE_UNIT);
     assert_eq!(tb.weight, 60 * STAKE_UNIT);
     // Evidence: tracker flags every Byzantine double-precommit.
     let mut tracker = VoteTracker::new();
@@ -2438,20 +2445,21 @@ async fn gate_weighted_epoch_execution_end_to_end() {
     let mut signers5 = validators.clone();
     signers5.sort();
 
-    // Epoch 2 snapshot now reflects v9's mid-epoch stake: total
-    // 200, threshold 134, v9 (105) heads the set.
+    // Epoch 2 snapshot now reflects v9's mid-epoch stake, capped
+    // at 1/3 of effective total: v9 105 -> 47.5, total 142.5,
+    // threshold 95, v9 heads the set.
     let (active_e2, weights_e2, _susp_e2) = agreed_epoch(&replicas, 6).await;
     assert_eq!(active_e2[0], validators[9]);
     let weights_e2 = weights_e2.expect("epoch 2 weighted");
-    assert_eq!(weights_e2[&validators[9]], 105 * STAKE_UNIT);
+    assert_eq!(weights_e2[&validators[9]], 47_500_000_000);
     let total_e2: u128 = weights_e2.values().sum();
-    assert_eq!(total_e2, 200 * STAKE_UNIT);
-    assert_eq!(weighted_quorum_threshold(total_e2), 133_333_333_334);
+    assert_eq!(total_e2, 142_500_000_000);
+    assert_eq!(weighted_quorum_threshold(total_e2), 95_000_000_001);
 
-    // h6 (epoch 2): v9 + whale = 145 >= 134 finalizes with 2-3
-    // voters; identical state root everywhere.
+    // h6 (epoch 2): capped v9 + whale + two 10s = 107.5 >= 95
+    // finalizes with a count minority; identical state root.
     let proposer6 = weighted_proposer_idx(&replicas, &validators, 6).await;
-    let mut voters6 = vec![9usize, 0];
+    let mut voters6 = vec![9usize, 0, 1, 2];
     if !voters6.contains(&proposer6) {
         voters6.push(proposer6);
     }

@@ -975,14 +975,36 @@ pub fn unsuspend_cooldown_blocks() -> u64 {
 }
 
 /// Minimum locked stake to (re)join the active set / unsuspend.
-/// Env `MIN_VALIDATOR_STAKE`, default 1 NUSA — same env and
-/// default as `ConsensusConfig::min_validator_stake`; the two
-/// must agree or unsuspend and epoch derivation diverge.
+/// Env `MIN_VALIDATOR_STAKE`, batch-22 default 1000 NUSA
+/// (1_000_000_000_000_000 base units, production floor = default)
+/// — same env, default and floor as
+/// `ConsensusConfig::min_validator_stake`
+/// (`consensus::p2p::resolve_min_validator_stake`, mirrored here
+/// because core does not import consensus); the two must agree
+/// or unsuspend and epoch derivation diverge.
 pub fn min_validator_stake() -> u128 {
-    std::env::var("MIN_VALIDATOR_STAKE")
+    const DEFAULT_MIN_VALIDATOR_STAKE: u128 = 1_000_000_000_000_000;
+    let production = std::env::var("NUSA_NETWORK")
+        .map(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("mainnet") || v.eq_ignore_ascii_case("testnet")
+        })
+        .unwrap_or(false)
+        || std::env::var("NUSA_PRODUCTION")
+            .map(|v| {
+                let v = v.trim();
+                v.eq_ignore_ascii_case("true") || v == "1"
+            })
+            .unwrap_or(false);
+    let v = std::env::var("MIN_VALIDATOR_STAKE")
         .ok()
         .and_then(|v| v.trim().parse::<u128>().ok())
-        .unwrap_or(1_000_000_000_000)
+        .unwrap_or(DEFAULT_MIN_VALIDATOR_STAKE);
+    if production {
+        v.max(DEFAULT_MIN_VALIDATOR_STAKE)
+    } else {
+        v
+    }
 }
 
 /// Oracle deviation threshold, mirroring `rpc::oracle::

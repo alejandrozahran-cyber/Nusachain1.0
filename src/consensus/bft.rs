@@ -73,6 +73,59 @@ pub fn proposer_for(validators: &[String], height: u64, round: u64) -> Option<St
     Some(validators[index].clone())
 }
 
+/// Batch 22: cap every validator's effective voting weight at
+/// 1/3 of the total *effective* weight (fixed point), so no
+/// single validator can reach the >2/3 quorum alone whenever the
+/// active set has more than one member — regardless of stake
+/// concentration. Iteratively clamping to floor(total/3) reaches
+/// the fixed point deterministically (each pass strictly reduces
+/// the sum or is stable). Consequences, by arithmetic: with 2
+/// active validators both are capped to the smaller weight; with
+/// 3, any distribution collapses toward equal weights (max 1/3
+/// of total for 3 members is only feasible near-equal). A single
+/// active validator keeps its weight (bootstrap/dev sets of 1
+/// still finalize; see select_top_n_validators merge rule).
+pub fn cap_validator_weights(weights: &mut [u128]) {
+    // Zero-weight validators stay zero (never gain power from
+    // the cap); the cap applies among positive weights.
+    let positive: Vec<usize> = weights
+        .iter()
+        .enumerate()
+        .filter(|(_, &w)| w > 0)
+        .map(|(i, _)| i)
+        .collect();
+    if positive.len() <= 1 {
+        return;
+    }
+    if positive.len() == 2 {
+        // 1/3-of-total is infeasible for 2 positive weights;
+        // equalize to the smaller so neither reaches >2/3 alone
+        // and quorum needs both signers.
+        let m = positive.iter().map(|&i| weights[i]).min().unwrap_or(0);
+        for &i in &positive {
+            weights[i] = m;
+        }
+        return;
+    }
+    loop {
+        let total: u128 = weights.iter().fold(0u128, |a, &w| a.saturating_add(w));
+        if total == 0 {
+            return;
+        }
+        let cap = total / 3;
+        let mut changed = false;
+        for &i in &positive {
+            if weights[i] > cap {
+                weights[i] = cap;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
 /// Effective voting weights for `validators` under the same mode
 /// rules as [`vote_tally`]: `Some(weights)` only when weights are
 /// present, complete for every active (non-suspended) validator,
@@ -94,6 +147,10 @@ pub fn effective_weights(
         for v in &active {
             ws.push(*w.get(v)?);
         }
+        // Batch 22: cap before mode decision so weights_hash and
+        // proposer selection commit to the same capped weights
+        // vote_tally enforces.
+        cap_validator_weights(&mut ws);
         // Checked: a corrupt/huge epoch snapshot must fall back to
         // equal-weight exactly like vote_tally, never panic (debug)
         // or wrap (release) into a different mode than the tally.
@@ -1234,6 +1291,19 @@ pub fn weights_from_stakes(
         let w = by_addr.get(v.as_str()).copied().unwrap_or(base_weight);
         weights.insert(v.clone(), w);
     }
+    // Batch 22: epoch snapshots store capped effective weights
+    // (<= 1/3 of total effective), so a whale's stored weight
+    // already reflects the cap vote_tally re-enforces.
+    let active: Vec<String> = validators
+        .iter()
+        .filter(|v| !suspended.contains(*v))
+        .cloned()
+        .collect();
+    let mut ws: Vec<u128> = active.iter().map(|v| weights[v]).collect();
+    cap_validator_weights(&mut ws);
+    for (v, w) in active.iter().zip(ws) {
+        weights.insert(v.clone(), w);
+    }
     (weights, suspended)
 }
 
@@ -1313,6 +1383,9 @@ pub fn vote_tally_certified(
         for v in &active {
             ws.push(*w.get(*v)?);
         }
+        // Batch 22: defensive cap — even a pre-batch-22 or corrupt
+        // epoch snapshot cannot give one validator >1/3 effective.
+        cap_validator_weights(&mut ws);
         let total: u128 = ws.iter().try_fold(0u128, |acc, &x| acc.checked_add(x))?;
         let all_equal = ws.iter().all(|x| Some(x) == ws.first());
         if total == 0 || all_equal {
@@ -1374,7 +1447,11 @@ pub fn vote_tally_certified(
         total_weight,
         threshold_weight,
         weighted,
-        quorum_reached: !active.is_empty() && weight >= threshold_weight,
+        // Batch 22: with >1 active validator a quorum always
+        // needs at least 2 distinct signers, in every mode.
+        quorum_reached: !active.is_empty()
+            && weight >= threshold_weight
+            && (active.len() == 1 || seen.len() >= 2),
     }
 }
 
@@ -1439,6 +1516,9 @@ pub fn has_round_skip_quorum(
         for v in &active {
             ws.push(*w.get(*v)?);
         }
+        // Batch 22: defensive cap — even a pre-batch-22 or corrupt
+        // epoch snapshot cannot give one validator >1/3 effective.
+        cap_validator_weights(&mut ws);
         let total: u128 = ws.iter().try_fold(0u128, |acc, &x| acc.checked_add(x))?;
         let all_equal = ws.iter().all(|x| Some(x) == ws.first());
         if total == 0 || all_equal {
@@ -2105,30 +2185,75 @@ mod tests {
         assert_eq!(weighted_quorum_threshold(100), 67);
         assert_eq!(weighted_quorum_threshold(3), 3);
         assert_eq!(weighted_quorum_threshold(0), 1);
-        let v = validators3(); // seeds 1,2,3
-        let weights: ValidatorWeights = [(v[0].clone(), 60), (v[1].clone(), 20), (v[2].clone(), 20)]
-            .into_iter()
-            .collect();
+        // Batch 22: 4 validators, whale 60 of 100. The 1/3
+        // effective cap clamps the whale to 20 (total effective
+        // 60, threshold 41): whale alone and whale+one small
+        // cannot finalize; whale+two small can.
+        let v = vec![addr(1), addr(2), addr(3), addr(4)];
+        let weights: ValidatorWeights = [
+            (v[0].clone(), 60),
+            (v[1].clone(), 20),
+            (v[2].clone(), 10),
+            (v[3].clone(), 10),
+        ]
+        .into_iter()
+        .collect();
         let none_suspended = HashSet::new();
         let vote = |seed: u8, phase: VotePhase| sign_vote(&key(seed), phase, 10, 0, "abc123");
-        // Minority weight 20+20 = 40 < 67: cannot finalize even though
-        // it is 2 of 3 by count.
         let minority = vec![vote(2, VotePhase::Precommit), vote(3, VotePhase::Precommit)];
         let tally = vote_tally(&minority, &v, Some(&weights), &none_suspended, VotePhase::Precommit, 10, 0, "abc123");
         assert!(tally.weighted);
-        assert_eq!((tally.count, tally.weight, tally.total_weight, tally.threshold_weight), (2, 40, 100, 67));
+        assert_eq!((tally.count, tally.weight, tally.total_weight, tally.threshold_weight), (2, 30, 60, 41));
         assert!(!tally.quorum_reached);
-        // Whale alone 60 < 67: cannot finalize alone either.
+        // Whale alone (capped 20) cannot finalize.
         assert!(!has_weighted_quorum(&[vote(1, VotePhase::Precommit)], &v, Some(&weights), &none_suspended, VotePhase::Precommit, 10, 0, "abc123"));
-        // 60+20 = 80 >= 67: finalizes (prevote and precommit alike).
+        // Whale + two small = 20+20+10 = 50 >= 41: finalizes.
         for phase in [VotePhase::Prevote, VotePhase::Precommit] {
-            let pair = vec![vote(1, phase), vote(2, phase)];
-            assert!(has_weighted_quorum(&pair, &v, Some(&weights), &none_suspended, phase, 10, 0, "abc123"));
-            assert_eq!(count_valid_vote_weight(&pair, &v, Some(&weights), &none_suspended, phase, 10, 0, "abc123"), 80);
+            let trio = vec![vote(1, phase), vote(2, phase), vote(3, phase)];
+            assert!(has_weighted_quorum(&trio, &v, Some(&weights), &none_suspended, phase, 10, 0, "abc123"));
+            assert_eq!(count_valid_vote_weight(&trio, &v, Some(&weights), &none_suspended, phase, 10, 0, "abc123"), 50);
         }
         // Duplicate whale vote does not double-count weight.
         let dup = vec![vote(1, VotePhase::Precommit), vote(1, VotePhase::Precommit)];
-        assert_eq!(count_valid_vote_weight(&dup, &v, Some(&weights), &none_suspended, VotePhase::Precommit, 10, 0, "abc123"), 60);
+        assert_eq!(count_valid_vote_weight(&dup, &v, Some(&weights), &none_suspended, VotePhase::Precommit, 10, 0, "abc123"), 20);
+    }
+
+
+    #[test]
+    fn batch22_weight_cap_single_validator_never_finalizes_alone() {
+        // Extreme concentration: 99/1/1 collapses to equal
+        // effective weights; the whale alone is 1 of 3 by count.
+        let v = validators3();
+        let weights: ValidatorWeights = [(v[0].clone(), 99), (v[1].clone(), 1), (v[2].clone(), 1)]
+            .into_iter()
+            .collect();
+        let none_suspended = HashSet::new();
+        let whale = vec![sign_vote(&key(1), VotePhase::Precommit, 10, 0, "abc123")];
+        let tally = vote_tally(&whale, &v, Some(&weights), &none_suspended, VotePhase::Precommit, 10, 0, "abc123");
+        assert!(!tally.quorum_reached);
+        assert_eq!(tally.count, 1);
+        // Two validators: both capped to the smaller weight,
+        // quorum needs both signers.
+        let v2 = vec![addr(1), addr(2)];
+        let w2: ValidatorWeights = [(v2[0].clone(), 1_000), (v2[1].clone(), 1)]
+            .into_iter()
+            .collect();
+        let tally = vote_tally(&whale, &v2, Some(&w2), &none_suspended, VotePhase::Precommit, 10, 0, "abc123");
+        assert!(!tally.quorum_reached);
+        let both = vec![
+            sign_vote(&key(1), VotePhase::Precommit, 10, 0, "abc123"),
+            sign_vote(&key(2), VotePhase::Precommit, 10, 0, "abc123"),
+        ];
+        assert!(vote_tally(&both, &v2, Some(&w2), &none_suspended, VotePhase::Precommit, 10, 0, "abc123").quorum_reached);
+        // Cap fixed point: every effective weight <= total/3.
+        let mut ws = vec![1_000_000u128, 5, 7, 11, 13];
+        cap_validator_weights(&mut ws);
+        let total: u128 = ws.iter().sum();
+        assert!(ws.iter().all(|w| w * 3 <= total), "{:?} total {}", ws, total);
+        // Single validator set is untouched (bootstrap of 1).
+        let mut one = vec![42u128];
+        cap_validator_weights(&mut one);
+        assert_eq!(one, vec![42]);
     }
 
     #[test]
@@ -2403,9 +2528,18 @@ mod tests {
 
 #[test]
     fn weighted_proposer_proportional_to_stake() {
-        let v = validators3();
-        let weights: ValidatorWeights = [(v[0].clone(), 60), (v[1].clone(), 20), (v[2].clone(), 20)]
-            .into_iter().collect();
+        // Batch 22: 4 validators (a 3-set distribution collapses
+        // toward equal under the 1/3 effective cap); 30/30/20/20
+        // is under the cap and stays proportional.
+        let v = vec![addr(1), addr(2), addr(3), addr(4)];
+        let weights: ValidatorWeights = [
+            (v[0].clone(), 30),
+            (v[1].clone(), 30),
+            (v[2].clone(), 20),
+            (v[3].clone(), 20),
+        ]
+        .into_iter()
+        .collect();
         let none_suspended = HashSet::new();
         // Deterministic: same inputs, same proposer.
         assert_eq!(
@@ -2413,13 +2547,13 @@ mod tests {
             proposer_for_weighted(&v, Some(&weights), &none_suspended, 42, 0)
         );
         // Over a full permille cycle (1000 heights) selection counts
-        // are exactly proportional: 600/200/200.
-        let mut counts = [0usize; 3];
+        // are exactly proportional: 300/300/200/200.
+        let mut counts = [0usize; 4];
         for height in 0..1000u64 {
             let p = proposer_for_weighted(&v, Some(&weights), &none_suspended, height, 0).unwrap();
             counts[v.iter().position(|x| x == &p).unwrap()] += 1;
         }
-        assert_eq!(counts, [600, 200, 200]);
+        assert_eq!(counts, [300, 300, 200, 200]);
         // Round change advances the schedule (view change moves on).
         let r0 = proposer_for_weighted(&v, Some(&weights), &none_suspended, 7, 0);
         let r1 = proposer_for_weighted(&v, Some(&weights), &none_suspended, 7, 1);
@@ -2438,8 +2572,14 @@ mod tests {
             );
         }
         // Zero-weight validator is never selected; suspended neither.
-        let zw: ValidatorWeights = [(v[0].clone(), 90), (v[1].clone(), 10), (v[2].clone(), 0)]
-            .into_iter().collect();
+        let zw: ValidatorWeights = [
+            (v[0].clone(), 90),
+            (v[1].clone(), 10),
+            (v[2].clone(), 0),
+            (v[3].clone(), 10),
+        ]
+        .into_iter()
+        .collect();
         for height in 0..200u64 {
             assert_ne!(
                 proposer_for_weighted(&v, Some(&zw), &none_suspended, height, 0).unwrap(),
@@ -2457,12 +2597,27 @@ mod tests {
 
 #[test]
     fn weights_hash_commits_to_distribution() {
-        let v = validators3();
+        // Batch 22: 4 validators so distributions differ after
+        // the 1/3 effective cap (3-set 60/20/20 vs 20/60/20 both
+        // collapse to equal effective weights).
+        let v = vec![addr(1), addr(2), addr(3), addr(4)];
         let none_suspended = HashSet::new();
-        let w1: ValidatorWeights = [(v[0].clone(), 60), (v[1].clone(), 20), (v[2].clone(), 20)]
-            .into_iter().collect();
-        let w2: ValidatorWeights = [(v[0].clone(), 20), (v[1].clone(), 60), (v[2].clone(), 20)]
-            .into_iter().collect();
+        let w1: ValidatorWeights = [
+            (v[0].clone(), 30),
+            (v[1].clone(), 30),
+            (v[2].clone(), 20),
+            (v[3].clone(), 20),
+        ]
+        .into_iter()
+        .collect();
+        let w2: ValidatorWeights = [
+            (v[0].clone(), 20),
+            (v[1].clone(), 30),
+            (v[2].clone(), 30),
+            (v[3].clone(), 20),
+        ]
+        .into_iter()
+        .collect();
         assert_ne!(weights_hash(&v, Some(&w1), &none_suspended),
                    weights_hash(&v, Some(&w2), &none_suspended));
         // Equal weights hash the same as absent weights (epoch 0).
