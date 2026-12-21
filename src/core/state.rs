@@ -634,7 +634,7 @@ enum Backend {
     /// the same `MemoryDb` the in-memory backend uses — every
     /// `mem()` branch in this file therefore serves the KV
     /// backend with identical semantics — and durability comes
-    /// from atomic batch commits of the changed collections to
+    /// from atomic batch commits of the changed records to
     /// the KV store at block-commit / op-savepoint-release /
     /// background-flush points (see `KvBackend`).
     Kv(Arc<KvBackend>),
@@ -642,12 +642,12 @@ enum Backend {
 
 /// Batch 27 embedded-KV backend state.
 ///
-/// Durability model (honest v1): state lives in `db` (RAM) and is
-/// persisted to `store` as one key per collection
-/// (`col/<name>` -> versioned, checksummed bincode blob; see
-/// `kv_encode_collections`). A persist computes every collection
-/// blob, diffs against `last_persisted`, and writes only the
-/// changed collections in ONE atomic KV batch — that batch is
+/// Durability model: state lives in `db` (RAM) and is
+/// persisted to `store` as one key per record
+/// (`rec/<collection>/<key>` -> versioned, checksummed bincode
+/// blob per record since batch 28; see `kv_encode_records`).
+/// A persist diffs records against `last_persisted` and writes
+/// only changed/deleted records in ONE atomic KV batch — that batch is
 /// the commit point. Persist points:
 /// - ambient block-transaction commit (atomic per block),
 /// - module-op savepoint release outside a block transaction,
@@ -661,14 +661,19 @@ enum Backend {
 /// block transaction and for a non-ambient op savepoint, and the
 /// flusher only persists when it can take the gate without
 /// waiting. A crash therefore reopens at the last committed
-/// batch — never a partial block/op. Known v1 cost: persist
-/// serializes O(state) to compute the diff (writes are
-/// diff-only); per-record keys are future work, noted in
-/// CHANGES-BATCH27-21DES.md.
+/// batch — never a partial block/op. Batch 28: per-record
+/// keys, so disk writes are O(changed records); the remaining
+/// O(state) cost is the in-RAM encode+diff scan (no disk write
+/// for unchanged records), noted in CHANGES-BATCH28-21DES.md.
 struct KvBackend {
     db: Arc<Mutex<MemoryDb>>,
     store: Arc<dyn super::kv_store::KvStore>,
     last_persisted: Mutex<HashMap<String, Vec<u8>>>,
+    /// Batch 28: legacy `col/<name>` keys found at open (batch-27
+    /// format). Deleted in the same atomic batch that first
+    /// writes per-record `rec/...` keys, so a crash mid-migration
+    /// leaves either the whole old format or the whole new one.
+    legacy_col_keys: Mutex<Vec<Vec<u8>>>,
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -679,87 +684,142 @@ impl KvBackend {
     /// boot). On error `last_persisted` is left unchanged so the
     /// next persist retries the same diff.
     fn persist_locked(&self) -> Result<usize, String> {
-        let collections = {
+        let records = {
             let db = self.db.lock().unwrap();
-            kv_encode_collections(&db)?
+            kv_encode_records(&db)?
         };
         let mut last = self.last_persisted.lock().unwrap();
         let mut batch: super::kv_store::KvBatch = Vec::new();
-        for (name, blob) in &collections {
-            if last.get(name) != Some(blob) {
-                batch.push((format!("col/{}", name).into_bytes(), Some(blob.clone())));
+        for (key, blob) in &records {
+            if last.get(key) != Some(blob) {
+                batch.push((key.clone().into_bytes(), Some(blob.clone())));
             }
+        }
+        // Records present at last persist but gone now (deleted
+        // account/op/receipt, shrunk Vec) are deleted in the
+        // same atomic batch.
+        for key in last.keys() {
+            if !records.contains_key(key) {
+                batch.push((key.clone().into_bytes(), None));
+            }
+        }
+        let mut legacy = self.legacy_col_keys.lock().unwrap();
+        for key in legacy.iter() {
+            batch.push((key.clone(), None));
         }
         let written = batch.len();
         if written > 0 {
             self.store.write_batch(&batch)?;
-            for (name, blob) in collections {
-                last.insert(name, blob);
-            }
+            *last = records.into_iter().collect();
+            legacy.clear();
         }
         Ok(written)
     }
 }
 
-/// KV collection codec version. Bump + migrate on layout change;
-/// a mismatch at open fails closed instead of misreading state.
+/// KV blob codec versions. v1 (batch 27): one `col/<name>` blob
+/// per collection. v2 (batch 28): one `rec/<collection>/<key>`
+/// blob per record, so a block commit writes only the records
+/// that changed instead of rewriting whole collections (write
+/// amplification O(changed), not O(state)). A version mismatch
+/// at open fails closed instead of misreading state. Honest
+/// remaining cost: persist still scans/encodes every record in
+/// RAM to diff against `last_persisted` (CPU O(state), no disk
+/// write for unchanged records); dirty-tracking through every
+/// `mem()` mutation site is the step after that.
 const KV_CODEC_VERSION: u8 = 1;
+const KV_RECORD_VERSION: u8 = 2;
 
-/// Encode every MemoryDb collection as
-/// `[version: u8][blake3(payload): 32 bytes][bincode payload]`.
-/// The checksum makes silent on-disk corruption a loud startup
-/// failure, not divergent state.
-fn kv_encode_collections(db: &MemoryDb) -> Result<Vec<(String, Vec<u8>)>, String> {
-    fn enc<T: serde::Serialize>(name: &str, value: &T) -> Result<(String, Vec<u8>), String> {
-        let payload =
-            bincode::serialize(value).map_err(|e| format!("kv encode {}: {}", name, e))?;
-        let mut blob = Vec::with_capacity(33 + payload.len());
-        blob.push(KV_CODEC_VERSION);
-        blob.extend_from_slice(blake3::hash(&payload).as_bytes());
-        blob.extend_from_slice(&payload);
-        Ok((name.to_string(), blob))
+fn kv_blob<T: serde::Serialize>(version: u8, name: &str, value: &T) -> Result<Vec<u8>, String> {
+    let payload = bincode::serialize(value).map_err(|e| format!("kv encode {}: {}", name, e))?;
+    let mut blob = Vec::with_capacity(33 + payload.len());
+    blob.push(version);
+    blob.extend_from_slice(blake3::hash(&payload).as_bytes());
+    blob.extend_from_slice(&payload);
+    Ok(blob)
+}
+
+/// Escape a record key for use as one `/`-separated KV key
+/// segment: bytes outside `[A-Za-z0-9._-]` become `%XX`, so an
+/// adversarial key (address/module name containing `/` or `%`)
+/// can never collide with or escape into another collection.
+fn kv_escape_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for b in key.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
     }
-    Ok(vec![
-        enc("accounts", &db.accounts)?,
-        enc("blocks", &db.blocks)?,
-        enc("transactions", &db.transactions)?,
-        enc("wasm_contracts", &db.wasm_contracts)?,
-        // serde_json::Value cannot round-trip through bincode
-        // (deserialize_any), so Value-bearing collections are
-        // stored as JSON strings inside the bincode blob.
-        enc("module_state", &json_string_map(&db.module_state))?,
-        enc("auth_nonces", &db.auth_nonces)?,
-        enc(
-            "block_data",
-            &db.block_data
-                .iter()
-                .map(|(h, v)| (*h, v.to_string()))
-                .collect::<HashMap<u128, String>>(),
-        )?,
-        enc("pending_ops", &db.pending_ops)?,
-        enc(
-            "module_receipts",
-            &db.module_receipts
-                .iter()
-                .map(|(id, r)| {
-                    serde_json::to_string(r)
-                        .map(|json| (id.clone(), json))
-                        .map_err(|e| format!("kv encode module_receipts: {}", e))
-                })
-                .collect::<Result<HashMap<String, String>, String>>()?,
-        )?,
-        enc("validator_stakes", &db.validator_stakes)?,
-        enc("unbonding", &db.unbonding)?,
-        enc("slashed_evidence", &db.slashed_evidence)?,
-        enc("validator_epochs", &db.validator_epochs)?,
-        enc("consensus_wal", &json_string_map(&db.consensus_wal))?,
-        enc("governance_proposals", &db.governance_proposals)?,
-        enc("governance_votes", &db.governance_votes)?,
-        enc(
-            "governance_counters",
-            &(db.next_governance_proposal_id, db.next_governance_vote_id),
-        )?,
-    ])
+    out
+}
+
+fn kv_unescape_key(key: &str) -> Result<String, String> {
+    let bytes = key.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(format!("kv: truncated % escape in key {}", key));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| format!("kv: bad % escape in key {}", key))?;
+            out.push(
+                u8::from_str_radix(hex, 16)
+                    .map_err(|_| format!("kv: bad % escape in key {}", key))?,
+            );
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("kv: record key {} is not UTF-8", key))
+}
+
+/// Encode the whole MemoryDb as per-record KV entries
+/// (`rec/<collection>/<escaped key>` -> v2 blob). Vec
+/// collections key by zero-padded index (deletions shift later
+/// indices; the diff rewrites those and deletes the tail).
+fn kv_encode_records(db: &MemoryDb) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    fn put<T: serde::Serialize>(
+        out: &mut BTreeMap<String, Vec<u8>>,
+        col: &str,
+        key: &str,
+        value: &T,
+    ) -> Result<(), String> {
+        let full = format!("rec/{}/{}", col, kv_escape_key(key));
+        out.insert(full, kv_blob(KV_RECORD_VERSION, col, value)?);
+        Ok(())
+    }
+    for (k, v) in &db.accounts { put(&mut out, "accounts", k, v)?; }
+    for (i, v) in db.blocks.iter().enumerate() { put(&mut out, "blocks", &format!("{:020}", i), v)?; }
+    for (k, v) in &db.transactions { put(&mut out, "transactions", k, v)?; }
+    for (k, v) in &db.wasm_contracts { put(&mut out, "wasm_contracts", k, v)?; }
+    for (k, v) in &db.module_state { put(&mut out, "module_state", k, &v.to_string())?; }
+    for (addr, nonce) in &db.auth_nonces {
+        put(&mut out, "auth_nonces", &format!("{}/{}", kv_escape_key(addr), nonce), &())?;
+    }
+    for (h, v) in &db.block_data { put(&mut out, "block_data", &format!("{:020}", h), &v.to_string())?; }
+    for (k, v) in &db.pending_ops { put(&mut out, "pending_ops", k, v)?; }
+    for (k, v) in &db.module_receipts {
+        let json = serde_json::to_string(v)
+            .map_err(|e| format!("kv encode module_receipts: {}", e))?;
+        put(&mut out, "module_receipts", k, &json)?;
+    }
+    for (k, v) in &db.validator_stakes { put(&mut out, "validator_stakes", k, v)?; }
+    for (i, v) in db.unbonding.iter().enumerate() { put(&mut out, "unbonding", &format!("{:020}", i), v)?; }
+    for k in &db.slashed_evidence { put(&mut out, "slashed_evidence", k, &())?; }
+    for (epoch, v) in &db.validator_epochs { put(&mut out, "validator_epochs", &format!("{:020}", epoch), v)?; }
+    for (k, v) in &db.consensus_wal { put(&mut out, "consensus_wal", k, &v.to_string())?; }
+    for (i, v) in db.governance_proposals.iter().enumerate() { put(&mut out, "governance_proposals", &format!("{:020}", i), v)?; }
+    for (i, v) in db.governance_votes.iter().enumerate() { put(&mut out, "governance_votes", &format!("{:020}", i), v)?; }
+    put(&mut out, "governance_counters", "counters",
+        &(db.next_governance_proposal_id, db.next_governance_vote_id))?;
+    Ok(out)
 }
 
 fn json_string_map(
@@ -781,38 +841,179 @@ fn parse_json_string_map(
         .collect()
 }
 
-fn kv_decode_collection<T: serde::de::DeserializeOwned>(
+fn kv_decode_blob<T: serde::de::DeserializeOwned>(
     name: &str,
     blob: &[u8],
+    expect_version: u8,
 ) -> Result<T, String> {
     if blob.len() < 33 {
-        return Err(format!("kv: collection {} blob too short", name));
+        return Err(format!("kv: {} blob too short", name));
     }
-    if blob[0] != KV_CODEC_VERSION {
+    if blob[0] != expect_version {
         return Err(format!(
-            "kv: collection {} codec version {} != {} (refusing to misread state)",
-            name, blob[0], KV_CODEC_VERSION
+            "kv: {} codec version {} != {} (refusing to misread state)",
+            name, blob[0], expect_version
         ));
     }
     let payload = &blob[33..];
     if blake3::hash(payload).as_bytes() != &blob[1..33] {
         return Err(format!(
-            "kv: collection {} checksum mismatch (on-disk corruption; refusing to start)",
+            "kv: {} checksum mismatch (on-disk corruption; refusing to start)",
             name
         ));
     }
     bincode::deserialize(payload).map_err(|e| format!("kv decode {}: {}", name, e))
 }
 
-/// Rebuild a MemoryDb from the KV store. Missing collections
-/// decode as empty (fresh database); present-but-corrupt ones
-/// fail closed.
+fn kv_decode_collection<T: serde::de::DeserializeOwned>(
+    name: &str,
+    blob: &[u8],
+) -> Result<T, String> {
+    kv_decode_blob(name, blob, KV_CODEC_VERSION)
+}
+
+/// Rebuild a MemoryDb from per-record `rec/...` entries.
+/// Unknown collection / malformed key / corrupt blob all fail
+/// closed — silently skipping a record would diverge state.
+fn kv_load_records(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<MemoryDb, String> {
+    let mut db = MemoryDb::default();
+    // Vec collections collected by index, assembled sorted.
+    let mut blocks: BTreeMap<usize, BlockInfo> = BTreeMap::new();
+    let mut unbonding: BTreeMap<usize, UnbondingEntry> = BTreeMap::new();
+    let mut proposals: BTreeMap<usize, GovernanceProposalRecord> = BTreeMap::new();
+    let mut votes: BTreeMap<usize, GovernanceVoteRecord> = BTreeMap::new();
+    fn idx(key: &str, col: &str) -> Result<usize, String> {
+        key.parse::<usize>()
+            .map_err(|_| format!("kv: {} record key {} is not an index", col, key))
+    }
+    for (key_bytes, blob) in &rows {
+        let full = String::from_utf8(key_bytes.clone())
+            .map_err(|_| "kv: record key is not UTF-8".to_string())?;
+        let rest = full.strip_prefix("rec/").unwrap_or(&full);
+        let (col, raw_key) = rest
+            .split_once('/')
+            .ok_or_else(|| format!("kv: malformed record key {}", full))?;
+        let key = kv_unescape_key(raw_key)?;
+        match col {
+            "accounts" => { db.accounts.insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "blocks" => { blocks.insert(idx(&key, col)?, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "transactions" => { db.transactions.insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "wasm_contracts" => { db.wasm_contracts.insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "module_state" => {
+                let json: String = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
+                let v = serde_json::from_str(&json)
+                    .map_err(|e| format!("kv decode module_state[{}]: {}", key, e))?;
+                db.module_state.insert(key, v);
+            }
+            "auth_nonces" => {
+                // Key was stored pre-escaped as esc(addr)/nonce,
+                // then escaped again as a whole, so after one
+                // unescape it is esc(addr)/nonce.
+                let (addr_esc, nonce) = key
+                    .rsplit_once('/')
+                    .ok_or_else(|| format!("kv: malformed auth_nonces key {}", key))?;
+                let addr = kv_unescape_key(addr_esc)?;
+                let nonce: u64 = nonce
+                    .parse()
+                    .map_err(|_| format!("kv: malformed auth nonce in key {}", key))?;
+                let _: () = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
+                db.auth_nonces.insert((addr, nonce));
+            }
+            "block_data" => {
+                let h: u128 = key.parse()
+                    .map_err(|_| format!("kv: block_data key {} is not a height", key))?;
+                let json: String = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
+                let v = serde_json::from_str(&json)
+                    .map_err(|e| format!("kv decode block_data[{}]: {}", h, e))?;
+                db.block_data.insert(h, v);
+            }
+            "pending_ops" => { db.pending_ops.insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "module_receipts" => {
+                let json: String = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
+                let r = serde_json::from_str(&json)
+                    .map_err(|e| format!("kv decode module_receipts[{}]: {}", key, e))?;
+                db.module_receipts.insert(key, r);
+            }
+            "validator_stakes" => { db.validator_stakes.insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "unbonding" => { unbonding.insert(idx(&key, col)?, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "slashed_evidence" => {
+                let _: () = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
+                db.slashed_evidence.insert(key);
+            }
+            "validator_epochs" => {
+                let epoch: u64 = key.parse()
+                    .map_err(|_| format!("kv: validator_epochs key {} is not an epoch", key))?;
+                db.validator_epochs.insert(epoch, kv_decode_blob(col, blob, KV_RECORD_VERSION)?);
+            }
+            "consensus_wal" => {
+                let json: String = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
+                let v = serde_json::from_str(&json)
+                    .map_err(|e| format!("kv decode consensus_wal[{}]: {}", key, e))?;
+                db.consensus_wal.insert(key, v);
+            }
+            "governance_proposals" => { proposals.insert(idx(&key, col)?, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "governance_votes" => { votes.insert(idx(&key, col)?, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "governance_counters" => {
+                let (p, v): (i64, i64) = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
+                db.next_governance_proposal_id = p;
+                db.next_governance_vote_id = v;
+            }
+            other => {
+                return Err(format!(
+                    "kv: unknown record collection {} (refusing to skip state)",
+                    other
+                ));
+            }
+        }
+    }
+    // Vec indices must be dense from 0; a gap means a lost
+    // record, which must fail closed, not silently shorten.
+    fn assemble<T>(map: BTreeMap<usize, T>, col: &str) -> Result<Vec<T>, String> {
+        let mut out = Vec::with_capacity(map.len());
+        for (expect, (i, v)) in map.into_iter().enumerate() {
+            if i != expect {
+                return Err(format!("kv: {} index gap at {} (lost record)", col, expect));
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+    db.blocks = assemble(blocks, "blocks")?;
+    db.unbonding = assemble(unbonding, "unbonding")?;
+    db.governance_proposals = assemble(proposals, "governance_proposals")?;
+    db.governance_votes = assemble(votes, "governance_votes")?;
+    Ok(db)
+}
+
+/// Rebuild a MemoryDb from the KV store. Batch-28 `rec/...`
+/// records win; a batch-27 `col/...`-only store loads via the
+/// legacy path and its keys are returned for atomic deletion
+/// on first persist (format migration). Both formats present
+/// at once is ambiguous (the migration batch is atomic, so
+/// this means tampering) and fails closed. Missing = fresh DB;
+/// present-but-corrupt fails closed.
 fn kv_load_memory_db(
     store: &dyn super::kv_store::KvStore,
-) -> Result<(MemoryDb, HashMap<String, Vec<u8>>), String> {
-    let rows = store.scan_prefix(b"col/")?;
+) -> Result<(MemoryDb, HashMap<String, Vec<u8>>, Vec<Vec<u8>>), String> {
+    let rec_rows = store.scan_prefix(b"rec/")?;
+    let col_rows = store.scan_prefix(b"col/")?;
+    if !rec_rows.is_empty() && !col_rows.is_empty() {
+        return Err(
+            "kv: both rec/ (v2) and col/ (v1) state present; refusing ambiguous state"
+                .to_string(),
+        );
+    }
+    if !rec_rows.is_empty() {
+        let last: HashMap<String, Vec<u8>> = rec_rows
+            .iter()
+            .map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), v.clone()))
+            .collect();
+        let db = kv_load_records(rec_rows)?;
+        return Ok((db, last, Vec::new()));
+    }
+    let legacy_keys: Vec<Vec<u8>> = col_rows.iter().map(|(k, _)| k.clone()).collect();
     let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
-    for (key, value) in rows {
+    for (key, value) in col_rows {
         let name = String::from_utf8_lossy(&key[4..]).into_owned();
         blobs.insert(name, value);
     }
@@ -861,7 +1062,9 @@ fn kv_load_memory_db(
         next_governance_proposal_id,
         next_governance_vote_id,
     };
-    Ok((db, blobs))
+    // last_persisted empty: first persist writes every record
+    // and deletes the legacy col/ keys in one atomic batch.
+    Ok((db, HashMap::new(), legacy_keys))
 }
 
 /// Phase 6: ambient block transaction. Exactly one block apply /
@@ -904,7 +1107,7 @@ enum AmbientTx {
     /// rollback, exactly like Memory) plus the persist gate held
     /// for the whole block transaction so the background flusher
     /// can never persist uncommitted block state. Commit = one
-    /// atomic KV batch of the changed collections.
+    /// atomic KV batch of the changed records.
     Kv {
         snapshot: Box<MemoryDb>,
         _gate: tokio::sync::OwnedMutexGuard<()>,
@@ -2333,11 +2536,12 @@ impl WorldState {
     /// (non-transactional) mutations within ~250 ms.
     pub async fn new_kv(path: &std::path::Path) -> Result<Self, String> {
         let store = crate::core::kv_store::open_kv_store(path)?;
-        let (db, last_persisted) = kv_load_memory_db(store.as_ref())?;
+        let (db, last_persisted, legacy_col_keys) = kv_load_memory_db(store.as_ref())?;
         let kv = Arc::new(KvBackend {
             db: Arc::new(Mutex::new(db)),
             store,
             last_persisted: Mutex::new(last_persisted),
+            legacy_col_keys: Mutex::new(legacy_col_keys),
             gate: Arc::new(tokio::sync::Mutex::new(())),
         });
         let state = Self {
@@ -3515,6 +3719,84 @@ impl WorldState {
             &accounts,
             &validators,
         ))
+    }
+
+    /// Batch 28: Merkle root over canonical state entries
+    /// (accounts, module snapshots excluding local-only keys,
+    /// validator set, governance) — same inputs as
+    /// `module_state_hash`, tree-structured so inclusion
+    /// proofs are O(log n). NOT yet the consensus-committed
+    /// hash (that switch is consensus-breaking and gated on
+    /// genesis/config binding + coordinated upgrade); exposed
+    /// read-only for light-client development. In-memory/KV
+    /// backend only for now; Postgres returns an honest error
+    /// instead of a fabricated root.
+    pub async fn state_merkle_root(&self) -> Result<String, String> {
+        let tree = self.state_merkle_tree()?;
+        Ok(tree.root_hex())
+    }
+
+    /// Inclusion proof for one canonical entry key
+    /// (e.g. `account/<addr>`); `Ok(None)` if absent.
+    pub async fn state_merkle_proof(
+        &self,
+        key: &str,
+    ) -> Result<Option<super::merkle::InclusionProof>, String> {
+        let tree = self.state_merkle_tree()?;
+        Ok(tree.proof(key))
+    }
+
+    fn state_merkle_tree(&self) -> Result<super::merkle::MerkleTree, String> {
+        let Some(db) = self.mem() else {
+            return Err(
+                "state_merkle_root: not implemented on Postgres backend yet".to_string(),
+            );
+        };
+        let db = db.lock().unwrap();
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for (addr, a) in &db.accounts {
+            entries.push((
+                format!("account/{}", addr),
+                format!("{}|{}|{}", a.balance, a.nonce, a.sequence).into_bytes(),
+            ));
+        }
+        for (k, v) in &db.module_state {
+            if LOCAL_ONLY_MODULE_STATE_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            entries.push((format!("module/{}", k), v.to_string().into_bytes()));
+        }
+        let validators = validators_hash_json(
+            &db.validator_stakes.values().cloned().collect::<Vec<_>>(),
+            &db.unbonding,
+            &db.slashed_evidence.iter().cloned().collect::<Vec<_>>(),
+        );
+        entries.push(("validators".to_string(), validators.to_string().into_bytes()));
+        let mut proposals = db.governance_proposals.clone();
+        proposals.sort_by_key(|p| p.id);
+        for p in &proposals {
+            entries.push((
+                format!("governance/proposal/{}", p.id),
+                serde_json::json!({
+                    "title": p.title, "description": p.description,
+                    "proposer": p.proposer, "amount": p.amount.to_string(),
+                    "recipient": p.recipient, "votes_for": p.votes_for,
+                    "votes_against": p.votes_against, "status": p.status,
+                    "created_at": p.created_epoch,
+                    "voting_ends_at": p.voting_ends_epoch,
+                    "executed_at": p.executed_epoch,
+                })
+                .to_string()
+                .into_bytes(),
+            ));
+        }
+        for v in &db.governance_votes {
+            entries.push((
+                format!("governance/vote/{}/{}", v.proposal_id, v.voter),
+                v.vote_for.to_string().into_bytes(),
+            ));
+        }
+        Ok(super::merkle::MerkleTree::build(&entries))
     }
 
     /// Persist the full JSON payload of the block at `height`
@@ -8835,26 +9117,197 @@ mod batch27_kv_tests {
     }
 
     #[tokio::test]
-    async fn kv_corrupt_collection_fails_closed() {
+    async fn kv_corrupt_record_fails_closed() {
         let path = temp_kv_path("corrupt");
         {
             let state = WorldState::new_kv(&path).await.unwrap();
             state.create_account("nusa1alice".to_string(), 100).await;
             state.persist_kv().await.unwrap();
         }
-        // Tamper with the accounts blob directly in the KV store.
+        // Tamper with one account record directly in the KV store.
         {
             let store = crate::core::kv_store::open_kv_store(&path).unwrap();
-            let blob = store.get(b"col/accounts").unwrap().unwrap();
+            let blob = store.get(b"rec/accounts/nusa1alice").unwrap().unwrap();
             let mut bad = blob.clone();
             let last = bad.len() - 1;
             bad[last] ^= 0xFF;
             store
-                .write_batch(&vec![(b"col/accounts".to_vec(), Some(bad))])
+                .write_batch(&vec![(b"rec/accounts/nusa1alice".to_vec(), Some(bad))])
                 .unwrap();
         }
         let err = WorldState::new_kv(&path).await.err().unwrap();
         assert!(err.contains("checksum"), "unexpected error: {}", err);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_per_record_write_amplification_and_deletion() {
+        // Batch 28: changing ONE account among many writes ONE
+        // record, not the whole accounts collection; deleting
+        // state removes its record in the same batch.
+        let path = temp_kv_path("perrecord");
+        let state = WorldState::new_kv(&path).await.unwrap();
+        for i in 0..200 {
+            state
+                .create_account(format!("nusa1user{:04}", i), 1000 + i as u128)
+                .await;
+        }
+        state.persist_kv().await.unwrap();
+        let Backend::Kv(kv) = &state.backend else { panic!("kv backend") };
+        // No change -> no writes.
+        assert_eq!(kv.persist_locked().unwrap(), 0);
+        state.set_balance("nusa1user0042", 777).await;
+        assert_eq!(
+            kv.persist_locked().unwrap(),
+            1,
+            "one changed account = one record write"
+        );
+        // Auth nonce claim + module state = 2 records.
+        assert!(state.claim_auth_nonce("nusa1user0042", 9).await.unwrap());
+        state
+            .save_module_state("token", &serde_json::json!({"v": 1}))
+            .await
+            .unwrap();
+        assert_eq!(kv.persist_locked().unwrap(), 2);
+        drop(state);
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(state.get_balance("nusa1user0042").await, Some(777));
+        assert!(state.auth_nonce_claimed("nusa1user0042", 9).await.unwrap());
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_legacy_col_format_migrates_atomically() {
+        // A batch-27 store (col/<name> v1 blobs) loads, then the
+        // first persist rewrites it as rec/... and deletes every
+        // col/ key in the same atomic batch.
+        let path = temp_kv_path("legacy");
+        {
+            let store = crate::core::kv_store::open_kv_store(&path).unwrap();
+            let mut accounts: HashMap<String, MemAccount> = HashMap::new();
+            accounts.insert(
+                "nusa1legacy".to_string(),
+                MemAccount { balance: 4242, nonce: 3, sequence: 5 },
+            );
+            let blob = kv_blob(KV_CODEC_VERSION, "accounts", &accounts).unwrap();
+            store
+                .write_batch(&vec![(b"col/accounts".to_vec(), Some(blob))])
+                .unwrap();
+        }
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(state.get_balance("nusa1legacy").await, Some(4242));
+        drop(state);
+        // After open+persist: no col/ keys remain, rec/ exists.
+        {
+            let store = crate::core::kv_store::open_kv_store(&path).unwrap();
+            assert!(store.scan_prefix(b"col/").unwrap().is_empty());
+            assert!(!store.scan_prefix(b"rec/").unwrap().is_empty());
+        }
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(state.get_balance("nusa1legacy").await, Some(4242));
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_mixed_formats_and_unknown_collection_fail_closed() {
+        let path = temp_kv_path("mixed");
+        {
+            let state = WorldState::new_kv(&path).await.unwrap();
+            state.create_account("nusa1alice".to_string(), 1).await;
+            state.persist_kv().await.unwrap();
+        }
+        {
+            let store = crate::core::kv_store::open_kv_store(&path).unwrap();
+            let blob = kv_blob(KV_CODEC_VERSION, "accounts", &HashMap::<String, MemAccount>::new())
+                .unwrap();
+            store
+                .write_batch(&vec![(b"col/accounts".to_vec(), Some(blob))])
+                .unwrap();
+        }
+        let err = WorldState::new_kv(&path).await.err().unwrap();
+        assert!(err.contains("both rec/"), "unexpected: {}", err);
+        let _ = std::fs::remove_file(&path);
+
+        // Unknown record collection must not be silently skipped.
+        let path = temp_kv_path("unknowncol");
+        {
+            let state = WorldState::new_kv(&path).await.unwrap();
+            state.persist_kv().await.unwrap();
+        }
+        {
+            let store = crate::core::kv_store::open_kv_store(&path).unwrap();
+            let blob = kv_blob(KV_RECORD_VERSION, "evil", &123u64).unwrap();
+            store
+                .write_batch(&vec![(b"rec/evil/x".to_vec(), Some(blob))])
+                .unwrap();
+        }
+        let err = WorldState::new_kv(&path).await.err().unwrap();
+        assert!(err.contains("unknown record collection"), "unexpected: {}", err);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_adversarial_keys_round_trip() {
+        // Keys containing '/', '%', spaces, unicode must not
+        // collide with or escape into other collections.
+        let path = temp_kv_path("advkeys");
+        let state = WorldState::new_kv(&path).await.unwrap();
+        state.create_account("nusa1a/b%c d".to_string(), 11).await;
+        state.create_account("nusa1a".to_string(), 22).await;
+        assert!(state.claim_auth_nonce("nusa1x/y%z", 7).await.unwrap());
+        state
+            .save_module_state("mod/ule%1", &serde_json::json!({"ok": true}))
+            .await
+            .unwrap();
+        state.persist_kv().await.unwrap();
+        drop(state);
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(state.get_balance("nusa1a/b%c d").await, Some(11));
+        assert_eq!(state.get_balance("nusa1a").await, Some(22));
+        assert!(state.auth_nonce_claimed("nusa1x/y%z", 7).await.unwrap());
+        assert_eq!(
+            state.load_module_state("mod/ule%1").await.unwrap(),
+            Some(serde_json::json!({"ok": true}))
+        );
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn state_merkle_root_deterministic_and_proof_verifies() {
+        let a = WorldState::new_in_memory();
+        let b = WorldState::new_in_memory();
+        for s in [&a, &b] {
+            s.create_account("nusa1alice".to_string(), 500).await;
+            s.create_account("nusa1bob".to_string(), 700).await;
+            s.save_module_state("token", &serde_json::json!({"supply": "1200"}))
+                .await
+                .unwrap();
+        }
+        let root_a = a.state_merkle_root().await.unwrap();
+        assert_eq!(root_a, b.state_merkle_root().await.unwrap());
+        let proof = a.state_merkle_proof("account/nusa1alice").await.unwrap().unwrap();
+        let root_bytes: [u8; 32] = hex::decode(&root_a).unwrap().try_into().unwrap();
+        // Canonical account leaf value: balance|nonce|sequence.
+        let nonce = a.get_nonce("nusa1alice").await.unwrap_or(0);
+        let value = format!("500|{}|0", nonce);
+        assert!(crate::core::merkle::verify_proof(
+            &root_bytes,
+            "account/nusa1alice",
+            value.as_bytes(),
+            &proof
+        ));
+        assert!(!crate::core::merkle::verify_proof(
+            &root_bytes,
+            "account/nusa1alice",
+            b"999999|0|0",
+            &proof
+        ));
+        assert!(a.state_merkle_proof("account/nusa1nobody").await.unwrap().is_none());
+        // Balance change moves the root.
+        a.set_balance("nusa1alice", 501).await;
+        assert_ne!(a.state_merkle_root().await.unwrap(), root_a);
     }
 }

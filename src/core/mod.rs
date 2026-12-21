@@ -7,6 +7,7 @@ pub mod eth_tx;
 pub mod nusa_tx;
 pub mod state;
 pub mod kv_store;
+pub mod merkle;
 pub mod block_stm;
 pub mod block_stm_optimized;
 pub mod state_cache;
