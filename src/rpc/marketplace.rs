@@ -213,6 +213,27 @@ fn parse_u128(s: &str, what: &str) -> Result<u128, String> {
         .map_err(|_| format!("Invalid {} in snapshot: {:?}", what, s))
 }
 
+/// Max creator royalty: 50% (5000 bps). Above that a listing
+/// is almost certainly a mistake or a trap for buyers.
+pub const MAX_ROYALTY_BPS: u32 = 5_000;
+
+pub fn royalty_bps(royalty_percentage: f64) -> Result<u32, String> {
+    if !royalty_percentage.is_finite() || royalty_percentage < 0.0 {
+        return Err(format!(
+            "Invalid royalty_percentage {}: expected decimal 0.0..=0.5 (0.1 = 10%)",
+            royalty_percentage
+        ));
+    }
+    let bps = (royalty_percentage * 10_000.0).round();
+    if bps > MAX_ROYALTY_BPS as f64 {
+        return Err(format!(
+            "Invalid royalty_percentage {}: exceeds max 0.5 (50%)",
+            royalty_percentage
+        ));
+    }
+    Ok(bps as u32)
+}
+
 impl NFTMarketplace {
     pub fn new(state: Arc<WorldState>) -> Self {
         Self {
@@ -240,6 +261,19 @@ impl NFTMarketplace {
         } else {
             (amount as f64 * self.marketplace_fee()) as u128
         }
+    }
+
+    /// Batch 31: creator royalty in base units. Docs promise
+    /// `royalty_percentage` decimal (0.1 = 10%) and a
+    /// `royalty_to_creator` breakdown, but it was never paid.
+    /// Converted to bps once (rounded) then integer math, so
+    /// every validator computes the identical amount. Invalid
+    /// percentages (non-finite, negative, >50%) are rejected
+    /// at mint; a restored snapshot carrying one fails the
+    /// sale closed instead of paying a nonsense royalty.
+    fn royalty_amount(price: u128, royalty_percentage: f64) -> Result<u128, String> {
+        let bps = royalty_bps(royalty_percentage)?;
+        Ok((price / 10_000) * bps as u128 + (price % 10_000) * bps as u128 / 10_000)
     }
 
     /// transfer_balance, skipping zero legs (avoids nonce bumps and
@@ -417,6 +451,7 @@ impl NFTMarketplace {
         &self,
         req: MintNFTRequest,
     ) -> Result<serde_json::Value, String> {
+        royalty_bps(req.royalty_percentage)?;
         let seq = self.mint_counter.fetch_add(1, Ordering::SeqCst);
         // Phase 4: deterministic id from the persisted mint counter
         // only (was collection+wall-clock+seq, which differed per
@@ -466,6 +501,16 @@ impl NFTMarketplace {
         if auctions.get(&req.nft_id).map(|a| a.active).unwrap_or(false) {
             return Err("NFT is in an active auction".to_string());
         }
+        // Batch 31: settlement is native NUSA only. A listing
+        // priced in another currency used to be accepted and
+        // then settled in NUSA anyway (currency ignored) —
+        // reject it at list time instead of mispricing.
+        if !req.currency.eq_ignore_ascii_case("NUSA") {
+            return Err(format!(
+                "Unsupported listing currency {}: marketplace settles in native NUSA only",
+                req.currency
+            ));
+        }
 
         listings.insert(
             req.nft_id.clone(),
@@ -495,8 +540,10 @@ impl NFTMarketplace {
     /// charged — exactly `price` leaves the buyer's account). If the
     /// buyer cannot cover `price`, nothing changes: no balances move,
     /// the listing stays active, ownership stays with the seller.
-    /// Creator royalties are not deducted (phase-2 spec: seller
-    /// receives price - fee); `royalty_percentage` remains metadata.
+    /// Batch 31: creator royalty (`royalty_percentage`, max
+    /// 50%) is deducted from seller proceeds and paid to the
+    /// creator; currency must be NUSA; self-buy (wash) is
+    /// rejected.
     pub async fn buy_nft(&self, req: BuyNFTRequest) -> Result<serde_json::Value, String> {
         let mut listings = self.listings.write().await;
         let auctions = self.auctions.read().await;
@@ -516,8 +563,19 @@ impl NFTMarketplace {
             // strand them. End/cancel the auction first.
             return Err("NFT is in an active auction".to_string());
         }
+        if !listing.currency.eq_ignore_ascii_case("NUSA") {
+            return Err(format!(
+                "Unsupported listing currency {}: marketplace settles in native NUSA only",
+                listing.currency
+            ));
+        }
         let seller = listing.seller.clone();
         let price = listing.price;
+        // Batch 31: wash-trading guard — buying your own
+        // listing only manufactures fake sale history.
+        if req.buyer == seller {
+            return Err("Buyer cannot buy their own listing (wash trade)".to_string());
+        }
 
         let nft = nfts
             .get(&req.nft_id)
@@ -538,16 +596,33 @@ impl NFTMarketplace {
         }
 
         let fee = self.fee_amount(price);
-        let seller_amount = price - fee;
+        // Batch 31: creator royalty actually paid, carved out
+        // of the seller proceeds (buyer still pays exactly
+        // `price` total). Creator == seller on a primary sale
+        // simply receives it as part of their proceeds.
+        let creator = nft.creator.clone();
+        let royalty = Self::royalty_amount(price, nft.royalty_percentage)?;
+        if royalty + fee > price {
+            return Err("Royalty + marketplace fee exceed price".to_string());
+        }
+        let seller_amount = price - fee - royalty;
 
-        // Leg 1: buyer -> seller. Leg 2: buyer -> fees. If leg 2
-        // fails, roll leg 1 back so the buyer is made whole and the
-        // listing/NFT remain untouched.
+        // Leg 1: buyer -> seller. Leg 2: buyer -> creator
+        // royalty. Leg 3: buyer -> fees. Any later-leg failure
+        // rolls earlier legs back so the buyer is made whole
+        // and the listing/NFT remain untouched. (Per-op
+        // savepoint in replicated execution also rolls the
+        // whole op back; these rollbacks cover local calls.)
         self.transfer(&req.buyer, &seller, seller_amount).await?;
+        if let Err(e) = self.transfer(&req.buyer, &creator, royalty).await {
+            let _ = self.transfer(&seller, &req.buyer, seller_amount).await;
+            return Err(format!("Royalty transfer failed, purchase rolled back: {}", e));
+        }
         if let Err(e) = self
             .transfer(&req.buyer, MARKETPLACE_FEE_ACCOUNT, fee)
             .await
         {
+            let _ = self.transfer(&creator, &req.buyer, royalty).await;
             if let Err(rollback_err) = self.transfer(&seller, &req.buyer, seller_amount).await {
                 // Residual risk (see struct docs): seller holds
                 // seller_amount, NFT/listing unchanged. Needs manual
@@ -577,7 +652,8 @@ impl NFTMarketplace {
             "price": price.to_string(),
             "breakdown": {
                 "seller_receives": seller_amount.to_string(),
-                "royalty_to_creator": "0",
+                "royalty_to_creator": royalty.to_string(),
+                "creator": creator,
                 "marketplace_fee": fee.to_string(),
                 "fee_account": MARKETPLACE_FEE_ACCOUNT
             },
@@ -662,6 +738,11 @@ impl NFTMarketplace {
                 "Bid must be higher than current bid: {}",
                 auction.current_bid
             ));
+        }
+        // Batch 31: seller bidding on own auction inflates the
+        // price with escrowed self-bids (shill bidding).
+        if req.bidder == auction.seller {
+            return Err("Seller cannot bid on their own auction".to_string());
         }
         let previous_bidder = auction.highest_bidder.clone();
         let previous_bid = auction.current_bid;
@@ -777,18 +858,40 @@ impl NFTMarketplace {
         }
 
         let fee = self.fee_amount(winning_bid);
-        let seller_amount = winning_bid - fee;
+        // Batch 31: creator royalty paid from escrow too,
+        // carved out of seller proceeds like a direct sale.
+        let creator = nft.creator.clone();
+        let royalty = Self::royalty_amount(winning_bid, nft.royalty_percentage)?;
+        if royalty + fee > winning_bid {
+            return Err("Royalty + marketplace fee exceed winning bid".to_string());
+        }
+        let seller_amount = winning_bid - fee - royalty;
 
-        // Leg 1: escrow -> seller. Leg 2: escrow -> fees, with
-        // rollback of leg 1 on failure. Auction/NFT mutate only after
-        // both legs settle.
+        // Leg 1: escrow -> seller. Leg 2: escrow -> creator.
+        // Leg 3: escrow -> fees, with rollback of earlier legs
+        // on failure. Auction/NFT mutate only after all settle.
         self.transfer(MARKETPLACE_ESCROW_ACCOUNT, &seller, seller_amount)
             .await
             .map_err(|e| format!("Escrow payout to seller failed, auction unchanged: {}", e))?;
         if let Err(e) = self
+            .transfer(MARKETPLACE_ESCROW_ACCOUNT, &creator, royalty)
+            .await
+        {
+            let _ = self
+                .transfer(&seller, MARKETPLACE_ESCROW_ACCOUNT, seller_amount)
+                .await;
+            return Err(format!(
+                "Royalty payout from escrow failed, payout rolled back: {}",
+                e
+            ));
+        }
+        if let Err(e) = self
             .transfer(MARKETPLACE_ESCROW_ACCOUNT, MARKETPLACE_FEE_ACCOUNT, fee)
             .await
         {
+            let _ = self
+                .transfer(&creator, MARKETPLACE_ESCROW_ACCOUNT, royalty)
+                .await;
             if let Err(rollback_err) = self
                 .transfer(&seller, MARKETPLACE_ESCROW_ACCOUNT, seller_amount)
                 .await
@@ -824,6 +927,8 @@ impl NFTMarketplace {
             "winning_bid": winning_bid.to_string(),
             "breakdown": {
                 "seller_receives": seller_amount.to_string(),
+                "royalty_to_creator": royalty.to_string(),
+                "creator": creator,
                 "marketplace_fee": fee.to_string(),
                 "fee_account": MARKETPLACE_FEE_ACCOUNT,
                 "escrow_account": MARKETPLACE_ESCROW_ACCOUNT
@@ -927,6 +1032,115 @@ mod tests {
 
     async fn balance(state: &WorldState, addr: &str) -> u128 {
         state.get_balance(addr).await.unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn batch31_royalty_paid_currency_and_wash_guards() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let market = NFTMarketplace::new(state.clone());
+        // Invalid royalty rejected at mint.
+        for bad in [-0.1, 0.51, f64::NAN, f64::INFINITY] {
+            assert!(market
+                .mint_marketplace_nft(MintNFTRequest {
+                    collection: "art".into(),
+                    name: "Bad".into(),
+                    description: "d".into(),
+                    image_uri: "ipfs://x".into(),
+                    creator: "creator".into(),
+                    royalty_percentage: bad,
+                })
+                .await
+                .is_err());
+        }
+        let minted = market
+            .mint_marketplace_nft(MintNFTRequest {
+                collection: "art".into(),
+                name: "Piece".into(),
+                description: "d".into(),
+                image_uri: "ipfs://x".into(),
+                creator: "creator".into(),
+                royalty_percentage: 0.10,
+            })
+            .await
+            .unwrap();
+        let nft_id = minted["token_id"].as_str().unwrap().to_string();
+        // Creator transfers ownership to seller via a primary
+        // sale at 1 NUSA, then seller relists at 10 NUSA.
+        state.set_balance("seller", 20 * NUSA).await;
+        state.set_balance("buyer", 20 * NUSA).await;
+        market
+            .list_nft(ListNFTRequest {
+                nft_id: nft_id.clone(),
+                seller: "creator".into(),
+                price: NUSA,
+                currency: "USD".into(),
+            })
+            .await
+            .unwrap_err(); // currency ignored no more
+        market
+            .list_nft(ListNFTRequest {
+                nft_id: nft_id.clone(),
+                seller: "creator".into(),
+                price: NUSA,
+                currency: "NUSA".into(),
+            })
+            .await
+            .unwrap();
+        // Wash: creator cannot buy own listing.
+        assert!(market
+            .buy_nft(BuyNFTRequest {
+                nft_id: nft_id.clone(),
+                buyer: "creator".into(),
+                payment: NUSA,
+            })
+            .await
+            .is_err());
+        market
+            .buy_nft(BuyNFTRequest {
+                nft_id: nft_id.clone(),
+                buyer: "seller".into(),
+                payment: NUSA,
+            })
+            .await
+            .unwrap();
+        let creator_after_primary = balance(&state, "creator").await;
+        market
+            .list_nft(ListNFTRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                price: 10 * NUSA,
+                currency: "nusa".into(),
+            })
+            .await
+            .unwrap();
+        let res = market
+            .buy_nft(BuyNFTRequest {
+                nft_id: nft_id.clone(),
+                buyer: "buyer".into(),
+                payment: 10 * NUSA,
+            })
+            .await
+            .unwrap();
+        // 10% royalty = 1 NUSA to creator, 2.5% fee, seller rest.
+        assert_eq!(res["breakdown"]["royalty_to_creator"], json!(NUSA.to_string()));
+        assert_eq!(
+            balance(&state, "creator").await,
+            creator_after_primary + NUSA
+        );
+        assert_eq!(balance(&state, "buyer").await, 10 * NUSA);
+        assert_eq!(
+            balance(&state, "seller").await,
+            19 * NUSA + 10 * NUSA - NUSA - NUSA / 4
+        );
+    }
+
+    #[test]
+    fn batch31_royalty_bps_bounds() {
+        assert_eq!(royalty_bps(0.0).unwrap(), 0);
+        assert_eq!(royalty_bps(0.1).unwrap(), 1000);
+        assert_eq!(royalty_bps(0.5).unwrap(), 5000);
+        assert!(royalty_bps(0.5001).is_err());
+        assert!(royalty_bps(-0.01).is_err());
     }
 
     #[tokio::test]
