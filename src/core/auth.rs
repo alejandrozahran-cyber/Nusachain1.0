@@ -540,6 +540,7 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         "marketplace/auction/bid" => "bidder",
         "dex/liquidity/add" | "dex/liquidity/remove" => "provider",
         "dex/swap" => "trader",
+        "dex/liquidity/transfer" => "from",
         "lending/supply"
         | "lending/withdraw"
         | "lending/borrow"

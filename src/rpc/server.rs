@@ -25,7 +25,7 @@ use crate::vm::WasmVM;
 use crate::rpc::governance::{GovernanceRpc, CreateProposalRequest, VoteRequest};
 use crate::rpc::token::{TokenRegistry, CreateTokenRequest, TransferTokenRequest, MintNFTRequest, ApproveTokenRequest, TransferFromTokenRequest, ApproveNFTRequest, SetApprovalForAllNFTRequest, TransferFromNFTRequest};
 use crate::rpc::marketplace::{NFTMarketplace, MintNFTRequest as MarketplaceMintRequest, ListNFTRequest, BuyNFTRequest, CreateAuctionRequest, PlaceBidRequest};
-use crate::rpc::dex::{DEX, CreatePoolRequest, AddLiquidityRequest, RemoveLiquidityRequest, SwapRequest};
+use crate::rpc::dex::{DEX, CreatePoolRequest, AddLiquidityRequest, RemoveLiquidityRequest, SwapRequest, TransferSharesRequest};
 use crate::rpc::lending::{LendingProtocol, CreatePoolRequest as LendingCreatePoolRequest, SupplyRequest, WithdrawRequest, BorrowRequest, DepositCollateralRequest, WithdrawCollateralRequest, RepayRequest, FlashLoanRequest, LiquidateRequest};
 use crate::rpc::stablecoin::{Stablecoin, MintRequest as StablecoinMintRequest, BurnRequest as StablecoinBurnRequest, RebalanceRequest};
 use crate::rpc::bridge::{BridgeService, ExternalCheckpoint, ExternalDepositRequest, ExternalWithdrawRequest, LockAssetsRequest, MintWrappedRequest, BurnUnlockRequest, Chain};
@@ -3291,6 +3291,20 @@ impl RpcServer {
                 }
             });
 
+        let dex_transfer_shares_exec = self.dex.clone();
+        let dex_transfer_shares = warp::path!("dex" / "liquidity" / "transfer")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |body: TransferSharesRequest| {
+                let dex = dex_transfer_shares_exec.clone();
+                async move {
+                    match dex.transfer_shares(body).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
         let dex_swap_exec = self.dex.clone();
         let dex_swap = warp::path!("dex" / "swap")
             .and(warp::post())
@@ -3739,6 +3753,7 @@ impl RpcServer {
         let dex_routes = dex_create
             .or(dex_bootstrap)
             .or(dex_add_liquidity)
+            .or(dex_transfer_shares)
             .or(dex_remove_liquidity)
             .or(dex_swap)
             .or(dex_pool_info)
