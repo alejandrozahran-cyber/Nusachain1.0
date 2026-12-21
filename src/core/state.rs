@@ -3561,6 +3561,35 @@ fn pg_opt_u64_nonneg(field: &str, v: Option<i64>) -> Result<Option<u64>, String>
     v.map(|h| pg_u64_nonneg(field, h)).transpose()
 }
 
+/// Batch 40: height bind must not wrap. `height as i64` on a
+/// u128 above i64::MAX silently becomes a NEGATIVE height —
+/// a peer/RPC-supplied huge height would query/insert the
+/// wrong row instead of erroring.
+fn pg_height_i64(field: &str, height: u128) -> Result<i64, String> {
+    i64::try_from(height)
+        .map_err(|_| format!("{} height {} out of i64 range", field, height))
+}
+
+/// Batch 40: legacy `Option` read wrappers stay for API
+/// compatibility (hundreds of callers), but a corrupt row /
+/// DB error is no longer clamped into a fake value (height
+/// 0 = genesis, sequence 0, balance 0): the wrapper logs
+/// loudly and returns `None`, so existing callers that treat
+/// `None` as "cannot proceed" (producer, p2p proposal /
+/// consensus tick, insert_block's genesis guard via
+/// `try_latest_block`) fail closed. Callers that must
+/// distinguish "absent" from "corrupt" use the `try_*`
+/// variants, which are the primary implementation.
+fn read_fail_closed<T>(what: &str, r: Result<Option<T>, String>) -> Option<T> {
+    match r {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("⛔ {} read failed closed (corrupt state or DB error): {}", what, e);
+            None
+        }
+    }
+}
+
 async fn transfer_balance_pg(conn: &mut PgConnection, from: String, to: String, amount: u128) -> Result<(), String> {
 
     let from_row: Option<AccountRow> = sqlx::query_as::<_, AccountRow>(
@@ -4297,6 +4326,37 @@ struct BlockRow {
     prev_hash: String,
     ts: i64,
     tx_count: i32,
+}
+
+/// Batch 40: validated PG row -> domain conversions for the
+/// read paths. Negative height/tx_count/sequence or a
+/// negative/fractional amount is corrupt state, not 0.
+fn pg_block_info(row: BlockRow) -> Result<BlockInfo, String> {
+    Ok(BlockInfo {
+        height: pg_u64_nonneg("blocks.height", row.height)? as u128,
+        hash: row.hash,
+        prev_hash: row.prev_hash,
+        ts: row.ts,
+        tx_count: i32::try_from(pg_u64_nonneg(
+            "blocks.tx_count",
+            row.tx_count as i64,
+        )?)
+        .map_err(|_| format!("corrupt blocks.tx_count: {}", row.tx_count))?,
+    })
+}
+
+fn pg_tx_info(row: TxRow) -> Result<TxInfo, String> {
+    Ok(TxInfo {
+        hash: row.hash,
+        height: pg_u64_nonneg("transactions.height", row.height)? as u128,
+        from_addr: row.from_addr,
+        to_addr: row.to_addr,
+        amount: pg_u128_dec("transactions.amount", &row.amount)?.to_string(),
+        fee: pg_u128_dec("transactions.fee", &row.fee)?.to_string(),
+        sequence: pg_u64_nonneg("transactions.sequence", row.sequence)? as i64,
+        status: row.status,
+        ts: row.ts,
+    })
 }
 
 #[derive(Debug, FromRow)]
@@ -5097,15 +5157,15 @@ impl WorldState {
     /// Public supply & emission metrics computed deterministically from `WorldState`.
     pub async fn supply_summary(&self, now_ts: i64) -> Result<serde_json::Value, String> {
         let tok = self.load_tokenomics_state().await?;
-        let tip = self.latest_block().await;
+        let tip = self.try_latest_block().await?;
         let tip_height = tip.as_ref().map(|b| b.height as u64).unwrap_or(0);
         let genesis_ts = if tok.genesis_timestamp > 0 {
             tok.genesis_timestamp
         } else {
             tip.as_ref().map(|b| b.ts).unwrap_or(now_ts)
         };
-        let dev_fund_bal = self.get_balance(DEV_FUND_ACCOUNT).await.unwrap_or(0);
-        let ubi_pool_bal = self.get_balance(UBI_POOL_ACCOUNT).await.unwrap_or(0);
+        let dev_fund_bal = self.try_get_balance(DEV_FUND_ACCOUNT).await?.unwrap_or(0);
+        let ubi_pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
         let (dev_unlocked, dev_locked) = dev_fund_vesting(genesis_ts, now_ts, dev_fund_bal);
         let total_supply = tok.total_minted.saturating_sub(tok.total_burned);
         let circulating_supply = total_supply
@@ -5306,7 +5366,7 @@ impl WorldState {
             }
         }
 
-        let pool_bal = self.get_balance(UBI_POOL_ACCOUNT).await.unwrap_or(0);
+        let pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
         if pool_bal < UBI_CLAIM_AMOUNT {
             return Err(format!(
                 "Insufficient UBI pool balance: has {}, needs {}",
@@ -5353,7 +5413,7 @@ impl WorldState {
     pub async fn ubi_pool_info(&self) -> Result<serde_json::Value, String> {
         let ubi = self.load_ubi_state().await?;
         let tok = self.load_tokenomics_state().await?;
-        let pool_bal = self.get_balance(UBI_POOL_ACCOUNT).await.unwrap_or(0);
+        let pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
         Ok(serde_json::json!({
             "pool_account": UBI_POOL_ACCOUNT,
             "pool_balance": pool_bal.to_string(),
@@ -5374,7 +5434,7 @@ impl WorldState {
 
     pub async fn ubi_account_status(&self, address: &str, now_ts: i64) -> Result<serde_json::Value, String> {
         let ubi = self.load_ubi_state().await?;
-        let pool_bal = self.get_balance(UBI_POOL_ACCOUNT).await.unwrap_or(0);
+        let pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
         if let Some(rec) = ubi.verified_identities.get(address) {
             let next_ts = rec.last_claim_ts.map(|t| t + UBI_COOLDOWN_SECS).unwrap_or(0);
             let cooldown_remaining = if next_ts > now_ts { next_ts - now_ts } else { 0 };
@@ -6120,7 +6180,7 @@ impl WorldState {
                ON CONFLICT (height) DO UPDATE
                SET payload = EXCLUDED.payload"#,
         )
-        .bind(height as i64)
+        .bind(pg_height_i64("save_block_payload", height)?)
         .bind(payload)
         .exec_on(self)
         .await
@@ -6139,7 +6199,7 @@ impl WorldState {
         }
         let row: Option<(serde_json::Value,)> =
             sqlx::query_as(r#"SELECT payload FROM block_data WHERE height = $1"#)
-                .bind(height as i64)
+                .bind(pg_height_i64("load_block_payload", height)?)
                 .fetch_optional_on(self)
                 .await
                 .map_err(|e| format!("load_block_payload({}): {}", height, e))?;
@@ -6171,15 +6231,19 @@ impl WorldState {
                ORDER BY height ASC
                LIMIT $2"#,
         )
-        .bind(from_height as i64)
+        .bind(pg_height_i64("load_block_payloads", from_height)?)
         .bind(limit as i64)
         .fetch_all_on(self)
         .await
         .map_err(|e| format!("load_block_payloads({}): {}", from_height, e))?;
-        Ok(rows
-            .into_iter()
-            .map(|(height, payload)| (height.max(0) as u128, payload))
-            .collect())
+        rows.into_iter()
+            .map(|(height, payload)| {
+                Ok((
+                    pg_u64_nonneg("block_data.height", height)? as u128,
+                    payload,
+                ))
+            })
+            .collect()
     }
 
     /// In-memory world state for tests and local experiments. Same account /
@@ -6256,8 +6320,16 @@ impl WorldState {
     /// Insert the genesis block (height 0) if the chain is empty. Existing
     /// chains are left untouched.
     pub async fn ensure_genesis_block(&self) {
-        if self.latest_block().await.is_some() {
-            return;
+        // Batch 40: a corrupt/unreadable tip must NOT look
+        // like an empty chain — inserting genesis over it
+        // would fork the stored chain.
+        match self.try_latest_block().await {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("⛔ ensure_genesis_block: tip unreadable, refusing genesis insert: {}", e);
+                return;
+            }
         }
         let _ = self
             .insert_block(0, &genesis_block_hash(), GENESIS_PREV_HASH, 0, 0)
@@ -6277,10 +6349,25 @@ impl WorldState {
     /// (ModuleMempool::recover_pending, phase 5).
     pub async fn check_no_partial_block(&self) {
         let Some(pool) = self.pg() else { return };
-        let tip: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(height), 0) FROM blocks")
-            .fetch_one(pool)
-            .await
-            .unwrap_or(0);
+        // Batch 40: unreadable/negative tip is reported,
+        // not silently treated as genesis height 0 (which
+        // would flag every receipt/payload as partial).
+        let tip: i64 = match sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(MAX(height), 0) FROM blocks",
+        )
+        .fetch_one(pool)
+        .await
+        {
+            Ok(t) if t >= 0 => t,
+            Ok(t) => {
+                eprintln!("⛔ Startup check: corrupt negative tip height {}", t);
+                return;
+            }
+            Err(e) => {
+                eprintln!("⛔ Startup check: tip query failed: {}", e);
+                return;
+            }
+        };
         for (table, col) in [("module_receipts", "height"), ("block_data", "height")] {
             let sql = format!(
                 "SELECT COUNT(*) FROM {} WHERE {} > $1",
@@ -6304,24 +6391,24 @@ impl WorldState {
     }
 
     /// The current chain tip (highest stored block), if any.
-    pub async fn latest_block(&self) -> Option<BlockInfo> {
+    /// Batch 40: fallible primary — `Err` = corrupt row or
+    /// DB error, distinct from `Ok(None)` = empty chain.
+    pub async fn try_latest_block(&self) -> Result<Option<BlockInfo>, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
-            return db.blocks.iter().max_by_key(|b| b.height).cloned();
+            return Ok(db.blocks.iter().max_by_key(|b| b.height).cloned());
         }
         let row = sqlx::query_as::<_, BlockRow>(
             r#"SELECT height, hash, prev_hash, ts, tx_count FROM blocks ORDER BY height DESC LIMIT 1"#
         )
         .fetch_optional_on(self)
         .await
-        .ok()??;
-        Some(BlockInfo {
-            height: row.height.max(0) as u128,
-            hash: row.hash,
-            prev_hash: row.prev_hash,
-            ts: row.ts,
-            tx_count: row.tx_count,
-        })
+        .map_err(|e| format!("try_latest_block: {}", e))?;
+        row.map(pg_block_info).transpose()
+    }
+
+    pub async fn latest_block(&self) -> Option<BlockInfo> {
+        read_fail_closed("latest_block", self.try_latest_block().await)
     }
 
     /// Create-if-absent with an initial balance (existing account is
@@ -6409,27 +6496,38 @@ impl WorldState {
         self.invalidate_account_cache();
     }
 
+    pub async fn try_get_balance(&self, address: &str) -> Result<Option<u128>, String> {
+        Ok(self
+            .try_get_balance_and_sequence(address)
+            .await?
+            .map(|(b, _)| b))
+    }
+
     pub async fn get_balance(&self, address: &str) -> Option<u128> {
-        self.get_balance_and_sequence(address).await.and_then(|(b, _)| b)
+        read_fail_closed("get_balance", self.try_get_balance(address).await)
     }
 
     /// Batch 7 cached read path: served from the two-level account
     /// cache when no ambient block transaction is active; inside a
     /// block transaction it always reads through (uncommitted
     /// effects must be visible) and does not populate the cache.
-    pub async fn get_balance_and_sequence(
+    /// Batch 40 fallible primary: corrupt balance/sequence
+    /// is `Err`, absent account is `Ok(None)` — a corrupt
+    /// sequence no longer reads as 0 (which would admit a
+    /// replayed sequence-0 tx at RPC admission).
+    pub async fn try_get_balance_and_sequence(
         &self,
         address: &str,
-    ) -> Option<(Option<u128>, u64)> {
+    ) -> Result<Option<(u128, u64)>, String> {
         let cacheable = !self.ambient_tx_active();
         if cacheable {
             if let Some((balance, sequence)) = self.account_cache.get(address) {
-                return Some((Some(balance), sequence));
+                return Ok(Some((balance, sequence)));
             }
         }
         let result = if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
-            db.accounts.get(address).map(|a| (Some(a.balance), a.sequence))
+            db.accounts.get(address).map(|a| (a.balance, a.sequence))
         } else {
             let row = sqlx::query_as::<_, AccountRow>(
                 r#"SELECT balance, nonce, sequence FROM accounts WHERE address = $1"#,
@@ -6437,21 +6535,41 @@ impl WorldState {
             .bind(address)
             .fetch_optional_on(self)
             .await
-            .ok()??;
-            Some((row.balance.to_u128(), row.sequence.max(0) as u64))
+            .map_err(|e| format!("try_get_balance_and_sequence: {}", e))?;
+            match row {
+                Some(row) => Some((
+                    pg_u128_dec("accounts.balance", &row.balance)?,
+                    pg_u64_nonneg("accounts.sequence", row.sequence)?,
+                )),
+                None => None,
+            }
         };
         if cacheable {
-            if let Some((Some(balance), sequence)) = result {
+            if let Some((balance, sequence)) = result {
                 self.account_cache.put(address, balance, sequence);
             }
         }
-        result
+        Ok(result)
     }
 
-    pub async fn get_block_by_hash(&self, hash: &str) -> Option<BlockInfo> {
+    pub async fn get_balance_and_sequence(
+        &self,
+        address: &str,
+    ) -> Option<(Option<u128>, u64)> {
+        read_fail_closed(
+            "get_balance_and_sequence",
+            self.try_get_balance_and_sequence(address).await,
+        )
+        .map(|(b, seq)| (Some(b), seq))
+    }
+
+    pub async fn try_get_block_by_hash(
+        &self,
+        hash: &str,
+    ) -> Result<Option<BlockInfo>, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
-            return db.blocks.iter().find(|b| b.hash == hash).cloned();
+            return Ok(db.blocks.iter().find(|b| b.hash == hash).cloned());
         }
         let row = sqlx::query_as::<_, BlockRow>(
             r#"SELECT height, hash, prev_hash, ts, tx_count FROM blocks WHERE hash = $1"#
@@ -6459,14 +6577,12 @@ impl WorldState {
         .bind(hash)
         .fetch_optional_on(self)
         .await
-        .ok()??;
-        Some(BlockInfo {
-            height: row.height.max(0) as u128,
-            hash: row.hash,
-            prev_hash: row.prev_hash,
-            ts: row.ts,
-            tx_count: row.tx_count,
-        })
+        .map_err(|e| format!("try_get_block_by_hash: {}", e))?;
+        row.map(pg_block_info).transpose()
+    }
+
+    pub async fn get_block_by_hash(&self, hash: &str) -> Option<BlockInfo> {
+        read_fail_closed("get_block_by_hash", self.try_get_block_by_hash(hash).await)
     }
 
     /// Add balance to account. Creates the account if it does not
@@ -6508,10 +6624,10 @@ impl WorldState {
         Ok(())
     }
 
-    pub async fn get_nonce(&self, address: &str) -> Option<u128> {
+    pub async fn try_get_nonce(&self, address: &str) -> Result<Option<u128>, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
-            return db.accounts.get(address).map(|a| a.nonce);
+            return Ok(db.accounts.get(address).map(|a| a.nonce));
         }
         let row = sqlx::query_as::<_, NonceRow>(
             r#"SELECT nonce FROM accounts WHERE address = $1"#
@@ -6519,13 +6635,24 @@ impl WorldState {
         .bind(address)
         .fetch_optional_on(self)
         .await
-        .ok()??;
+        .map_err(|e| format!("try_get_nonce: {}", e))?;
+        row.map(|r| pg_u128_dec("accounts.nonce", &r.nonce))
+            .transpose()
+    }
 
-        row.nonce.to_u128()
+    pub async fn get_nonce(&self, address: &str) -> Option<u128> {
+        read_fail_closed("get_nonce", self.try_get_nonce(address).await)
+    }
+
+    pub async fn try_get_sequence(&self, address: &str) -> Result<Option<u64>, String> {
+        Ok(self
+            .try_get_balance_and_sequence(address)
+            .await?
+            .map(|(_, seq)| seq))
     }
 
     pub async fn get_sequence(&self, address: &str) -> Option<u64> {
-        self.get_balance_and_sequence(address).await.map(|(_, seq)| seq)
+        read_fail_closed("get_sequence", self.try_get_sequence(address).await)
     }
 
     pub async fn transfer_balance(&self, from: &str, to: &str, amount: u128) -> Result<String, String> {
@@ -6681,7 +6808,9 @@ impl WorldState {
         ts: i64,
         tx_count: usize,
     ) -> Result<(), String> {
-        match self.latest_block().await {
+        // Batch 40: corrupt tip errors here instead of
+        // looking like an empty chain that accepts genesis.
+        match self.try_latest_block().await? {
             None => {
                 if height != 0 {
                     return Err(format!(
@@ -6728,7 +6857,7 @@ impl WorldState {
         sqlx::query(
             r#"INSERT INTO blocks (height, hash, prev_hash, ts, tx_count) VALUES ($1, $2, $3, $4, $5)"#
         )
-        .bind(height as i64)
+        .bind(pg_height_i64("insert_block", height)?)
         .bind(hash)
         .bind(prev_hash)
         .bind(ts)
@@ -6777,7 +6906,7 @@ impl WorldState {
         let mut timestamps = Vec::with_capacity(n);
         for (tx, receipt) in txs.iter().zip(receipts.iter()) {
             hashes.push(tx.hash.clone());
-            heights.push(height as i64);
+            heights.push(pg_height_i64("insert_transactions", height)?);
             from_addrs.push(tx.from.clone());
             to_addrs.push(tx.to.clone());
             amounts.push(tx.amount.to_string());
@@ -6814,31 +6943,29 @@ impl WorldState {
         Ok(())
     }
 
-    pub async fn get_block(&self, height: u128) -> Option<BlockInfo> {
+    pub async fn try_get_block(&self, height: u128) -> Result<Option<BlockInfo>, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
-            return db.blocks.iter().find(|b| b.height == height).cloned();
+            return Ok(db.blocks.iter().find(|b| b.height == height).cloned());
         }
         let row = sqlx::query_as::<_, BlockRow>(
             r#"SELECT height, hash, prev_hash, ts, tx_count FROM blocks WHERE height = $1"#
         )
-        .bind(height as i64)
+        .bind(pg_height_i64("try_get_block", height)?)
         .fetch_optional_on(self)
         .await
-        .ok()??;
-        Some(BlockInfo {
-            height: row.height.max(0) as u128,
-            hash: row.hash,
-            prev_hash: row.prev_hash,
-            ts: row.ts,
-            tx_count: row.tx_count,
-        })
+        .map_err(|e| format!("try_get_block: {}", e))?;
+        row.map(pg_block_info).transpose()
     }
 
-    pub async fn get_tx(&self, hash: &str) -> Option<TxInfo> {
+    pub async fn get_block(&self, height: u128) -> Option<BlockInfo> {
+        read_fail_closed("get_block", self.try_get_block(height).await)
+    }
+
+    pub async fn try_get_tx(&self, hash: &str) -> Result<Option<TxInfo>, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
-            return db.transactions.get(hash).cloned();
+            return Ok(db.transactions.get(hash).cloned());
         }
         let row = sqlx::query_as::<_, TxRow>(
             r#"SELECT hash, height, from_addr, to_addr, amount, fee, sequence, status, ts FROM transactions WHERE hash = $1"#
@@ -6846,46 +6973,50 @@ impl WorldState {
         .bind(hash)
         .fetch_optional_on(self)
         .await
-        .ok()??;
-        Some(TxInfo {
-            hash: row.hash,
-            height: row.height.max(0) as u128,
-            from_addr: row.from_addr,
-            to_addr: row.to_addr,
-            amount: row.amount.to_string(),
-            fee: row.fee.to_string(),
-            sequence: row.sequence,
-            status: row.status,
-            ts: row.ts,
-        })
+        .map_err(|e| format!("try_get_tx: {}", e))?;
+        row.map(pg_tx_info).transpose()
     }
 
-    pub async fn get_chain_metrics(&self) -> (u128, u128) {
+    pub async fn get_tx(&self, hash: &str) -> Option<TxInfo> {
+        read_fail_closed("get_tx", self.try_get_tx(hash).await)
+    }
+
+    /// Batch 40 fallible primary: DB error / negative
+    /// aggregate is `Err`, not a fake (0, 0) chain.
+    pub async fn try_get_chain_metrics(&self) -> Result<(u128, u128), String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
             let height = db.blocks.iter().map(|b| b.height).max().unwrap_or(0);
-            return (height, db.transactions.len() as u128);
+            return Ok((height, db.transactions.len() as u128));
         }
-        let height: Option<(i64,)> = sqlx::query_as::<_, (i64,)>(
-            r#"SELECT COALESCE(MAX(height), 0) as height FROM blocks"#
+        let (height,): (i64,) = sqlx::query_as(
+            r#"SELECT COALESCE(MAX(height), 0) as height FROM blocks"#,
         )
         .fetch_optional_on(self)
         .await
-        .ok()
-        .flatten();
-
-        let tx_count: Option<(i64,)> = sqlx::query_as::<_, (i64,)>(
-            r#"SELECT COUNT(*) as count FROM transactions"#
+        .map_err(|e| format!("try_get_chain_metrics height: {}", e))?
+        .ok_or_else(|| "try_get_chain_metrics: height aggregate missing".to_string())?;
+        let (tx_count,): (i64,) = sqlx::query_as(
+            r#"SELECT COUNT(*) as count FROM transactions"#,
         )
         .fetch_optional_on(self)
         .await
-        .ok()
-        .flatten();
+        .map_err(|e| format!("try_get_chain_metrics tx_count: {}", e))?
+        .ok_or_else(|| "try_get_chain_metrics: count aggregate missing".to_string())?;
+        Ok((
+            pg_u64_nonneg("blocks.height(max)", height)? as u128,
+            pg_u64_nonneg("transactions.count", tx_count)? as u128,
+        ))
+    }
 
-        (
-            height.map(|h| h.0.max(0) as u128).unwrap_or(0),
-            tx_count.map(|c| c.0.max(0) as u128).unwrap_or(0),
-        )
+    pub async fn get_chain_metrics(&self) -> (u128, u128) {
+        match self.try_get_chain_metrics().await {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("⛔ get_chain_metrics read failed closed: {}", e);
+                (0, 0)
+            }
+        }
     }
 
     pub async fn save_wasm_contract(
@@ -7906,8 +8037,8 @@ impl WorldState {
             return Err("export_state_snapshot refused inside ambient block tx".to_string());
         }
         let tip = self
-            .latest_block()
-            .await
+            .try_latest_block()
+            .await?
             .ok_or_else(|| "no tip block available to export snapshot".to_string())?;
         let state_hash = self.module_state_hash().await?;
         let chain_id = crate::core::nusa_tx::active_chain_id();
@@ -8059,16 +8190,24 @@ impl WorldState {
             SnapshotInner::Memory(_) => return Err("unexpected snapshot backend".to_string()),
         };
 
+        // Batch 40: export is signed under a MAC — a corrupt
+        // row must fail the export, never be clamped into a
+        // valid-looking snapshot (sequence/auth-nonce reset
+        // to 0 = replay window on the importing node;
+        // release_height 0 = unbonding instantly liquid;
+        // suspended/jailed height 0 = cooldown bypass).
         let mut accounts: Vec<ExportedAccount> = snap
             .accounts
             .into_iter()
-            .map(|(address, balance, nonce, sequence)| ExportedAccount {
-                address,
-                balance,
-                nonce,
-                sequence: sequence.max(0) as u64,
+            .map(|(address, balance, nonce, sequence)| {
+                Ok(ExportedAccount {
+                    address,
+                    balance: pg_u128_str("accounts.balance", &balance)?.to_string(),
+                    nonce: pg_u128_str("accounts.nonce", &nonce)?.to_string(),
+                    sequence: pg_u64_nonneg("accounts.sequence", sequence)?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         accounts.sort_by(|a, b| a.address.as_bytes().cmp(b.address.as_bytes()));
 
         let mut module_states = snap.module_state;
@@ -8077,37 +8216,60 @@ impl WorldState {
         let mut auth_nonces: Vec<(String, u64)> = snap
             .auth_nonces
             .into_iter()
-            .map(|(a, n)| (a, n.max(0) as u64))
-            .collect();
+            .map(|(a, n)| Ok((a, pg_u64_nonneg("auth_nonces.nonce", n)?)))
+            .collect::<Result<Vec<_>, String>>()?;
         auth_nonces.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()).then(a.1.cmp(&b.1)));
 
         let mut validator_stakes: Vec<ExportedValidatorStake> = snap
             .stakes
             .into_iter()
-            .map(|s| ExportedValidatorStake {
-                validator: s.0,
-                stake: s.1,
-                status: s.2,
-                updated_height: s.3.max(0) as u64,
-                suspended_at_height: s.4.map(|h| h.max(0) as u64),
-                jailed: s.5,
-                jailed_at_height: s.6.map(|h| h.max(0) as u64),
-                signed_blocks_window: s.7.max(0) as u64,
-                missed_blocks_window: s.8.max(0) as u64,
+            .map(|s| {
+                Ok(ExportedValidatorStake {
+                    validator: s.0,
+                    stake: pg_u128_str("validator_stakes.stake", &s.1)?.to_string(),
+                    status: s.2,
+                    updated_height: pg_u64_nonneg(
+                        "validator_stakes.updated_height",
+                        s.3,
+                    )?,
+                    suspended_at_height: pg_opt_u64_nonneg(
+                        "validator_stakes.suspended_at_height",
+                        s.4,
+                    )?,
+                    jailed: s.5,
+                    jailed_at_height: pg_opt_u64_nonneg(
+                        "validator_stakes.jailed_at_height",
+                        s.6,
+                    )?,
+                    signed_blocks_window: pg_u64_nonneg(
+                        "validator_stakes.signed_blocks_window",
+                        s.7,
+                    )?,
+                    missed_blocks_window: pg_u64_nonneg(
+                        "validator_stakes.missed_blocks_window",
+                        s.8,
+                    )?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         validator_stakes.sort_by(|a, b| a.validator.as_bytes().cmp(b.validator.as_bytes()));
 
         let mut unbonding: Vec<ExportedUnbondingEntry> = snap
             .unbonding
             .into_iter()
-            .map(|u| ExportedUnbondingEntry {
-                validator: u.1,
-                amount: u.2,
-                release_height: u.3.max(0) as u64,
-                slashed: u.4,
+            .map(|u| {
+                Ok(ExportedUnbondingEntry {
+                    validator: u.1,
+                    amount: pg_u128_str("validator_unbonding.amount", &u.2)?
+                        .to_string(),
+                    release_height: pg_u64_nonneg(
+                        "validator_unbonding.release_height",
+                        u.3,
+                    )?,
+                    slashed: u.4,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         unbonding.sort_by(|a, b| {
             a.validator
                 .as_bytes()
@@ -8152,32 +8314,49 @@ impl WorldState {
         let governance_proposals = snap
             .proposals
             .into_iter()
-            .map(|p| ExportedGovernanceProposal {
-                id: p.0,
-                title: p.1,
-                description: p.2,
-                proposer: p.3,
-                amount: p.4,
-                recipient: p.5,
-                votes_for: p.6,
-                votes_against: p.7,
-                status: p.8,
-                created_at: p.9,
-                voting_ends_at: p.10,
-                executed_at: p.11,
+            .map(|p| {
+                if p.0 < 0 || p.6 < 0 || p.7 < 0 {
+                    return Err(format!(
+                        "corrupt governance_proposals row id={} votes {}/{}",
+                        p.0, p.6, p.7
+                    ));
+                }
+                Ok(ExportedGovernanceProposal {
+                    id: p.0,
+                    title: p.1,
+                    description: p.2,
+                    proposer: p.3,
+                    amount: pg_u128_str("governance_proposals.amount", &p.4)?
+                        .to_string(),
+                    recipient: p.5,
+                    votes_for: p.6,
+                    votes_against: p.7,
+                    status: p.8,
+                    created_at: p.9,
+                    voting_ends_at: p.10,
+                    executed_at: p.11,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         let governance_votes = snap
             .votes
             .into_iter()
-            .map(|v| ExportedGovernanceVote {
-                id: v.0,
-                proposal_id: v.1,
-                voter: v.2,
-                vote_for: v.3,
-                created_at: v.4,
+            .map(|v| {
+                if v.0 < 0 || v.1 < 0 {
+                    return Err(format!(
+                        "corrupt governance_votes row id={} proposal_id={}",
+                        v.0, v.1
+                    ));
+                }
+                Ok(ExportedGovernanceVote {
+                    id: v.0,
+                    proposal_id: v.1,
+                    voter: v.2,
+                    vote_for: v.3,
+                    created_at: v.4,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
 
         let mut snap = ExportedStateSnapshot {
             version: 2,
@@ -8737,16 +8916,28 @@ impl WorldState {
         .fetch_optional_on(self)
         .await
         .map_err(|e| format!("load_receipt: {}", e))?;
-        Ok(row.map(|(height, idx, success, http_status, response)| {
-            crate::core::module_log::ModuleReceipt {
+        // Batch 40: corrupt receipt row errors instead of
+        // reading as height/index/status 0 (a finalized
+        // receipt at height 0 could confuse dedupe/replay
+        // checks that compare against the tip).
+        row.map(|(height, idx, success, http_status, response)| {
+            Ok(crate::core::module_log::ModuleReceipt {
                 op_id: op_id.to_string(),
-                height: height.max(0) as u64,
-                index: idx.max(0) as usize,
+                height: pg_u64_nonneg("module_receipts.height", height)?,
+                index: usize::try_from(pg_u64_nonneg("module_receipts.idx", idx)?)
+                    .map_err(|_| "corrupt module_receipts.idx".to_string())?,
                 success,
-                http_status: http_status.max(0) as u16,
+                http_status: u16::try_from(pg_u64_nonneg(
+                    "module_receipts.http_status",
+                    http_status as i64,
+                )?)
+                .map_err(|_| {
+                    format!("corrupt module_receipts.http_status: {}", http_status)
+                })?,
                 response,
-            }
-        }))
+            })
+        })
+        .transpose()
     }
 
     // ---- Phase 5: validator staking / unbonding / slashing ----
@@ -9603,24 +9794,11 @@ impl WorldState {
             "SELECT hash, height, from_addr, to_addr, amount, fee, sequence, status, ts \
              FROM transactions WHERE height = $1 ORDER BY sequence ASC, hash ASC",
         )
-        .bind(height as i64)
+        .bind(pg_height_i64("txs_at_height", height as u128)?)
         .fetch_all_on(self)
         .await
         .map_err(|e| format!("txs_at_height: {}", e))?;
-        Ok(rows
-            .into_iter()
-            .map(|row| TxInfo {
-                hash: row.hash,
-                height: row.height.max(0) as u128,
-                from_addr: row.from_addr,
-                to_addr: row.to_addr,
-                amount: row.amount.to_string(),
-                fee: row.fee.to_string(),
-                sequence: row.sequence,
-                status: row.status,
-                ts: row.ts,
-            })
-            .collect())
+        rows.into_iter().map(pg_tx_info).collect()
     }
 
     /// Module ops executed at `height` with their receipts, as JSON:
@@ -9653,20 +9831,25 @@ impl WorldState {
                 "SELECT op_id, idx, success, http_status, response, signer, path \
                  FROM module_receipts WHERE height = $1 ORDER BY idx ASC",
             )
-            .bind(height as i64)
+            .bind(pg_height_i64("ops_at_height", height as u128)?)
             .fetch_all_on(self)
-            .await
-            .map_err(|e| format!("ops_at_height: {}", e))?;
-        Ok(rows
-            .into_iter()
+        .await
+        .map_err(|e| format!("ops_at_height: {}", e))?;
+        rows.into_iter()
             .map(|(op_id, idx, success, http_status, response, signer, path)| {
-                serde_json::json!({
-                    "op_id": op_id, "index": idx, "height": height,
+                Ok(serde_json::json!({
+                    "op_id": op_id,
+                    "index": pg_u64_nonneg("module_receipts.idx", idx)?,
+                    "height": height,
                     "path": path, "signer": signer, "success": success,
-                    "http_status": http_status, "response": response,
-                })
+                    "http_status": pg_u64_nonneg(
+                        "module_receipts.http_status",
+                        http_status as i64,
+                    )?,
+                    "response": response,
+                }))
             })
-            .collect())
+            .collect()
     }
 
     /// Address history JSON: `{address, balance, txs: [...],
@@ -9678,7 +9861,10 @@ impl WorldState {
         addr: &str,
         limit: u32,
     ) -> Result<serde_json::Value, String> {
-        let balance = self.get_balance(addr).await.map(|b| b.to_string());
+        let balance = self
+            .try_get_balance(addr)
+            .await?
+            .map(|b| b.to_string());
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
             let mut txs: Vec<&TxInfo> = db
@@ -9707,20 +9893,8 @@ impl WorldState {
         .map_err(|e| format!("address_history txs: {}", e))?;
         let txs: Vec<serde_json::Value> = rows
             .into_iter()
-            .map(|row| {
-                tx_info_json(&TxInfo {
-                    hash: row.hash,
-                    height: row.height.max(0) as u128,
-                    from_addr: row.from_addr,
-                    to_addr: row.to_addr,
-                    amount: row.amount.to_string(),
-                    fee: row.fee.to_string(),
-                    sequence: row.sequence,
-                    status: row.status,
-                    ts: row.ts,
-                })
-            })
-            .collect();
+            .map(|row| pg_tx_info(row).map(|t| tx_info_json(&t)))
+            .collect::<Result<Vec<_>, String>>()?;
         let ops: Vec<(String, i64, i64, bool, i32, serde_json::Value, String)> =
             sqlx::query_as(
                 "SELECT op_id, height, idx, success, http_status, response, path \
@@ -9736,15 +9910,22 @@ impl WorldState {
             "address": addr,
             "balance": balance,
             "txs": txs,
-            "module_ops": ops.into_iter().map(
-                |(op_id, height, idx, success, http_status, response, path)| {
-                    serde_json::json!({
-                        "op_id": op_id, "height": height, "index": idx,
+            "module_ops": ops
+                .into_iter()
+                .map(|(op_id, height, idx, success, http_status, response, path)| {
+                    Ok(serde_json::json!({
+                        "op_id": op_id,
+                        "height": pg_u64_nonneg("module_receipts.height", height)?,
+                        "index": pg_u64_nonneg("module_receipts.idx", idx)?,
                         "path": path, "success": success,
-                        "http_status": http_status, "response": response,
-                    })
-                },
-            ).collect::<Vec<_>>(),
+                        "http_status": pg_u64_nonneg(
+                            "module_receipts.http_status",
+                            http_status as i64,
+                        )?,
+                        "response": response,
+                    }))
+                })
+                .collect::<Result<Vec<_>, String>>()?,
         }))
     }
 }
@@ -13003,6 +13184,78 @@ mod batch38_tests {
         assert!(pg_u64_nonneg("x", -1).is_err());
         assert_eq!(pg_opt_u64_nonneg("x", None).unwrap(), None);
         assert!(pg_opt_u64_nonneg("x", Some(-5)).is_err());
+    }
+
+    /// Batch 40: read-path row conversion rejects corrupt
+    /// PG rows instead of clamping them to genesis/0, and
+    /// height binds cannot wrap negative.
+    #[test]
+    fn pg_read_rows_fail_closed() {
+        let block = |height: i64, tx_count: i32| BlockRow {
+            height,
+            hash: "h".to_string(),
+            prev_hash: "p".to_string(),
+            ts: 1,
+            tx_count,
+        };
+        assert_eq!(pg_block_info(block(7, 3)).unwrap().height, 7);
+        assert!(pg_block_info(block(-1, 0)).is_err());
+        assert!(pg_block_info(block(7, -2)).is_err());
+        let tx = |height: i64, amount: &str, sequence: i64| TxRow {
+            hash: "t".to_string(),
+            height,
+            from_addr: "a".to_string(),
+            to_addr: "b".to_string(),
+            amount: amount.parse().unwrap(),
+            fee: "1".parse().unwrap(),
+            sequence,
+            status: "success".to_string(),
+            ts: 1,
+        };
+        assert_eq!(pg_tx_info(tx(7, "42.0", 3)).unwrap().amount, "42");
+        assert!(pg_tx_info(tx(-1, "42", 3)).is_err());
+        assert!(pg_tx_info(tx(7, "-42", 3)).is_err());
+        assert!(pg_tx_info(tx(7, "4.2", 3)).is_err());
+        assert!(pg_tx_info(tx(7, "42", -1)).is_err());
+        assert_eq!(pg_height_i64("x", 7).unwrap(), 7);
+        assert_eq!(pg_height_i64("x", i64::MAX as u128).unwrap(), i64::MAX);
+        assert!(pg_height_i64("x", i64::MAX as u128 + 1).is_err());
+        assert!(pg_height_i64("x", u128::MAX).is_err());
+        // Legacy wrapper: corrupt -> None (never a fake
+        // value), absent stays None, present passes through.
+        assert_eq!(read_fail_closed::<u64>("t", Err("corrupt".into())), None);
+        assert_eq!(read_fail_closed::<u64>("t", Ok(None)), None);
+        assert_eq!(read_fail_closed::<u64>("t", Ok(Some(9))), Some(9));
+    }
+
+    /// Batch 40: try_* reads distinguish absent from
+    /// present on the memory/KV backend (PG corrupt-row
+    /// behaviour is covered by pg_read_rows_fail_closed;
+    /// no PG server in this harness).
+    #[tokio::test]
+    async fn try_reads_distinguish_absent() {
+        let state = WorldState::new_in_memory();
+        assert_eq!(state.try_get_balance("nusa1none").await.unwrap(), None);
+        assert_eq!(state.try_get_sequence("nusa1none").await.unwrap(), None);
+        assert_eq!(state.try_get_nonce("nusa1none").await.unwrap(), None);
+        assert!(state.try_get_block(99).await.unwrap().is_none());
+        assert!(state.try_get_block_by_hash("nope").await.unwrap().is_none());
+        assert!(state.try_get_tx("nope").await.unwrap().is_none());
+        assert_eq!(state.try_get_chain_metrics().await.unwrap(), (0, 0));
+        state.create_account("nusa1a".to_string(), 500).await;
+        assert_eq!(state.try_get_balance("nusa1a").await.unwrap(), Some(500));
+        assert_eq!(
+            state.try_get_balance_and_sequence("nusa1a").await.unwrap(),
+            Some((500, 0))
+        );
+        // Legacy wrappers keep their signatures/semantics.
+        assert_eq!(state.get_balance("nusa1a").await, Some(500));
+        assert_eq!(
+            state.get_balance_and_sequence("nusa1a").await,
+            Some((Some(500), 0))
+        );
+        assert_eq!(state.get_chain_metrics().await, (0, 0));
+        assert_eq!(state.latest_block().await.unwrap().height, 0);
     }
 
     /// Batch 39: corrupt epoch weights/suspended error;

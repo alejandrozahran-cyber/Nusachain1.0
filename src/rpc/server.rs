@@ -573,12 +573,14 @@ impl RpcServer {
         }
         tx.verify_signature()?;
 
-        let expected_sequence = state.get_sequence(from).await.ok_or_else(|| "Sender not found".to_string())?;
+        // Batch 40: corrupt sender row errors distinctly;
+        // it must not read as sequence/balance 0 at admission.
+        let expected_sequence = state.try_get_sequence(from).await?.ok_or_else(|| "Sender not found".to_string())?;
         if expected_sequence != sequence {
             return Err(format!("Invalid sequence: expected {}, got {}", expected_sequence, sequence));
         }
 
-        let balance = state.get_balance(from).await.ok_or_else(|| "Sender not found".to_string())?;
+        let balance = state.try_get_balance(from).await?.ok_or_else(|| "Sender not found".to_string())?;
         let total_cost = amount.checked_add(fee).ok_or_else(|| "Overflow when computing total cost".to_string())?;
         if balance < total_cost {
             return Err(format!(
@@ -2073,13 +2075,24 @@ impl RpcServer {
         let metrics_state = self.state.clone();
         let go_event_url = std::env::var("GO_EVENT_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".to_string());
         let http_client = Client::new();
+        #[derive(Debug)]
+        struct MetricsUnavailable;
+        impl warp::reject::Reject for MetricsUnavailable {}
         let metrics = warp::path("metrics")
             .and_then(move || {
                 let state = metrics_state.clone();
                 let go_event_url = go_event_url.clone();
                 let http_client = http_client.clone();
                 async move {
-                    let (height, tx_count) = state.get_chain_metrics().await;
+                    // Batch 40: metrics read failure is a
+                    // 500, not a fake (0,0) chain gauge.
+                    let (height, tx_count) = match state.try_get_chain_metrics().await {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!("⛔ /metrics chain read failed: {}", e);
+                            return Err(warp::reject::custom(MetricsUnavailable));
+                        }
+                    };
                     let metrics_data = format!(
                         "# HELP nusa_block_height Current block height\n# TYPE nusa_block_height gauge\nnusa_block_height {}\n\n# HELP nusa_tx_total Total transactions\n# TYPE nusa_tx_total counter\nnusa_tx_total {}\n",
                         height, tx_count

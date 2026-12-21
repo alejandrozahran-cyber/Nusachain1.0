@@ -3388,10 +3388,11 @@ impl P2pNode {
         require_quorum: bool,
     ) -> Result<(), String> {
         let _guard = self.apply_lock.lock().await;
+        // Batch 40: corrupt tip is an error, not "no tip".
         let tip = self
             .state
-            .latest_block()
-            .await
+            .try_latest_block()
+            .await?
             .ok_or("no genesis/tip")?;
         if payload.height as u128 <= tip.height {
             // Already have it; verify same hash if it's the tip.

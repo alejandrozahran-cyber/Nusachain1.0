@@ -542,7 +542,7 @@ impl GovernanceRpc {
         // Anti-spam minimum (env-configurable, default 1 NUSA) plus the
         // proposer must actually cover the escrow amount.
         let min_balance = min_proposer_balance()?;
-        let balance = self.state.get_balance(&req.proposer).await.unwrap_or(0);
+        let balance = self.state.try_get_balance(&req.proposer).await?.unwrap_or(0);
         if balance < min_balance {
             return Err(format!(
                 "Proposer must have at least {} units ({} NUSA) to create proposals; \
@@ -658,7 +658,7 @@ impl GovernanceRpc {
         // checked identically on every validator at execution).
         let min_voter = min_voter_balance()?;
         if min_voter > 0 {
-            let balance = self.state.get_balance(&req.voter).await.unwrap_or(0);
+            let balance = self.state.try_get_balance(&req.voter).await?.unwrap_or(0);
             if balance < min_voter {
                 return Err(format!(
                     "Voter must hold at least {} units ({} NUSA) to vote;                      balance is {} units",

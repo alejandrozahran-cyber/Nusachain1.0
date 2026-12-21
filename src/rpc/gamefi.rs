@@ -1727,10 +1727,12 @@ impl GameFiService {
                 return Err("secret does not match lootbox commitment".to_string());
             }
         }
+        // Batch 40: corrupt reveal block errors distinctly
+        // instead of looking "not yet finalized" forever.
         let reveal = self
             .state
-            .get_block(pending.reveal_height as u128)
-            .await
+            .try_get_block(pending.reveal_height as u128)
+            .await?
             .ok_or_else(|| {
                 format!(
                     "reveal block {} not yet available; claim after it is finalized",

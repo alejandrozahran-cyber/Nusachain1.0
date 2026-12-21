@@ -192,10 +192,16 @@ impl BlockProducer {
         // Height and parent always come from the stored chain tip, never
         // from an in-memory counter: no gaps when the mempool is empty,
         // and a restart resumes exactly where the DB left off.
-        let tip = match self.executor.state().latest_block().await {
-            Some(tip) => tip,
-            None => {
+        // Batch 40: distinguish empty chain from corrupt
+        // tip; either way production fails closed.
+        let tip = match self.executor.state().try_latest_block().await {
+            Ok(Some(tip)) => tip,
+            Ok(None) => {
                 eprintln!("⚠️ No genesis block in DB; cannot produce");
+                return false;
+            }
+            Err(e) => {
+                eprintln!("⛔ Tip unreadable/corrupt; refusing to produce: {}", e);
                 return false;
             }
         };

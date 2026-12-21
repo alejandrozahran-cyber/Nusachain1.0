@@ -95,7 +95,7 @@ async fn main() {
         let speedup = seq_elapsed.as_secs_f64() / par_elapsed.as_secs_f64().max(1e-9);
 
         println!(
-            "[{} Ed25519 txs] verify_seq={:.0} tx/s ({:.2?}) | verify_par={:.0} tx/s ({:.2?}, {:.2}x) | verify+exec+persist={:.0} tx/s ({:.2?})",
+            "[{} Ed25519 txs] verify_seq={:.0} tx/s ({:.2?}) | verify_par={:.0} tx/s ({:.2?}, {:.2}x) | verify+exec+tx-insert(memory,no ambient/commit/block)={:.0} tx/s ({:.2?})",
             count, seq_tps, seq_elapsed, par_tps, par_elapsed, speedup, full_tps, full_elapsed
         );
     }
@@ -131,28 +131,47 @@ async fn main() {
             state.create_account(recipient_addr.clone(), 0).await;
             state.persist_kv().await.expect("persist genesis");
 
+            // Batch 40 honesty fix: signing is client work,
+            // NOT node finalized-TPS work — pre-sign every
+            // batch BEFORE the timer (the old harness signed
+            // inside the timed loop, understating node TPS
+            // and mixing client CPU into the number). The
+            // timed loop now also inserts the block row +
+            // payload, matching the producer's finalized
+            // sequence. Still NOT included: BFT voting,
+            // network gossip, block-time pacing — this is an
+            // in-process execution+persist ceiling, not a
+            // public finalized-TPS claim.
+            let sender = SigningKey::from_bytes(&[7u8; 32]);
+            let pre_signed: Vec<Vec<String>> = (0..blocks)
+                .map(|block| {
+                    (0..per_block as u64)
+                        .map(|i| {
+                            let seq = (block * per_block) as u64 + i;
+                            let tx = sign_nusa_tx(
+                                &sender,
+                                recipient_addr.clone(),
+                                10,
+                                1,
+                                seq,
+                                Vec::new(),
+                                NUSA_CHAIN_ID,
+                            );
+                            format!("0x{}", hex::encode(tx.encode_signed()))
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut prev_hash = state
+                .latest_block()
+                .await
+                .expect("genesis tip")
+                .hash;
             let mut commit_total = std::time::Duration::ZERO;
             let t_all = Instant::now();
-            for block in 0..blocks {
-                // Fresh signed batch with continuing sequences.
-                let sender = SigningKey::from_bytes(&[7u8; 32]);
-                let raw_txs: Vec<String> = (0..per_block as u64)
-                    .map(|i| {
-                        let seq = (block * per_block) as u64 + i;
-                        let tx = sign_nusa_tx(
-                            &sender,
-                            recipient_addr.clone(),
-                            10,
-                            1,
-                            seq,
-                            Vec::new(),
-                            NUSA_CHAIN_ID,
-                        );
-                        format!("0x{}", hex::encode(tx.encode_signed()))
-                    })
-                    .collect();
+            for (block, raw_txs) in pre_signed.iter().enumerate() {
                 let verified =
-                    NusaTxV1::decode_and_verify_batch(&raw_txs).expect("par verify");
+                    NusaTxV1::decode_and_verify_batch(raw_txs).expect("par verify");
                 state.begin_ambient_tx().await.expect("begin ambient");
                 let outcome = execute_block_effects(
                     &state,
@@ -168,6 +187,25 @@ async fn main() {
                     .insert_transactions((block + 1) as u128, &verified, &outcome.tx_receipts)
                     .await
                     .expect("insert transactions");
+                let block_hash = format!("bench-block-{}", block + 1);
+                state
+                    .insert_block(
+                        (block + 1) as u128,
+                        &block_hash,
+                        &prev_hash,
+                        1_700_000_001 + block as i64,
+                        per_block,
+                    )
+                    .await
+                    .expect("insert block");
+                state
+                    .save_block_payload(
+                        (block + 1) as u128,
+                        &serde_json::json!({"height": block + 1, "tx_count": per_block}),
+                    )
+                    .await
+                    .expect("save payload");
+                prev_hash = block_hash;
                 let t_commit = Instant::now();
                 state.commit_ambient_tx().await.expect("commit ambient");
                 commit_total += t_commit.elapsed();
@@ -179,7 +217,7 @@ async fn main() {
                 Some((total as u128) * 10)
             );
             println!(
-                "[storage={}] finalized {} blocks x {} tx: {:.0} tx/s ({:.2?} total, avg commit {:.2?}/block)",
+                "[storage={}] in-process verify+exec+insert+commit {} blocks x {} tx (no BFT/network/block-time): {:.0} tx/s ({:.2?} total, avg commit {:.2?}/block)",
                 backend,
                 blocks,
                 per_block,
