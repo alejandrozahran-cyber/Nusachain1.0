@@ -41,5 +41,6 @@ pub use nusa_tx::{sign_nusa_tx, NusaTxReceipt, NusaTxV1};
 pub use state::{StateSnapshot, UnbondingEntry, ValidatorStake, WorldState};
 pub mod token;
 pub mod governance;
+pub mod abi;
 pub mod contract;
 pub mod upgrade;

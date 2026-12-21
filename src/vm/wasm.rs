@@ -22,6 +22,54 @@ pub const DEFAULT_WASM_FUEL: u64 = 1_000_000;
 
 struct WasmStoreState {
     limits: StoreLimits,
+    /// Calldata blob for this execution, exposed to the contract
+    /// through the `nusa.input_len` / `nusa.input_read` host
+    /// imports (typed ABI calldata, see `core::abi`; empty for
+    /// legacy zero-parameter calls).
+    input: Vec<u8>,
+}
+
+/// Host imports a regular contract may use to receive its calldata:
+///   input_len() -> i32    byte length of the calldata blob
+///   input_read(ptr) -> i32 copies the blob into the exported
+///                          "memory" at ptr; returns bytes written
+///                          or -1 if out of bounds / no memory
+/// Same shape as the flash-loan `callback_data` imports below.
+/// Any other import is rejected before instantiation.
+fn input_import_signature(name: &str) -> Option<(Vec<ValType>, Vec<ValType>)> {
+    match name {
+        "input_len" => Some((vec![], vec![ValType::I32])),
+        "input_read" => Some((vec![ValType::I32], vec![ValType::I32])),
+        _ => None,
+    }
+}
+
+/// Check a module's imports are exactly the supported `nusa.*`
+/// input imports (used at deploy time and before execution).
+pub fn validate_contract_imports(module: &Module) -> Result<(), String> {
+    for import in module.imports() {
+        if import.module() != "nusa" {
+            return Err(format!(
+                "unsupported import module {:?} (contracts may only import from \"nusa\")",
+                import.module()
+            ));
+        }
+        let (params, results) = input_import_signature(import.name()).ok_or_else(|| {
+            format!("unsupported contract host import nusa.{}", import.name())
+        })?;
+        match import.ty() {
+            ExternType::Func(ft)
+                if ft.params().collect::<Vec<_>>() == params
+                    && ft.results().collect::<Vec<_>>() == results => {}
+            _ => {
+                return Err(format!(
+                    "contract host import nusa.{} has the wrong signature",
+                    import.name()
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct WasmVM {
@@ -96,12 +144,20 @@ impl WasmVM {
         Self::execute_code_with_fuel(engine, contract_id, code, method, params, DEFAULT_WASM_FUEL)
     }
 
+    /// Execute a contract entrypoint (`nusa_execute`, else `run`,
+    /// else `_start`). `params` is the calldata blob handed to the
+    /// module via the `nusa.input_len` / `nusa.input_read` host
+    /// imports; it is no longer ignored. The return value follows
+    /// the existing convention: `() -> ()` yields `ok`,
+    /// `() -> i32` yields `ok:<code>`, and `() -> (i32, i32)`
+    /// yields the memory slice the pair points at (typed ABI
+    /// contracts point it at their encoded return blob).
     pub fn execute_code_with_fuel(
         engine: &Engine,
         contract_id: &str,
         code: &[u8],
         method: &str,
-        _params: Vec<u8>,
+        params: Vec<u8>,
         fuel_limit: u64,
     ) -> Result<Vec<u8>, String> {
         if code.len() > MAX_WASM_BYTECODE_BYTES {
@@ -115,6 +171,7 @@ impl WasmVM {
 
         let module = Module::from_binary(engine, code)
             .map_err(|err| format!("wasm module error: {err}"))?;
+        validate_contract_imports(&module)?;
         let limits = StoreLimitsBuilder::new()
             .memory_size(MAX_WASM_MEMORY_BYTES)
             .memories(1)
@@ -122,12 +179,48 @@ impl WasmVM {
             .table_elements(10_000)
             .instances(10)
             .build();
-        let mut store = Store::new(engine, WasmStoreState { limits });
+        let mut store = Store::new(engine, WasmStoreState { limits, input: params });
         store.limiter(|state| &mut state.limits);
         store
             .add_fuel(fuel_limit)
             .map_err(|err| format!("wasm fuel setup error: {err}"))?;
-        let instance = Instance::new(&mut store, &module, &[])
+        let mut linker = Linker::new(engine);
+        let define = |err: wasmtime::Error| format!("wasm host import definition error: {err}");
+        linker
+            .func_wrap(
+                "nusa",
+                "input_len",
+                |caller: Caller<'_, WasmStoreState>| -> i32 {
+                    caller.data().input.len().min(i32::MAX as usize) as i32
+                },
+            )
+            .map_err(define)?;
+        linker
+            .func_wrap(
+                "nusa",
+                "input_read",
+                |mut caller: Caller<'_, WasmStoreState>, ptr: i32| -> i32 {
+                    if ptr < 0 {
+                        return -1;
+                    }
+                    let data = caller.data().input.clone();
+                    let Some(memory) =
+                        caller.get_export("memory").and_then(|e| e.into_memory())
+                    else {
+                        return -1;
+                    };
+                    let mem = memory.data_mut(&mut caller);
+                    let ptr = ptr as usize;
+                    if ptr.checked_add(data.len()).map_or(true, |end| end > mem.len()) {
+                        return -1;
+                    }
+                    mem[ptr..ptr + data.len()].copy_from_slice(&data);
+                    data.len().min(i32::MAX as usize) as i32
+                },
+            )
+            .map_err(define)?;
+        let instance = linker
+            .instantiate(&mut store, &module)
             .map_err(|err| format!("wasm instantiate error: {err}"))?;
 
         let entry = instance

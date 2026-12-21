@@ -9,27 +9,62 @@ on:
       - main
 
 jobs:
-  rust-l1:
-    name: Rust L1 (cargo test --locked)
+  rust-workspace:
+    name: Rust workspace (cargo test --workspace --locked)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+      # Whole workspace: root package (nusa-chain) + l2-vm + pq-ffi.
+      # Previously this ran `cargo test --locked` only, which silently
+      # skipped the l2-vm and pq-ffi member test suites.
+      - run: cargo test --workspace --locked
 
-  go-explorer:
-    name: Go Explorer Backend (go test)
+  go-modules:
+    name: Go ${{ matrix.module }} (go test ./...)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - explorer-backend
+          - l1-core
+          - kms
     defaults:
       run:
-        working-directory: explorer-backend
+        working-directory: ${{ matrix.module }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
+          # Matches the `go 1.21` directive in every go.mod.
           go-version: "1.21"
-      - run: go test -v ./...
+          # go.mod (not go.sum): explorer-backend is stdlib-only and
+          # has no go.sum.
+          cache-dependency-path: ${{ matrix.module }}/go.mod
+      - run: go vet ./...
+      - run: go test ./...
+
+  python-l3-ai:
+    name: Python l3-ai (unittest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          # Matches l3-ai/Dockerfile (python:3.11-slim); the pinned
+          # requirements (numpy 1.26.2 etc.) predate 3.12 wheels for
+          # some packages.
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: l3-ai/requirements.txt
+      - name: Install l3-ai dependencies
+        run: pip install -r l3-ai/requirements.txt
+      # Tests insert l3-ai/src into sys.path themselves; no pytest in
+      # requirements.txt, the suite is unittest-based.
+      - name: Run l3-ai unit tests
+        run: python -m unittest discover -s l3-ai/tests -v
 
   node-suites:
     name: JS Syntax & Unit Tests
@@ -47,9 +82,73 @@ jobs:
           node --check wallet-app/nusa-wallet.mjs
           node --check bridge-relayer/relayer.mjs
           node --check explorer-frontend/app.js
+          node --check web3-client/index.mjs
+          node --check web3-client/test.mjs
+          node --check monitoring/test.mjs
       - name: Run unit test suites
         run: |
           node explorer-frontend/test.mjs
           node web-wallet/test.mjs
           node wallet-app/test.mjs
           node bridge-relayer/test.mjs
+          node web3-client/test.mjs
+          node monitoring/test.mjs
+
+  docker-build:
+    name: Docker build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Build-only smoke test (no push). Contexts match the COPY
+          # paths inside each Dockerfile.
+          - name: nusa-node (docker/Dockerfile)
+            file: docker/Dockerfile
+            context: .
+          - name: explorer (docker/Dockerfile.explorer)
+            file: docker/Dockerfile.explorer
+            context: .
+          - name: l1-core Go sidecar (l1-core/Dockerfile)
+            file: l1-core/Dockerfile
+            context: l1-core
+          - name: l3-ai (l3-ai/Dockerfile)
+            file: l3-ai/Dockerfile
+            context: l3-ai
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image (no push)
+        run: docker build --file "${{ matrix.file }}" --tag "nusa-ci:${{ strategy.job-index }}" "${{ matrix.context }}"
+
+  boot-test-postgres:
+    name: Node boot + restart persistence (Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: nusa
+          POSTGRES_PASSWORD: nusa-ci-scratch
+          POSTGRES_DB: nusa_boot_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nusa -d nusa_boot_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build node binary
+        run: cargo build --locked --bin nusa-node
+      # Boots the node against the service Postgres, waits for blocks,
+      # restarts it, and verifies height/block hash/faucet balance
+      # persisted. Also runs the ignored governance-escrow integration
+      # test (pg_governance_cancel_refunds_escrow_proposer_only)
+      # against the same scratch database.
+      - name: Boot / restart persistence test
+        env:
+          DATABASE_URL: postgres://nusa:nusa-ci-scratch@127.0.0.1:5432/nusa_boot_test
+        run: python3 scripts/boot_test_postgres.py --governance-test

@@ -36,9 +36,10 @@ async fn async_main() {
     // version/schema newer than this binary refuses to start
     // (downgrade protection). Dev without a pubkey runs with
     // upgrades explicitly disabled. The startup outcome (and its
-    // UpgradeManager) is retained for the node's lifetime; there
-    // is no proposal RPC yet, so execution goes through
-    // core::upgrade::execute_and_persist in-process.
+    // UpgradeManager) is retained for the node's lifetime and
+    // installed into the RPC server below, serving the
+    // admin-signed proposal endpoints (GET /upgrade/status,
+    // POST /upgrade/propose, POST /upgrade/execute).
     let upgrade_startup = match core::upgrade::UpgradeConfig::from_env()
         .and_then(|config| core::upgrade::run_startup_guard(&config))
     {
@@ -214,6 +215,9 @@ async fn async_main() {
         mempool.clone(),
         producer.clone(),
     );
+    // Hand the upgrade manager to the RPC layer (status line was
+    // already printed above; disabled dev mode stays fail-closed).
+    server.set_upgrade_startup(upgrade_startup);
 
     if let Err(e) = server.init_module_states_at_boot().await {
         eprintln!("❌ Failed to initialize module states at boot: {}", e);

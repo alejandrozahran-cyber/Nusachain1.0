@@ -166,6 +166,10 @@ pub struct RpcServer {
     body_read_timeout_secs: u64,
     /// Set of module keys (`"token"`, `"dex"`, etc.) that have unpersisted mutations.
     dirty_modules: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// Admin-signed upgrade proposals (`/upgrade/*`, batch 9).
+    /// Defaults disabled (fail-closed 503); `main` installs the
+    /// startup-guard outcome via `set_upgrade_startup` before run.
+    upgrade: crate::rpc::upgrade::UpgradeService,
 }
 
 pub const ALL_PERSISTED_MODULES: &[&str] = &[
@@ -306,6 +310,7 @@ impl RpcServer {
             dirty_modules: Arc::new(std::sync::Mutex::new(
                 ALL_PERSISTED_MODULES.iter().map(|s| (*s).to_string()).collect(),
             )),
+            upgrade: crate::rpc::upgrade::UpgradeService::disabled(),
         };
         // Phase 4: single-node producer executes module ops from the
         // same mempool via loopback dispatch.
@@ -356,6 +361,12 @@ impl RpcServer {
                 Ok((status, value))
             })
         })
+    }
+
+    /// Install the upgrade startup-guard outcome from `main`
+    /// (admin-signed `/upgrade/*` endpoints; shared across clones).
+    pub fn set_upgrade_startup(&self, startup: crate::core::upgrade::UpgradeStartup) {
+        self.upgrade.install_startup(startup);
     }
 
     pub async fn set_p2p(&self, node: Arc<P2pNode>) {
@@ -2196,7 +2207,26 @@ impl RpcServer {
                             ))
                         }
                     };
-                    let address = match engine.deploy(code).await {
+                    // Batch 9: optional typed ABI registration at deploy.
+                    let deploy_result = match body.get("abi") {
+                        Some(abi_value) => {
+                            match serde_json::from_value::<crate::core::abi::ContractAbi>(
+                                abi_value.clone(),
+                            ) {
+                                Ok(abi) => engine.deploy_with_abi(code, abi).await,
+                                Err(e) => {
+                                    return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                        warp::reply::json(
+                                            &json!({"error": format!("invalid abi: {e}")}),
+                                        ),
+                                        warp::http::StatusCode::BAD_REQUEST,
+                                    ))
+                                }
+                            }
+                        }
+                        None => engine.deploy(code).await,
+                    };
+                    let address = match deploy_result {
                         Ok(address) => address,
                         Err(err) => {
                             return Ok::<_, warp::Rejection>(warp::reply::with_status(
@@ -2233,6 +2263,26 @@ impl RpcServer {
                         .get("method")
                         .and_then(|v| v.as_str())
                         .unwrap_or("call");
+                    // Batch 9: typed ABI call when `args` JSON array present.
+                    if let Some(args) = body.get("args").and_then(|v| v.as_array()) {
+                        return Ok::<_, warp::Rejection>(match engine
+                            .call_typed_json(address, method, args)
+                            .await
+                        {
+                            Ok(value) => warp::reply::with_status(
+                                warp::reply::json(&json!({
+                                    "address": address,
+                                    "method": method,
+                                    "result": value,
+                                })),
+                                warp::http::StatusCode::OK,
+                            ),
+                            Err(err) => warp::reply::with_status(
+                                warp::reply::json(&json!({"error": err.to_string()})),
+                                warp::http::StatusCode::BAD_REQUEST,
+                            ),
+                        });
+                    }
                     let params_hex = body
                         .get("params")
                         .and_then(|v| v.as_str())
@@ -2288,6 +2338,26 @@ impl RpcServer {
                         })),
                         warp::http::StatusCode::OK,
                     ))
+                }
+            });
+
+        // Batch 9: read registered typed ABI.
+        let contract_engine_abi = self.contract_engine.clone();
+        let contract_abi = warp::path!("v1" / "contract" / "abi" / String)
+            .and(warp::get())
+            .and_then(move |address: String| {
+                let engine = contract_engine_abi.clone();
+                async move {
+                    Ok::<_, warp::Rejection>(match engine.get_abi(&address).await {
+                        Some(abi) => warp::reply::with_status(
+                            warp::reply::json(&json!({ "address": address, "abi": abi })),
+                            warp::http::StatusCode::OK,
+                        ),
+                        None => warp::reply::with_status(
+                            warp::reply::json(&json!({"error": "no abi registered"})),
+                            warp::http::StatusCode::NOT_FOUND,
+                        ),
+                    })
                 }
             });
 
@@ -3158,7 +3228,15 @@ impl RpcServer {
                 }
             });
 
+        // Admin-signed upgrade proposals (batch 9): GET
+        // /upgrade/status, POST /upgrade/propose, POST
+        // /upgrade/execute. Authorization is the admin Ed25519
+        // signature in the body (see rpc::upgrade); disabled
+        // (no NUSA_UPGRADE_ADMIN_PUBKEY) fails closed with 503.
+        let upgrade_routes = self.upgrade.routes();
+
         let routes = rpc
+            .or(upgrade_routes)
             .or(p2p_status)
             .or(state_snapshot_export)
             .or(state_snapshot_import)
@@ -3176,6 +3254,7 @@ impl RpcServer {
             .or(contract_deploy)
             .or(contract_call)
             .or(contract_code)
+            .or(contract_abi)
             .or(assets);
         
         // Group governance routes

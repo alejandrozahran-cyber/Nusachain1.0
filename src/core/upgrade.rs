@@ -37,9 +37,11 @@
 //! atomically (temp file + rename); startup refuses when the
 //! persisted version/schema is newer than the binary (downgrade
 //! protection), and an older persisted state yields a manager
-//! awaiting an admin-signed proposal. There is still no RPC surface
-//! for submitting proposals — [`execute_and_persist`] is the
-//! in-process path a future endpoint must call.
+//! awaiting an admin-signed proposal. The RPC surface
+//! (`crate::rpc::upgrade`: `GET /upgrade/status`,
+//! `POST /upgrade/propose`, `POST /upgrade/execute`) submits
+//! proposals to the manager and executes via
+//! [`execute_and_persist`].
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -204,6 +206,27 @@ pub fn upgrade_signing_payload(
     .into_bytes()
 }
 
+/// The exact bytes the admin key signs to authorize *executing* a
+/// pending proposal with a specific migration outcome. Distinct
+/// domain from [`upgrade_signing_payload`], and binds the
+/// post-state checksum so the migrated bytes cannot be swapped
+/// after signing. Used by the RPC execute endpoint; in-process
+/// callers of [`UpgradeManager::execute_upgrade`] do not need it.
+pub fn upgrade_execute_signing_payload(
+    current: &Version,
+    proposed: &Version,
+    proposed_schema_version: u64,
+    pre_state_checksum: &[u8; 32],
+    post_state_checksum: &[u8; 32],
+) -> Vec<u8> {
+    format!(
+        "nusa-upgrade-execute:v1\n{current}\n{proposed}\n{proposed_schema_version}\n{}\n{}",
+        hex::encode(pre_state_checksum),
+        hex::encode(post_state_checksum)
+    )
+    .into_bytes()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpgradeProposal {
     pub new_version: Version,
@@ -285,6 +308,27 @@ impl UpgradeManager {
         self.pending.as_ref()
     }
 
+    /// The configured admin public key (public information; the RPC
+    /// status endpoint reports it so operators can confirm which
+    /// key must sign).
+    pub fn admin_pubkey(&self) -> [u8; 32] {
+        self.admin_pubkey
+    }
+
+    /// Verify an admin Ed25519 signature over `payload` (strict
+    /// verification, same as proposal authorization).
+    pub fn verify_admin_signature(
+        &self,
+        payload: &[u8],
+        admin_signature: &[u8; 64],
+    ) -> Result<(), UpgradeError> {
+        let verifying_key = VerifyingKey::from_bytes(&self.admin_pubkey)
+            .map_err(|_| UpgradeError::Unauthorized)?;
+        verifying_key
+            .verify_strict(payload, &Signature::from_bytes(admin_signature))
+            .map_err(|_| UpgradeError::Unauthorized)
+    }
+
     /// Record a signed upgrade proposal. Rejects non-monotonic
     /// version/schema, a second pending proposal, and any signature
     /// that does not verify under the admin key for exactly this
@@ -316,11 +360,7 @@ impl UpgradeManager {
             new_schema_version,
             &self.state_checksum,
         );
-        let verifying_key = VerifyingKey::from_bytes(&self.admin_pubkey)
-            .map_err(|_| UpgradeError::Unauthorized)?;
-        verifying_key
-            .verify_strict(&payload, &Signature::from_bytes(admin_signature))
-            .map_err(|_| UpgradeError::Unauthorized)?;
+        self.verify_admin_signature(&payload, admin_signature)?;
 
         self.pending = Some(UpgradeProposal {
             new_version,
