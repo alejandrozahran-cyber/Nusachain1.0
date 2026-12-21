@@ -54,9 +54,12 @@
 //! One account, one vote: `votes_for` / `votes_against` increment by 1
 //! per voter, enforced by `UNIQUE(proposal_id, voter)` in
 //! `governance_votes` (schema has no weight column). There is no
-//! balance/stake weighting or snapshot — suitable for dev/testnet only;
-//! production governance needs stake-weighted, snapshot-based voting
-//! and signed votes. Likewise `executor` / cancel caller are plain
+//! balance/stake weighting or snapshot — batch 30 adds a Sybil
+//! cost (minimum voter balance, production quorum floor 3,
+//! zero-period instant-execute banned in production; all bound
+//! into the consensus config hash), but production governance
+//! still needs stake-weighted, snapshot-based voting and
+//! signed votes before real value depends on it. Likewise `executor` / cancel caller are plain
 //! strings here: this layer has no signature auth and must stay behind
 //! the RPC API key / trusted-RPC boundary, never exposed raw.
 //!
@@ -98,8 +101,21 @@ pub const GOVERNANCE_TREASURY: &str = "system:governance:treasury";
 const UNITS_PER_NUSA: u128 = 1_000_000_000_000;
 /// Default anti-spam proposer minimum: 1 NUSA.
 const DEFAULT_MIN_PROPOSER_BALANCE: u128 = UNITS_PER_NUSA;
-/// Default quorum: at least one vote cast.
+/// Default quorum: at least one vote cast (dev). Production
+/// floor is higher — see `resolve_quorum`.
 const DEFAULT_QUORUM: i64 = 1;
+/// Batch 30: production quorum floor. One Sybil account must
+/// never be able to pass a proposal alone on a production
+/// network; 3 is an interim safe default, final governance
+/// parameters remain the Director's decision.
+pub const PRODUCTION_MIN_QUORUM: i64 = 3;
+/// Batch 30: default minimum voter balance (1 NUSA). Voting
+/// used to be free for any fresh account, so Sybil votes cost
+/// nothing; now each voting account must hold real balance,
+/// making vote count cost linear in locked-up funds. This is
+/// a Sybil *cost*, not stake-weighting (still 1 account 1
+/// vote, documented honestly).
+pub const DEFAULT_MIN_VOTER_BALANCE: u128 = UNITS_PER_NUSA;
 const DEFAULT_VOTING_PERIOD_DAYS: i64 = 7;
 const MAX_VOTING_PERIOD_DAYS: i64 = 3650;
 
@@ -231,21 +247,94 @@ fn min_proposer_balance() -> Result<u128, String> {
     }
 }
 
-fn quorum() -> Result<i64, String> {
-    match std::env::var("GOVERNANCE_QUORUM") {
-        Ok(raw) => {
-            let value = raw.trim().parse::<i64>().map_err(|_| {
+fn production() -> bool {
+    crate::consensus::p2p::production_network(&|k| std::env::var(k).ok())
+}
+
+/// Batch 30: resolve governance quorum. Dev default 1 (tests/
+/// local), production default AND floor
+/// `PRODUCTION_MIN_QUORUM` — an explicit env value below the
+/// floor is clamped up in production, never honored.
+pub fn resolve_quorum(raw: Option<&str>, production: bool) -> Result<i64, String> {
+    let parsed = match raw {
+        Some(v) => {
+            let value = v.trim().parse::<i64>().map_err(|_| {
                 "Invalid GOVERNANCE_QUORUM: expected a non-negative integer".to_string()
             })?;
             if value < 0 {
                 return Err(
-                    "Invalid GOVERNANCE_QUORUM: expected a non-negative integer".to_string()
+                    "Invalid GOVERNANCE_QUORUM: expected a non-negative integer".to_string(),
                 );
             }
-            Ok(value)
+            value
         }
-        Err(_) => Ok(DEFAULT_QUORUM),
+        None => {
+            if production {
+                PRODUCTION_MIN_QUORUM
+            } else {
+                DEFAULT_QUORUM
+            }
+        }
+    };
+    Ok(if production {
+        parsed.max(PRODUCTION_MIN_QUORUM)
+    } else {
+        parsed
+    })
+}
+
+fn quorum() -> Result<i64, String> {
+    resolve_quorum(
+        std::env::var("GOVERNANCE_QUORUM").ok().as_deref(),
+        production(),
+    )
+}
+
+/// Batch 30: resolve minimum voter balance. Default 1 NUSA
+/// everywhere; explicit `0` is a dev-only opt-out and is
+/// clamped back to the default in production.
+pub fn resolve_min_voter_balance(
+    raw: Option<&str>,
+    production: bool,
+) -> Result<u128, String> {
+    let parsed = match raw {
+        Some(v) => v.trim().parse::<u128>().map_err(|_| {
+            "Invalid GOVERNANCE_MIN_VOTER_BALANCE: expected base units \
+             (1 NUSA = 1000000000000)"
+                .to_string()
+        })?,
+        None => DEFAULT_MIN_VOTER_BALANCE,
+    };
+    Ok(if production {
+        parsed.max(DEFAULT_MIN_VOTER_BALANCE)
+    } else {
+        parsed
+    })
+}
+
+fn min_voter_balance() -> Result<u128, String> {
+    resolve_min_voter_balance(
+        std::env::var("GOVERNANCE_MIN_VOTER_BALANCE").ok().as_deref(),
+        production(),
+    )
+}
+
+/// Batch 30: zero-period (instant-execute) proposals are a dev
+/// convenience. In production they are never allowed — a
+/// proposal must have a real voting window so other voters
+/// can react before escrow pays out.
+pub fn resolve_zero_period_allowed(raw: Option<&str>, production: bool) -> bool {
+    if production {
+        return false;
     }
+    !matches!(raw, Some("0") | Some("false") | Some("FALSE"))
+}
+
+fn zero_period_allowed() -> bool {
+    resolve_zero_period_allowed(
+        std::env::var("GOVERNANCE_ALLOW_ZERO_PERIOD").ok().as_deref(),
+        production(),
+    )
 }
 
 pub struct GovernanceRpc {
@@ -422,6 +511,12 @@ impl GovernanceRpc {
         }
 
         let voting_period_days = req.voting_period_days.unwrap_or(DEFAULT_VOTING_PERIOD_DAYS);
+        if voting_period_days == 0 && !zero_period_allowed() {
+            return Err(
+                "voting_period_days=0 (instant execute) is disabled on production                  networks; use at least 1 day"
+                    .to_string(),
+            );
+        }
         if !(0..=MAX_VOTING_PERIOD_DAYS).contains(&voting_period_days) {
             return Err(format!(
                 "voting_period_days must be between 0 and {}",
@@ -543,6 +638,21 @@ impl GovernanceRpc {
     /// by `UNIQUE(proposal_id, voter)`; see module docs.
     pub async fn vote(&self, req: VoteRequest) -> Result<serde_json::Value, String> {
         validate_nusa_address("voter", &req.voter)?;
+        // Batch 30 Sybil cost: voter must hold a minimum real
+        // balance (deterministic: balance is replicated state,
+        // checked identically on every validator at execution).
+        let min_voter = min_voter_balance()?;
+        if min_voter > 0 {
+            let balance = self.state.get_balance(&req.voter).await.unwrap_or(0);
+            if balance < min_voter {
+                return Err(format!(
+                    "Voter must hold at least {} units ({} NUSA) to vote;                      balance is {} units",
+                    min_voter,
+                    min_voter / UNITS_PER_NUSA,
+                    balance
+                ));
+            }
+        }
         let proposal_id = req.proposal_id;
         let voter = req.voter.clone();
         let vote_for = req.vote_for;
@@ -1017,6 +1127,91 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("Proposal not found"), "{err}");
+    }
+
+    #[test]
+    fn batch30_governance_resolvers_production_floors() {
+        // Quorum: dev default 1, production default+floor 3,
+        // explicit below-floor clamped in production only.
+        assert_eq!(resolve_quorum(None, false).unwrap(), 1);
+        assert_eq!(resolve_quorum(None, true).unwrap(), 3);
+        assert_eq!(resolve_quorum(Some("1"), true).unwrap(), 3);
+        assert_eq!(resolve_quorum(Some("0"), true).unwrap(), 3);
+        assert_eq!(resolve_quorum(Some("5"), true).unwrap(), 5);
+        assert_eq!(resolve_quorum(Some("1"), false).unwrap(), 1);
+        assert!(resolve_quorum(Some("-1"), false).is_err());
+        assert!(resolve_quorum(Some("x"), true).is_err());
+        // Min voter balance: default 1 NUSA, dev 0 opt-out,
+        // production clamps 0 back up.
+        assert_eq!(resolve_min_voter_balance(None, false).unwrap(), UNITS_PER_NUSA);
+        assert_eq!(resolve_min_voter_balance(Some("0"), false).unwrap(), 0);
+        assert_eq!(
+            resolve_min_voter_balance(Some("0"), true).unwrap(),
+            UNITS_PER_NUSA
+        );
+        assert!(resolve_min_voter_balance(Some("x"), false).is_err());
+        // Zero period: dev allowed, production never.
+        assert!(resolve_zero_period_allowed(None, false));
+        assert!(!resolve_zero_period_allowed(Some("0"), false));
+        assert!(!resolve_zero_period_allowed(None, true));
+        assert!(!resolve_zero_period_allowed(Some("1"), true));
+    }
+
+    #[tokio::test]
+    async fn batch30_sybil_voter_without_balance_cannot_vote() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let gov = GovernanceRpc::new(state.clone());
+        let proposer = "nusa1govproposer30";
+        state
+            .create_account(proposer.to_string(), 100 * UNITS_PER_NUSA)
+            .await;
+        let created = gov
+            .create_proposal(CreateProposalRequest {
+                title: "sybil test".to_string(),
+                description: "empty accounts must not vote".to_string(),
+                proposer: proposer.to_string(),
+                amount: Some(0),
+                recipient: None,
+                voting_period_days: Some(7),
+            })
+            .await
+            .unwrap();
+        let id = created["proposal_id"].as_i64().unwrap();
+        // Fresh Sybil account, zero balance: rejected.
+        let err = gov
+            .vote(VoteRequest {
+                proposal_id: id,
+                voter: "nusa1sybilfresh".to_string(),
+                vote_for: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("must hold at least"), "{err}");
+        // Dust balance below 1 NUSA: rejected.
+        state
+            .create_account("nusa1sybildust".to_string(), UNITS_PER_NUSA - 1)
+            .await;
+        assert!(gov
+            .vote(VoteRequest {
+                proposal_id: id,
+                voter: "nusa1sybildust".to_string(),
+                vote_for: true,
+            })
+            .await
+            .is_err());
+        // Funded voter: accepted, tally moves exactly once.
+        state
+            .create_account("nusa1realvoter".to_string(), UNITS_PER_NUSA)
+            .await;
+        let ok = gov
+            .vote(VoteRequest {
+                proposal_id: id,
+                voter: "nusa1realvoter".to_string(),
+                vote_for: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok["votes_for"], 1);
     }
 
     /// Escrow refund / ownership / finalization integration test.

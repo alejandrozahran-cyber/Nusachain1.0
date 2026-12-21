@@ -495,10 +495,26 @@ impl ConsensusConfig {
     }
 
     pub fn config_hash_with(&self, get: &impl Fn(&str) -> Option<String>) -> String {
-        let governance_quorum = get("GOVERNANCE_QUORUM")
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .filter(|v| *v >= 0)
-            .unwrap_or(1);
+        // Batch 30: governance params resolved exactly as the
+        // governance handler resolves them (production floors
+        // included), so divergence is caught at handshake.
+        let governance_production = production_network(get);
+        let governance_quorum = crate::rpc::governance::resolve_quorum(
+            get("GOVERNANCE_QUORUM").as_deref(),
+            governance_production,
+        )
+        .unwrap_or(-1);
+        let governance_min_voter_balance =
+            crate::rpc::governance::resolve_min_voter_balance(
+                get("GOVERNANCE_MIN_VOTER_BALANCE").as_deref(),
+                governance_production,
+            )
+            .unwrap_or(u128::MAX);
+        let governance_zero_period_allowed =
+            crate::rpc::governance::resolve_zero_period_allowed(
+                get("GOVERNANCE_ALLOW_ZERO_PERIOD").as_deref(),
+                governance_production,
+            );
         // Canonical executor mode, mirroring ExecutorMode::parse
         // + as_str (aliases hash identically; unknown = sequential).
         let executor_raw = get("NUSA_EXECUTOR_MODE")
@@ -566,6 +582,14 @@ impl ConsensusConfig {
         material.push_str(&format!("max_ops_per_block={}\n", max_ops_per_block()));
         material.push_str(&format!("max_block_bytes={}\n", max_block_bytes()));
         material.push_str(&format!("governance_quorum={}\n", governance_quorum));
+        material.push_str(&format!(
+            "governance_min_voter_balance={}\n",
+            governance_min_voter_balance
+        ));
+        material.push_str(&format!(
+            "governance_zero_period_allowed={}\n",
+            governance_zero_period_allowed
+        ));
         material.push_str(&format!("executor_mode={}\n", executor_mode));
         material.push_str(&format!(
             "ubi_require_operator_verify={}\n",
@@ -4475,6 +4499,17 @@ mod wave2_p0_regression_tests {
         };
         assert_ne!(h, base.config_hash_with(&env));
         // Production clamps the opt-out back to the default.
+        // (Batch 30: production also raises governance defaults,
+        // so a mainnet hash legitimately differs from dev `h`;
+        // compare against the production-default hash instead.)
+        let prod_env = |k: &str| -> Option<String> {
+            match k {
+                "NUSA_NETWORK" => Some("mainnet".to_string()),
+                _ => None,
+            }
+        };
+        let h_prod = base.config_hash_with(&prod_env);
+        assert_ne!(h, h_prod);
         let env = |k: &str| -> Option<String> {
             match k {
                 "UBI_REQUIRE_OPERATOR_VERIFY" => Some("false".to_string()),
@@ -4482,7 +4517,28 @@ mod wave2_p0_regression_tests {
                 _ => None,
             }
         };
-        assert_eq!(h, base.config_hash_with(&env));
+        assert_eq!(h_prod, base.config_hash_with(&env));
+        // Batch 30: governance quorum below the production
+        // floor clamps to the production default; min voter
+        // balance 0 clamps up; zero-period opt-in is ignored
+        // in production. All normalize to h_prod.
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "GOVERNANCE_QUORUM" => Some("1".to_string()),
+                "GOVERNANCE_MIN_VOTER_BALANCE" => Some("0".to_string()),
+                "GOVERNANCE_ALLOW_ZERO_PERIOD" => Some("1".to_string()),
+                "NUSA_NETWORK" => Some("mainnet".to_string()),
+                _ => None,
+            }
+        };
+        assert_eq!(h_prod, base.config_hash_with(&env));
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "GOVERNANCE_MIN_VOTER_BALANCE" => Some("0".to_string()),
+                _ => None,
+            }
+        };
+        assert_ne!(h, base.config_hash_with(&env));
         // Batch 25: oracle quorum/set/staleness are bound; the
         // production floor clamps a lowered quorum back to 3.
         let env = |k: &str| -> Option<String> {
@@ -4506,7 +4562,7 @@ mod wave2_p0_regression_tests {
                 _ => None,
             }
         };
-        assert_eq!(h, base.config_hash_with(&env));
+        assert_eq!(h_prod, base.config_hash_with(&env));
         // Aliases/defaults normalize identically.
         let env = |k: &str| -> Option<String> {
             match k {
