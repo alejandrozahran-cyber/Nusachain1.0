@@ -1,18 +1,72 @@
-# Nusa Chain explorer (phase 5: block txs + address history)
+# Nusa Chain explorer backend (batch 10: real indexer)
 
-Two honest pieces, no fake stack:
+**Deployment status: not publicly deployed.** This backend and the
+static frontend in `../explorer-frontend/` run locally / on a dev
+machine against a local node. There is no public explorer URL; do not
+advertise one until it is actually hosted, synced against a real
+network, and monitored.
 
-- **`explorer-backend/`** — Go (stdlib only) JSON API. It is a
-  **stateless RPC proxy with a small in-memory cache**, not a database
-  indexer. The node already stores blocks/txs in its own Postgres and
-  serves them over JSON-RPC, so the explorer translates that RPC into a
-  browser-friendly REST API. (The previous `indexer.go` never fetched a
-  block, hardcoded a wrong DB URL/password, and returned stub
-  `{"status":"ok"}` handlers; the previous `package.json` here falsely
-  claimed Next.js/React — there is no Next.js code — and has been
-  removed.)
-- **`../explorer-frontend/index.html`** — one static HTML file, no build
-  step, no framework, no external assets. It fetches the backend API.
+Two pieces, no fake stack:
+
+- **`explorer-backend/`** — Go (stdlib only, no external modules)
+  indexer + JSON API.
+- **`../explorer-frontend/`** — static page, no build step, fetches
+  this API (`/api/status`, `/api/blocks`, `/api/blocks/{h}/txs`,
+  `/api/tx/{hash}`, `/api/address/{addr}[/history]`, `/api/supply`,
+  `/api/ubi/pool`, `/api/validators`, token/UBI lookups).
+
+## How indexing works
+
+A poller follows the node (default every 2s):
+
+1. `nusa_getLatestBlock` for the node tip.
+2. **Reorg check:** compare the hash at `min(indexed tip, node tip)`;
+   on mismatch walk down the node's chain to the common ancestor and
+   roll the index back to it (persisted rollback marker), then
+   re-index the new fork. A node tip that moved backwards onto the
+   common chain also rolls the index back.
+3. For each new height, fetch the header (`nusa_getBlock`) **and** the
+   tx detail (`GET /explorer/block/{height}`: native txs + module
+   ops) and cross-validate: height/hash/prev_hash must agree, the
+   detail tx count must equal header `tx_count`, tx hashes must be
+   new, amounts/fees must be non-negative integers. Anything else —
+   node down, an old node without `/explorer/block/*`, inconsistent
+   data — **fails the sync without advancing the index**
+   (fail-closed; no header-only or partial blocks).
+4. Consecutive failures back off exponentially (interval × 2ⁿ, capped
+   by `EXPLORER_POLL_MAX_BACKOFF`, default 60s) and recover
+   automatically when the node returns.
+
+### Store
+
+Append-only JSONL at `$EXPLORER_INDEX_DIR/index.jsonl` (default
+`./explorer-index-data`, dir `0700`, file `0600`) — dependency-light
+by design, no SQLite driver, no Postgres, no hardcoded credentials.
+Each record is a full indexed block or a rollback marker; every
+append is fsynced before the in-memory index changes, so restarts
+replay to exactly the acknowledged state. A torn final line (crash
+mid-write) is truncated on open; corruption elsewhere, a height gap,
+a broken parent-hash chain, or a duplicate tx hash makes startup
+fail rather than serve a suspect index. The log is compacted on open
+when reorgs have left mostly superseded records.
+
+Block/tx/address/stats endpoints are served **from the index**, so
+they keep working while the node is down; `/api/status` and
+`/api/stats` label that state (`stale`, `last_poll_error`,
+`node_tip_*`) instead of pretending to be live. Before the first
+successful sync they return **503** ("index not yet synced") rather
+than a fake empty chain or misleading 404s.
+
+Balance/sequence, supply, UBI, validators and token balances remain
+live node proxies — current account state is not derivable from the
+block index alone. Address history is served from the index with a
+live balance when the node answers, or `balance: null` +
+`balance_error` when it does not (never a fabricated balance).
+
+Setting `EXPLORER_INDEX_ENABLED=false` restores the previous
+stateless RPC-proxy behaviour (in-memory LRU block cache, history
+proxied from the node) for every endpoint; `/api/stats` and
+`/api/address/{addr}/txs` then return 503, since they need the index.
 
 ## Run
 
@@ -24,6 +78,7 @@ FAUCET_ENABLED=true DATABASE_URL=postgres://... ./target/debug/nusa-node
 cd explorer-backend
 go build -o /tmp/nusa-explorer-backend .
 EXPLORER_RPC_URL=http://127.0.0.1:8545 EXPLORER_LISTEN=127.0.0.1:8090 \
+EXPLORER_INDEX_DIR=./explorer-index-data \
   /tmp/nusa-explorer-backend
 #    (or simply: go run .)
 
@@ -33,55 +88,72 @@ cd ../explorer-frontend && python3 -m http.server 8091 --bind 127.0.0.1
 #       -> http://127.0.0.1:8091/?api=http://127.0.0.1:8090
 #    b) same-origin: let the backend serve the page too
 EXPLORER_STATIC_DIR=../explorer-frontend /tmp/nusa-explorer-backend
-#       -> http://127.0.0.1:8090/  (set "API base" in the page to
-#          http://127.0.0.1:8090, or pass ?api=http://127.0.0.1:8090)
 ```
 
 Config (env): `EXPLORER_RPC_URL` (default `http://127.0.0.1:8545`),
 `EXPLORER_LISTEN` (default `127.0.0.1:8090`), `EXPLORER_STATIC_DIR`
-(optional). `DATABASE_URL` is accepted but **unused** (logged as such) —
-there is no explorer database and no hardcoded credentials anywhere.
+(optional), `EXPLORER_INDEX_ENABLED` (default `true`),
+`EXPLORER_INDEX_DIR` (default `./explorer-index-data`),
+`EXPLORER_INDEX_START_HEIGHT` (default `0`; first height indexed on
+an empty store — earlier history is then absent, by operator choice),
+`EXPLORER_POLL_INTERVAL` (default `2s`), `EXPLORER_POLL_MAX_BACKOFF`
+(default `60s`), `EXPLORER_INDEX_BATCH` (default `500` blocks/poll),
+`EXPLORER_CORS_ORIGINS` (comma-separated allowlist; empty =
+same-origin only, never `*`), `EXPLORER_RATE_LIMIT_RPS` /
+`EXPLORER_RATE_LIMIT_BURST`, `RPC_API_KEY` (forwarded to the node).
+`DATABASE_URL` is accepted for compatibility but **unused** (logged
+as such) — the index is the local JSONL store, not Postgres.
 
 ## API
 
-| Endpoint | Returns |
-|---|---|
-| `GET /health` | `{"status":"ok","service":...,"rpc_url":...}` |
-| `GET /api/status` | `{"tip_height":N,"tip_hash":"0x...","tip_ts":...,"rpc_url":...}` |
-| `GET /api/blocks?limit=20` | `{"tip_height":N,"blocks":[{height,hash,prev_hash,ts,tx_count}, ...]}` newest first, limit max 100 |
-| `GET /api/blocks/{height}` | one block, or 404 beyond tip |
-| `GET /api/blocks/{height}/txs` | `{height,hash,prev_hash,timestamp,txs:[{hash,from,to,amount,fee,sequence,status}],module_ops:[{op_id,path,signer,success}]}` |
-| `GET /api/tx/{hash}` | `{hash,height,from,to,amount,fee,sequence,status,ts}`, or 404 |
-| `GET /api/address/{addr}` | `{"address":...,"balance":"...","sequence":"..."}` (raw units), 400 on invalid address |
-| `GET /api/address/{addr}/history` | `{"address":...,"balance":"...","history":[{height,kind,...}]}` (native txs + module ops) |
+| Endpoint | Source | Returns |
+|---|---|---|
+| `GET /health` | index | `{"status":"ok"\|"degraded","indexed":bool,"indexed_tip_height":N\|null,...}` (503 only when indexed mode has never synced and the node is failing) |
+| `GET /api/status` | index | `{"tip_height":N,"tip_hash":"...","tip_ts":...,"indexed":true,"stale":bool,"last_poll_error":"...","node_tip_height":N,...}`; 503 before first sync |
+| `GET /api/stats` | index | block/tx/module-op/address counts, `total_fees` (base units, decimal string), first/tip height+hash, node tip, last poll success/error, `reorg_count`, `blocks_dropped_reorg`, `stale` |
+| `GET /api/blocks?limit=20` | index | `{"tip_height":N,"blocks":[{height,hash,prev_hash,ts,tx_count}, ...]}` newest first, limit max 100 |
+| `GET /api/blocks/{height}` | index | one block header, or 404 if not in index |
+| `GET /api/blocks/{height}/txs` | index | `{height,hash,prev_hash,timestamp,ts,tx_count,txs:[{hash,height,from,to,amount,fee,sequence,status,ts}],module_ops:[{op_id,path,signer,success}]}` (`proposer`/`state_root` only when the node reports them) |
+| `GET /api/tx/{hash}` | index | `{hash,height,from,to,amount,fee,sequence,status,ts}`, or 404 |
+| `GET /api/address/{addr}` | node + index | `{"address":...,"balance":"...","sequence":"...","indexed_tx_count":N}` (raw units), 400 on invalid address |
+| `GET /api/address/{addr}/history` | index (+ live balance) | `{"address":...,"balance":"..."|null,"history":[{height,kind,hash,counterparty,amount,direction,status,path,success,...}]}` newest first, max 200 |
+| `GET /api/address/{addr}/txs?limit=100` | index | `{"address":...,"txs":[...],"count":N,"indexed_tip_height":N}` newest first, limit max 1000 |
+| `GET /api/supply`, `/api/circulating-supply`, `/api/ubi/pool`, `/api/ubi/status/{addr}`, `/api/validators`, `/api/token/balance/{token}/{addr}` | node proxy | node JSON passed through |
 
-The two history endpoints proxy the node's phase-5 HTTP endpoints
-(`GET /explorer/block/{height}`, `GET /explorer/address/{addr}/history`)
-and pass their JSON through (unknown fields preserved; `txs` /
-`module_ops` / `history` are normalized to arrays if the node sends
-null/missing). Against an older node without those routes they return
-**502** naming the missing endpoint — the frontend then still shows
-the block header / balance and says the list is unavailable. Node
-JSON errors keep their semantics (400 invalid address, 404 unknown
-block). History responses are not cached.
+Errors are JSON `{"error": "..."}`. In proxy mode, node unreachable →
+502 with the RPC URL named, and the history endpoints keep their
+phase-5 semantics (older node without `/explorer/*` → 502 naming the
+missing endpoint; node 400/404 JSON errors preserved).
 
-CORS is enabled (`Access-Control-Allow-Origin: *`, GET/OPTIONS) so the
-static page can be served from any local port. Errors are JSON
-`{"error": "..."}`; node unreachable → 502 with the RPC URL named.
+## Tests
 
-Caching: blocks are cached in memory (immutable below the tip; cache is
-bounded and refetchable), the tip for 1 second. Restarting the backend
-loses nothing — it holds no state of its own.
+```bash
+cd explorer-backend && go vet ./... && go test ./...
+```
+
+Mock-node tests cover sync + serving from the index with the node
+down, reorg rollback/re-index (longer and shorter forks, persisted
+across restart), restart persistence incl. torn-tail truncation and
+corrupt-log refusal, RPC failure / old-node / tx-count-mismatch
+fail-closed behaviour, exponential backoff, the polling loop's
+recovery, start-height anchoring, and duplicate-tx rejection — plus
+the pre-existing proxy-mode API, CORS, rate-limit and cache tests.
 
 ## Known gaps (not hidden)
 
-- Block tx lists and address history depend on the node's phase-5
-  `/explorer/*` endpoints; on older nodes those two API routes return
-  502 (see above) and only headers/balance/tx-by-hash work.
-- No search index, no token/contract pages, no pagination contract
-  beyond whatever the node history endpoint returns — those would
-  need new node endpoints or a real indexer. This backend
-  deliberately does not pretend to have them.
-- `/api/blocks` walks heights one RPC call at a time (cached after the
-  first fetch); fine for dev scale, not for a public high-traffic
-  explorer.
+- **Not publicly deployed** (see top). No hosting, TLS, monitoring or
+  alerting is set up for this backend.
+- Indexing requires the node's phase-5 `GET /explorer/block/{height}`
+  endpoint for txs/module ops; against an older node the indexer
+  refuses to advance and reports the error in `/api/status` +
+  `/api/stats` (proxy mode still serves headers/balance/tx-by-hash).
+- The whole index is held in memory (JSONL on disk is the durable
+  log); fine at dev/testnet scale, not a high-traffic public
+  explorer design. No search index beyond tx-hash/address lookups, no
+  token/contract pages.
+- `EXPLORER_INDEX_START_HEIGHT > 0` anchors at that height: earlier
+  blocks/txs are absent from the index and address history is partial
+  before it.
+- Account balances/sequences and supply/UBI/validator data are live
+  node reads, so those endpoints still 502 when the node is down
+  (history degrades to `balance: null`, see above).

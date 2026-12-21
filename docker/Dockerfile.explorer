@@ -19,8 +19,13 @@ COPY explorer-frontend/styles.css /app/frontend/styles.css
 COPY explorer-frontend/app.js /app/frontend/app.js
 COPY explorer-frontend/assets /app/frontend/assets
 
+# Indexer store must be writable by the nusa user; mount a volume here
+# to persist the index across container recreation.
+RUN mkdir -p /app/explorer-index-data && chown nusa:nusa /app/explorer-index-data
+VOLUME ["/app/explorer-index-data"]
 ENV EXPLORER_LISTEN=0.0.0.0:8090
 ENV EXPLORER_STATIC_DIR=/app/frontend
+ENV EXPLORER_INDEX_DIR=/app/explorer-index-data
 
 USER nusa
 EXPOSE 8090
