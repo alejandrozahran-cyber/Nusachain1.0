@@ -6,6 +6,8 @@ Experimental **3-Layer blockchain architecture** (pre-mainnet, not production-ha
 
 ---
 
+**Tokenomics:** NUSA hard cap is **19,000,000 NUSA** (decided 21 Dec 2026), enforced in code as `MAX_SUPPLY = 19_000_000 * 10^12` base units on every native mint path (genesis, block reward, miner, faucet) via the supply invariant `total_minted <= MAX_SUPPLY`. See `TOKENOMICS.md`.
+
 ## 3-Layer Architecture
 
 ```text

@@ -38,7 +38,8 @@ PVC Score = Economic + Knowledge + Community + Innovation
 
 ## 3. Tokenomics
 
-- **Total**: 25,000,000 NUSA (fixed)
+- **Total**: 19,000,000 NUSA (fixed hard cap, decided 21 Dec 2026; enforced in code as `MAX_SUPPLY = 19_000_000 * 10^12` base units on every native mint path)
+- **Distribution note**: percentages below are an early draft and do not yet match `TOKENOMICS.md`; final allocation/vesting are still pending decision.
 - **Distribution**:
   - 50% Public (PoVC Rewards)
   - 25% Community Development

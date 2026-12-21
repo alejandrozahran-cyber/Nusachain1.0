@@ -57,6 +57,10 @@ pub fn genesis_block_hash() -> String {
 // ===== Canonical NUSA Chain Tokenomics & Sustainable UBI Constants =====
 pub const NUSA_DECIMALS: u8 = 12;
 pub const NUSA_UNIT: u128 = 1_000_000_000_000;
+/// Hard cap decided by Zahran on 21 Dec 2026: total NUSA supply
+/// stays 19,000,000 (the floated 5,000,000 cap and 1,000,000
+/// Satoshi-wallet burn were NOT adopted). Enforced on every native
+/// mint path via `total_minted <= MAX_SUPPLY` (gate 4).
 pub const MAX_SUPPLY: u128 = 19_000_000 * NUSA_UNIT;
 pub const DEV_FUND_ACCOUNT: &str = "system:dev-fund";
 pub const UBI_POOL_ACCOUNT: &str = "system:ubi-pool";
@@ -7224,6 +7228,20 @@ mod phase6_state_tests {
 #[cfg(test)]
 mod gate4_supply_tests {
     use super::*;
+
+    #[test]
+    fn hard_cap_decision_is_exactly_19m_nusa_in_base_units() {
+        // Zahran, 21 Dec 2026: cap stays 19,000,000 NUSA (not 5M).
+        assert_eq!(NUSA_UNIT, 10u128.pow(12));
+        assert_eq!(MAX_SUPPLY, 19_000_000 * NUSA_UNIT);
+        assert_eq!(MAX_SUPPLY, 19_000_000_000_000_000_000u128);
+        // Dev-fund genesis is inside the cap, not on top of it.
+        assert!(DEV_FUND_GENESIS_ALLOCATION < MAX_SUPPLY);
+        // No reward at/above the cap; partial reward exactly to it.
+        assert_eq!(capped_block_reward(1, MAX_SUPPLY), 0);
+        assert_eq!(capped_block_reward(1, MAX_SUPPLY + 1), 0);
+        assert_eq!(capped_block_reward(1, MAX_SUPPLY - 1), 1);
+    }
 
     #[tokio::test]
     async fn faucet_mint_with_cap_counted_and_rejected_at_cap() {

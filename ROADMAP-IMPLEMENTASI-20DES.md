@@ -44,7 +44,7 @@ tidak boleh diputuskan sepihak.
 | # | Item | Sudah ada | Yang kurang | Ukuran | Butuh Zahran |
 |---|---|---|---|---|---|
 | 2.1 | Miner PoW: perbaiki atau matikan | Miner dasar wired (B17) | Tokenomics cacat: bypass hard cap, UBI ke alamat hardcoded, module op tidak dieksekusi | M | Keputusan: PoW dipertahankan atau dimatikan dari jalur produksi |
-| 2.2 | Hard cap suplai global | `capped_block_reward` di jalur producer/BFT | Penegakan di semua jalur mint (miner, genesis, faucet) + accounting `total_minted` | M | **Nilai cap final** (5.000.000 pernah dilontarkan vs akuntansi suplai 19M yang ada — belum diputuskan, tidak ditegakkan sebelum diputuskan) |
+| 2.2 | Hard cap suplai global | **Selesai (21 Des 2026): cap diputuskan 19.000.000 NUSA** (5.000.000 + bakar 1jt ke wallet Satoshi tidak diadopsi); ditegakkan di semua jalur mint native (genesis, BFT reward, miner PoW, faucet) via invariant gate 4 `total_minted <= MAX_SUPPLY` | — | M | — |
 | 2.3 | Dev fund vesting lock | Accounting di supply summary, 950.000 NUSA di `system:dev-fund` | Lock jadwal unlock ditegakkan di transfer; alamat dev fund masih placeholder; tidak ada multisig 3-of-5 | M | Alamat dev fund nyata + jadwal vesting + pemegang kunci multisig |
 | 2.4 | UBI verifikasi nyata | Mekanis: pool, claim 5 NUSA/24 jam, cooldown (A10); proof palsu web wallet sudah dicabut Wave 1 | Verifikasi eksternal (WorldID/Gitcoin) atau default `UBI_REQUIRE_OPERATOR_VERIFY=true`; core hanya menyimpan `proof_id` | M | Pilihan provider verifikasi + kredensial API (World ID app id dsb.) atau kebijakan operator |
 | 2.5 | Bridge: `mint_wrapped` kredit nyata | Committee-attested deposit EVM→Nusa (B5/B12) | SELESAI batch 6: kredit WNUSA nyata reserve→recipient, invariant outstanding==backing fail-closed, burn sebelum unlock, simbol WNUSA reserved | S–M | — |
@@ -96,7 +96,7 @@ tidak boleh diputuskan sepihak.
 
 ## Keputusan yang menunggu Zahran (ringkas)
 
-1. Nilai hard cap final (2.2) — memblokir penegakan cap.
+1. ~~Nilai hard cap final (2.2)~~ — **diputuskan 21 Des 2026: 19.000.000 NUSA**, ditegakkan di semua jalur mint native.
 2. Miner PoW dipertahankan atau dimatikan (2.1).
 3. Alamat dev fund + vesting + multisig (2.3).
 4. Provider verifikasi UBI + kredensial, atau operator-verify default (2.4).
@@ -115,4 +115,4 @@ tidak boleh diputuskan sepihak.
    snapshot tanpa MAC, liveness sequencer tunggal — lihat
    CHANGES-BATCH10-21DES.md).
 4. Satu invariant suplai semua jalur mint/genesis/faucet/reward/burn —
-   belum, hard cap parsial (keputusan hard cap 5jt vs 19jt).
+   cap 19.000.000 NUSA diputuskan 21 Des 2026 dan ditegakkan di semua jalur mint native (gate 4); sisa: pembuktian multi-mesin.

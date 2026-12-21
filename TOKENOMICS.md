@@ -1,6 +1,6 @@
 # 💰 NUSA CHAIN - TOKENOMICS
 
-> **Status note (20 Dec 2026):** The figures below are design constants, not a live network. The final hard-cap value is still undecided, and the supply cap is **not yet enforced on all mint paths** (e.g. miner/genesis/faucet paths are not fully accounted against it). The dev-fund address below is a placeholder, there is **no 3-of-5 multisig** and no enforced vesting lock yet, and UBI identity verification via WorldID/Gitcoin Passport is **not integrated** (core stores a `proof_id`; sybil resistance currently depends on operator verification). See `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`) for current state.
+> **Status note (21 Dec 2026):** The figures below are design constants, not a live network. The hard cap is **decided: 19,000,000 NUSA** (Zahran, 21 Dec 2026; the floated 5,000,000 cap and 1,000,000 Satoshi-wallet burn were not adopted), enforced in code as `MAX_SUPPLY = 19_000_000 * 10^12` base units on every native mint path (genesis, BFT block reward, PoW miner, faucet) via the gate-4 supply invariant `total_minted <= MAX_SUPPLY`. Allocation/vesting below remain design figures pending final decisions. The dev-fund address below is a placeholder, there is **no 3-of-5 multisig** and no enforced vesting lock yet, and UBI identity verification via WorldID/Gitcoin Passport is **not integrated** (core stores a `proof_id`; sybil resistance currently depends on operator verification). See `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`) for current state.
 
 ## 📊 Token Supply Overview
 
@@ -226,7 +226,7 @@ When all 19M NUSA are mined:
 |--------|-----------|---------|----------|--------|
 | **Pre-mine** | 5% (dev fund) | 0% | ~72% | ~48% |
 | **Initial Distribution** | Mining (95%) | Mining (100%) | Presale | Presale |
-| **Max Supply** | 19M design figure (hard cap undecided, not yet enforced on all mint paths) | 21M fixed | Unlimited | Inflationary |
+| **Max Supply** | 19M fixed hard cap (decided 21 Dec 2026, enforced on all native mint paths) | 21M fixed | Unlimited | Inflationary |
 | **Halving** | Every 190K blocks | Every 210K blocks | None | None |
 | **Fair Launch** | ✅ 95% mineable | ✅ 100% mineable | ❌ Presale | ❌ Presale |
 
