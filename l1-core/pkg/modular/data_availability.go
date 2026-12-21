@@ -8,14 +8,16 @@ import (
 )
 
 // Enhanced Data Availability Layer (Celestia-style)
-// Features: Data sampling, erasure coding, KZG commitments
+// Features: Data sampling, erasure coding, SHA-256 hash commitments
+// (batch 24: previously mislabeled "KZG" — this is a plain hash,
+// no polynomial commitment, no opening proofs, no trusted setup)
 
 type EnhancedDALayer struct {
 	Blocks          map[uint64]*DABlock
 	Validators      []DAValidator
 	SamplingNodes   []SamplingNode
 	ErasureCoding   *ErasureCodingScheme
-	KZGCommitments  map[uint64][]byte
+	HashCommitments map[uint64][]byte
 	TotalDataPosted uint64
 	TotalSampled    uint64
 }
@@ -25,7 +27,7 @@ type DABlock struct {
 	Data         []byte
 	DataShards   [][]byte // Erasure coded shards
 	ParityShards [][]byte
-	Commitment   []byte // KZG commitment
+	Commitment   []byte // SHA-256 hash commitment (not KZG)
 	Timestamp    time.Time
 	Available    bool
 }
@@ -56,7 +58,7 @@ func NewEnhancedDALayer() *EnhancedDALayer {
 		Validators:      make([]DAValidator, 0),
 		SamplingNodes:   make([]SamplingNode, 0),
 		ErasureCoding:   NewErasureCoding(128, 128), // 50% redundancy
-		KZGCommitments:  make(map[uint64][]byte),
+		HashCommitments: make(map[uint64][]byte),
 		TotalDataPosted: 0,
 		TotalSampled:    0,
 	}
@@ -78,8 +80,8 @@ func (da *EnhancedDALayer) PostData(height uint64, data []byte) (*DABlock, error
 	// 1.Erasure encode data
 	dataShards, parityShards := da.ErasureCoding.Encode(data)
 
-	// 2.Generate KZG commitment
-	commitment := da.generateKZGCommitment(data)
+	// 2.Generate hash commitment
+	commitment := da.generateHashCommitment(data)
 
 	// 3.Create DA block
 	block := &DABlock{
@@ -93,7 +95,7 @@ func (da *EnhancedDALayer) PostData(height uint64, data []byte) (*DABlock, error
 	}
 
 	da.Blocks[height] = block
-	da.KZGCommitments[height] = commitment
+	da.HashCommitments[height] = commitment
 	da.TotalDataPosted += uint64(len(data))
 
 	// 4.Distribute shards to validators
@@ -220,23 +222,25 @@ func (da *EnhancedDALayer) retrieveShard(height uint64, shardIndex int) bool {
 	return false
 }
 
-// Generate KZG commitment (polynomial commitment)
-func (da *EnhancedDALayer) generateKZGCommitment(data []byte) []byte {
-	// Simplified KZG commitment
-	// Production: Use proper polynomial commitment scheme
+// generateHashCommitment is a domain-separated SHA-256 hash
+// commitment. It is NOT a KZG/polynomial commitment: no openings,
+// no sampling proof from the commitment itself.
+func (da *EnhancedDALayer) generateHashCommitment(data []byte) []byte {
 
-	hash := sha256.Sum256(data)
-	return hash[:]
+	h := sha256.New()
+	h.Write([]byte("nusa-da-hash-commitment:v2"))
+	h.Write(data)
+	return h.Sum(nil)
 }
 
-// Verify KZG commitment
+// VerifyCommitment checks data against the stored hash commitment
 func (da *EnhancedDALayer) VerifyCommitment(height uint64, data []byte) bool {
-	expectedCommitment := da.KZGCommitments[height]
+	expectedCommitment := da.HashCommitments[height]
 	if expectedCommitment == nil {
 		return false
 	}
 
-	actualCommitment := da.generateKZGCommitment(data)
+	actualCommitment := da.generateHashCommitment(data)
 
 	// Compare commitments
 	if len(expectedCommitment) != len(actualCommitment) {

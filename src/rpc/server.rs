@@ -1283,18 +1283,22 @@ impl RpcServer {
     // dispatch executes these handlers inside the block
     // transaction, persist-after-request snapshots the pool into
     // module_state "shielded" in the same transaction):
-    // - POST /shielded/deposit {"from":"nusa1..","commitment":"<dec>"}
+    // - POST /shielded/deposit {"from":"nusa1..","commitment":"<dec>",
+    //   "hash_commitment":hex64,"auth_pubkey":hex64} (batch 24 v2
+    //   binding record; algebraic leaf alone is not binding)
     //   signer must be `from`; debits the fixed denomination
-    //   from -> system:shielded-pool, then appends the commitment
-    //   leaf. Commitment/balance are validated before debiting; if
-    //   the pool rejects after debit (duplicate/full), the debit is
-    //   refunded. -> {"success":true,"from":..,"leaf_index":N,
-    //   "commitment":"<dec>","root":"<dec>","denomination":"<dec>",
-    //   "escrow":"system:shielded-pool"}
+    //   from -> system:shielded-pool, then appends the record.
+    //   Validated before debiting; if the pool rejects after debit
+    //   (duplicate/full), the debit is refunded.
+    //   -> {"success":true,"from":..,"leaf_index":N,
+    //   "commitment":"<dec>","hash_commitment":hex,"root":"<dec>",
+    //   "denomination":"<dec>","escrow":"system:shielded-pool"}
     // - POST /shielded/withdraw {"root":"<dec>","nullifier":"<dec>",
-    //   "recipient":"nusa1..","proof_hex":"0x.."} (+ optional
-    //   "version":2,"program_id":hex from the CLI) any signer may
-    //   relay; the proof binds recipient/root/nullifier. Escrow
+    //   "recipient":"nusa1..","leaf_index":N,
+    //   "auth_signature":hex128,"proof_hex":"0x.."} any signer may
+    //   relay; proof binds recipient/root/nullifier/leaf_index and
+    //   the Ed25519 auth signature binds the deposit record.
+    //   Escrow
     //   balance is pre-checked before the nullifier is consumed,
     //   then denomination credits escrow -> recipient.
     //   -> {"success":true,"recipient":..,"nullifier":"<dec>",
@@ -1343,6 +1347,24 @@ impl RpcServer {
             Ok(_) => return err("commitment must be a nonzero field element".to_string()),
             Err(e) => return err(e),
         };
+        let parse_hex32 = |field: &str| -> Result<[u8; 32], String> {
+            let text = body
+                .get(field)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("missing {} (batch 24 v2 binding record required)", field))?;
+            let bytes = hex::decode(text.trim().trim_start_matches("0x"))
+                .map_err(|_| format!("{} is not valid hex", field))?;
+            <[u8; 32]>::try_from(bytes.as_slice())
+                .map_err(|_| format!("{} must be 32 bytes (64 hex chars)", field))
+        };
+        let hash_commitment = match parse_hex32("hash_commitment") {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
+        let auth_pubkey = match parse_hex32("auth_pubkey") {
+            Ok(v) => v,
+            Err(e) => return err(e),
+        };
         // Hold the pool lock across debit+deposit so concurrent
         // deposit/withdraw handlers cannot interleave pool and
         // escrow moves. (Replicated execution is sequential
@@ -1350,7 +1372,7 @@ impl RpcServer {
         let mut pool = self.shielded.lock().await;
         if !pool.is_experimental_zk_enabled() {
             return err(
-                "Shielded pool is disabled by default until full Poseidon2 STARK circuits are enabled (set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing)"
+                "Shielded pool is disabled by default (experimental, not unlinkable in v2; set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing only)"
                     .to_string(),
             );
         }
@@ -1375,12 +1397,13 @@ impl RpcServer {
         {
             return err(format!("shielded deposit debit failed: {}", e));
         }
-        match pool.deposit(commitment) {
+        match pool.deposit(commitment, hash_commitment, auth_pubkey) {
             Ok(receipt) => json!({
                 "success": true,
                 "from": from,
                 "leaf_index": receipt.leaf_index,
                 "commitment": receipt.commitment.to_string(),
+                "hash_commitment": hex::encode(receipt.hash_commitment),
                 "root": receipt.root.to_string(),
                 "denomination": receipt.denomination.to_string(),
                 "escrow": SHIELDED_ESCROW_ACCOUNT,
@@ -1451,10 +1474,28 @@ impl RpcServer {
             Ok(b) => b,
             Err(_) => return err("proof_hex is not valid hex".to_string()),
         };
+        let leaf_index = match body.get("leaf_index").and_then(|v| v.as_u64()) {
+            Some(v) => v as usize,
+            None => return err("missing leaf_index (batch 24 v2 binding required)".to_string()),
+        };
+        let auth_signature: [u8; 64] = match body
+            .get("auth_signature")
+            .and_then(|v| v.as_str())
+            .and_then(|h| hex::decode(h.trim().trim_start_matches("0x")).ok())
+            .and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok())
+        {
+            Some(v) => v,
+            None => {
+                return err(
+                    "missing/invalid auth_signature (64-byte hex, batch 24 v2 binding required)"
+                        .to_string(),
+                )
+            }
+        };
         let mut pool = self.shielded.lock().await;
         if !pool.is_experimental_zk_enabled() {
             return err(
-                "Shielded withdraw is disabled by default until full Poseidon2 STARK circuits are enabled (set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing)"
+                "Shielded withdraw is disabled by default (experimental, not unlinkable in v2; set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing only)"
                     .to_string(),
             );
         }
@@ -1472,8 +1513,14 @@ impl RpcServer {
                 escrow_balance, denomination
             ));
         }
-        let receipt = match pool.apply_withdraw(&proof_bytes, root, nullifier, &recipient)
-        {
+        let receipt = match pool.apply_withdraw(
+            &proof_bytes,
+            root,
+            nullifier,
+            &recipient,
+            leaf_index,
+            &auth_signature,
+        ) {
             Ok(r) => r,
             Err(e) => return err(e),
         };
@@ -1569,21 +1616,27 @@ impl RpcServer {
     // NUSA_ENABLE_EXPERIMENTAL_ZK=true (same gate as shielded).
     // - POST /private-contracts/deploy {contract_id, encrypted_blob,
     //   wrapped_owner_key, wrapped_auditor_key?, initial_commitment,
-    //   program_hash}
+    //   hash_commitment, auth_pubkey, program_hash} (batch 24 v2)
     // - POST /private-contracts/call {contract_id,
-    //   new_encrypted_blob, new_commitment, nullifier, proof_hex}
+    //   new_encrypted_blob, new_commitment, nullifier,
+    //   new_hash_commitment, auth_signature, proof_hex}
     // - GET /private-contracts/stats -> public view only
     //   (ids/commitments/blob sizes/nullifier count/state root).
 
     async fn private_contract_deploy(&self, body: serde_json::Value) -> serde_json::Value {
         let err = |msg: String| json!({"success": false, "error": msg});
         let get_str = |field: &str| body.get(field).and_then(|v| v.as_str()).map(|v| v.trim().to_string());
-        let (contract_id, blob, wrapped_owner, program_hash) = match (
+        let (contract_id, blob, wrapped_owner, program_hash, hash_commitment, auth_pubkey) = match (
             get_str("contract_id"), get_str("encrypted_blob"),
             get_str("wrapped_owner_key"), get_str("program_hash"),
+            get_str("hash_commitment"), get_str("auth_pubkey"),
         ) {
-            (Some(a), Some(b), Some(c), Some(d)) if !a.is_empty() && !b.is_empty() && !c.is_empty() && !d.is_empty() => (a, b, c, d),
-            _ => return err("missing contract_id/encrypted_blob/wrapped_owner_key/program_hash".to_string()),
+            (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f))
+                if !a.is_empty() && !b.is_empty() && !c.is_empty() && !d.is_empty() && !e.is_empty() && !f.is_empty() =>
+            {
+                (a, b, c, d, e, f)
+            }
+            _ => return err("missing contract_id/encrypted_blob/wrapped_owner_key/program_hash/hash_commitment/auth_pubkey (batch 24 v2 binding required)".to_string()),
         };
         let wrapped_auditor = get_str("wrapped_auditor_key").filter(|v| !v.is_empty());
         let commitment = match Self::parse_field_element(&body, "initial_commitment") {
@@ -1592,7 +1645,7 @@ impl RpcServer {
             Err(e) => return err(e),
         };
         let mut registry = self.private_contracts.lock().await;
-        match registry.deploy(&contract_id, &blob, &wrapped_owner, wrapped_auditor.as_deref(), commitment, &program_hash) {
+        match registry.deploy(&contract_id, &blob, &wrapped_owner, wrapped_auditor.as_deref(), commitment, &hash_commitment, &auth_pubkey, &program_hash) {
             Ok(r) => json!({"success": true, "contract_id": r.contract_id,
                 "commitment": r.commitment.to_string(), "version": r.version,
                 "state_root": r.state_root}),
@@ -1602,6 +1655,7 @@ impl RpcServer {
 
     async fn private_contract_call(&self, body: serde_json::Value) -> serde_json::Value {
         let err = |msg: String| json!({"success": false, "error": msg});
+        let get_str = |field: &str| body.get(field).and_then(|v| v.as_str()).map(|v| v.trim().to_string());
         let contract_id = match body.get("contract_id").and_then(|v| v.as_str()) {
             Some(v) if !v.trim().is_empty() => v.trim().to_string(),
             _ => return err("missing contract_id".to_string()),
@@ -1623,8 +1677,19 @@ impl RpcServer {
         let proof = match hex::decode(proof_hex.trim_start_matches("0x")) {
             Ok(b) => b, Err(_) => return err("proof_hex is not valid hex".to_string()),
         };
+        let new_hash_commitment = match get_str("new_hash_commitment") {
+            Some(v) if !v.is_empty() => v,
+            _ => return err("missing new_hash_commitment (batch 24 v2 binding required)".to_string()),
+        };
+        let auth_signature: [u8; 64] = match get_str("auth_signature")
+            .and_then(|h| hex::decode(h.trim_start_matches("0x")).ok())
+            .and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok())
+        {
+            Some(v) => v,
+            None => return err("missing/invalid auth_signature (64-byte hex, batch 24 v2 binding required)".to_string()),
+        };
         let mut registry = self.private_contracts.lock().await;
-        match registry.apply_call(&contract_id, &blob, new_commitment, nullifier, &proof) {
+        match registry.apply_call(&contract_id, &blob, new_commitment, nullifier, &new_hash_commitment, &auth_signature, &proof) {
             Ok(r) => json!({"success": true, "contract_id": r.contract_id,
                 "old_commitment": r.old_commitment.to_string(),
                 "new_commitment": r.new_commitment.to_string(),
@@ -5381,13 +5446,16 @@ mod phase6_shielded_tests {
             .create_account(from.to_string(), denomination * 2)
             .await;
         let secret = privacy::derive_secret(b"server-test-secret");
-        let commitment = privacy::commitment(secret);
+        let commitment = privacy::algebraic_leaf(secret);
+        let deposit_body = json!({
+            "from": from,
+            "commitment": commitment.to_string(),
+            "hash_commitment": hex::encode(privacy::hash_commitment(secret, denomination)),
+            "auth_pubkey": hex::encode(privacy::auth_pubkey(secret, denomination)),
+        });
         // Deposit: debit from -> escrow, leaf appended.
         let resp = server
-            .shielded_deposit(json!({
-                "from": from,
-                "commitment": commitment.to_string(),
-            }))
+            .shielded_deposit(deposit_body.clone())
             .await;
         assert_eq!(resp["success"], true, "{:?}", resp);
         assert_eq!(resp["leaf_index"], 0);
@@ -5401,10 +5469,7 @@ mod phase6_shielded_tests {
         );
         // Duplicate commitment: rejected and refunded (no strand).
         let resp = server
-            .shielded_deposit(json!({
-                "from": from,
-                "commitment": commitment.to_string(),
-            }))
+            .shielded_deposit(deposit_body.clone())
             .await;
         assert_eq!(resp["success"], false, "{:?}", resp);
         assert_eq!(state.get_balance(from).await, Some(denomination));
@@ -5430,13 +5495,15 @@ mod phase6_shielded_tests {
             .merkle_path(0)
             .unwrap();
         let proof =
-            privacy::prove_withdraw(secret, &merkle_path, "nusa1recipient").unwrap();
+            privacy::prove_withdraw(secret, &merkle_path, "nusa1recipient", denomination).unwrap();
         let resp = server
             .shielded_withdraw(json!({
                 "version": 2,
                 "root": proof.root.to_string(),
                 "nullifier": proof.nullifier.to_string(),
                 "recipient": "nusa1recipient",
+                "leaf_index": proof.leaf_index,
+                "auth_signature": hex::encode(proof.auth_signature),
                 "program_id": proof.program_id,
                 "proof_hex": format!("0x{}", hex::encode(&proof.proof_bytes)),
             }))
@@ -5453,6 +5520,8 @@ mod phase6_shielded_tests {
                 "root": proof.root.to_string(),
                 "nullifier": proof.nullifier.to_string(),
                 "recipient": "nusa1recipient",
+                "leaf_index": proof.leaf_index,
+                "auth_signature": hex::encode(proof.auth_signature),
                 "proof_hex": format!("0x{}", hex::encode(&proof.proof_bytes)),
             }))
             .await;

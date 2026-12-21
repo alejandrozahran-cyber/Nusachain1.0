@@ -535,8 +535,8 @@ func (mp *Mempool) verifySignature(tx *PendingTransaction) (bool, string) {
 
 	payload := tx.signingPayload()
 	switch strings.ToLower(tx.SigAlg) {
-	case "", "quantum":
-		if !qcrypto.QuantumVerify(tx.PubKey, payload, tx.Signature) {
+	case "", "ed25519":
+		if !qcrypto.Ed25519Verify(tx.PubKey, payload, tx.Signature) {
 			return false, "invalid signature"
 		}
 		return true, "signature ok"

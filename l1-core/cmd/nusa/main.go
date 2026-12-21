@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -46,6 +47,85 @@ var pqSchemesNotImplemented = []string{
 	"SPHINCS+-SHA2-128f-simple", "SPHINCS+-SHA2-128s-simple",
 	"SPHINCS+-SHA2-192f-simple", "SPHINCS+-SHA2-192s-simple",
 	"SPHINCS+-SHA2-256f-simple", "SPHINCS+-SHA2-256s-simple",
+}
+
+// sidecarConfig is the Go sidecar's network/auth posture
+// (batch 24): localhost bind by default, CORS allowlist (never
+// "*"), and a shared event-ingestion token. When DATABASE_URL is
+// configured the token is REQUIRED (fail-closed at startup):
+// unauthenticated event ingestion must never be able to overwrite
+// canonical DB rows.
+type sidecarConfig struct {
+	bindAddr     string
+	port         string
+	eventToken   string
+	corsOrigins  []string
+	dbConfigured bool
+}
+
+func loadSidecarConfig(getenv func(string) string) (sidecarConfig, error) {
+	cfg := sidecarConfig{
+		bindAddr: strings.TrimSpace(getenv("NUSA_GO_BIND_ADDR")),
+		port:     strings.TrimSpace(getenv("NUSA_GO_PORT")),
+	}
+	if cfg.bindAddr == "" {
+		cfg.bindAddr = "127.0.0.1"
+	}
+	if cfg.port == "" {
+		cfg.port = defaultPort
+	}
+	if _, err := strconv.Atoi(cfg.port); err != nil {
+		return cfg, fmt.Errorf("NUSA_GO_PORT %q is not a port number", cfg.port)
+	}
+	cfg.eventToken = strings.TrimSpace(getenv("NUSA_GO_EVENT_TOKEN"))
+	if cfg.eventToken == "" {
+		cfg.eventToken = strings.TrimSpace(getenv("GO_EVENT_TOKEN"))
+	}
+	cfg.dbConfigured = strings.TrimSpace(getenv("DATABASE_URL")) != ""
+	if cfg.dbConfigured && cfg.eventToken == "" {
+		return cfg, fmt.Errorf(
+			"DATABASE_URL is set but NUSA_GO_EVENT_TOKEN/GO_EVENT_TOKEN is empty: " +
+				"refusing to start unauthenticated event ingestion against a database (fail-closed)")
+	}
+	for _, origin := range strings.Split(getenv("NUSA_GO_CORS_ORIGINS"), ",") {
+		origin = strings.TrimSpace(origin)
+		if origin == "" {
+			continue
+		}
+		if origin == "*" {
+			return cfg, fmt.Errorf(
+				"NUSA_GO_CORS_ORIGINS must be an explicit allowlist, not wildcard")
+		}
+		cfg.corsOrigins = append(cfg.corsOrigins, origin)
+	}
+	return cfg, nil
+}
+
+// requireEventAuth guards mutating ingestion endpoints. With a
+// token configured, callers must send `Authorization: Bearer
+// <token>` or `X-Nusa-Event-Token: <token>` (constant-time
+// compare). With no token (only possible without a database —
+// loadSidecarConfig fails closed otherwise) it passes through;
+// the localhost bind is then the boundary.
+func requireEventAuth(token string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if token == "" {
+			next(w, r)
+			return
+		}
+		presented := strings.TrimSpace(r.Header.Get("X-Nusa-Event-Token"))
+		if presented == "" {
+			auth := strings.TrimSpace(r.Header.Get("Authorization"))
+			if strings.HasPrefix(auth, "Bearer ") {
+				presented = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+			}
+		}
+		if subtle.ConstantTimeCompare([]byte(presented), []byte(token)) != 1 {
+			http.Error(w, "unauthorized: event token required", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
 }
 
 type BlockProducedEvent struct {
@@ -512,6 +592,11 @@ func main() {
 	fmt.Println()
 	log.Println("🚀 NUSA Go Core starting (event receiver)...")
 
+	cfg, err := loadSidecarConfig(os.Getenv)
+	if err != nil {
+		log.Fatalf("sidecar config: %v", err)
+	}
+
 	store := &EventStore{}
 	rustRPC := getEnv("RUST_RPC_URL", defaultRustRPC)
 	blockInterval := getEnvDurationMs("GO_BLOCK_INTERVAL_MS", 500)
@@ -529,8 +614,8 @@ func main() {
 	store.modules = newModuleRegistry(store)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/events/block_produced", store.handleBlock)
-	mux.HandleFunc("/v1/events/tx_applied", store.handleTx)
+	mux.HandleFunc("/v1/events/block_produced", requireEventAuth(cfg.eventToken, store.handleBlock))
+	mux.HandleFunc("/v1/events/tx_applied", requireEventAuth(cfg.eventToken, store.handleTx))
 	mux.HandleFunc("/v1/status", store.handleStatus)
 	mux.HandleFunc("/v1/blocks/latest", store.handleLatestBlock)
 	mux.HandleFunc("/v1/blocks", store.handleListBlocks)
@@ -539,7 +624,7 @@ func main() {
 	mux.HandleFunc("/v1/tx", store.handleListTxs)
 	mux.HandleFunc("/v1/tx/latest", store.handleLatestTxs)
 	mux.HandleFunc("/v1/mempool", store.handleMempool)
-	mux.HandleFunc("/v1/mempool/submit", store.handleMempoolSubmit)
+	mux.HandleFunc("/v1/mempool/submit", requireEventAuth(cfg.eventToken, store.handleMempoolSubmit))
 	mux.HandleFunc("/v1/crypto/schemes", handlePQSchemes)
 	mux.HandleFunc("/v1/modules", store.modules.handleModules)
 	mux.HandleFunc("/v1/modules/", store.modules.handleModules)
@@ -612,19 +697,18 @@ func main() {
 		fmt.Fprintf(w, "nusa_go_mempool_seen_cache %d\n", seenSize)
 	})
 
-	port := os.Getenv("NUSA_GO_PORT")
-	if port == "" {
-		port = defaultPort
-	}
-
 	server := &http.Server{
-		Addr:              ":" + port,
-		Handler:           withCORS(mux),
+		Addr:              cfg.bindAddr + ":" + cfg.port,
+		Handler:           withCORS(cfg.corsOrigins, mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	go func() {
-		log.Printf("📡 Go Core listening on http://0.0.0.0:%s", port)
+		authState := "event auth token required"
+		if cfg.eventToken == "" {
+			authState = "no event token (no DB; localhost bind is the boundary)"
+		}
+		log.Printf("📡 Go Core listening on http://%s:%s (%s)", cfg.bindAddr, cfg.port, authState)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}
@@ -695,11 +779,22 @@ func statsFloat(stats map[string]interface{}, key string) float64 {
 	}
 }
 
-func withCORS(next http.Handler) http.Handler {
+// withCORS echoes Access-Control-Allow-Origin only for origins on
+// the explicit allowlist (NUSA_GO_CORS_ORIGINS). Default: no CORS
+// headers at all. "*" is rejected in loadSidecarConfig.
+func withCORS(allowedOrigins []string, next http.Handler) http.Handler {
+	allowed := make(map[string]bool, len(allowedOrigins))
+	for _, origin := range allowedOrigins {
+		allowed[origin] = true
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		origin := r.Header.Get("Origin")
+		if origin != "" && allowed[origin] {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Nusa-Event-Token")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

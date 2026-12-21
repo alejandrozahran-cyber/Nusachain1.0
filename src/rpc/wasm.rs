@@ -326,7 +326,8 @@ impl WasmRpc {
             "total_contracts": contract_count,
             "vm_status": "operational",
             "features": {
-                "kzg_commitments": true,
+                "bytecode_hash_commitment": "blake3",
+                "kzg_commitments": false,
                 "gas_metering": true,
                 "sandboxing": true,
                 "host_storage": true,

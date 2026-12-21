@@ -37,32 +37,61 @@
 //!   no viewing-key revocation or rotation in this subsystem;
 //!   rotating means deploying a new contract.
 //!
-//! State authorization mirrors the shielded pool's algebraic hash
-//! (Goldilocks field, distinct domain constants):
+//! State authorization (batch 24, v2 binding): the zkVM guest can
+//! only evaluate field arithmetic, so the commitment inside the
+//! proof remains algebraic (Goldilocks field, distinct constants):
 //!
 //! ```text
 //! state_digest = sha256(state bytes)[0..8] LE mod p
-//! commitment(secret, digest)      = ((s0 + PC1)^2 + s1 + digest)^2 + PC2
-//! nullifier(secret, old_commit)   = ((s0 + PN1)^2 + s1 + old_commit)^2 + PN2
+//! algebraic_commitment(secret, digest) = ((s0 + PC1)^2 + s1 + digest)^2 + PC2
+//! nullifier(secret, old_commit)        = ((s0 + PN1)^2 + s1 + old_commit)^2 + PN2
 //! ```
+//!
+//! ALONE that commitment is NOT binding (audit batch 21): one
+//! equation, unknowns s1+digest — an attacker picks s0 and an
+//! arbitrary old-state digest and solves s1 to match the current
+//! commitment, and the algebraic proof verifies. Batch 24 does not
+//! rely on it for authorization. Every registry record also stores,
+//! bound in the same replicated deploy/call op:
+//!
+//! ```text
+//! hash_commitment = BLAKE3-derive-key(
+//!     "nusa private contract hash commitment v2 2026",
+//!     secret_bytes || contract_id || sha256(state) || program_hash)
+//! auth_pubkey     = Ed25519 public key of the signing key derived
+//!     from the owner secret + contract id under a separate BLAKE3
+//!     derive-key context.
+//! ```
+//!
+//! A call must present an Ed25519 signature by the record's
+//! `auth_pubkey` over (contract_id, old_commitment, new_commitment,
+//! nullifier, sha256(new blob), new_hash_commitment) in addition to
+//! the guest proof. Solving s1 gives the attacker neither the
+//! owner's signing key nor an accepted signature, so the forgery
+//! fails at `apply_call` before the nullifier is consumed
+//! (adversarial test `forged_algebraic_secret_cannot_call`).
 //!
 //! A call proves in zkVM v2 (fixed guest program,
 //! [`transition_program`]) knowledge of the owner secret and the
 //! old/new state digests such that the public inputs
 //! `[old_commitment, nullifier, new_commitment, contract_field]`
 //! hold, with the guest output binding all four. The registry
-//! checks the proof against the contract's *current* commitment
-//! (so a proof for a stale/wrong old state fails), rejects an
-//! already-used nullifier (replay / double-transition), then
-//! atomically replaces blob + commitment, records the nullifier,
+//! checks the proof + auth signature against the contract's
+//! *current* commitment/record, rejects an already-used nullifier
+//! (replay / double-transition), then atomically replaces blob +
+//! algebraic commitment + hash commitment, records the nullifier,
 //! and increments the version. Because the nullifier is derived
 //! from the old commitment, a commitment value can be transitioned
-//! away from only once: if the state ever returns to a previous
-//! digest, the next call from it would reuse a nullifier and be
-//! rejected. State bytes should therefore include a monotonic
+//! away from only once: state bytes should include a monotonic
 //! nonce/version so digests never repeat. A call whose new
-//! commitment equals the current one is rejected outright for the
-//! same reason.
+//! commitment equals the current one is rejected outright.
+//!
+//! ## Migration / versioning
+//!
+//! Snapshot format is v2 (records carry hash commitment + auth
+//! pubkey). v1 snapshots (algebraic-only commitments) are REJECTED
+//! on restore: old commitments are invalid under v2; redeploy
+//! required. No silent upgrade path, by design.
 //!
 //! ## What privacy this does and does not provide
 //!
@@ -95,19 +124,17 @@
 //!   likewise does not prove the initial blob/commitment/program
 //!   hash correspond.
 //! * The algebraic commitment/nullifier hash is a custom 2-round
-//!   squaring construction, NOT an audited hash (not
-//!   Poseidon/Rescue, no cryptanalysis), with the same limits as
-//!   the shielded pool: outputs are single Goldilocks elements
-//!   (~64 bits), so collision resistance is birthday-bounded
-//!   around 2^32 and preimage resistance around 2^64 at best,
-//!   likely less for this simple polynomial. Authorization is
-//!   therefore only as strong as that construction — it is not
-//!   signature-grade. Treat as demo/research grade, not
-//!   production privacy or access control for real value.
-//! * OFF by default and unaudited. Enabling it is an explicit
-//!   operator decision (`NUSA_ENABLE_EXPERIMENTAL_ZK=true`).
+//!   squaring construction, NOT an audited hash, with single
+//!   Goldilocks outputs (~64 bits). Since batch 24 authorization
+//!   does not rely on it: the BLAKE3 hash commitment + Ed25519
+//!   auth signature are the binding layer. The algebraic layer
+//!   only ties the proof to the current commitment value.
+//! * OFF by default and unaudited; production must keep it OFF
+//!   (fail-closed) until external audit. Enabling is an explicit
+//!   local-testing decision (`NUSA_ENABLE_EXPERIMENTAL_ZK=true`).
 
 use crate::crypto::aes::AES256;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use crate::rpc::privacy::experimental_zk_enabled;
 use crate::rpc::zkvm_real::{self, Instruction};
 use sha2::{Digest, Sha256};
@@ -222,9 +249,10 @@ pub fn state_digest_field(state: &[u8]) -> u64 {
     u64::from_le_bytes(buf) % zkvm_real::MODULUS
 }
 
-/// Commitment to (owner secret, state digest). Publish at deploy /
-/// in each call; keep the secret and state private.
-pub fn commitment(secret: OwnerSecret, state_digest: u64) -> u64 {
+/// Algebraic commitment to (owner secret, state digest). NOT
+/// binding on its own (see module docs); authorization comes from
+/// the hash commitment + Ed25519 auth signature in the record.
+pub fn algebraic_commitment(secret: OwnerSecret, state_digest: u64) -> u64 {
     let t = zkvm_real::fe_add(
         zkvm_real::fe_add(
             zkvm_real::fe_square(zkvm_real::fe_add(secret[0], PC1)),
@@ -235,9 +263,75 @@ pub fn commitment(secret: OwnerSecret, state_digest: u64) -> u64 {
     zkvm_real::fe_add(zkvm_real::fe_square(t), PC2)
 }
 
-/// Commitment for concrete state bytes.
-pub fn commitment_for_state(secret: OwnerSecret, state: &[u8]) -> u64 {
-    commitment(secret, state_digest_field(state))
+/// Algebraic commitment for concrete state bytes.
+pub fn algebraic_commitment_for_state(secret: OwnerSecret, state: &[u8]) -> u64 {
+    algebraic_commitment(secret, state_digest_field(state))
+}
+
+fn secret_bytes(secret: OwnerSecret) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&secret[0].to_le_bytes());
+    bytes[8..].copy_from_slice(&secret[1].to_le_bytes());
+    bytes
+}
+
+/// Ed25519 signing key derived from the owner secret + contract id
+/// (BLAKE3 derive-key, domain-separated). Local only.
+pub fn auth_signing_key(secret: OwnerSecret, contract_id: &str) -> SigningKey {
+    let mut material = Vec::with_capacity(16 + 8 + contract_id.len());
+    material.extend_from_slice(&secret_bytes(secret));
+    material.extend_from_slice(&(contract_id.len() as u64).to_le_bytes());
+    material.extend_from_slice(contract_id.as_bytes());
+    let seed = blake3::derive_key("nusa private contract auth signing key v2 2026", &material);
+    SigningKey::from_bytes(&seed)
+}
+
+/// Public auth key stored in the registry record.
+pub fn auth_pubkey(secret: OwnerSecret, contract_id: &str) -> [u8; 32] {
+    auth_signing_key(secret, contract_id).verifying_key().to_bytes()
+}
+
+/// Standard hash commitment binding owner secret + contract data
+/// (contract id, full sha256 of state bytes, program hash):
+/// BLAKE3 derive-key, 32 bytes. Stored in the record next to the
+/// algebraic commitment; a forged algebraic secret (solved s1)
+/// does not reproduce it.
+pub fn hash_commitment(
+    secret: OwnerSecret,
+    contract_id: &str,
+    state: &[u8],
+    program_hash_hex: &str,
+) -> [u8; 32] {
+    let mut material = Vec::new();
+    material.extend_from_slice(&secret_bytes(secret));
+    material.extend_from_slice(&(contract_id.len() as u64).to_le_bytes());
+    material.extend_from_slice(contract_id.as_bytes());
+    material.extend_from_slice(&Sha256::digest(state));
+    material.extend_from_slice(program_hash_hex.as_bytes());
+    blake3::derive_key("nusa private contract hash commitment v2 2026", &material)
+}
+
+/// Canonical message the auth key signs for a call. Binds contract
+/// id, old/new algebraic commitments, nullifier, the new blob
+/// (sha256), and the new hash commitment.
+#[allow(clippy::too_many_arguments)]
+pub fn call_auth_message(
+    contract_id: &str,
+    old_commitment: u64,
+    new_commitment: u64,
+    nullifier: u64,
+    new_blob_bytes: &[u8],
+    new_hash_commitment: &[u8; 32],
+) -> Vec<u8> {
+    let mut msg = b"nusa-private-contract-call-auth:v2".to_vec();
+    msg.extend_from_slice(&(contract_id.len() as u64).to_le_bytes());
+    msg.extend_from_slice(contract_id.as_bytes());
+    msg.extend_from_slice(&old_commitment.to_le_bytes());
+    msg.extend_from_slice(&new_commitment.to_le_bytes());
+    msg.extend_from_slice(&nullifier.to_le_bytes());
+    msg.extend_from_slice(&Sha256::digest(new_blob_bytes));
+    msg.extend_from_slice(new_hash_commitment);
+    msg
 }
 
 /// Nullifier revealed when transitioning away from
@@ -546,8 +640,8 @@ pub fn prove_transition(
                 .to_string(),
         );
     }
-    let old_commitment = commitment(secret, old_digest);
-    let new_commitment = commitment(secret, new_digest);
+    let old_commitment = algebraic_commitment(secret, old_digest);
+    let new_commitment = algebraic_commitment(secret, new_digest);
     if old_commitment == 0 || new_commitment == 0 {
         return Err("commitment is zero (degenerate secret/state; regenerate)".to_string());
     }
@@ -583,6 +677,10 @@ pub struct PreparedDeploy {
     pub wrapped_owner_key: String,
     pub wrapped_auditor_key: Option<String>,
     pub initial_commitment: u64,
+    /// Hex BLAKE3 hash commitment (secret+contract data), v2 binding.
+    pub hash_commitment: String,
+    /// Hex Ed25519 auth pubkey, v2 binding.
+    pub auth_pubkey: String,
     pub program_hash: String,
     pub contract_key: ContractKey,
 }
@@ -613,7 +711,7 @@ pub fn prepare_deploy(
     if owner_secret[0] >= zkvm_real::MODULUS || owner_secret[1] >= zkvm_real::MODULUS {
         return Err("owner secret element is not a field element".to_string());
     }
-    let initial_commitment = commitment_for_state(owner_secret, initial_state);
+    let initial_commitment = algebraic_commitment_for_state(owner_secret, initial_state);
     if initial_commitment == 0 {
         return Err("initial commitment is zero (degenerate secret/state; regenerate)".to_string());
     }
@@ -628,13 +726,21 @@ pub fn prepare_deploy(
         )?)),
         None => None,
     };
+    let prog_hash = program_hash(code);
     Ok(PreparedDeploy {
         contract_id: contract_id.to_string(),
         encrypted_blob: hex::encode(blob),
         wrapped_owner_key: hex::encode(wrapped_owner),
         wrapped_auditor_key: wrapped_auditor,
         initial_commitment,
-        program_hash: program_hash(code),
+        hash_commitment: hex::encode(hash_commitment(
+            owner_secret,
+            contract_id,
+            initial_state,
+            &prog_hash,
+        )),
+        auth_pubkey: hex::encode(auth_pubkey(owner_secret, contract_id)),
+        program_hash: prog_hash,
         contract_key,
     })
 }
@@ -647,6 +753,10 @@ pub struct PreparedCall {
     pub old_commitment: u64,
     pub new_commitment: u64,
     pub nullifier: u64,
+    /// Hex BLAKE3 hash commitment for the new state, v2 binding.
+    pub new_hash_commitment: String,
+    /// Ed25519 auth signature by the record's auth key.
+    pub auth_signature: [u8; 64],
     pub proof_bytes: Vec<u8>,
     pub program_id: String,
     pub prove_time_ms: u128,
@@ -667,9 +777,22 @@ pub fn prepare_call(
 ) -> Result<PreparedCall, String> {
     let proof = prove_transition(owner_secret, contract_id, old_state, new_state)?;
     let blob = encrypt_contract_blob(contract_id, contract_key, code, new_state)?;
+    let new_hash = hash_commitment(owner_secret, contract_id, new_state, &program_hash(code));
+    let auth_signature = auth_signing_key(owner_secret, contract_id)
+        .sign(&call_auth_message(
+            contract_id,
+            proof.old_commitment,
+            proof.new_commitment,
+            proof.nullifier,
+            &blob,
+            &new_hash,
+        ))
+        .to_bytes();
     Ok(PreparedCall {
         contract_id: contract_id.to_string(),
         new_encrypted_blob: hex::encode(blob),
+        new_hash_commitment: hex::encode(new_hash),
+        auth_signature,
         old_commitment: proof.old_commitment,
         new_commitment: proof.new_commitment,
         nullifier: proof.nullifier,
@@ -690,6 +813,10 @@ pub struct PrivateContractRecord {
     /// Hex contract key wrapped for the auditor viewing key, if any.
     pub wrapped_auditor_key: Option<String>,
     pub current_commitment: u64,
+    /// Hex BLAKE3 hash commitment (v2 binding record).
+    pub hash_commitment: String,
+    /// Hex Ed25519 auth pubkey (v2 binding record).
+    pub auth_pubkey: String,
     pub program_hash: String,
     /// 0 at deploy, +1 per applied call.
     pub version: u64,
@@ -747,13 +874,16 @@ fn canonical_hex(field: &str, value: &str, min_bytes: usize) -> Result<String, S
     Ok(hex::encode(bytes))
 }
 
+#[allow(clippy::type_complexity)]
 fn validate_record_fields(
     encrypted_blob: &str,
     wrapped_owner_key: &str,
     wrapped_auditor_key: Option<&str>,
     current_commitment: u64,
+    hash_commitment_value: &str,
+    auth_pubkey_value: &str,
     program_hash_value: &str,
-) -> Result<(String, String, Option<String>, String), String> {
+) -> Result<(String, String, Option<String>, String, String, String), String> {
     let blob = canonical_hex("encrypted_blob", encrypted_blob, MIN_BLOB_BYTES)?;
     let wrapped_owner = canonical_hex("wrapped_owner_key", wrapped_owner_key, MIN_BLOB_BYTES)?;
     let wrapped_auditor = match wrapped_auditor_key {
@@ -767,7 +897,21 @@ fn validate_record_fields(
     if hash.len() != 64 {
         return Err("program_hash must be 32 bytes (64 hex chars)".to_string());
     }
-    Ok((blob, wrapped_owner, wrapped_auditor, hash))
+    let hash_commit = canonical_hex("hash_commitment", hash_commitment_value, 32)?;
+    if hash_commit.len() != 64 || hash_commit.chars().all(|c| c == '0') {
+        return Err("hash_commitment must be a nonzero 32-byte BLAKE3 commitment".to_string());
+    }
+    let auth_key = canonical_hex("auth_pubkey", auth_pubkey_value, 32)?;
+    if auth_key.len() != 64 {
+        return Err("auth_pubkey must be 32 bytes (64 hex chars)".to_string());
+    }
+    let auth_key_bytes: [u8; 32] = hex::decode(&auth_key)
+        .unwrap()
+        .try_into()
+        .map_err(|_| "auth_pubkey must be 32 bytes".to_string())?;
+    VerifyingKey::from_bytes(&auth_key_bytes)
+        .map_err(|_| "auth_pubkey is not a valid Ed25519 public key".to_string())?;
+    Ok((blob, wrapped_owner, wrapped_auditor, hash_commit, auth_key, hash))
 }
 
 /// Private-contract registry: contracts by id plus the global
@@ -830,6 +974,7 @@ impl PrivateContractRegistry {
     /// hash. The registry cannot (and does not) verify that the
     /// blob, commitment, and program hash correspond — see module
     /// docs.
+    #[allow(clippy::too_many_arguments)]
     pub fn deploy(
         &mut self,
         contract_id: &str,
@@ -837,6 +982,8 @@ impl PrivateContractRegistry {
         wrapped_owner_key: &str,
         wrapped_auditor_key: Option<&str>,
         initial_commitment: u64,
+        hash_commitment_value: &str,
+        auth_pubkey_value: &str,
         program_hash_value: &str,
     ) -> Result<DeployReceipt, String> {
         if !self.experimental_zk {
@@ -846,13 +993,16 @@ impl PrivateContractRegistry {
         if self.contracts.contains_key(contract_id) {
             return Err(format!("contract id already exists: {}", contract_id));
         }
-        let (blob, wrapped_owner, wrapped_auditor, hash) = validate_record_fields(
-            encrypted_blob,
-            wrapped_owner_key,
-            wrapped_auditor_key,
-            initial_commitment,
-            program_hash_value,
-        )?;
+        let (blob, wrapped_owner, wrapped_auditor, hash_commit, auth_key, hash) =
+            validate_record_fields(
+                encrypted_blob,
+                wrapped_owner_key,
+                wrapped_auditor_key,
+                initial_commitment,
+                hash_commitment_value,
+                auth_pubkey_value,
+                program_hash_value,
+            )?;
         self.contracts.insert(
             contract_id.to_string(),
             PrivateContractRecord {
@@ -860,6 +1010,8 @@ impl PrivateContractRegistry {
                 wrapped_owner_key: wrapped_owner,
                 wrapped_auditor_key: wrapped_auditor,
                 current_commitment: initial_commitment,
+                hash_commitment: hash_commit,
+                auth_pubkey: auth_key,
                 program_hash: hash,
                 version: 0,
             },
@@ -882,12 +1034,15 @@ impl PrivateContractRegistry {
     /// an already-used nullifier (replay), and invalid/tampered
     /// proofs — including proofs made for a different old
     /// commitment or a different contract id.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_call(
         &mut self,
         contract_id: &str,
         new_encrypted_blob: &str,
         new_commitment: u64,
         nullifier: u64,
+        new_hash_commitment_value: &str,
+        auth_signature: &[u8; 64],
         proof_bytes: &[u8],
     ) -> Result<CallReceipt, String> {
         if !self.experimental_zk {
@@ -899,7 +1054,12 @@ impl PrivateContractRegistry {
             .get(contract_id)
             .ok_or_else(|| format!("unknown contract id: {}", contract_id))?;
         let old_commitment = record.current_commitment;
+        let record_auth_pubkey = record.auth_pubkey.clone();
         let blob = canonical_hex("new_encrypted_blob", new_encrypted_blob, MIN_BLOB_BYTES)?;
+        let new_hash_commit = canonical_hex("new_hash_commitment", new_hash_commitment_value, 32)?;
+        if new_hash_commit.len() != 64 || new_hash_commit.chars().all(|c| c == '0') {
+            return Err("new_hash_commitment must be a nonzero 32-byte BLAKE3 commitment".to_string());
+        }
         if new_commitment == 0 || new_commitment >= zkvm_real::MODULUS {
             return Err("new commitment must be a nonzero field element".to_string());
         }
@@ -914,6 +1074,38 @@ impl PrivateContractRegistry {
                 "new commitment equals current commitment (no-op transition would burn the nullifier)"
                     .to_string(),
             );
+        }
+        // Binding check (batch 24): Ed25519 signature by the
+        // record's auth key. A forged algebraic secret fails here,
+        // before the nullifier is consumed.
+        {
+            let pubkey_bytes: [u8; 32] = hex::decode(&record_auth_pubkey)
+                .map_err(|_| "stored auth_pubkey is not hex".to_string())?
+                .try_into()
+                .map_err(|_| "stored auth_pubkey is not 32 bytes".to_string())?;
+            let verifying_key = VerifyingKey::from_bytes(&pubkey_bytes)
+                .map_err(|_| "stored auth_pubkey is invalid".to_string())?;
+            let blob_bytes = hex::decode(&blob).unwrap_or_default();
+            let new_hash_bytes: [u8; 32] = hex::decode(&new_hash_commit)
+                .unwrap()
+                .try_into()
+                .map_err(|_| "new_hash_commitment is not 32 bytes".to_string())?;
+            verifying_key
+                .verify(
+                    &call_auth_message(
+                        contract_id,
+                        old_commitment,
+                        new_commitment,
+                        nullifier,
+                        &blob_bytes,
+                        &new_hash_bytes,
+                    ),
+                    &Signature::from_bytes(auth_signature),
+                )
+                .map_err(|_| {
+                    "call auth signature does not match the contract record                      (hash-commitment binding check failed)"
+                        .to_string()
+                })?;
         }
         let program = transition_program();
         let inputs =
@@ -943,6 +1135,7 @@ impl PrivateContractRegistry {
             .expect("contract checked above");
         record.encrypted_blob = blob;
         record.current_commitment = new_commitment;
+        record.hash_commitment = new_hash_commit;
         record.version = version;
         self.nullifiers.insert(nullifier);
         Ok(CallReceipt {
@@ -965,7 +1158,7 @@ impl PrivateContractRegistry {
             hasher.update(s.as_bytes());
         }
         let mut hasher = Sha256::new();
-        hasher.update(b"nusa-private-contract-registry:v1");
+        hasher.update(b"nusa-private-contract-registry:v2");
         hasher.update((self.contracts.len() as u64).to_le_bytes());
         for (id, record) in &self.contracts {
             hash_str(&mut hasher, id);
@@ -979,6 +1172,8 @@ impl PrivateContractRegistry {
                 None => hasher.update([0u8]),
             }
             hasher.update(record.current_commitment.to_le_bytes());
+            hash_str(&mut hasher, &record.hash_commitment);
+            hash_str(&mut hasher, &record.auth_pubkey);
             hash_str(&mut hasher, &record.program_hash);
             hasher.update(record.version.to_le_bytes());
         }
@@ -999,6 +1194,7 @@ impl PrivateContractRegistry {
                 serde_json::json!({
                     "id": id,
                     "commitment": record.current_commitment.to_string(),
+                    "hash_commitment": record.hash_commitment,
                     "blob_size": record.encrypted_blob.len() / 2,
                 })
             }).collect::<Vec<_>>(),
@@ -1007,12 +1203,13 @@ impl PrivateContractRegistry {
         })
     }
 
-    /// Versioned JSON snapshot for module_state persistence.
-    /// Contains only ciphertext/wrapped keys/commitments (no
-    /// plaintext, no secrets). Field elements are decimal strings.
+    /// Versioned JSON snapshot (v2) for module_state persistence.
+    /// Contains only ciphertext/wrapped keys/commitments/auth
+    /// pubkeys (no plaintext, no secrets). v1 snapshots are
+    /// rejected on restore (old commitments invalid).
     pub fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
-            "v": 1,
+            "v": 2,
             "contracts": self.contracts.iter().map(|(id, record)| {
                 serde_json::json!({
                     "id": id,
@@ -1020,6 +1217,8 @@ impl PrivateContractRegistry {
                     "wrapped_owner_key": record.wrapped_owner_key,
                     "wrapped_auditor_key": record.wrapped_auditor_key,
                     "current_commitment": record.current_commitment.to_string(),
+                    "hash_commitment": record.hash_commitment,
+                    "auth_pubkey": record.auth_pubkey,
                     "program_hash": record.program_hash,
                     "version": record.version,
                 })
@@ -1035,8 +1234,11 @@ impl PrivateContractRegistry {
     /// elements). A rejected snapshot leaves current state
     /// untouched. Not gated by the experimental ZK flag.
     pub fn restore(&mut self, v: serde_json::Value) -> Result<(), String> {
-        if v.get("v").and_then(|x| x.as_u64()) != Some(1) {
-            return Err("unsupported private-contract snapshot version".to_string());
+        if v.get("v").and_then(|x| x.as_u64()) != Some(2) {
+            return Err(
+                "unsupported private-contract snapshot version: v1 algebraic-only commitments are invalid under batch 24 v2 binding (hash commitment + auth pubkey required); redeploy required"
+                    .to_string(),
+            );
         }
         let contract_entries = v
             .get("contracts")
@@ -1082,13 +1284,16 @@ impl PrivateContractRegistry {
                 .get("version")
                 .and_then(|x| x.as_u64())
                 .ok_or_else(|| "private-contract snapshot version not a u64".to_string())?;
-            let (blob, wrapped_owner, wrapped_auditor, hash) = validate_record_fields(
-                get_str("encrypted_blob")?,
-                get_str("wrapped_owner_key")?,
-                wrapped_auditor,
-                commitment_value,
-                get_str("program_hash")?,
-            )?;
+            let (blob, wrapped_owner, wrapped_auditor, hash_commit, auth_key, hash) =
+                validate_record_fields(
+                    get_str("encrypted_blob")?,
+                    get_str("wrapped_owner_key")?,
+                    wrapped_auditor,
+                    commitment_value,
+                    get_str("hash_commitment")?,
+                    get_str("auth_pubkey")?,
+                    get_str("program_hash")?,
+                )?;
             contracts.insert(
                 id.to_string(),
                 PrivateContractRecord {
@@ -1096,6 +1301,8 @@ impl PrivateContractRegistry {
                     wrapped_owner_key: wrapped_owner,
                     wrapped_auditor_key: wrapped_auditor,
                     current_commitment: commitment_value,
+                    hash_commitment: hash_commit,
+                    auth_pubkey: auth_key,
                     program_hash: hash,
                     version,
                 },
@@ -1159,6 +1366,8 @@ mod private_contract_tests {
                 &prepared.wrapped_owner_key,
                 prepared.wrapped_auditor_key.as_deref(),
                 prepared.initial_commitment,
+                &prepared.hash_commitment,
+                &prepared.auth_pubkey,
                 &prepared.program_hash,
             )
             .unwrap();
@@ -1176,8 +1385,8 @@ mod private_contract_tests {
         let secret = derive_owner_secret(b"mirror");
         let old_digest = state_digest_field(STATE_V0);
         let new_digest = state_digest_field(STATE_V1);
-        let old_c = commitment(secret, old_digest);
-        let new_c = commitment(secret, new_digest);
+        let old_c = algebraic_commitment(secret, old_digest);
+        let new_c = algebraic_commitment(secret, new_digest);
         let null = nullifier(secret, old_c);
         let program = transition_program();
         assert!(program.len() <= zkvm_real::MAX_V2_PROGRAM_LEN);
@@ -1190,7 +1399,7 @@ mod private_contract_tests {
             transition_output("contract-1", old_c, null, new_c)
         );
         // Digest/commitment helpers are deterministic and state-bound.
-        assert_eq!(commitment_for_state(secret, STATE_V0), old_c);
+        assert_eq!(algebraic_commitment_for_state(secret, STATE_V0), old_c);
         assert_ne!(old_c, new_c);
         assert_ne!(contract_field("contract-1"), contract_field("contract-2"));
     }
@@ -1229,6 +1438,8 @@ mod private_contract_tests {
                 &call.new_encrypted_blob,
                 call.new_commitment,
                 call.nullifier,
+                &call.new_hash_commitment,
+                &call.auth_signature,
                 &call.proof_bytes,
             )
             .unwrap();
@@ -1336,6 +1547,8 @@ mod private_contract_tests {
                 &call.new_encrypted_blob,
                 call.new_commitment,
                 call.nullifier,
+                &call.new_hash_commitment,
+                &call.auth_signature,
                 &tampered,
             )
             .is_err());
@@ -1350,6 +1563,8 @@ mod private_contract_tests {
                 &call.new_encrypted_blob,
                 call.new_commitment,
                 call.nullifier,
+                &call.new_hash_commitment,
+                &call.auth_signature,
                 &call.proof_bytes,
             )
             .unwrap();
@@ -1376,6 +1591,8 @@ mod private_contract_tests {
                 &call.new_encrypted_blob,
                 fx.prepared.initial_commitment,
                 call.nullifier,
+                &call.new_hash_commitment,
+                &call.auth_signature,
                 &call.proof_bytes,
             )
             .unwrap_err();
@@ -1388,6 +1605,8 @@ mod private_contract_tests {
                 &call.new_encrypted_blob,
                 call.new_commitment,
                 call.nullifier,
+                &call.new_hash_commitment,
+                &call.auth_signature,
                 &call.proof_bytes,
             )
             .unwrap();
@@ -1399,6 +1618,8 @@ mod private_contract_tests {
                 &call.new_encrypted_blob,
                 call.new_commitment,
                 call.nullifier,
+                &call.new_hash_commitment,
+                &call.auth_signature,
                 &call.proof_bytes,
             )
             .unwrap_err();
@@ -1431,6 +1652,8 @@ mod private_contract_tests {
                 &call.new_encrypted_blob,
                 call.new_commitment,
                 call.nullifier,
+                &call.new_hash_commitment,
+                &call.auth_signature,
                 &call.proof_bytes,
             )
             .is_err());
@@ -1444,12 +1667,14 @@ mod private_contract_tests {
                 &call.new_encrypted_blob,
                 call.new_commitment,
                 7,
+                &call.new_hash_commitment,
+                &call.auth_signature,
                 &[]
             )
             .is_err());
         assert!(fx
             .registry
-            .apply_call("vault-wrong-old", &call.new_encrypted_blob, 0, 7, &[])
+            .apply_call("vault-wrong-old", &call.new_encrypted_blob, 0, 7, &call.new_hash_commitment, &call.auth_signature, &[])
             .is_err());
     }
 
@@ -1468,12 +1693,14 @@ mod private_contract_tests {
                 &prepared.wrapped_owner_key,
                 None,
                 prepared.initial_commitment,
+                &prepared.hash_commitment,
+                &prepared.auth_pubkey,
                 &prepared.program_hash,
             )
             .unwrap_err();
         assert!(err.contains("disabled"), "{}", err);
         let err = registry
-            .apply_call("vault-off", &prepared.encrypted_blob, 123, 456, &[])
+            .apply_call("vault-off", &prepared.encrypted_blob, 123, 456, &prepared.hash_commitment, &[0u8; 64], &[])
             .unwrap_err();
         assert!(err.contains("disabled"), "{}", err);
         assert_eq!(registry.contract_count(), 0);
@@ -1492,6 +1719,8 @@ mod private_contract_tests {
                 &p.wrapped_owner_key,
                 None,
                 p.initial_commitment,
+                &p.hash_commitment,
+                &p.auth_pubkey,
                 &p.program_hash,
             )
             .is_err());
@@ -1505,6 +1734,8 @@ mod private_contract_tests {
                     &p.wrapped_owner_key,
                     None,
                     bad_commitment,
+                    &p.hash_commitment,
+                    &p.auth_pubkey,
                     &p.program_hash,
                 )
                 .is_err());
@@ -1557,7 +1788,7 @@ mod private_contract_tests {
         ] {
             assert!(
                 fx.registry
-                    .deploy(id, blob, wrapped, None, p.initial_commitment, hash)
+                    .deploy(id, blob, wrapped, None, p.initial_commitment, &p.hash_commitment, &p.auth_pubkey, hash)
                     .is_err(),
                 "deploy should reject id={:?} blob={:?}",
                 id,
@@ -1582,6 +1813,8 @@ mod private_contract_tests {
                 &prepared2.wrapped_owner_key,
                 None,
                 prepared2.initial_commitment,
+                &prepared2.hash_commitment,
+                &prepared2.auth_pubkey,
                 &prepared2.program_hash,
             )
             .unwrap();
@@ -1604,9 +1837,11 @@ mod private_contract_tests {
             .is_none());
 
         // Tampered snapshots are rejected and leave state untouched.
+        assert_eq!(snap["v"], 2);
         let mut bad = snap.clone();
-        bad["v"] = serde_json::json!(2);
-        assert!(restored.restore(bad).is_err());
+        bad["v"] = serde_json::json!(1);
+        let err = restored.restore(bad).unwrap_err();
+        assert!(err.contains("v1 algebraic-only"), "{}", err);
         let mut bad = snap.clone();
         bad["contracts"][0]["current_commitment"] = serde_json::json!("0");
         assert!(restored.restore(bad).is_err());
@@ -1675,5 +1910,156 @@ mod private_contract_tests {
                 marker
             );
         }
+    }
+    fn fe_pow(mut base: u64, mut exp: u64) -> u64 {
+        let mut acc = 1u64;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                acc = zkvm_real::fe_mul(acc, base);
+            }
+            base = zkvm_real::fe_square(base);
+            exp >>= 1;
+        }
+        acc
+    }
+
+    fn fe_sqrt(n: u64) -> Option<u64> {
+        if n == 0 {
+            return Some(0);
+        }
+        let p = zkvm_real::MODULUS;
+        if fe_pow(n, (p - 1) / 2) != 1 {
+            return None;
+        }
+        let mut q = p - 1;
+        let mut s = 0u32;
+        while q % 2 == 0 {
+            q /= 2;
+            s += 1;
+        }
+        let mut z = 2u64;
+        while fe_pow(z, (p - 1) / 2) != p - 1 {
+            z += 1;
+        }
+        let mut m = s;
+        let mut c = fe_pow(z, q);
+        let mut t = fe_pow(n, q);
+        let mut r = fe_pow(n, (q + 1) / 2);
+        loop {
+            if t == 1 {
+                return Some(r);
+            }
+            let mut i = 1u32;
+            let mut t2 = zkvm_real::fe_square(t);
+            while t2 != 1 {
+                t2 = zkvm_real::fe_square(t2);
+                i += 1;
+                if i >= m {
+                    return None;
+                }
+            }
+            let b = fe_pow(c, 1u64 << (m - i - 1));
+            m = i;
+            c = zkvm_real::fe_square(b);
+            t = zkvm_real::fe_mul(t, c);
+            r = zkvm_real::fe_mul(r, b);
+        }
+    }
+
+    #[test]
+    fn forged_algebraic_secret_cannot_call() {
+        // Audit batch 21 attack: attacker picks s0 and an arbitrary
+        // old-state, solves s1 so the algebraic commitment matches
+        // the registry's current commitment. The guest proof
+        // verifies, but batch 24 binding (hash commitment + Ed25519
+        // auth signature for the record) must reject the call.
+        let mut fx = fixture("vault-forge");
+        let current = fx.prepared.initial_commitment;
+        let attacker_old_state = b"nonce=0 attacker invented state";
+        let attacker_new_state = b"nonce=1 attacker takes over";
+        let digest = state_digest_field(attacker_old_state);
+        let attacker_s0 = 9_876u64;
+        let inner = fe_sqrt(zkvm_real::fe_sub(current, PC2))
+            .expect("current - PC2 is a quadratic residue by construction");
+        let attacker_s1 = zkvm_real::fe_sub(
+            zkvm_real::fe_sub(
+                inner,
+                zkvm_real::fe_square(zkvm_real::fe_add(attacker_s0, PC1)),
+            ),
+            digest,
+        );
+        let forged = [attacker_s0, attacker_s1];
+        assert_ne!(forged, fx.secret);
+        assert_eq!(algebraic_commitment(forged, digest), current);
+        assert_ne!(
+            hash_commitment(forged, "vault-forge", attacker_old_state, &fx.prepared.program_hash),
+            hash_commitment(fx.secret, "vault-forge", STATE_V0, &fx.prepared.program_hash)
+        );
+        assert_ne!(auth_pubkey(forged, "vault-forge"), auth_pubkey(fx.secret, "vault-forge"));
+
+        // Attacker prepares a call with the forged secret (algebraic
+        // proof really proves) and a blob under a key they control.
+        let attacker_key = generate_contract_key().unwrap();
+        let forged_call = prepare_call(
+            "vault-forge",
+            forged,
+            &attacker_key,
+            CODE,
+            attacker_old_state,
+            attacker_new_state,
+        )
+        .unwrap();
+        assert_eq!(forged_call.old_commitment, current);
+        let root_before = fx.registry.state_root();
+        let err = fx
+            .registry
+            .apply_call(
+                "vault-forge",
+                &forged_call.new_encrypted_blob,
+                forged_call.new_commitment,
+                forged_call.nullifier,
+                &forged_call.new_hash_commitment,
+                &forged_call.auth_signature,
+                &forged_call.proof_bytes,
+            )
+            .unwrap_err();
+        assert!(err.contains("auth signature"), "{}", err);
+        assert_eq!(fx.registry.state_root(), root_before);
+        assert!(!fx.registry.is_nullifier_used(forged_call.nullifier));
+        assert_eq!(fx.registry.get("vault-forge").unwrap().version, 0);
+
+        // Genuine owner call still applies afterwards.
+        let call = prepare_call(
+            "vault-forge",
+            fx.secret,
+            &fx.prepared.contract_key,
+            CODE,
+            STATE_V0,
+            STATE_V1,
+        )
+        .unwrap();
+        fx.registry
+            .apply_call(
+                "vault-forge",
+                &call.new_encrypted_blob,
+                call.new_commitment,
+                call.nullifier,
+                &call.new_hash_commitment,
+                &call.auth_signature,
+                &call.proof_bytes,
+            )
+            .unwrap();
+        assert_eq!(fx.registry.get("vault-forge").unwrap().version, 1);
+    }
+
+    #[test]
+    fn hash_commitment_binds_secret_and_contract_data() {
+        let secret = derive_owner_secret(b"bind-pc");
+        let prog = program_hash(CODE);
+        let base = hash_commitment(secret, "vault-a", STATE_V0, &prog);
+        assert_ne!(base, hash_commitment(secret, "vault-b", STATE_V0, &prog));
+        assert_ne!(base, hash_commitment(secret, "vault-a", STATE_V1, &prog));
+        assert_ne!(base, hash_commitment(derive_owner_secret(b"other"), "vault-a", STATE_V0, &prog));
+        assert_eq!(base, hash_commitment(secret, "vault-a", STATE_V0, &prog));
     }
 }

@@ -1,15 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
-use ark_bls12_381::{Bls12_381, Fr};
-use ark_ff::PrimeField;
-use ark_poly::univariate::DensePolynomial;
-use ark_poly::{DenseUVPolynomial, Polynomial};
-use ark_poly_commit::kzg10::{KZG10, Powers, UniversalParams};
-use ark_serialize::CanonicalSerialize;
-use ark_std::borrow::Cow;
-use ark_std::rand::rngs::StdRng;
-use ark_std::rand::SeedableRng;
 use wasmtime::{
     Caller, Config, Engine, ExternType, Func, Instance, Linker, Module, Store, StoreLimits,
     StoreLimitsBuilder, Val, ValType,
@@ -351,15 +342,11 @@ impl WasmVM {
         // A fresh contract starts with empty storage even if a
         // restored snapshot carried an orphan entry for this id.
         self.storage.remove(&contract_id);
-        let commitment = kzg_commitment(&code).unwrap_or_default();
+        let commitment = bytecode_hash_commitment(&code);
         self.instances.insert(contract_id.clone(), code);
         self.commitments.insert(contract_id.clone(), commitment.clone());
-        let commit_preview = if commitment.is_empty() {
-            "kzg_unavailable".to_string()
-        } else {
-            let hex_commit = hex::encode(commitment);
-            format!("kzg_{}...", &hex_commit[..hex_commit.len().min(12)])
-        };
+        let hex_commit = hex::encode(&commitment);
+        let commit_preview = format!("blake3_{}...", &hex_commit[..hex_commit.len().min(12)]);
         println!("📦 WASM contract deployed: {} ({})", contract_id, commit_preview);
         Ok((contract_id, false))
     }
@@ -377,8 +364,13 @@ impl WasmVM {
     }
 
     pub fn load_contract(&mut self, contract_id: String, code: Vec<u8>, commitment: Vec<u8>) {
+        // Legacy persisted commitments (pre-batch-24 KZG values
+        // from a public-seed setup, never opening-verified) are
+        // kept as opaque stored bytes for snapshot compatibility;
+        // new/empty ones get the BLAKE3 hash commitment. Nothing
+        // verifies openings against either — do not claim KZG.
         let commit = if commitment.is_empty() {
-            kzg_commitment(&code).unwrap_or_default()
+            bytecode_hash_commitment(&code)
         } else {
             commitment
         };
@@ -1247,107 +1239,16 @@ fn execute_entry(
     }
 }
 
-struct KzgParams {
-    max_degree: usize,
-    params: UniversalParams<Bls12_381>,
+/// Bytecode commitment: BLAKE3 derive-key hash of the code
+/// (batch 24). This replaced a KZG10 commitment whose universal
+/// params were generated from the public seed `[42; 32]` (anyone
+/// could forge openings) and which was never opening-verified —
+/// claiming "KZG commitments" was false. A plain hash commitment
+/// is the honest primitive for "which bytecode was deployed".
+pub fn bytecode_hash_commitment(code: &[u8]) -> Vec<u8> {
+    blake3::derive_key("nusa wasm bytecode hash commitment v2 2026", code).to_vec()
 }
 
-static KZG_PARAMS: OnceLock<Mutex<Option<KzgParams>>> = OnceLock::new();
-
-fn kzg_commitment(data: &[u8]) -> Result<Vec<u8>, String> {
-    let polynomial = data_to_polynomial(data);
-    let degree = polynomial.degree();
-    let supported_degree = degree.max(1);
-
-    let params = get_kzg_params(supported_degree)?;
-    let powers = kzg_powers(&params, supported_degree)?;
-
-    let (commitment, _) = KZG10::<Bls12_381, DensePolynomial<Fr>>::commit(
-        &powers,
-        &polynomial,
-        None,
-        None,
-    )
-    .map_err(|err| format!("kzg commit failed: {err}"))?;
-
-    let mut bytes = Vec::new();
-    commitment
-        .0
-        .serialize_compressed(&mut bytes)
-        .map_err(|err| format!("kzg serialize failed: {err}"))?;
-    Ok(bytes)
-}
-
-fn get_kzg_params(required_degree: usize) -> Result<UniversalParams<Bls12_381>, String> {
-    let cache = KZG_PARAMS.get_or_init(|| Mutex::new(None));
-    let mut guard = cache
-        .lock()
-        .map_err(|_| "kzg params lock poisoned".to_string())?;
-
-    let needs_refresh = match guard.as_ref() {
-        Some(existing) => existing.max_degree < required_degree,
-        None => true,
-    };
-
-    if needs_refresh {
-        let mut rng = StdRng::from_seed([42u8; 32]);
-        let params = KZG10::<Bls12_381, DensePolynomial<Fr>>::setup(
-            required_degree,
-            false,
-            &mut rng,
-        )
-        .map_err(|err| format!("kzg setup failed: {err}"))?;
-        *guard = Some(KzgParams {
-            max_degree: required_degree,
-            params,
-        });
-    }
-
-    Ok(guard
-        .as_ref()
-        .expect("kzg params missing after setup")
-        .params
-        .clone())
-}
-
-fn kzg_powers(
-    params: &UniversalParams<Bls12_381>,
-    supported_degree: usize,
-) -> Result<Powers<'_, Bls12_381>, String> {
-    if supported_degree >= params.powers_of_g.len() {
-        return Err("kzg params too small for degree".to_string());
-    }
-
-    let powers_of_g = params.powers_of_g[..=supported_degree].to_vec();
-    let powers_of_gamma_g = (0..=supported_degree)
-        .map(|i| params.powers_of_gamma_g[&i])
-        .collect();
-
-    Ok(Powers {
-        powers_of_g: Cow::Owned(powers_of_g),
-        powers_of_gamma_g: Cow::Owned(powers_of_gamma_g),
-    })
-}
-
-fn data_to_polynomial(data: &[u8]) -> DensePolynomial<Fr> {
-    if data.is_empty() {
-        return DensePolynomial::from_coefficients_vec(vec![Fr::from(0u64), Fr::from(0u64)]);
-    }
-
-    const CHUNK_SIZE: usize = 32;
-    let mut coeffs = Vec::with_capacity((data.len() + CHUNK_SIZE - 1) / CHUNK_SIZE);
-
-    for chunk in data.chunks(CHUNK_SIZE) {
-        let coeff = Fr::from_le_bytes_mod_order(chunk);
-        coeffs.push(coeff);
-    }
-
-    if coeffs.len() < 2 {
-        coeffs.push(Fr::from(0u64));
-    }
-
-    DensePolynomial::from_coefficients_vec(coeffs)
-}
 
 
 /// Hand-assembled storage-contract modules for tests across the

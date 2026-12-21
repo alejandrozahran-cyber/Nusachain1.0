@@ -458,12 +458,19 @@ impl BlockProducer {
         let mut backoff_ms = 200u64;
         loop {
             attempt += 1;
-            let resp = self.http_client
+            let mut request = self
+                .http_client
                 .post(&url)
-                .header("Idempotency-Key", event_id)
-                .json(payload)
-                .send()
-                .await;
+                .header("Idempotency-Key", event_id);
+            // Batch 24: Go sidecar event ingestion requires this
+            // token when a DB is configured (fail-closed there).
+            if let Ok(token) = std::env::var("GO_EVENT_TOKEN") {
+                let token = token.trim().to_string();
+                if !token.is_empty() {
+                    request = request.header("Authorization", format!("Bearer {}", token));
+                }
+            }
+            let resp = request.json(payload).send().await;
             match resp {
                 Ok(r) if r.status().is_success() => break,
                 Ok(r) => {

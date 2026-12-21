@@ -24,6 +24,7 @@ services:
       # block/tx events push to it. Set GO_EVENT_URL=off to run the
       # Rust node standalone.
       GO_EVENT_URL: "${GO_EVENT_URL:-http://nusa-go-sidecar:8081}"
+      GO_EVENT_TOKEN: "${GO_EVENT_TOKEN:-}"
       NUSA_EXECUTOR_MODE: "${NUSA_EXECUTOR_MODE:-sequential}"
       NUSA_CHAIN_ID: "${NUSA_CHAIN_ID:-1313376900}"
     ports:
@@ -233,7 +234,11 @@ services:
   # block/tx events from the Rust node (GO_EVENT_URL above).
   # Authority boundary: Rust core is authoritative; the sidecar
   # mirrors/measures only and never mints/finalizes/pays.
-  # Localhost-only port: the sidecar has no auth of its own.
+  # Localhost-only host port. Inside the container it binds
+  # 0.0.0.0 so the Rust container can reach it on the compose
+  # network; set GO_EVENT_TOKEN (same value on nusa-node) to
+  # require auth on event ingestion. Required if the sidecar is
+  # ever given a DATABASE_URL (it refuses to start without one).
   nusa-go-sidecar:
     build:
       context: ./l1-core
@@ -241,6 +246,9 @@ services:
     container_name: nusa-go-sidecar
     environment:
       NUSA_GO_PORT: "8081"
+      NUSA_GO_BIND_ADDR: "0.0.0.0"
+      NUSA_GO_EVENT_TOKEN: "${GO_EVENT_TOKEN:-}"
+      NUSA_GO_CORS_ORIGINS: "${NUSA_GO_CORS_ORIGINS:-}"
     ports:
       - "127.0.0.1:8081:8081"
     security_opt:

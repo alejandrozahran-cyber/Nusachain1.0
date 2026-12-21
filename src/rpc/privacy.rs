@@ -35,51 +35,80 @@ pub fn experimental_zk_enabled() -> bool {
 // recipient `denomination` from escrow, atomically with
 // `apply_withdraw`).
 //
-// ## Construction
+// ## Construction (batch 24, v2 binding)
 //
 // Field: Goldilocks p = 2^64 - 2^32 + 1 (zkvm_real). Secret is two
-// field elements (s0, s1), generated locally by the wallet/CLI and
-// never sent to the node. Algebraic hash (the exact computation the
-// guest program performs):
+// field elements (s0, s1), generated locally and never sent to the
+// node. The zkVM guest can only evaluate field arithmetic, so the
+// Merkle leaf/nullifier inside the proof remain algebraic:
 //
 //   H(a, b)      = ((a + C1)^2 + b)^2 + C2        (Merkle node hash)
-//   commitment   = ((s0 + DC1)^2 + s1)^2 + DC2    (leaf)
+//   leaf         = ((s0 + DC1)^2 + s1)^2 + DC2
 //   nullifier    = ((s0 + DN1)^2 + s1)^2 + DN2
 //
-// Merkle tree depth 10 (capacity 1024 deposits), empty leaves are 0,
-// root computed deterministically from the leaf list. Deposit adds
-// a commitment; withdraw proves in zkVM v2 (guest program:
-// `withdraw_program()`, fixed for all withdraws) knowledge of
-// (s0, s1) and a Merkle path such that the leaf is the commitment
-// above, the path folds to the public root, and the public
-// nullifier is derived as above. Public inputs bind
-// [root, nullifier, recipient_field, 0] and the output binds
-// nullifier*K + recipient_field + root, so a proof cannot be
-// replayed for a different recipient/root/nullifier. Double-spend
-// is rejected via the used-nullifier set. Historical roots are
-// accepted (a proof made before later deposits still verifies).
+// ALONE that leaf is NOT binding (audit batch 21): one equation,
+// two unknowns — an attacker picks s0 and solves s1 to match any
+// victim leaf, and the algebraic proof verifies. Batch 24 therefore
+// does NOT rely on it for authorization. Every deposit record also
+// stores, bound in the same replicated deposit op:
+//
+//   hash_commitment = BLAKE3-derive-key(
+//       "nusa shielded hash commitment v2 2026",
+//       secret_bytes || denomination_le || auth_pubkey)   (32 bytes)
+//   auth_pubkey     = Ed25519 public key of the signing key derived
+//       from the secret + denomination under a separate BLAKE3
+//       derive-key context (see `auth_signing_key`).
+//
+// Withdraw must (a) present a valid guest proof whose public inputs
+// bind [root, nullifier, recipient_field, leaf_index] — the guest
+// asserts the Merkle direction bits encode exactly `leaf_index`, so
+// a proof for one leaf cannot be presented as another leaf — and
+// (b) present an Ed25519 signature by the record's `auth_pubkey`
+// over (denomination, root, nullifier, recipient, leaf_index).
+// Solving s1 gives the attacker neither the victim's signing key
+// nor a signature the registry accepts, so the forgery fails at
+// `verify_withdraw` before the nullifier is consumed (adversarial
+// test `forged_algebraic_secret_cannot_withdraw`).
+//
+// Merkle tree depth 10 (capacity 1024 deposits), empty leaves are 0.
+// Double-spend is rejected via the used-nullifier set. Historical
+// roots are accepted.
+//
+// ## Migration / versioning
+//
+// Snapshot format is v2 (leaves + hash commitments + auth pubkeys).
+// v1 snapshots (algebraic-only commitments) are REJECTED on
+// restore: old commitments are invalid under v2 and cannot be
+// withdrawn; any v1 escrow needs a fresh v2 deposit / manual
+// operator recovery. There is no silent upgrade path, by design.
 //
 // ## Honest limits
 //
-// * The algebraic hash is a custom 2-round squaring construction,
-//   NOT an audited hash (not Poseidon/Rescue, no cryptanalysis).
-//   Outputs are single Goldilocks elements (~64 bits), so collision
-//   resistance is birthday-bounded around 2^32 and preimage
-//   resistance around 2^64 at best, likely less for this simple
-//   polynomial. Treat as demo/research grade, not production
-//   privacy for real value.
-// * Anonymity set = number of deposits in the pool (max 1024),
-//   further reduced by timing/amount correlation (fixed denomination
-//   helps only if many users deposit). With few deposits there is
-//   effectively no anonymity.
+// * OFF by default behind `NUSA_ENABLE_EXPERIMENTAL_ZK=true`;
+//   production must keep it OFF (fail-closed) until an external
+//   audit and a real unlinkable construction (audited Poseidon2 /
+//   hash-in-circuit) exist. Enabling is a local-testing decision.
+// * The v2 signature check makes withdraw LINKABLE to its deposit
+//   record (leaf_index + auth_pubkey are public): this pool does
+//   NOT provide Tornado-style unlinkability/anonymity in v2. It is
+//   an authorization-binding fix, not a privacy proof. Do not
+//   market it as private.
+// * The algebraic leaf/nullifier/Merkle hash is a custom 2-round
+//   squaring construction, NOT an audited hash; single Goldilocks
+//   outputs (~64 bits) bound collision resistance near 2^32. The
+//   BLAKE3 hash commitment + Ed25519 signature are the binding
+//   authorization layer; the algebraic layer only ties the proof
+//   to a leaf position.
 // * Secret entropy is capped at ~126 bits (two field elements);
 //   losing the secret loses the deposit; anyone with the secret can
 //   withdraw to any recipient.
 // * Pool fills at 1024 deposits; epoch/pool rotation is future work.
 // * Proving must happen locally (CLI `zkvm_prove shielded-withdraw`);
-//   sending the secret to a node to prove would destroy privacy.
+//   sending the secret to a node to prove would destroy what
+//   confidentiality remains.
 
 use crate::rpc::zkvm_real::{self, Instruction};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -97,6 +126,7 @@ const DC2: u64 = 10_172_463_891_556_784_209;
 const DN1: u64 = 13_501_238_774_609_182_557;
 const DN2: u64 = 5_634_129_087_345_610_923;
 const OUTPUT_K: u64 = 2_654_435_761;
+const OUTPUT_K_INDEX: u64 = 1_000_003;
 
 /// Denomination from env `SHIELDED_DENOMINATION_BASE_UNITS`
 /// (positive integer base units), default 1 NUSA. Must be identical
@@ -123,10 +153,89 @@ fn hash_secret(secret: [u64; 2], d1: u64, d2: u64) -> u64 {
     zkvm_real::fe_add(zkvm_real::fe_square(t), d2)
 }
 
-/// Leaf commitment for a secret. Publish this at deposit; keep the
-/// secret private.
-pub fn commitment(secret: [u64; 2]) -> u64 {
+/// Algebraic Merkle leaf for a secret. NOT binding on its own
+/// (one equation, two unknowns — see module docs); authorization
+/// comes from the hash commitment + Ed25519 auth signature stored
+/// with the deposit record. Keep the secret private.
+pub fn algebraic_leaf(secret: [u64; 2]) -> u64 {
     hash_secret(secret, DC1, DC2)
+}
+
+fn secret_bytes(secret: [u64; 2]) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&secret[0].to_le_bytes());
+    bytes[8..].copy_from_slice(&secret[1].to_le_bytes());
+    bytes
+}
+
+/// Ed25519 signing key derived from the shielded secret +
+/// denomination (BLAKE3 derive-key, domain-separated). Local only;
+/// the node only ever sees `auth_pubkey` and signatures.
+pub fn auth_signing_key(secret: [u64; 2], denomination: u128) -> SigningKey {
+    let mut material = Vec::with_capacity(16 + 16);
+    material.extend_from_slice(&secret_bytes(secret));
+    material.extend_from_slice(&denomination.to_le_bytes());
+    let seed = blake3::derive_key("nusa shielded auth signing key v2 2026", &material);
+    SigningKey::from_bytes(&seed)
+}
+
+/// Public auth key stored in the deposit record.
+pub fn auth_pubkey(secret: [u64; 2], denomination: u128) -> [u8; 32] {
+    auth_signing_key(secret, denomination)
+        .verifying_key()
+        .to_bytes()
+}
+
+/// Standard hash commitment binding secret + amount (denomination)
+/// + auth pubkey: BLAKE3 derive-key, 32 bytes. Stored in the
+/// deposit record next to the algebraic leaf; a forged algebraic
+/// secret (solved s1) does not reproduce it.
+pub fn hash_commitment(secret: [u64; 2], denomination: u128) -> [u8; 32] {
+    let mut material = Vec::with_capacity(16 + 16 + 32);
+    material.extend_from_slice(&secret_bytes(secret));
+    material.extend_from_slice(&denomination.to_le_bytes());
+    material.extend_from_slice(&auth_pubkey(secret, denomination));
+    blake3::derive_key("nusa shielded hash commitment v2 2026", &material)
+}
+
+/// Canonical message the auth key signs for a withdraw. Binds
+/// denomination, root, nullifier, recipient, and leaf index, so a
+/// signature cannot be replayed for another recipient/leaf/root.
+pub fn withdraw_auth_message(
+    denomination: u128,
+    root: u64,
+    nullifier: u64,
+    recipient: &str,
+    leaf_index: usize,
+) -> Vec<u8> {
+    let mut msg = b"nusa-shielded-withdraw-auth:v2".to_vec();
+    msg.extend_from_slice(&denomination.to_le_bytes());
+    msg.extend_from_slice(&root.to_le_bytes());
+    msg.extend_from_slice(&nullifier.to_le_bytes());
+    msg.extend_from_slice(&(recipient.len() as u64).to_le_bytes());
+    msg.extend_from_slice(recipient.as_bytes());
+    msg.extend_from_slice(&(leaf_index as u64).to_le_bytes());
+    msg
+}
+
+/// Sign a withdraw locally with the secret-derived auth key.
+pub fn sign_withdraw_auth(
+    secret: [u64; 2],
+    denomination: u128,
+    root: u64,
+    nullifier: u64,
+    recipient: &str,
+    leaf_index: usize,
+) -> [u8; 64] {
+    auth_signing_key(secret, denomination)
+        .sign(&withdraw_auth_message(
+            denomination,
+            root,
+            nullifier,
+            recipient,
+            leaf_index,
+        ))
+        .to_bytes()
 }
 
 /// Nullifier revealed at withdraw; unlinkable to the commitment
@@ -206,83 +315,125 @@ pub fn recipient_field(recipient: &str) -> u64 {
 }
 
 /// Public inputs for the withdraw guest: [root, nullifier,
-/// recipient_field, 0].
-pub fn withdraw_public_inputs(root: u64, nullifier: u64, recipient: &str) -> [u64; 4] {
-    [root, nullifier, recipient_field(recipient), 0]
+/// recipient_field, leaf_index]. The guest asserts the Merkle
+/// direction bits encode exactly `leaf_index` (batch 24), tying
+/// the proof to one deposit record.
+pub fn withdraw_public_inputs(
+    root: u64,
+    nullifier: u64,
+    recipient: &str,
+    leaf_index: usize,
+) -> [u64; 4] {
+    [root, nullifier, recipient_field(recipient), leaf_index as u64]
 }
 
-/// Expected guest output: nullifier*K + recipient_field + root.
-pub fn withdraw_output(root: u64, nullifier: u64, recipient: &str) -> u64 {
+/// Expected guest output:
+/// nullifier*K + recipient_field + root + leaf_index*K_INDEX.
+pub fn withdraw_output(root: u64, nullifier: u64, recipient: &str, leaf_index: usize) -> u64 {
     zkvm_real::fe_add(
-        zkvm_real::fe_add(zkvm_real::fe_mul(nullifier, OUTPUT_K), recipient_field(recipient)),
-        root,
+        zkvm_real::fe_add(
+            zkvm_real::fe_add(zkvm_real::fe_mul(nullifier, OUTPUT_K), recipient_field(recipient)),
+            root,
+        ),
+        zkvm_real::fe_mul(leaf_index as u64, OUTPUT_K_INDEX),
     )
 }
 
-/// The fixed withdraw guest program (zkVM v2, 55 instructions).
-/// Witness: initial acc = s0 (private), mem[0] = s1 (private),
-/// mem[8..18] = Merkle siblings (private), mem[18..28] = direction
-/// bits (private, 1 = node is right child). All other initial
-/// memory cells are public zero. See `build_withdraw_witness`.
+/// The fixed withdraw guest program (zkVM v2). Witness: initial
+/// acc = s0 (private), mem[0] = s1 (private), mem[8..18] = Merkle
+/// siblings (private), mem[18..28] = direction bits (private,
+/// 1 = node is right child). Batch 24: the guest also accumulates
+/// `index = sum(dir_i * 2^i)` in mem[28] (mem[29] = running power
+/// of two) and asserts it equals public input 3 (`leaf_index`), so
+/// the proof is tied to exactly one deposit record. All other
+/// initial memory cells are public zero. See
+/// `build_withdraw_witness`.
 pub fn withdraw_program() -> Vec<Instruction> {
     use zkvm_real::*;
-    let spec: &[(u8, u64)] = &[
-        (OP_STORE, 3),              // 0: save s0
-        (OP_ADDI, DC1),             // 1: commitment
-        (OP_SQUARE, 0),             // 2
-        (OP_ADDM, 0),               // 3: + s1
-        (OP_SQUARE, 0),             // 4
-        (OP_ADDI, DC2),             // 5
-        (OP_STORE, 1),              // 6: node = commitment
-        (OP_LOADI, 0),              // 7
-        (OP_STORE, 2),              // 8: counter = 0
-        (OP_LOAD, 2),               // 9: loop head
-        (OP_ADDI, MODULUS - 10),    // 10
-        (OP_JZ, 42),                // 11: done after 10 levels
-        (OP_LOAD, 2),               // 12: sibling = mem[8+counter]
-        (OP_ADDI, 8),               // 13
-        (OP_SETADDR, 0),            // 14
-        (OP_LOADIND, 0),            // 15
-        (OP_STORE, 6),              // 16
-        (OP_LOAD, 2),               // 17: dir = mem[18+counter]
-        (OP_ADDI, 18),              // 18
-        (OP_SETADDR, 0),            // 19
-        (OP_LOADIND, 0),            // 20
-        (OP_STORE, 7),              // 21
-        (OP_LOAD, 6),               // 22: left = node + dir*(sib-node)
-        (OP_SUBM, 1),               // 23
-        (OP_MULM, 7),               // 24
-        (OP_ADDM, 1),               // 25
-        (OP_STORE, 4),              // 26
-        (OP_LOAD, 6),               // 27: right = sib + node - left
-        (OP_ADDM, 1),               // 28
-        (OP_SUBM, 4),               // 29
-        (OP_STORE, 5),              // 30
-        (OP_LOAD, 4),               // 31: node = H(left, right)
-        (OP_ADDI, H_C1),            // 32
-        (OP_SQUARE, 0),             // 33
-        (OP_ADDM, 5),               // 34
-        (OP_SQUARE, 0),             // 35
-        (OP_ADDI, H_C2),            // 36
-        (OP_STORE, 1),              // 37
-        (OP_LOAD, 2),               // 38: counter++
-        (OP_ADDI, 1),               // 39
-        (OP_STORE, 2),              // 40
-        (OP_JMP, 9),                // 41
-        (OP_LOAD, 1),               // 42: computed root
-        (OP_ASSERT_EQR, 0),         // 43: == public root
-        (OP_LOAD, 3),               // 44: nullifier from s0, s1
-        (OP_ADDI, DN1),             // 45
-        (OP_SQUARE, 0),             // 46
-        (OP_ADDM, 0),               // 47
-        (OP_SQUARE, 0),             // 48
-        (OP_ADDI, DN2),             // 49
-        (OP_ASSERT_EQR, 1),         // 50: == public nullifier
-        (OP_MULI, OUTPUT_K),        // 51: output binding
-        (OP_ADDR, 2),               // 52: + recipient_field
-        (OP_ADDR, 0),               // 53: + root
-        (OP_HALT, 0),               // 54
+    let mut spec: Vec<(u8, u64)> = vec![
+        (OP_STORE, 3),              // save s0
+        (OP_ADDI, DC1),             // algebraic leaf
+        (OP_SQUARE, 0),
+        (OP_ADDM, 0),               // + s1
+        (OP_SQUARE, 0),
+        (OP_ADDI, DC2),
+        (OP_STORE, 1),              // node = leaf
+        (OP_LOADI, 0),
+        (OP_STORE, 2),              // counter = 0
+        (OP_LOADI, 0),
+        (OP_STORE, 28),             // index = 0
+        (OP_LOADI, 1),
+        (OP_STORE, 29),             // pow2 = 1
     ];
+    let loop_head = spec.len() as u64;
+    spec.extend_from_slice(&[
+        (OP_LOAD, 2),               // loop head
+        (OP_ADDI, MODULUS - 10),
+        (OP_JZ, 0),                 // done after 10 levels (patched)
+    ]);
+    let jz_pos = spec.len() - 1;
+    spec.extend_from_slice(&[
+        (OP_LOAD, 2),               // sibling = mem[8+counter]
+        (OP_ADDI, 8),
+        (OP_SETADDR, 0),
+        (OP_LOADIND, 0),
+        (OP_STORE, 6),
+        (OP_LOAD, 2),               // dir = mem[18+counter]
+        (OP_ADDI, 18),
+        (OP_SETADDR, 0),
+        (OP_LOADIND, 0),
+        (OP_STORE, 7),
+        (OP_LOAD, 7),               // index += dir * pow2
+        (OP_MULM, 29),
+        (OP_ADDM, 28),
+        (OP_STORE, 28),
+        (OP_LOAD, 29),              // pow2 *= 2
+        (OP_ADDM, 29),
+        (OP_STORE, 29),
+        (OP_LOAD, 6),               // left = node + dir*(sib-node)
+        (OP_SUBM, 1),
+        (OP_MULM, 7),
+        (OP_ADDM, 1),
+        (OP_STORE, 4),
+        (OP_LOAD, 6),               // right = sib + node - left
+        (OP_ADDM, 1),
+        (OP_SUBM, 4),
+        (OP_STORE, 5),
+        (OP_LOAD, 4),               // node = H(left, right)
+        (OP_ADDI, H_C1),
+        (OP_SQUARE, 0),
+        (OP_ADDM, 5),
+        (OP_SQUARE, 0),
+        (OP_ADDI, H_C2),
+        (OP_STORE, 1),
+        (OP_LOAD, 2),               // counter++
+        (OP_ADDI, 1),
+        (OP_STORE, 2),
+        (OP_JMP, loop_head),
+    ]);
+    let done = spec.len() as u64;
+    spec[jz_pos].1 = done;
+    spec.extend_from_slice(&[
+        (OP_LOAD, 1),               // computed root
+        (OP_ASSERT_EQR, 0),         // == public root
+        (OP_LOAD, 28),              // accumulated index
+        (OP_ASSERT_EQR, 3),         // == public leaf_index
+        (OP_LOAD, 3),               // nullifier from s0, s1
+        (OP_ADDI, DN1),
+        (OP_SQUARE, 0),
+        (OP_ADDM, 0),
+        (OP_SQUARE, 0),
+        (OP_ADDI, DN2),
+        (OP_ASSERT_EQR, 1),         // == public nullifier
+        (OP_MULI, OUTPUT_K),        // output binding
+        (OP_ADDR, 2),               // + recipient_field
+        (OP_ADDR, 0),               // + root
+        (OP_STORE, 30),
+        (OP_MOVR, 3),               // + leaf_index * K_INDEX
+        (OP_MULI, OUTPUT_K_INDEX),
+        (OP_ADDM, 30),
+        (OP_HALT, 0),
+    ]);
     spec.iter()
         .map(|(opcode, operand)| Instruction { opcode: *opcode, operand: *operand })
         .collect()
@@ -321,6 +472,10 @@ pub struct WithdrawProof {
     pub root: u64,
     pub nullifier: u64,
     pub recipient: String,
+    pub leaf_index: usize,
+    /// Ed25519 auth signature (hex on the wire) by the deposit
+    /// record's auth key; see module docs.
+    pub auth_signature: [u8; 64],
     pub proof_bytes: Vec<u8>,
     pub program_id: String,
     pub output: u64,
@@ -333,17 +488,18 @@ pub fn prove_withdraw(
     secret: [u64; 2],
     path: &MerklePath,
     recipient: &str,
+    denomination: u128,
 ) -> Result<WithdrawProof, String> {
     if recipient.trim().is_empty() {
         return Err("recipient must not be empty".to_string());
     }
     let program = withdraw_program();
     let null = nullifier(secret);
-    let inputs = withdraw_public_inputs(path.root, null, recipient);
+    let inputs = withdraw_public_inputs(path.root, null, recipient, path.leaf_index);
     let (initial_acc, mem, mask) = build_withdraw_witness(secret, path);
     let outcome = zkvm_real::prove_v2(&program, initial_acc, false, inputs, mem, mask)
         .map_err(|e| format!("withdraw proving failed (wrong secret/path?): {}", e))?;
-    let expected_output = withdraw_output(path.root, null, recipient);
+    let expected_output = withdraw_output(path.root, null, recipient, path.leaf_index);
     if outcome.output != expected_output {
         return Err("internal error: guest output mismatch".to_string());
     }
@@ -351,6 +507,15 @@ pub fn prove_withdraw(
         root: path.root,
         nullifier: null,
         recipient: recipient.to_string(),
+        leaf_index: path.leaf_index,
+        auth_signature: sign_withdraw_auth(
+            secret,
+            denomination,
+            path.root,
+            null,
+            recipient,
+            path.leaf_index,
+        ),
         proof_bytes: outcome.proof_bytes,
         program_id: outcome.program_id,
         output: outcome.output,
@@ -362,6 +527,7 @@ pub fn prove_withdraw(
 pub struct DepositReceipt {
     pub leaf_index: usize,
     pub commitment: u64,
+    pub hash_commitment: [u8; 32],
     pub root: u64,
     pub denomination: u128,
 }
@@ -382,6 +548,9 @@ pub struct WithdrawReceipt {
 pub struct ShieldedPool {
     denomination: u128,
     leaves: Vec<u64>,
+    /// v2 binding records, parallel to `leaves`.
+    hash_commitments: Vec<[u8; 32]>,
+    auth_pubkeys: Vec<[u8; 32]>,
     roots: Vec<u64>, // roots[i] = root after deposit i
     nullifiers: BTreeSet<u64>,
     experimental_zk: bool,
@@ -393,6 +562,8 @@ impl ShieldedPool {
         ShieldedPool {
             denomination,
             leaves: Vec::new(),
+            hash_commitments: Vec::new(),
+            auth_pubkeys: Vec::new(),
             roots: Vec::new(),
             nullifiers: BTreeSet::new(),
             experimental_zk: experimental_zk_enabled(),
@@ -451,41 +622,73 @@ impl ShieldedPool {
         level[0]
     }
 
-    /// Add a commitment leaf. Coordinator must debit the sender
-    /// `denomination` into escrow in the same atomic step.
-    /// Rejects zero/non-field/duplicate commitments and a full pool.
-    pub fn deposit(&mut self, commitment: u64) -> Result<DepositReceipt, String> {
+    /// Add a deposit record: algebraic leaf + BLAKE3 hash
+    /// commitment (secret+denomination+auth pubkey) + Ed25519 auth
+    /// pubkey, bound together in this one record (batch 24).
+    /// Coordinator must debit the sender `denomination` into escrow
+    /// in the same atomic step. Rejects zero/non-field/duplicate
+    /// leaves, zero/duplicate hash commitments, invalid/duplicate
+    /// auth pubkeys, and a full pool.
+    pub fn deposit(
+        &mut self,
+        commitment: u64,
+        hash_commitment: [u8; 32],
+        auth_pubkey: [u8; 32],
+    ) -> Result<DepositReceipt, String> {
         if !self.experimental_zk {
             return Err(
-                "Shielded pool is disabled by default until full Poseidon2 STARK circuits are enabled (set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing)"
+                "Shielded pool is disabled by default (experimental, not unlinkable in v2; set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing only)"
                     .to_string(),
             );
         }
         if commitment == 0 || commitment >= zkvm_real::MODULUS {
             return Err("commitment must be a nonzero field element".to_string());
         }
+        if hash_commitment == [0u8; 32] {
+            return Err("hash_commitment must be a nonzero 32-byte BLAKE3 commitment".to_string());
+        }
+        VerifyingKey::from_bytes(&auth_pubkey)
+            .map_err(|_| "auth_pubkey is not a valid Ed25519 public key".to_string())?;
         if self.leaves.len() >= SHIELDED_CAPACITY {
             return Err(format!(
                 "shielded pool full ({} deposits); epoch rotation not implemented",
                 SHIELDED_CAPACITY
             ));
         }
-        if self.leaves.contains(&commitment) {
+        if self.leaves.contains(&commitment)
+            || self.hash_commitments.contains(&hash_commitment)
+            || self.auth_pubkeys.contains(&auth_pubkey)
+        {
             return Err(
-                "duplicate commitment (same secret deposited twice would lock funds)"
+                "duplicate deposit record (same secret deposited twice would lock funds)"
                     .to_string(),
             );
         }
         let leaf_index = self.leaves.len();
         self.leaves.push(commitment);
+        self.hash_commitments.push(hash_commitment);
+        self.auth_pubkeys.push(auth_pubkey);
         let root = Self::compute_root(&self.leaves);
         self.roots.push(root);
         Ok(DepositReceipt {
             leaf_index,
             commitment,
+            hash_commitment,
             root,
             denomination: self.denomination,
         })
+    }
+
+    /// Convenience deposit deriving the v2 record from a secret
+    /// (client-side helper; the node route takes the three public
+    /// values, never the secret).
+    pub fn deposit_secret(&mut self, secret: [u64; 2]) -> Result<DepositReceipt, String> {
+        let denomination = self.denomination;
+        self.deposit(
+            algebraic_leaf(secret),
+            hash_commitment(secret, denomination),
+            auth_pubkey(secret, denomination),
+        )
     }
 
     /// Merkle path for a leaf, for local withdraw proving. The node
@@ -521,22 +724,27 @@ impl ShieldedPool {
         })
     }
 
-    /// Verify a withdraw proof against pool state without mutating
-    /// it. Returns verify time ms. Checks: root is a known
-    /// historical root, nullifier is a field element and unused,
-    /// recipient nonempty, STARK proof valid for the fixed guest
-    /// program with public inputs [root, nullifier,
-    /// recipient_field, 0] and the bound output.
+    /// Verify a withdraw against pool state without mutating it.
+    /// Checks, in order: experimental gate, recipient, nullifier
+    /// field/unused, known historical root, leaf_index in range,
+    /// Ed25519 auth signature by that record's auth pubkey over
+    /// (denomination, root, nullifier, recipient, leaf_index) —
+    /// this is the binding check a forged algebraic secret fails —
+    /// then the STARK proof for the fixed guest with public inputs
+    /// [root, nullifier, recipient_field, leaf_index].
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_withdraw(
         &self,
         proof_bytes: &[u8],
         root: u64,
         nullifier: u64,
         recipient: &str,
+        leaf_index: usize,
+        auth_signature: &[u8; 64],
     ) -> Result<u128, String> {
         if !self.experimental_zk {
             return Err(
-                "Shielded withdraw is disabled by default until full Poseidon2 STARK circuits are enabled (set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing)"
+                "Shielded withdraw is disabled by default (experimental, not unlinkable in v2; set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing only)"
                     .to_string(),
             );
         }
@@ -552,15 +760,42 @@ impl ShieldedPool {
         if self.nullifiers.contains(&nullifier) {
             return Err("nullifier already used (double-spend)".to_string());
         }
+        let record_pubkey = self.auth_pubkeys.get(leaf_index).ok_or_else(|| {
+            format!(
+                "leaf index {} out of range ({} deposits)",
+                leaf_index,
+                self.leaves.len()
+            )
+        })?;
+        let verifying_key = VerifyingKey::from_bytes(record_pubkey)
+            .map_err(|_| "stored auth_pubkey is invalid".to_string())?;
+        verifying_key
+            .verify(
+                &withdraw_auth_message(
+                    self.denomination,
+                    root,
+                    nullifier,
+                    recipient,
+                    leaf_index,
+                ),
+                &Signature::from_bytes(auth_signature),
+            )
+            .map_err(|_| {
+                "withdraw auth signature does not match the deposit record                  (hash-commitment binding check failed)"
+                    .to_string()
+            })?;
         let program = withdraw_program();
-        let inputs = withdraw_public_inputs(root, nullifier, recipient);
-        let output = withdraw_output(root, nullifier, recipient);
-        let (_, mem, mask) = build_withdraw_witness([0, 0], &MerklePath {
-            leaf_index: 0,
-            siblings: [0; SHIELDED_TREE_DEPTH],
-            dirs: [0; SHIELDED_TREE_DEPTH],
-            root,
-        });
+        let inputs = withdraw_public_inputs(root, nullifier, recipient, leaf_index);
+        let output = withdraw_output(root, nullifier, recipient, leaf_index);
+        let (_, mem, mask) = build_withdraw_witness(
+            [0, 0],
+            &MerklePath {
+                leaf_index,
+                siblings: [0; SHIELDED_TREE_DEPTH],
+                dirs: [0; SHIELDED_TREE_DEPTH],
+                root,
+            },
+        );
         // Private cells are masked out; mem values there are ignored.
         zkvm_real::verify_proof_v2(
             &program,
@@ -578,14 +813,18 @@ impl ShieldedPool {
     /// perspective. Coordinator credits `denomination` from escrow
     /// to the recipient in the same step; if crediting can fail,
     /// check that first (this call consumes the nullifier).
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_withdraw(
         &mut self,
         proof_bytes: &[u8],
         root: u64,
         nullifier: u64,
         recipient: &str,
+        leaf_index: usize,
+        auth_signature: &[u8; 64],
     ) -> Result<WithdrawReceipt, String> {
-        let verify_time_ms = self.verify_withdraw(proof_bytes, root, nullifier, recipient)?;
+        let verify_time_ms =
+            self.verify_withdraw(proof_bytes, root, nullifier, recipient, leaf_index, auth_signature)?;
         self.nullifiers.insert(nullifier);
         Ok(WithdrawReceipt {
             nullifier,
@@ -600,11 +839,13 @@ impl ShieldedPool {
     /// leaves in order, current root, and used nullifiers sorted.
     pub fn state_hash(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(b"nusa-shielded-pool:v1");
+        hasher.update(b"nusa-shielded-pool:v2");
         hasher.update(self.denomination.to_le_bytes());
         hasher.update((self.leaves.len() as u64).to_le_bytes());
-        for leaf in &self.leaves {
+        for (i, leaf) in self.leaves.iter().enumerate() {
             hasher.update(leaf.to_le_bytes());
+            hasher.update(self.hash_commitments[i]);
+            hasher.update(self.auth_pubkeys[i]);
         }
         hasher.update(self.root().to_le_bytes());
         hasher.update((self.nullifiers.len() as u64).to_le_bytes());
@@ -614,13 +855,17 @@ impl ShieldedPool {
         hex::encode(hasher.finalize())
     }
 
-    /// Versioned JSON snapshot for module_state persistence.
-    /// Field elements and denomination are decimal strings.
+    /// Versioned JSON snapshot (v2) for module_state persistence.
+    /// Field elements/denomination are decimal strings; hash
+    /// commitments/auth pubkeys are hex. v1 snapshots are rejected
+    /// on restore (old algebraic-only commitments invalid).
     pub fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
-            "v": 1,
+            "v": 2,
             "denomination": self.denomination.to_string(),
             "leaves": self.leaves.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            "hash_commitments": self.hash_commitments.iter().map(hex::encode).collect::<Vec<_>>(),
+            "auth_pubkeys": self.auth_pubkeys.iter().map(hex::encode).collect::<Vec<_>>(),
             "roots": self.roots.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
             "nullifiers": self.nullifiers.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
         })
@@ -644,9 +889,29 @@ impl ShieldedPool {
                 })
                 .collect()
         };
-        if v.get("v").and_then(|x| x.as_u64()) != Some(1) {
-            return Err("unsupported shielded snapshot version".to_string());
+        if v.get("v").and_then(|x| x.as_u64()) != Some(2) {
+            return Err(
+                "unsupported shielded snapshot version: v1 algebraic-only commitments are invalid under batch 24 v2 binding (hash commitment + auth pubkey required); redeposit required"
+                    .to_string(),
+            );
         }
+        let parse_hashes = |key: &str| -> Result<Vec<[u8; 32]>, String> {
+            let arr = v
+                .get(key)
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| format!("shielded snapshot missing {}", key))?;
+            arr.iter()
+                .map(|x| {
+                    let text = x
+                        .as_str()
+                        .ok_or_else(|| format!("shielded snapshot {} entry not hex", key))?;
+                    let bytes = hex::decode(text.trim().trim_start_matches("0x"))
+                        .map_err(|_| format!("shielded snapshot {} entry not hex", key))?;
+                    <[u8; 32]>::try_from(bytes.as_slice())
+                        .map_err(|_| format!("shielded snapshot {} entry not 32 bytes", key))
+                })
+                .collect()
+        };
         let denomination: u128 = v
             .get("denomination")
             .and_then(|x| x.as_str())
@@ -654,8 +919,25 @@ impl ShieldedPool {
             .filter(|d: &u128| *d > 0)
             .ok_or_else(|| "shielded snapshot denomination invalid".to_string())?;
         let leaves = parse_u64s("leaves")?;
+        let hash_commitments = parse_hashes("hash_commitments")?;
+        let auth_pubkeys = parse_hashes("auth_pubkeys")?;
         let roots = parse_u64s("roots")?;
         let nullifiers = parse_u64s("nullifiers")?;
+        if hash_commitments.len() != leaves.len() || auth_pubkeys.len() != leaves.len() {
+            return Err("shielded snapshot binding-record length mismatch".to_string());
+        }
+        {
+            let mut seen_hash = BTreeSet::new();
+            let mut seen_key = BTreeSet::new();
+            for (hash, key) in hash_commitments.iter().zip(auth_pubkeys.iter()) {
+                if *hash == [0u8; 32] || !seen_hash.insert(*hash) {
+                    return Err("shielded snapshot hash commitment invalid or duplicate".to_string());
+                }
+                if VerifyingKey::from_bytes(key).is_err() || !seen_key.insert(*key) {
+                    return Err("shielded snapshot auth pubkey invalid or duplicate".to_string());
+                }
+            }
+        }
         if leaves.len() > SHIELDED_CAPACITY {
             return Err("shielded snapshot exceeds pool capacity".to_string());
         }
@@ -684,6 +966,8 @@ impl ShieldedPool {
         }
         self.denomination = denomination;
         self.leaves = leaves;
+        self.hash_commitments = hash_commitments;
+        self.auth_pubkeys = auth_pubkeys;
         self.roots = roots;
         self.nullifiers = null_set;
         Ok(())
@@ -700,9 +984,31 @@ mod shielded_tests {
             .map(|i| derive_secret(format!("test-secret-{}", i).as_bytes()))
             .collect();
         for secret in &secrets {
-            pool.deposit(commitment(*secret)).unwrap();
+            pool.deposit_secret(*secret).unwrap();
         }
         (pool, secrets)
+    }
+
+    fn verify(pool: &ShieldedPool, proof: &WithdrawProof, recipient: &str) -> Result<u128, String> {
+        pool.verify_withdraw(
+            &proof.proof_bytes,
+            proof.root,
+            proof.nullifier,
+            recipient,
+            proof.leaf_index,
+            &proof.auth_signature,
+        )
+    }
+
+    fn apply(pool: &mut ShieldedPool, proof: &WithdrawProof, recipient: &str) -> Result<WithdrawReceipt, String> {
+        pool.apply_withdraw(
+            &proof.proof_bytes,
+            proof.root,
+            proof.nullifier,
+            recipient,
+            proof.leaf_index,
+            &proof.auth_signature,
+        )
     }
 
     #[test]
@@ -710,14 +1016,16 @@ mod shielded_tests {
         let mut pool = ShieldedPool {
             denomination: DEFAULT_SHIELDED_DENOMINATION,
             leaves: Vec::new(),
+            hash_commitments: Vec::new(),
+            auth_pubkeys: Vec::new(),
             roots: Vec::new(),
             nullifiers: BTreeSet::new(),
             experimental_zk: false,
         };
         let secret = derive_secret(b"disabled-default");
-        assert!(pool.deposit(commitment(secret)).is_err());
+        assert!(pool.deposit_secret(secret).is_err());
         assert!(pool
-            .verify_withdraw(&[], 1, 1, "nusa1alice")
+            .verify_withdraw(&[], 1, 1, "nusa1alice", 0, &[0u8; 64])
             .unwrap_err()
             .contains("disabled"));
     }
@@ -730,86 +1038,202 @@ mod shielded_tests {
         let program = withdraw_program();
         assert!(program.len() <= zkvm_real::MAX_V2_PROGRAM_LEN);
         zkvm_real::validate_program_v2(&program).unwrap();
-        let inputs = withdraw_public_inputs(path.root, nullifier(secrets[2]), "nusa1recipient");
+        let inputs = withdraw_public_inputs(path.root, nullifier(secrets[2]), "nusa1recipient", 2);
         let (acc, mem, mask) = build_withdraw_witness(secrets[2], &path);
         let _ = mask;
         let exec = zkvm_real::execute_v2(&program, acc, inputs, mem).unwrap();
         assert_eq!(
             exec.output,
-            withdraw_output(path.root, nullifier(secrets[2]), "nusa1recipient")
+            withdraw_output(path.root, nullifier(secrets[2]), "nusa1recipient", 2)
         );
+        // Wrong leaf_index public input: guest index assertion fails.
+        let bad_inputs = withdraw_public_inputs(path.root, nullifier(secrets[2]), "nusa1recipient", 3);
+        assert!(zkvm_real::execute_v2(&program, acc, bad_inputs, mem).is_err());
         println!("shielded guest: {} instr, {} steps", program.len(), exec.steps);
     }
 
     #[test]
     fn deposit_withdraw_double_spend_and_binding() {
         let (mut pool, secrets) = test_pool_with_secrets();
+        let denom = DEFAULT_SHIELDED_DENOMINATION;
         let path = pool.merkle_path(2).unwrap();
-        let proof = prove_withdraw(secrets[2], &path, "nusa1alice").unwrap();
-        println!(
-            "shielded withdraw: proof={}B prove={}ms nullifier={}",
-            proof.proof_bytes.len(),
-            proof.prove_time_ms,
-            proof.nullifier
-        );
-        // Wrong recipient: proof is bound, verification fails.
-        assert!(pool
-            .verify_withdraw(&proof.proof_bytes, proof.root, proof.nullifier, "nusa1mallory")
-            .is_err());
+        let proof = prove_withdraw(secrets[2], &path, "nusa1alice", denom).unwrap();
+        // Wrong recipient: signature + proof bound, verification fails.
+        assert!(verify(&pool, &proof, "nusa1mallory").is_err());
         // Wrong root (unknown) and wrong nullifier rejected.
         assert!(pool
-            .verify_withdraw(&proof.proof_bytes, proof.root + 1, proof.nullifier, "nusa1alice")
+            .verify_withdraw(&proof.proof_bytes, proof.root + 1, proof.nullifier, "nusa1alice", proof.leaf_index, &proof.auth_signature)
             .is_err());
         assert!(pool
-            .verify_withdraw(&proof.proof_bytes, proof.root, proof.nullifier + 1, "nusa1alice")
+            .verify_withdraw(&proof.proof_bytes, proof.root, proof.nullifier + 1, "nusa1alice", proof.leaf_index, &proof.auth_signature)
             .is_err());
-        // Tampered proof rejected.
+        // Tampered proof rejected (signature still valid).
         let mut tampered = proof.proof_bytes.clone();
         let mid = tampered.len() / 2;
         tampered[mid] ^= 0xff;
         assert!(pool
-            .verify_withdraw(&tampered, proof.root, proof.nullifier, "nusa1alice")
+            .verify_withdraw(&tampered, proof.root, proof.nullifier, "nusa1alice", proof.leaf_index, &proof.auth_signature)
             .is_err());
         // Happy path + double-spend.
-        let receipt = pool
-            .apply_withdraw(&proof.proof_bytes, proof.root, proof.nullifier, "nusa1alice")
-            .unwrap();
-        assert_eq!(receipt.denomination, DEFAULT_SHIELDED_DENOMINATION);
+        let receipt = apply(&mut pool, &proof, "nusa1alice").unwrap();
+        assert_eq!(receipt.denomination, denom);
         assert!(pool.is_nullifier_used(proof.nullifier));
-        assert!(pool
-            .apply_withdraw(&proof.proof_bytes, proof.root, proof.nullifier, "nusa1alice")
-            .is_err());
-        // Historical root: deposit more, old proof for another leaf
-        // against the old root still verifies.
+        assert!(apply(&mut pool, &proof, "nusa1alice").is_err());
+        // Historical root: proof made before a later deposit still verifies.
         let old_path = pool.merkle_path(0).unwrap();
-        // old_path.root is current root; make proof, then deposit.
-        let proof0 = prove_withdraw(secrets[0], &old_path, "nusa1bob").unwrap();
-        pool.deposit(commitment(derive_secret(b"later"))).unwrap();
+        let proof0 = prove_withdraw(secrets[0], &old_path, "nusa1bob", denom).unwrap();
+        pool.deposit_secret(derive_secret(b"later")).unwrap();
         assert_ne!(pool.root(), proof0.root);
-        assert!(pool
-            .verify_withdraw(&proof0.proof_bytes, proof0.root, proof0.nullifier, "nusa1bob")
-            .is_ok());
+        assert!(verify(&pool, &proof0, "nusa1bob").is_ok());
     }
 
     #[test]
     fn wrong_secret_cannot_prove() {
         let (pool, secrets) = test_pool_with_secrets();
+        let denom = DEFAULT_SHIELDED_DENOMINATION;
         let path = pool.merkle_path(1).unwrap();
-        // Secret of leaf 3 with path of leaf 1: commitment differs,
-        // root assertion fails during proving.
-        assert!(prove_withdraw(secrets[3], &path, "nusa1alice").is_err());
-        // Random secret likewise.
-        assert!(prove_withdraw(derive_secret(b"nope"), &path, "nusa1alice").is_err());
+        assert!(prove_withdraw(secrets[3], &path, "nusa1alice", denom).is_err());
+        assert!(prove_withdraw(derive_secret(b"nope"), &path, "nusa1alice", denom).is_err());
+    }
+
+    fn fe_pow(mut base: u64, mut exp: u64) -> u64 {
+        let mut acc = 1u64;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                acc = zkvm_real::fe_mul(acc, base);
+            }
+            base = zkvm_real::fe_square(base);
+            exp >>= 1;
+        }
+        acc
+    }
+
+    /// Tonelli-Shanks sqrt mod Goldilocks (test-only attacker tool).
+    fn fe_sqrt(n: u64) -> Option<u64> {
+        if n == 0 {
+            return Some(0);
+        }
+        let p = zkvm_real::MODULUS;
+        if fe_pow(n, (p - 1) / 2) != 1 {
+            return None;
+        }
+        // p - 1 = q * 2^s with q odd.
+        let mut q = p - 1;
+        let mut s = 0u32;
+        while q % 2 == 0 {
+            q /= 2;
+            s += 1;
+        }
+        let mut z = 2u64;
+        while fe_pow(z, (p - 1) / 2) != p - 1 {
+            z += 1;
+        }
+        let mut m = s;
+        let mut c = fe_pow(z, q);
+        let mut t = fe_pow(n, q);
+        let mut r = fe_pow(n, (q + 1) / 2);
+        loop {
+            if t == 1 {
+                return Some(r);
+            }
+            let mut i = 1u32;
+            let mut t2 = zkvm_real::fe_square(t);
+            while t2 != 1 {
+                t2 = zkvm_real::fe_square(t2);
+                i += 1;
+                if i >= m {
+                    return None;
+                }
+            }
+            let b = fe_pow(c, 1u64 << (m - i - 1));
+            m = i;
+            c = zkvm_real::fe_square(b);
+            t = zkvm_real::fe_mul(t, c);
+            r = zkvm_real::fe_mul(r, b);
+        }
+    }
+
+    #[test]
+    fn forged_algebraic_secret_cannot_withdraw() {
+        // Audit batch 21 attack: pick s0, solve s1 so the algebraic
+        // leaf matches the victim's. The guest proof verifies, but
+        // batch 24 registry binding (hash commitment + Ed25519 auth
+        // signature for that record) must reject the withdraw.
+        let (mut pool, secrets) = test_pool_with_secrets();
+        let denom = DEFAULT_SHIELDED_DENOMINATION;
+        let victim = secrets[2];
+        let victim_leaf = algebraic_leaf(victim);
+        let path = pool.merkle_path(2).unwrap();
+
+        let attacker_s0 = 12_345u64;
+        let inner = fe_sqrt(zkvm_real::fe_sub(victim_leaf, DC2))
+            .expect("victim leaf - DC2 is a quadratic residue by construction");
+        let attacker_s1 = zkvm_real::fe_sub(
+            inner,
+            zkvm_real::fe_square(zkvm_real::fe_add(attacker_s0, DC1)),
+        );
+        let forged = [attacker_s0, attacker_s1];
+        assert_ne!(forged, victim);
+        assert_eq!(algebraic_leaf(forged), victim_leaf, "algebraic forgery matches leaf");
+        // But the hash commitment / auth key do not match.
+        assert_ne!(hash_commitment(forged, denom), hash_commitment(victim, denom));
+        assert_ne!(auth_pubkey(forged, denom), auth_pubkey(victim, denom));
+
+        // Algebraic proof for the forged secret really does prove.
+        let forged_proof = prove_withdraw(forged, &path, "nusa1mallory", denom).unwrap();
+        // Registry rejects: signature is not by the victim record's key.
+        let err = apply(&mut pool, &forged_proof, "nusa1mallory").unwrap_err();
+        assert!(err.contains("auth signature"), "{}", err);
+        assert!(!pool.is_nullifier_used(forged_proof.nullifier));
+
+        // Attacker deposits their own record and presents the forged
+        // proof as their own leaf_index with their own valid
+        // signature: guest binds leaf_index, so this also fails.
+        let attacker_secret = derive_secret(b"attacker-own");
+        let own = pool.deposit_secret(attacker_secret).unwrap();
+        let own_sig = sign_withdraw_auth(
+            attacker_secret,
+            denom,
+            forged_proof.root,
+            forged_proof.nullifier,
+            "nusa1mallory",
+            own.leaf_index,
+        );
+        assert!(pool
+            .verify_withdraw(
+                &forged_proof.proof_bytes,
+                forged_proof.root,
+                forged_proof.nullifier,
+                "nusa1mallory",
+                own.leaf_index,
+                &own_sig,
+            )
+            .is_err());
+        assert!(!pool.is_nullifier_used(forged_proof.nullifier));
+
+        // Victim can still withdraw normally afterwards.
+        let victim_proof = prove_withdraw(victim, &path, "nusa1victim", denom).unwrap();
+        apply(&mut pool, &victim_proof, "nusa1victim").unwrap();
+    }
+
+    #[test]
+    fn hash_commitment_binds_secret_and_amount() {
+        let secret = derive_secret(b"bind-me");
+        let base = hash_commitment(secret, DEFAULT_SHIELDED_DENOMINATION);
+        assert_ne!(base, hash_commitment(secret, DEFAULT_SHIELDED_DENOMINATION * 2));
+        assert_ne!(base, hash_commitment(derive_secret(b"other"), DEFAULT_SHIELDED_DENOMINATION));
+        assert_eq!(base, hash_commitment(secret, DEFAULT_SHIELDED_DENOMINATION));
     }
 
     #[test]
     fn snapshot_restore_and_state_hash() {
         let (mut pool, secrets) = test_pool_with_secrets();
+        let denom = DEFAULT_SHIELDED_DENOMINATION;
         let path = pool.merkle_path(4).unwrap();
-        let proof = prove_withdraw(secrets[4], &path, "nusa1carol").unwrap();
-        pool.apply_withdraw(&proof.proof_bytes, proof.root, proof.nullifier, "nusa1carol")
-            .unwrap();
+        let proof = prove_withdraw(secrets[4], &path, "nusa1carol", denom).unwrap();
+        apply(&mut pool, &proof, "nusa1carol").unwrap();
         let snap = pool.snapshot();
+        assert_eq!(snap["v"], 2);
         let hash = pool.state_hash();
         let mut restored = ShieldedPool::new(1);
         restored.restore(snap.clone()).unwrap();
@@ -821,10 +1245,20 @@ mod shielded_tests {
         let mut bad = snap.clone();
         bad["leaves"][0] = serde_json::json!("12345");
         assert!(ShieldedPool::new(1).restore(bad).is_err());
+        // v1 algebraic-only snapshot rejected: old commitments invalid.
+        let mut v1 = snap.clone();
+        v1["v"] = serde_json::json!(1);
+        let err = ShieldedPool::new(1).restore(v1).unwrap_err();
+        assert!(err.contains("v1 algebraic-only"), "{}", err);
         // Deposit validation.
-        assert!(pool.deposit(0).is_err());
-        assert!(pool.deposit(commitment(secrets[0])).is_err()); // duplicate
-        assert!(pool.deposit(zkvm_real::MODULUS).is_err());
+        assert!(pool.deposit(0, [1u8; 32], auth_pubkey(secrets[0], denom)).is_err());
+        assert!(pool.deposit_secret(secrets[0]).is_err()); // duplicate record
+        assert!(pool
+            .deposit(zkvm_real::MODULUS, [1u8; 32], auth_pubkey(secrets[0], denom))
+            .is_err());
+        assert!(pool
+            .deposit(algebraic_leaf(derive_secret(b"fresh")), [0u8; 32], auth_pubkey(derive_secret(b"fresh"), denom))
+            .is_err()); // zero hash commitment
     }
 
     #[test]

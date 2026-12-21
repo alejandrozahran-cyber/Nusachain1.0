@@ -11,13 +11,27 @@ use super::nusa_tx::{
     NusaTxV1, VERSION_SECP256K1, WALLET_FIXED_FEE_NATIVE, WEI_PER_NATIVE_BASE_UNIT,
 };
 
+/// Batch 24: hard caps so a hostile `eth_sendRawTransaction`
+/// payload cannot stack-overflow the recursive decoder or force
+/// unbounded allocation. A legitimate legacy/EIP-1559 transfer
+/// nests at most ~3 lists deep (tx > accessList > entry) and is
+/// far below the size cap (empty data/access list only).
+pub const MAX_RLP_DEPTH: usize = 16;
+pub const MAX_RLP_INPUT_BYTES: usize = 256 * 1024;
+
 #[derive(Debug, Clone, PartialEq)]
 enum RlpItem {
     Bytes(Vec<u8>),
     List(Vec<RlpItem>),
 }
 
-fn decode_rlp_at(raw: &[u8], offset: usize) -> Result<(RlpItem, usize), String> {
+fn decode_rlp_at(raw: &[u8], offset: usize, depth: usize) -> Result<(RlpItem, usize), String> {
+    if depth > MAX_RLP_DEPTH {
+        return Err(format!(
+            "RLP: nesting depth exceeds maximum {}",
+            MAX_RLP_DEPTH
+        ));
+    }
     let first = *raw.get(offset).ok_or("RLP: unexpected end of input")?;
     match first {
         0x00..=0x7f => Ok((RlpItem::Bytes(vec![first]), offset + 1)),
@@ -69,7 +83,7 @@ fn decode_rlp_at(raw: &[u8], offset: usize) -> Result<(RlpItem, usize), String> 
             let mut items = Vec::new();
             let mut cursor = start;
             while cursor < end {
-                let (item, next) = decode_rlp_at(raw, cursor)?;
+                let (item, next) = decode_rlp_at(raw, cursor, depth + 1)?;
                 if next > end {
                     return Err("RLP: list item overruns list".to_string());
                 }
@@ -110,7 +124,7 @@ fn decode_rlp_at(raw: &[u8], offset: usize) -> Result<(RlpItem, usize), String> 
             let mut items = Vec::new();
             let mut cursor = payload_start;
             while cursor < end {
-                let (item, next) = decode_rlp_at(raw, cursor)?;
+                let (item, next) = decode_rlp_at(raw, cursor, depth + 1)?;
                 if next > end {
                     return Err("RLP: list item overruns list".to_string());
                 }
@@ -126,7 +140,14 @@ fn decode_rlp_at(raw: &[u8], offset: usize) -> Result<(RlpItem, usize), String> 
 }
 
 fn decode_rlp(raw: &[u8]) -> Result<RlpItem, String> {
-    let (item, consumed) = decode_rlp_at(raw, 0)?;
+    if raw.len() > MAX_RLP_INPUT_BYTES {
+        return Err(format!(
+            "RLP: input size {} exceeds maximum {} bytes",
+            raw.len(),
+            MAX_RLP_INPUT_BYTES
+        ));
+    }
+    let (item, consumed) = decode_rlp_at(raw, 0, 0)?;
     if consumed != raw.len() {
         return Err("RLP: trailing bytes after transaction".to_string());
     }
@@ -216,6 +237,13 @@ fn native_amount(value_wei: u128) -> Result<u128, String> {
 /// (mainnet 1313376900 / testnet 1313376901); a tx signed for any
 /// other chain is rejected before admission.
 pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV1, String> {
+    if raw.len() > MAX_RLP_INPUT_BYTES {
+        return Err(format!(
+            "RLP: input size {} exceeds maximum {} bytes",
+            raw.len(),
+            MAX_RLP_INPUT_BYTES
+        ));
+    }
     let first = *raw.first().ok_or("Empty raw transaction")?;
     let (tx_type, fields): (u8, Vec<RlpItem>) = if first == 0x02 {
         let item = decode_rlp(&raw[1..])?;
@@ -591,5 +619,51 @@ mod tests {
         assert!(decode_eth_transfer(&raw, MAINNET_CHAIN_ID)
             .unwrap_err()
             .contains("Gas price too low"));
+    }
+    #[test]
+    fn deeply_nested_rlp_rejected_without_stack_overflow() {
+        // 100k nested single-item lists: pre-batch-24 this recursed
+        // until stack overflow abort. Now the depth cap rejects it.
+        fn wrap(payload: Vec<u8>) -> Vec<u8> {
+            let mut out = Vec::new();
+            if payload.len() < 56 {
+                out.push(0xc0 + payload.len() as u8);
+            } else if payload.len() < 256 {
+                out.push(0xf8);
+                out.push(payload.len() as u8);
+            } else {
+                let len = payload.len().to_be_bytes();
+                let first = len.iter().position(|b| *b != 0).unwrap();
+                out.push(0xf7 + (len.len() - first) as u8);
+                out.extend_from_slice(&len[first..]);
+            }
+            out.extend_from_slice(&payload);
+            out
+        }
+        let mut raw = vec![0xc0u8]; // empty list
+        for _ in 0..100_000 {
+            raw = wrap(raw);
+            if raw.len() > MAX_RLP_INPUT_BYTES {
+                break;
+            }
+        }
+        let err = decode_eth_transfer(&raw, MAINNET_CHAIN_ID).unwrap_err();
+        assert!(
+            err.contains("depth") || err.contains("size"),
+            "expected depth/size rejection, got: {}",
+            err
+        );
+        // Depth cap alone (small input, >16 nesting) also rejects.
+        let mut small = vec![0xc0u8];
+        for _ in 0..64 {
+            small = wrap(small);
+        }
+        assert!(small.len() < MAX_RLP_INPUT_BYTES);
+        let err = decode_rlp(&small).unwrap_err();
+        assert!(err.contains("depth"), "{}", err);
+        // Oversize input rejected before decoding.
+        let big = vec![0xc0u8; MAX_RLP_INPUT_BYTES + 1];
+        let err = decode_eth_transfer(&big, MAINNET_CHAIN_ID).unwrap_err();
+        assert!(err.contains("size"), "{}", err);
     }
 }

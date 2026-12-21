@@ -3,13 +3,10 @@ package modular
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"fmt"
-	"math/big"
 	"sync"
 	"time"
-
-	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
-	"github.com/consensys/gnark-crypto/ecc/bn254/kzg"
 )
 
 // Modular Architecture - Separation of Execution, Settlement, DA.
@@ -76,12 +73,10 @@ type DataAvailabilityLayer struct {
 type DataShard struct {
 	ShardID   uint64
 	Data      []byte
-	Proof     []byte   // KZG commitment
+	Proof     []byte   // SHA-256 hash commitment (not KZG; batch 24)
 	Replicas  []string // Validator addresses storing this shard
 	Timestamp time.Time
 }
-
-var kzgSRSCache sync.Map
 
 // === CONSENSUS LAYER ===
 type ConsensusLayer struct {
@@ -284,64 +279,18 @@ func (da *DataAvailabilityLayer) compressData(data []byte) []byte {
 	return buf.Bytes()
 }
 
+// generateProof returns a domain-separated SHA-256 hash
+// commitment of the (compressed) shard data. Batch 24 removed a
+// gnark KZG commit whose SRS was generated locally with the known
+// secret tau = -1 (anyone could forge openings) and which was
+// never opening-verified. A hash commitment is the honest
+// primitive here; it provides no polynomial-opening/sampling
+// proof and must not be labeled KZG.
 func (da *DataAvailabilityLayer) generateProof(data []byte) []byte {
-	polynomial := dataToPolynomial(data)
-
-	srs, err := getKZGSRS(len(polynomial))
-	if err != nil {
-		fmt.Printf("⚠️ KZG setup error: %v\n", err)
-		return nil
-	}
-
-	commitment, err := kzg.Commit(polynomial, srs.Pk)
-	if err != nil {
-		fmt.Printf("⚠️ KZG commit error: %v\n", err)
-		return nil
-	}
-
-	return commitment.Marshal()
-}
-
-func dataToPolynomial(data []byte) []fr.Element {
-	if len(data) == 0 {
-		return []fr.Element{fr.Element{}, fr.Element{}}
-	}
-
-	const chunkSize = 32
-	polynomial := make([]fr.Element, 0, (len(data)+chunkSize-1)/chunkSize)
-
-	for offset := 0; offset < len(data); offset += chunkSize {
-		chunk := make([]byte, chunkSize)
-		copy(chunk, data[offset:])
-		var element fr.Element
-		element.SetBytes(chunk)
-		polynomial = append(polynomial, element)
-	}
-
-	if len(polynomial) < 2 {
-		polynomial = append(polynomial, fr.Element{})
-	}
-
-	return polynomial
-}
-
-func getKZGSRS(size int) (*kzg.SRS, error) {
-	if size < 2 {
-		size = 2
-	}
-
-	key := uint64(size)
-	if cached, ok := kzgSRSCache.Load(key); ok {
-		return cached.(*kzg.SRS), nil
-	}
-
-	srs, err := kzg.NewSRS(uint64(size), big.NewInt(-1))
-	if err != nil {
-		return nil, err
-	}
-
-	kzgSRSCache.Store(key, srs)
-	return srs, nil
+	h := sha256.New()
+	h.Write([]byte("nusa-da-shard-hash-commitment:v2"))
+	h.Write(data)
+	return h.Sum(nil)
 }
 
 // === MODULAR CHAIN METHODS ===

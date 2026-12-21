@@ -468,7 +468,7 @@ Response:
 {
   "success": true,
   "contract_id": "wasm_0",
-  "commitment": "kzg_...",
+  "commitment": "blake3_...",
   "message": "WASM contract deployed successfully"
 }
 ```
@@ -527,7 +527,7 @@ Response:
 {
   "success": true,
   "contract_id": "wasm_0",
-  "commitment": "kzg_...",
+  "commitment": "blake3_...",
   "exists": true
 }
 ```
@@ -554,7 +554,8 @@ Response:
   "total_contracts": 1,
   "vm_status": "operational",
   "features": {
-    "kzg_commitments": true,
+    "bytecode_hash_commitment": "blake3",
+    "kzg_commitments": false,
     "gas_metering": true,
     "sandboxing": true
   }

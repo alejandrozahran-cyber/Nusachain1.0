@@ -390,7 +390,9 @@ fn cmd_shielded_deposit(args: &Args) {
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "commitment": privacy::commitment(secret).to_string(),
+            "commitment": privacy::algebraic_leaf(secret).to_string(),
+            "hash_commitment": hex::encode(privacy::hash_commitment(secret, privacy::denomination_from_env())),
+            "auth_pubkey": hex::encode(privacy::auth_pubkey(secret, privacy::denomination_from_env())),
             "denomination": privacy::denomination_from_env().to_string(),
         }))
         .unwrap()
@@ -440,7 +442,7 @@ fn cmd_shielded_withdraw(args: &Args) {
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
     let path = privacy::MerklePath { leaf_index, siblings, dirs, root };
-    let proof = privacy::prove_withdraw(secret, &path, &recipient)
+    let proof = privacy::prove_withdraw(secret, &path, &recipient, privacy::denomination_from_env())
         .unwrap_or_else(|e| fail(e));
     eprintln!(
         "shielded withdraw proof={}B prove={}ms (secret stayed local)",
@@ -454,6 +456,8 @@ fn cmd_shielded_withdraw(args: &Args) {
             "root": proof.root.to_string(),
             "nullifier": proof.nullifier.to_string(),
             "recipient": proof.recipient,
+            "leaf_index": proof.leaf_index,
+            "auth_signature": hex::encode(proof.auth_signature),
             "program_id": proof.program_id,
             "proof_hex": format!("0x{}", hex::encode(&proof.proof_bytes)),
             "proof_size": proof.proof_bytes.len(),
