@@ -1,6 +1,6 @@
 //! Batch 27: embedded key-value storage abstraction.
 //!
-//! Architecture change authorized by Zahran (Direktur) on 21 Dec
+//! Architecture change authorized by Founder Zahran on 21 Dec
 //! 2026: Postgres -> embedded KV (RocksDB or equivalent). The
 //! backend chosen here is **redb**, a pure-Rust embedded ACID
 //! key-value store, instead of the `rocksdb` crate:

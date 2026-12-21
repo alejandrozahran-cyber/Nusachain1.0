@@ -484,6 +484,362 @@ impl UbiState {
     }
 }
 
+/// Batch 35: dirty-tracking collections for `MemoryDb`.
+///
+/// Persist used to encode + diff EVERY record on every commit
+/// (CPU O(state); disk was already O(changed) since batch 28).
+/// These wrappers record exactly which keys/indices were
+/// mutated since the last successful persist, so persist
+/// encodes only those. Safety is structural, not by
+/// convention:
+///
+/// - The inner collection is private to this module; code in
+///   `state.rs` cannot touch it directly.
+/// - `Deref` exposes only shared reads (`get`, `iter`,
+///   `values`, `len`, indexing). There is no `DerefMut`, no
+///   `IndexMut`, no `iter_mut` on maps/sets: every mutation
+///   goes through a method here that marks the key dirty
+///   (over-approximating: `get_mut`/`entry` mark even if the
+///   caller ends up not changing the value; persist compares
+///   the encoded blob hash and skips the disk write).
+/// - Removals keep a tombstone in the dirty set (dirty key
+///   absent from the map = delete the record).
+/// - `clear` / `replace_all` tombstone every old key plus
+///   mark every new key, so wholesale replacement (snapshot
+///   import) cannot resurrect stale records on reload.
+/// - `retain` takes a read-only predicate and tombstones
+///   exactly the removed keys (vec: marks from the first
+///   removed index, since later indices shift).
+/// - Cloning carries the dirty set with the data, which is
+///   what makes ambient-tx / op-savepoint rollback correct:
+///   restoring the pre-transaction clone restores exactly the
+///   dirty set that matched the untouched disk. The one
+///   exception is snapshot restore/import onto a *different*
+///   disk state; that path sets `MemoryDb::full_dirty`
+///   (fail-closed full encode+diff) instead of trusting the
+///   carried dirty set.
+/// - Deserializing yields `full = true`: a reconstructed
+///   collection has no trustworthy dirty set, so persist
+///   must full-scan rather than silently skip records.
+mod tracked {
+    use std::collections::hash_map::Entry;
+    use std::collections::{HashMap, HashSet};
+    use std::hash::Hash;
+    use std::ops::{Deref, DerefMut};
+
+    #[derive(Clone)]
+    pub(super) struct TrackedMap<K, V> {
+        map: HashMap<K, V>,
+        dirty: HashSet<K>,
+        full: bool,
+    }
+
+    impl<K, V> Default for TrackedMap<K, V> {
+        fn default() -> Self {
+            Self { map: HashMap::new(), dirty: HashSet::new(), full: false }
+        }
+    }
+
+    impl<K: Eq + Hash + Clone, V> TrackedMap<K, V> {
+        pub(super) fn clean(map: HashMap<K, V>) -> Self {
+            Self { map, dirty: HashSet::new(), full: false }
+        }
+        pub(super) fn insert(&mut self, k: K, v: V) -> Option<V> {
+            self.dirty.insert(k.clone());
+            self.map.insert(k, v)
+        }
+        pub(super) fn remove<Q>(&mut self, k: &Q) -> Option<V>
+        where
+            K: std::borrow::Borrow<Q>,
+            Q: Eq + Hash + std::borrow::ToOwned<Owned = K> + ?Sized,
+        {
+            // Tombstone even if absent: deleting a record that
+            // exists on disk but not in RAM must not be lost.
+            self.dirty.insert(k.to_owned());
+            self.map.remove(k)
+        }
+        pub(super) fn entry(&mut self, k: K) -> Entry<'_, K, V> {
+            self.dirty.insert(k.clone());
+            self.map.entry(k)
+        }
+        pub(super) fn get_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
+        where
+            K: std::borrow::Borrow<Q>,
+            Q: Eq + Hash + std::borrow::ToOwned<Owned = K> + ?Sized,
+        {
+            if self.map.contains_key(k) {
+                self.dirty.insert(k.to_owned());
+            }
+            self.map.get_mut(k)
+        }
+        pub(super) fn clear(&mut self) {
+            self.dirty.extend(self.map.keys().cloned());
+            self.map.clear();
+        }
+        pub(super) fn retain(&mut self, mut f: impl FnMut(&K, &V) -> bool) {
+            let removed: Vec<K> = self
+                .map
+                .iter()
+                .filter(|(k, v)| !f(k, v))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in removed {
+                self.map.remove(&k);
+                self.dirty.insert(k);
+            }
+        }
+        pub(super) fn replace_all(&mut self, map: HashMap<K, V>) {
+            self.dirty.extend(self.map.keys().cloned());
+            self.dirty.extend(map.keys().cloned());
+            self.map = map;
+        }
+        pub(super) fn dirty_keys(&self) -> &HashSet<K> {
+            &self.dirty
+        }
+        pub(super) fn is_full(&self) -> bool {
+            self.full
+        }
+        pub(super) fn clear_dirty(&mut self) {
+            self.dirty.clear();
+            self.full = false;
+        }
+    }
+
+    impl<K, V> Deref for TrackedMap<K, V> {
+        type Target = HashMap<K, V>;
+        fn deref(&self) -> &HashMap<K, V> {
+            &self.map
+        }
+    }
+
+    impl<'a, K, V> IntoIterator for &'a TrackedMap<K, V> {
+        type Item = (&'a K, &'a V);
+        type IntoIter = std::collections::hash_map::Iter<'a, K, V>;
+        fn into_iter(self) -> Self::IntoIter {
+            self.map.iter()
+        }
+    }
+
+    impl<K: serde::Serialize + Eq + Hash, V: serde::Serialize> serde::Serialize
+        for TrackedMap<K, V>
+    {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            self.map.serialize(s)
+        }
+    }
+    impl<'de, K: serde::Deserialize<'de> + Eq + Hash, V: serde::Deserialize<'de>>
+        serde::Deserialize<'de> for TrackedMap<K, V>
+    {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Ok(Self { map: HashMap::deserialize(d)?, dirty: HashSet::new(), full: true })
+        }
+    }
+
+    #[derive(Clone)]
+    pub(super) struct TrackedSet<T> {
+        set: HashSet<T>,
+        dirty: HashSet<T>,
+        full: bool,
+    }
+
+    impl<T> Default for TrackedSet<T> {
+        fn default() -> Self {
+            Self { set: HashSet::new(), dirty: HashSet::new(), full: false }
+        }
+    }
+
+    impl<T: Eq + Hash + Clone> TrackedSet<T> {
+        pub(super) fn clean(set: HashSet<T>) -> Self {
+            Self { set, dirty: HashSet::new(), full: false }
+        }
+        pub(super) fn insert(&mut self, v: T) -> bool {
+            self.dirty.insert(v.clone());
+            self.set.insert(v)
+        }
+        pub(super) fn replace_all(&mut self, set: HashSet<T>) {
+            self.dirty.extend(self.set.iter().cloned());
+            self.dirty.extend(set.iter().cloned());
+            self.set = set;
+        }
+        pub(super) fn dirty_keys(&self) -> &HashSet<T> {
+            &self.dirty
+        }
+        pub(super) fn is_full(&self) -> bool {
+            self.full
+        }
+        pub(super) fn clear_dirty(&mut self) {
+            self.dirty.clear();
+            self.full = false;
+        }
+    }
+
+    impl<T> Deref for TrackedSet<T> {
+        type Target = HashSet<T>;
+        fn deref(&self) -> &HashSet<T> {
+            &self.set
+        }
+    }
+
+    impl<'a, T> IntoIterator for &'a TrackedSet<T> {
+        type Item = &'a T;
+        type IntoIter = std::collections::hash_set::Iter<'a, T>;
+        fn into_iter(self) -> Self::IntoIter {
+            self.set.iter()
+        }
+    }
+
+    impl<T: serde::Serialize + Eq + Hash> serde::Serialize for TrackedSet<T> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            self.set.serialize(s)
+        }
+    }
+    impl<'de, T: serde::Deserialize<'de> + Eq + Hash> serde::Deserialize<'de>
+        for TrackedSet<T>
+    {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Ok(Self { set: HashSet::deserialize(d)?, dirty: HashSet::new(), full: true })
+        }
+    }
+
+    /// Vec collection keyed by index on disk. Any mutation at
+    /// index `i` marks `dirty_from = min(dirty_from, i)`;
+    /// persist re-encodes `dirty_from..len` and deletes the
+    /// persisted tail beyond `len`.
+    #[derive(Clone)]
+    pub(super) struct TrackedVec<T> {
+        vec: Vec<T>,
+        dirty_from: Option<usize>,
+        full: bool,
+    }
+
+    impl<T> Default for TrackedVec<T> {
+        fn default() -> Self {
+            Self { vec: Vec::new(), dirty_from: None, full: false }
+        }
+    }
+
+    impl<T> TrackedVec<T> {
+        pub(super) fn clean(vec: Vec<T>) -> Self {
+            Self { vec, dirty_from: None, full: false }
+        }
+        fn mark(&mut self, i: usize) {
+            self.dirty_from = Some(match self.dirty_from {
+                Some(d) => d.min(i),
+                None => i,
+            });
+        }
+        pub(super) fn push(&mut self, v: T) {
+            self.mark(self.vec.len());
+            self.vec.push(v);
+        }
+        pub(super) fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
+            if !self.vec.is_empty() {
+                self.mark(0);
+            }
+            self.vec.iter_mut()
+        }
+        pub(super) fn retain(&mut self, mut f: impl FnMut(&T) -> bool) {
+            if let Some(first) = self.vec.iter().position(|v| !f(v)) {
+                self.mark(first);
+            }
+            self.vec.retain(|v| f(v));
+        }
+        pub(super) fn replace_all(&mut self, vec: Vec<T>) {
+            self.mark(0);
+            self.vec = vec;
+        }
+        /// Take all elements out (caller puts back a filtered
+        /// vec via `replace_all` under the same lock).
+        pub(super) fn drain_all(&mut self) -> Vec<T> {
+            self.mark(0);
+            std::mem::take(&mut self.vec)
+        }
+        pub(super) fn dirty_from(&self) -> Option<usize> {
+            self.dirty_from
+        }
+        pub(super) fn is_full(&self) -> bool {
+            self.full
+        }
+        pub(super) fn clear_dirty(&mut self) {
+            self.dirty_from = None;
+            self.full = false;
+        }
+    }
+
+    impl<T> Deref for TrackedVec<T> {
+        type Target = Vec<T>;
+        fn deref(&self) -> &Vec<T> {
+            &self.vec
+        }
+    }
+
+    impl<T: serde::Serialize> serde::Serialize for TrackedVec<T> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            self.vec.serialize(s)
+        }
+    }
+    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for TrackedVec<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Ok(Self { vec: Vec::deserialize(d)?, dirty_from: None, full: true })
+        }
+    }
+
+    /// Scalar cell (governance counters). `DerefMut` marks
+    /// dirty, so `+= 1` is tracked; wholesale assignment is a
+    /// type error at the call site and must use `set`.
+    #[derive(Clone, Default)]
+    pub(super) struct TrackedCell<T> {
+        value: T,
+        dirty: bool,
+        full: bool,
+    }
+
+    impl<T> TrackedCell<T> {
+        pub(super) fn clean(value: T) -> Self {
+            Self { value, dirty: false, full: false }
+        }
+        pub(super) fn set(&mut self, value: T) {
+            self.value = value;
+            self.dirty = true;
+        }
+        pub(super) fn is_dirty(&self) -> bool {
+            self.dirty
+        }
+        pub(super) fn is_full(&self) -> bool {
+            self.full
+        }
+        pub(super) fn clear_dirty(&mut self) {
+            self.dirty = false;
+            self.full = false;
+        }
+    }
+
+    impl<T> Deref for TrackedCell<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.value
+        }
+    }
+    impl<T> DerefMut for TrackedCell<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            self.dirty = true;
+            &mut self.value
+        }
+    }
+
+    impl<T: serde::Serialize> serde::Serialize for TrackedCell<T> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            self.value.serialize(s)
+        }
+    }
+    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for TrackedCell<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Ok(Self { value: T::deserialize(d)?, dirty: false, full: true })
+        }
+    }
+}
+use tracked::{TrackedCell, TrackedMap, TrackedSet, TrackedVec};
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct MemAccount {
     balance: u128,
@@ -493,30 +849,91 @@ struct MemAccount {
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct MemoryDb {
-    accounts: HashMap<String, MemAccount>,
-    blocks: Vec<BlockInfo>,
-    transactions: HashMap<String, TxInfo>,
-    wasm_contracts: HashMap<String, WasmContractInfo>,
-    module_state: HashMap<String, serde_json::Value>,
-    auth_nonces: HashSet<(String, u64)>,
-    block_data: HashMap<u128, serde_json::Value>,
+    // Batch 35: every collection is dirty-tracking (see
+    // `mod tracked`); persist encodes only mutated records.
+    accounts: TrackedMap<String, MemAccount>,
+    blocks: TrackedVec<BlockInfo>,
+    transactions: TrackedMap<String, TxInfo>,
+    wasm_contracts: TrackedMap<String, WasmContractInfo>,
+    module_state: TrackedMap<String, serde_json::Value>,
+    auth_nonces: TrackedSet<(String, u64)>,
+    block_data: TrackedMap<u128, serde_json::Value>,
     // Phase 5.
-    pending_ops: HashMap<String, crate::core::module_log::ModuleOp>,
-    module_receipts: HashMap<String, crate::core::module_log::ModuleReceipt>,
-    validator_stakes: HashMap<String, ValidatorStake>,
-    unbonding: Vec<UnbondingEntry>,
-    slashed_evidence: HashSet<String>,
-    validator_epochs: HashMap<u64, ValidatorEpochRecord>,
-    consensus_wal: HashMap<String, serde_json::Value>,
+    pending_ops: TrackedMap<String, crate::core::module_log::ModuleOp>,
+    module_receipts: TrackedMap<String, crate::core::module_log::ModuleReceipt>,
+    validator_stakes: TrackedMap<String, ValidatorStake>,
+    unbonding: TrackedVec<UnbondingEntry>,
+    slashed_evidence: TrackedSet<String>,
+    validator_epochs: TrackedMap<u64, ValidatorEpochRecord>,
+    consensus_wal: TrackedMap<String, serde_json::Value>,
     // Batch 20: governance on the in-memory backend (was Postgres-
     // only, which made governance-op determinism unprovable
     // in-process). Same records/semantics as the PG tables; the
     // ambient-tx clone/rollback and snapshot clone cover these
     // fields like every other MemoryDb field.
-    governance_proposals: Vec<GovernanceProposalRecord>,
-    governance_votes: Vec<GovernanceVoteRecord>,
-    next_governance_proposal_id: i64,
-    next_governance_vote_id: i64,
+    governance_proposals: TrackedVec<GovernanceProposalRecord>,
+    governance_votes: TrackedVec<GovernanceVoteRecord>,
+    next_governance_proposal_id: TrackedCell<i64>,
+    next_governance_vote_id: TrackedCell<i64>,
+    /// Batch 35 fail-closed escape hatch: the dirty sets do
+    /// not describe the diff against disk (snapshot restore
+    /// onto another state, legacy-format migration), so the
+    /// next persist must full encode+diff. Never serialized:
+    /// a deserialized db is covered by each collection's
+    /// `full` flag instead.
+    #[serde(skip)]
+    full_dirty: bool,
+}
+
+impl MemoryDb {
+    /// True when persist cannot trust the dirty sets and must
+    /// full encode+diff (rare: restore/migration/deserialize).
+    fn needs_full_persist(&self) -> bool {
+        self.full_dirty
+            || self.accounts.is_full()
+            || self.blocks.is_full()
+            || self.transactions.is_full()
+            || self.wasm_contracts.is_full()
+            || self.module_state.is_full()
+            || self.auth_nonces.is_full()
+            || self.block_data.is_full()
+            || self.pending_ops.is_full()
+            || self.module_receipts.is_full()
+            || self.validator_stakes.is_full()
+            || self.unbonding.is_full()
+            || self.slashed_evidence.is_full()
+            || self.validator_epochs.is_full()
+            || self.consensus_wal.is_full()
+            || self.governance_proposals.is_full()
+            || self.governance_votes.is_full()
+            || self.next_governance_proposal_id.is_full()
+            || self.next_governance_vote_id.is_full()
+    }
+
+    /// Mark everything clean. Only valid when RAM is known to
+    /// equal disk: after a successful persist, or right after
+    /// loading records from disk.
+    fn clear_dirty(&mut self) {
+        self.full_dirty = false;
+        self.accounts.clear_dirty();
+        self.blocks.clear_dirty();
+        self.transactions.clear_dirty();
+        self.wasm_contracts.clear_dirty();
+        self.module_state.clear_dirty();
+        self.auth_nonces.clear_dirty();
+        self.block_data.clear_dirty();
+        self.pending_ops.clear_dirty();
+        self.module_receipts.clear_dirty();
+        self.validator_stakes.clear_dirty();
+        self.unbonding.clear_dirty();
+        self.slashed_evidence.clear_dirty();
+        self.validator_epochs.clear_dirty();
+        self.consensus_wal.clear_dirty();
+        self.governance_proposals.clear_dirty();
+        self.governance_votes.clear_dirty();
+        self.next_governance_proposal_id.clear_dirty();
+        self.next_governance_vote_id.clear_dirty();
+    }
 }
 
 /// Batch 20: one governance proposal (mirrors the
@@ -668,59 +1085,391 @@ enum Backend {
 /// flusher only persists when it can take the gate without
 /// waiting. A crash therefore reopens at the last committed
 /// batch — never a partial block/op. Batch 28: per-record
-/// keys, so disk writes are O(changed records); the remaining
-/// O(state) cost is the in-RAM encode+diff scan (no disk write
-/// for unchanged records), noted in CHANGES-BATCH28-21DES.md.
+/// keys, so disk writes are O(changed records). Batch 35:
+/// dirty-tracking collections (see `mod tracked`), so the
+/// in-RAM encode+diff is O(changed) too; the O(state) full
+/// scan remains only as the fail-closed fallback for
+/// snapshot restore / legacy migration / deserialized state.
+/// Batch 35: what persist believes is on disk, per collection
+/// -> escaped record key -> BLAKE3 of the stored blob. Only
+/// equality matters for the diff, so hashes replace the full
+/// blobs batch 28 kept in RAM (same trust as the blob's own
+/// checksum). Vec collections' persisted length is the inner
+/// map's length (indices are dense, enforced at load).
+type KvLastPersisted = HashMap<String, HashMap<String, [u8; 32]>>;
+
 struct KvBackend {
     db: Arc<Mutex<MemoryDb>>,
     store: Arc<dyn super::kv_store::KvStore>,
-    last_persisted: Mutex<HashMap<String, Vec<u8>>>,
+    last_persisted: Mutex<KvLastPersisted>,
     /// Batch 28: legacy `col/<name>` keys found at open (batch-27
     /// format). Deleted in the same atomic batch that first
     /// writes per-record `rec/...` keys, so a crash mid-migration
     /// leaves either the whole old format or the whole new one.
     legacy_col_keys: Mutex<Vec<Vec<u8>>>,
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// Batch 35 test hook: records encoded by the last persist.
+    /// Proves the dirty path encodes O(changed), not O(state).
+    #[cfg(test)]
+    last_encode_count: std::sync::atomic::AtomicUsize,
 }
 
 impl KvBackend {
-    /// Serialize + diff + one atomic batch write of the changed
-    /// collections. Caller must hold `gate` (or be in a context
-    /// where no ambient tx / op savepoint can be open, e.g.
-    /// boot). On error `last_persisted` is left unchanged so the
-    /// next persist retries the same diff.
+    /// Encode the dirty records (batch 35: O(changed) CPU;
+    /// full encode+diff only when the dirty sets cannot be
+    /// trusted — snapshot restore, legacy migration,
+    /// deserialized state), diff against `last_persisted`, and
+    /// write changed/deleted records in ONE atomic batch.
+    /// Caller must hold `gate` (or be in a context where no
+    /// ambient tx / op savepoint can be open, e.g. boot).
+    ///
+    /// The db lock is held across encode + write + dirty-clear
+    /// so a concurrent mutation can never lose its dirty mark
+    /// to the clear; encode is O(changed) now, so the lock is
+    /// held for the batch write only (previously it was held
+    /// for an O(state) encode). On any error the dirty sets
+    /// and `last_persisted` are left unchanged, so the next
+    /// persist retries exactly the same diff — never a silent
+    /// loss. Returns records written+deleted.
     fn persist_locked(&self) -> Result<usize, String> {
-        let records = {
-            let db = self.db.lock().unwrap();
-            kv_encode_records(&db)?
-        };
+        let mut db = self.db.lock().unwrap();
         let mut last = self.last_persisted.lock().unwrap();
-        let mut batch: super::kv_store::KvBatch = Vec::new();
-        for (key, blob) in &records {
-            if last.get(key) != Some(blob) {
-                batch.push((key.clone().into_bytes(), Some(blob.clone())));
-            }
-        }
-        // Records present at last persist but gone now (deleted
-        // account/op/receipt, shrunk Vec) are deleted in the
-        // same atomic batch.
-        for key in last.keys() {
-            if !records.contains_key(key) {
-                batch.push((key.clone().into_bytes(), None));
-            }
-        }
         let mut legacy = self.legacy_col_keys.lock().unwrap();
+        // Fail-closed guard: a vec whose length disagrees with
+        // disk but has no dirty mark means a mutation bypassed
+        // tracking (should be impossible through `mod tracked`);
+        // fall back to the full scan instead of trusting dirty.
+        let vec_untracked = [
+            ("blocks", db.blocks.len(), db.blocks.dirty_from()),
+            ("unbonding", db.unbonding.len(), db.unbonding.dirty_from()),
+            (
+                "governance_proposals",
+                db.governance_proposals.len(),
+                db.governance_proposals.dirty_from(),
+            ),
+            (
+                "governance_votes",
+                db.governance_votes.len(),
+                db.governance_votes.dirty_from(),
+            ),
+        ]
+        .iter()
+        .any(|(col, len, dirty_from)| {
+            dirty_from.is_none()
+                && *len != last.get(*col).map(|m| m.len()).unwrap_or(0)
+        });
+        let full = db.needs_full_persist() || !legacy.is_empty() || vec_untracked;
+        if vec_untracked && !db.needs_full_persist() {
+            eprintln!(
+                "⚠️ kv persist: vec length/dirty mismatch, falling back to full scan"
+            );
+        }
+        // (collection, escaped record key, Some(blob) | None=delete)
+        let mut changes: Vec<(String, String, Option<Vec<u8>>)> = Vec::new();
+        let mut encodes = 0usize;
+        if full {
+            let records = kv_encode_records(&db)?;
+            encodes = records.len();
+            let mut present: HashMap<String, HashSet<String>> = HashMap::new();
+            for (full_key, blob) in records {
+                let rest = full_key.strip_prefix("rec/").unwrap_or(&full_key);
+                let (col, reckey) = rest.split_once('/').ok_or_else(|| {
+                    format!("kv: malformed encoded key {}", full_key)
+                })?;
+                present
+                    .entry(col.to_string())
+                    .or_default()
+                    .insert(reckey.to_string());
+                changes.push((col.to_string(), reckey.to_string(), Some(blob)));
+            }
+            for (col, keys) in last.iter() {
+                for reckey in keys.keys() {
+                    if !present
+                        .get(col)
+                        .map(|s| s.contains(reckey))
+                        .unwrap_or(false)
+                    {
+                        changes.push((col.clone(), reckey.clone(), None));
+                    }
+                }
+            }
+        } else {
+            kv_encode_dirty(&db, &last, &mut changes, &mut encodes)?;
+        }
+        let mut batch: super::kv_store::KvBatch = Vec::new();
+        let mut applied: Vec<(String, String, Option<[u8; 32]>)> = Vec::new();
+        for (col, reckey, blob) in changes {
+            let stored = last.get(&col).and_then(|m| m.get(&reckey));
+            match blob {
+                Some(blob) => {
+                    let hash = *blake3::hash(&blob).as_bytes();
+                    if stored != Some(&hash) {
+                        batch.push((
+                            format!("rec/{}/{}", col, reckey).into_bytes(),
+                            Some(blob),
+                        ));
+                        applied.push((col, reckey, Some(hash)));
+                    }
+                }
+                None => {
+                    if stored.is_some() {
+                        batch.push((
+                            format!("rec/{}/{}", col, reckey).into_bytes(),
+                            None,
+                        ));
+                        applied.push((col, reckey, None));
+                    }
+                }
+            }
+        }
         for key in legacy.iter() {
             batch.push((key.clone(), None));
         }
         let written = batch.len();
         if written > 0 {
             self.store.write_batch(&batch)?;
-            *last = records.into_iter().collect();
+            for (col, reckey, hash) in applied {
+                match hash {
+                    Some(h) => {
+                        last.entry(col).or_default().insert(reckey, h);
+                    }
+                    None => {
+                        if let Some(m) = last.get_mut(&col) {
+                            m.remove(&reckey);
+                        }
+                    }
+                }
+            }
             legacy.clear();
         }
+        // RAM now equals disk for everything that was dirty
+        // (written, deleted, or encoded-identical over-approx
+        // marks from get_mut/entry).
+        db.clear_dirty();
+        #[cfg(test)]
+        self.last_encode_count
+            .store(encodes, std::sync::atomic::Ordering::SeqCst);
         Ok(written)
     }
+
+    #[cfg(test)]
+    fn last_encode_count(&self) -> usize {
+        self.last_encode_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Batch 35: encode only the records the tracked collections
+/// marked dirty since the last persist. A dirty key absent
+/// from its map is a tombstone (delete). Vec collections
+/// encode `dirty_from..len` plus tail deletions beyond `len`.
+/// Record key/blob construction mirrors `kv_encode_records`
+/// exactly (same escaping, same blob codec), so the dirty and
+/// full paths write byte-identical records — the equivalence
+/// test asserts a full persist after a dirty persist writes 0.
+fn kv_encode_dirty(
+    db: &MemoryDb,
+    last: &KvLastPersisted,
+    out: &mut Vec<(String, String, Option<Vec<u8>>)>,
+    encodes: &mut usize,
+) -> Result<(), String> {
+    fn map<K, V>(
+        out: &mut Vec<(String, String, Option<Vec<u8>>)>,
+        encodes: &mut usize,
+        col: &str,
+        m: &TrackedMap<K, V>,
+        key: impl Fn(&K) -> String,
+        blob: impl Fn(&K, &V) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String>
+    where
+        K: Eq + std::hash::Hash + Clone,
+    {
+        for k in m.dirty_keys() {
+            let reckey = kv_escape_key(&key(k));
+            match m.get(k) {
+                Some(v) => {
+                    *encodes += 1;
+                    out.push((col.to_string(), reckey, Some(blob(k, v)?)));
+                }
+                None => out.push((col.to_string(), reckey, None)),
+            }
+        }
+        Ok(())
+    }
+    fn set<T>(
+        out: &mut Vec<(String, String, Option<Vec<u8>>)>,
+        encodes: &mut usize,
+        col: &str,
+        s: &TrackedSet<T>,
+        key: impl Fn(&T) -> String,
+    ) -> Result<(), String>
+    where
+        T: Eq + std::hash::Hash + Clone,
+    {
+        for k in s.dirty_keys() {
+            let reckey = kv_escape_key(&key(k));
+            if s.contains(k) {
+                *encodes += 1;
+                out.push((
+                    col.to_string(),
+                    reckey,
+                    Some(kv_blob(KV_RECORD_VERSION, col, &())?),
+                ));
+            } else {
+                out.push((col.to_string(), reckey, None));
+            }
+        }
+        Ok(())
+    }
+    fn vec<T>(
+        out: &mut Vec<(String, String, Option<Vec<u8>>)>,
+        encodes: &mut usize,
+        last: &KvLastPersisted,
+        col: &str,
+        v: &TrackedVec<T>,
+        blob: impl Fn(&T) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        if let Some(from) = v.dirty_from() {
+            for i in from.min(v.len())..v.len() {
+                *encodes += 1;
+                out.push((
+                    col.to_string(),
+                    kv_escape_key(&format!("{:020}", i)),
+                    Some(blob(&v[i])?),
+                ));
+            }
+            let persisted = last.get(col).map(|m| m.len()).unwrap_or(0);
+            for i in v.len()..persisted {
+                out.push((
+                    col.to_string(),
+                    kv_escape_key(&format!("{:020}", i)),
+                    None,
+                ));
+            }
+        }
+        Ok(())
+    }
+    map(out, encodes, "accounts", &db.accounts, |k| k.clone(), |_, v| {
+        kv_blob(KV_RECORD_VERSION, "accounts", v)
+    })?;
+    vec(out, encodes, last, "blocks", &db.blocks, |v| {
+        kv_blob(KV_RECORD_VERSION, "blocks", v)
+    })?;
+    map(out, encodes, "transactions", &db.transactions, |k| k.clone(), |_, v| {
+        kv_blob(KV_RECORD_VERSION, "transactions", v)
+    })?;
+    map(
+        out,
+        encodes,
+        "wasm_contracts",
+        &db.wasm_contracts,
+        |k| k.clone(),
+        |_, v| kv_blob(KV_RECORD_VERSION, "wasm_contracts", v),
+    )?;
+    map(
+        out,
+        encodes,
+        "module_state",
+        &db.module_state,
+        |k| k.clone(),
+        |_, v| kv_blob(KV_RECORD_VERSION, "module_state", &v.to_string()),
+    )?;
+    set(out, encodes, "auth_nonces", &db.auth_nonces, |(addr, nonce)| {
+        format!("{}/{}", kv_escape_key(addr), nonce)
+    })?;
+    map(
+        out,
+        encodes,
+        "block_data",
+        &db.block_data,
+        |h| format!("{:020}", h),
+        |_, v| kv_blob(KV_RECORD_VERSION, "block_data", &v.to_string()),
+    )?;
+    map(
+        out,
+        encodes,
+        "pending_ops",
+        &db.pending_ops,
+        |k| k.clone(),
+        |_, v| {
+            let json = serde_json::to_string(v)
+                .map_err(|e| format!("kv encode pending_ops: {}", e))?;
+            kv_blob(KV_RECORD_VERSION, "pending_ops", &json)
+        },
+    )?;
+    map(
+        out,
+        encodes,
+        "module_receipts",
+        &db.module_receipts,
+        |k| k.clone(),
+        |_, v| {
+            let json = serde_json::to_string(v)
+                .map_err(|e| format!("kv encode module_receipts: {}", e))?;
+            kv_blob(KV_RECORD_VERSION, "module_receipts", &json)
+        },
+    )?;
+    map(
+        out,
+        encodes,
+        "validator_stakes",
+        &db.validator_stakes,
+        |k| k.clone(),
+        |_, v| kv_blob(KV_RECORD_VERSION, "validator_stakes", v),
+    )?;
+    vec(out, encodes, last, "unbonding", &db.unbonding, |v| {
+        kv_blob(KV_RECORD_VERSION, "unbonding", v)
+    })?;
+    set(out, encodes, "slashed_evidence", &db.slashed_evidence, |k| {
+        k.clone()
+    })?;
+    map(
+        out,
+        encodes,
+        "validator_epochs",
+        &db.validator_epochs,
+        |epoch| format!("{:020}", epoch),
+        |_, v| kv_blob(KV_RECORD_VERSION, "validator_epochs", v),
+    )?;
+    map(
+        out,
+        encodes,
+        "consensus_wal",
+        &db.consensus_wal,
+        |k| k.clone(),
+        |_, v| kv_blob(KV_RECORD_VERSION, "consensus_wal", &v.to_string()),
+    )?;
+    vec(
+        out,
+        encodes,
+        last,
+        "governance_proposals",
+        &db.governance_proposals,
+        |v| kv_blob(KV_RECORD_VERSION, "governance_proposals", v),
+    )?;
+    vec(
+        out,
+        encodes,
+        last,
+        "governance_votes",
+        &db.governance_votes,
+        |v| kv_blob(KV_RECORD_VERSION, "governance_votes", v),
+    )?;
+    if db.next_governance_proposal_id.is_dirty()
+        || db.next_governance_vote_id.is_dirty()
+    {
+        *encodes += 1;
+        out.push((
+            "governance_counters".to_string(),
+            kv_escape_key("counters"),
+            Some(kv_blob(
+                KV_RECORD_VERSION,
+                "governance_counters",
+                &(*db.next_governance_proposal_id, *db.next_governance_vote_id),
+            )?),
+        ));
+    }
+    Ok(())
 }
 
 /// KV blob codec versions. v1 (batch 27): one `col/<name>` blob
@@ -728,11 +1477,9 @@ impl KvBackend {
 /// blob per record, so a block commit writes only the records
 /// that changed instead of rewriting whole collections (write
 /// amplification O(changed), not O(state)). A version mismatch
-/// at open fails closed instead of misreading state. Honest
-/// remaining cost: persist still scans/encodes every record in
-/// RAM to diff against `last_persisted` (CPU O(state), no disk
-/// write for unchanged records); dirty-tracking through every
-/// `mem()` mutation site is the step after that.
+/// at open fails closed instead of misreading state. Batch 35:
+/// dirty-tracking (see `mod tracked`) removed the remaining
+/// O(state) encode+diff scan from the normal persist path.
 const KV_CODEC_VERSION: u8 = 1;
 const KV_RECORD_VERSION: u8 = 2;
 
@@ -789,6 +1536,10 @@ fn kv_unescape_key(key: &str) -> Result<String, String> {
 /// (`rec/<collection>/<escaped key>` -> v2 blob). Vec
 /// collections key by zero-padded index (deletions shift later
 /// indices; the diff rewrites those and deletes the tail).
+/// Batch 35: this is the fail-closed full-scan path (restore /
+/// migration / deserialized state) and the equivalence oracle
+/// for the dirty path (`kv_encode_dirty` must produce
+/// byte-identical records).
 fn kv_encode_records(db: &MemoryDb) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     fn put<T: serde::Serialize>(
@@ -810,7 +1561,15 @@ fn kv_encode_records(db: &MemoryDb) -> Result<BTreeMap<String, Vec<u8>>, String>
         put(&mut out, "auth_nonces", &format!("{}/{}", kv_escape_key(addr), nonce), &())?;
     }
     for (h, v) in &db.block_data { put(&mut out, "block_data", &format!("{:020}", h), &v.to_string())?; }
-    for (k, v) in &db.pending_ops { put(&mut out, "pending_ops", k, v)?; }
+    for (k, v) in &db.pending_ops {
+        // JSON string, like module_receipts: ModuleOp has
+        // skip_serializing_if Option fields, which bincode
+        // writes by omission and then cannot read back (EOF) —
+        // a persisted pending op used to brick KV reopen.
+        let json = serde_json::to_string(v)
+            .map_err(|e| format!("kv encode pending_ops: {}", e))?;
+        put(&mut out, "pending_ops", k, &json)?;
+    }
     for (k, v) in &db.module_receipts {
         let json = serde_json::to_string(v)
             .map_err(|e| format!("kv encode module_receipts: {}", e))?;
@@ -824,7 +1583,7 @@ fn kv_encode_records(db: &MemoryDb) -> Result<BTreeMap<String, Vec<u8>>, String>
     for (i, v) in db.governance_proposals.iter().enumerate() { put(&mut out, "governance_proposals", &format!("{:020}", i), v)?; }
     for (i, v) in db.governance_votes.iter().enumerate() { put(&mut out, "governance_votes", &format!("{:020}", i), v)?; }
     put(&mut out, "governance_counters", "counters",
-        &(db.next_governance_proposal_id, db.next_governance_vote_id))?;
+        &(*db.next_governance_proposal_id, *db.next_governance_vote_id))?;
     Ok(out)
 }
 
@@ -933,7 +1692,22 @@ fn kv_load_records(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<MemoryDb, String> {
                     .map_err(|e| format!("kv decode block_data[{}]: {}", h, e))?;
                 db.block_data.insert(h, v);
             }
-            "pending_ops" => { db.pending_ops.insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "pending_ops" => {
+                // Batch 35: JSON-string blob (see kv_encode_records).
+                // Fall back to the pre-35 bincode ModuleOp blob,
+                // which only ever decoded when both pq fields
+                // were present; anything else fails closed.
+                let op = match kv_decode_blob::<String>(col, blob, KV_RECORD_VERSION)
+                    .and_then(|json| {
+                        serde_json::from_str(&json)
+                            .map_err(|e| format!("kv decode pending_ops[{}]: {}", key, e))
+                    }) {
+                    Ok(op) => op,
+                    Err(json_err) => kv_decode_blob(col, blob, KV_RECORD_VERSION)
+                        .map_err(|_| json_err)?,
+                };
+                db.pending_ops.insert(key, op);
+            }
             "module_receipts" => {
                 let json: String = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
                 let r = serde_json::from_str(&json)
@@ -961,8 +1735,8 @@ fn kv_load_records(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<MemoryDb, String> {
             "governance_votes" => { votes.insert(idx(&key, col)?, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
             "governance_counters" => {
                 let (p, v): (i64, i64) = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
-                db.next_governance_proposal_id = p;
-                db.next_governance_vote_id = v;
+                db.next_governance_proposal_id.set(p);
+                db.next_governance_vote_id.set(v);
             }
             other => {
                 return Err(format!(
@@ -984,10 +1758,15 @@ fn kv_load_records(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<MemoryDb, String> {
         }
         Ok(out)
     }
-    db.blocks = assemble(blocks, "blocks")?;
-    db.unbonding = assemble(unbonding, "unbonding")?;
-    db.governance_proposals = assemble(proposals, "governance_proposals")?;
-    db.governance_votes = assemble(votes, "governance_votes")?;
+    db.blocks.replace_all(assemble(blocks, "blocks")?);
+    db.unbonding.replace_all(assemble(unbonding, "unbonding")?);
+    db.governance_proposals
+        .replace_all(assemble(proposals, "governance_proposals")?);
+    db.governance_votes.replace_all(assemble(votes, "governance_votes")?);
+    // Batch 35: loaded state equals disk by construction, so
+    // the dirty marks from insert/replace_all above are cleared;
+    // the first persist after open encodes nothing unchanged.
+    db.clear_dirty();
     Ok(db)
 }
 
@@ -1000,7 +1779,7 @@ fn kv_load_records(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<MemoryDb, String> {
 /// present-but-corrupt fails closed.
 fn kv_load_memory_db(
     store: &dyn super::kv_store::KvStore,
-) -> Result<(MemoryDb, HashMap<String, Vec<u8>>, Vec<Vec<u8>>), String> {
+) -> Result<(MemoryDb, KvLastPersisted, Vec<Vec<u8>>), String> {
     let rec_rows = store.scan_prefix(b"rec/")?;
     let col_rows = store.scan_prefix(b"col/")?;
     if !rec_rows.is_empty() && !col_rows.is_empty() {
@@ -1010,10 +1789,19 @@ fn kv_load_memory_db(
         );
     }
     if !rec_rows.is_empty() {
-        let last: HashMap<String, Vec<u8>> = rec_rows
-            .iter()
-            .map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), v.clone()))
-            .collect();
+        // Batch 35: last_persisted keeps only blob hashes,
+        // nested per collection (see KvLastPersisted).
+        let mut last: KvLastPersisted = HashMap::new();
+        for (k, v) in &rec_rows {
+            let full = String::from_utf8_lossy(k).into_owned();
+            let rest = full.strip_prefix("rec/").unwrap_or(&full);
+            let (col, reckey) = rest
+                .split_once('/')
+                .ok_or_else(|| format!("kv: malformed record key {}", full))?;
+            last.entry(col.to_string())
+                .or_default()
+                .insert(reckey.to_string(), *blake3::hash(v).as_bytes());
+        }
         let db = kv_load_records(rec_rows)?;
         return Ok((db, last, Vec::new()));
     }
@@ -1035,13 +1823,17 @@ fn kv_load_memory_db(
     let (next_governance_proposal_id, next_governance_vote_id): (i64, i64) =
         get(&blobs, "governance_counters")?;
     let db = MemoryDb {
-        accounts: get(&blobs, "accounts")?,
-        blocks: get(&blobs, "blocks")?,
-        transactions: get(&blobs, "transactions")?,
-        wasm_contracts: get(&blobs, "wasm_contracts")?,
-        module_state: parse_json_string_map("module_state", get(&blobs, "module_state")?)?,
-        auth_nonces: get(&blobs, "auth_nonces")?,
-        block_data: get::<HashMap<u128, String>>(&blobs, "block_data")?
+        accounts: TrackedMap::clean(get(&blobs, "accounts")?),
+        blocks: TrackedVec::clean(get(&blobs, "blocks")?),
+        transactions: TrackedMap::clean(get(&blobs, "transactions")?),
+        wasm_contracts: TrackedMap::clean(get(&blobs, "wasm_contracts")?),
+        module_state: TrackedMap::clean(parse_json_string_map(
+            "module_state",
+            get(&blobs, "module_state")?,
+        )?),
+        auth_nonces: TrackedSet::clean(get(&blobs, "auth_nonces")?),
+        block_data: TrackedMap::clean(
+            get::<HashMap<u128, String>>(&blobs, "block_data")?
             .into_iter()
             .map(|(h, v)| {
                 serde_json::from_str(&v)
@@ -1049,8 +1841,10 @@ fn kv_load_memory_db(
                     .map_err(|e| format!("kv decode block_data[{}]: {}", h, e))
             })
             .collect::<Result<_, _>>()?,
-        pending_ops: get(&blobs, "pending_ops")?,
-        module_receipts: get::<HashMap<String, String>>(&blobs, "module_receipts")?
+        ),
+        pending_ops: TrackedMap::clean(get(&blobs, "pending_ops")?),
+        module_receipts: TrackedMap::clean(
+            get::<HashMap<String, String>>(&blobs, "module_receipts")?
             .into_iter()
             .map(|(id, json)| {
                 serde_json::from_str(&json)
@@ -1058,15 +1852,24 @@ fn kv_load_memory_db(
                     .map_err(|e| format!("kv decode module_receipts[{}]: {}", id, e))
             })
             .collect::<Result<_, _>>()?,
-        validator_stakes: get(&blobs, "validator_stakes")?,
-        unbonding: get(&blobs, "unbonding")?,
-        slashed_evidence: get(&blobs, "slashed_evidence")?,
-        validator_epochs: get(&blobs, "validator_epochs")?,
-        consensus_wal: parse_json_string_map("consensus_wal", get(&blobs, "consensus_wal")?)?,
-        governance_proposals: get(&blobs, "governance_proposals")?,
-        governance_votes: get(&blobs, "governance_votes")?,
-        next_governance_proposal_id,
-        next_governance_vote_id,
+        ),
+        validator_stakes: TrackedMap::clean(get(&blobs, "validator_stakes")?),
+        unbonding: TrackedVec::clean(get(&blobs, "unbonding")?),
+        slashed_evidence: TrackedSet::clean(get(&blobs, "slashed_evidence")?),
+        validator_epochs: TrackedMap::clean(get(&blobs, "validator_epochs")?),
+        consensus_wal: TrackedMap::clean(parse_json_string_map(
+            "consensus_wal",
+            get(&blobs, "consensus_wal")?,
+        )?),
+        governance_proposals: TrackedVec::clean(get(&blobs, "governance_proposals")?),
+        governance_votes: TrackedVec::clean(get(&blobs, "governance_votes")?),
+        next_governance_proposal_id: TrackedCell::clean(next_governance_proposal_id),
+        next_governance_vote_id: TrackedCell::clean(next_governance_vote_id),
+        // Batch 35: legacy-format (or fresh) store — dirty sets
+        // do not describe the diff against disk, so the first
+        // persist is the full encode+diff that also deletes the
+        // legacy col/ keys atomically.
+        full_dirty: true,
     };
     // last_persisted empty: first persist writes every record
     // and deletes the legacy col/ keys in one atomic batch.
@@ -2549,6 +3352,8 @@ impl WorldState {
             last_persisted: Mutex::new(last_persisted),
             legacy_col_keys: Mutex::new(legacy_col_keys),
             gate: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            last_encode_count: std::sync::atomic::AtomicUsize::new(0),
         });
         let state = Self {
             backend: Backend::Kv(kv.clone()),
@@ -5007,7 +5812,15 @@ impl WorldState {
                 // This is also the Postgres -> KV migration path
                 // (export snapshot on PG, import here).
                 let _gate = kv.gate.clone().lock_owned().await;
-                *kv.db.lock().unwrap() = (**saved).clone();
+                {
+                    let mut live = kv.db.lock().unwrap();
+                    *live = (**saved).clone();
+                    // Batch 35: the snapshot's dirty sets describe
+                    // the source state, not the diff against this
+                    // disk. Fail closed: full encode+diff, which
+                    // also deletes records absent from the snapshot.
+                    live.full_dirty = true;
+                }
                 kv.persist_locked().map(|_| ())
             }
             (Backend::Pg(db), SnapshotInner::Pg(s)) => {
@@ -6013,26 +6826,34 @@ impl WorldState {
         if let Some(db) = self.mem() {
             {
                 let mut guard = db.lock().unwrap();
-                guard.accounts = parsed_accounts;
-                guard.module_state = snap.module_states.iter().cloned().collect();
-                guard.auth_nonces = snap.auth_nonces.iter().cloned().collect();
-                guard.validator_stakes = parsed_stakes;
-                guard.unbonding = parsed_unbonding;
-                guard.slashed_evidence = snap.slashed_evidence.iter().cloned().collect();
-                guard.validator_epochs = parsed_epochs;
-                guard.next_governance_proposal_id =
-                    parsed_gov_proposals.iter().map(|p| p.id).max().unwrap_or(0);
-                guard.next_governance_vote_id =
-                    parsed_gov_votes.iter().map(|v| v.id).max().unwrap_or(0);
-                guard.governance_proposals = parsed_gov_proposals;
-                guard.governance_votes = parsed_gov_votes;
-                guard.blocks = vec![BlockInfo {
+                guard.accounts.replace_all(parsed_accounts);
+                guard
+                    .module_state
+                    .replace_all(snap.module_states.iter().cloned().collect());
+                guard
+                    .auth_nonces
+                    .replace_all(snap.auth_nonces.iter().cloned().collect());
+                guard.validator_stakes.replace_all(parsed_stakes);
+                guard.unbonding.replace_all(parsed_unbonding);
+                guard
+                    .slashed_evidence
+                    .replace_all(snap.slashed_evidence.iter().cloned().collect());
+                guard.validator_epochs.replace_all(parsed_epochs);
+                guard.next_governance_proposal_id.set(
+                    parsed_gov_proposals.iter().map(|p| p.id).max().unwrap_or(0),
+                );
+                guard.next_governance_vote_id.set(
+                    parsed_gov_votes.iter().map(|v| v.id).max().unwrap_or(0),
+                );
+                guard.governance_proposals.replace_all(parsed_gov_proposals);
+                guard.governance_votes.replace_all(parsed_gov_votes);
+                guard.blocks.replace_all(vec![BlockInfo {
                     height: snap.height as u128,
                     hash: snap.block_hash.clone(),
                     prev_hash: snap.prev_hash.clone(),
                     ts: snap.timestamp,
                     tx_count: 0,
-                }];
+                }]);
                 guard.transactions.clear();
                 guard.block_data.clear();
                 guard.pending_ops.clear();
@@ -6211,8 +7032,25 @@ impl WorldState {
             // active, also record into its pre-tx snapshot so rollback
             // does not delete newly admitted pending ops.
             if let Ok(mut tx_guard) = self.tx_ctx.inner.try_lock() {
-                if let Some(AmbientTx::Memory(snapshot)) = tx_guard.as_mut() {
-                    snapshot.pending_ops.entry(op_id).or_insert_with(|| op.clone());
+                match tx_guard.as_mut() {
+                    Some(AmbientTx::Memory(snapshot)) => {
+                        snapshot
+                            .pending_ops
+                            .entry(op_id)
+                            .or_insert_with(|| op.clone());
+                    }
+                    // Batch 35: same mirror for KV (was missing:
+                    // a KV ambient rollback deleted newly admitted
+                    // pending ops). The snapshot insert marks the
+                    // op dirty, so after rollback the next persist
+                    // writes it to disk.
+                    Some(AmbientTx::Kv { snapshot, .. }) => {
+                        snapshot
+                            .pending_ops
+                            .entry(op_id)
+                            .or_insert_with(|| op.clone());
+                    }
+                    _ => {}
                 }
             }
             return Ok(inserted);
@@ -6430,7 +7268,7 @@ impl WorldState {
     pub async fn list_unbonding(&self) -> Result<Vec<UnbondingEntry>, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
-            return Ok(db.unbonding.clone());
+            return Ok((*db.unbonding).clone());
         }
         let rows: Vec<(String, String, i64, bool)> = sqlx::query_as(
             "SELECT validator, amount::text, release_height, slashed FROM validator_unbonding \
@@ -6793,7 +7631,7 @@ impl WorldState {
             let mut db = db.lock().unwrap();
             let mut released = Vec::new();
             let mut keep = Vec::new();
-            for entry in std::mem::take(&mut db.unbonding) {
+            for entry in db.unbonding.drain_all() {
                 if entry.release_height <= height {
                     db.accounts
                         .entry(entry.validator.clone())
@@ -6804,7 +7642,7 @@ impl WorldState {
                     keep.push(entry);
                 }
             }
-            db.unbonding = keep;
+            db.unbonding.replace_all(keep);
             return Ok(released);
         }
         self.with_db_unit(move |conn| Box::pin(process_unbonding_pg(conn, height)))
@@ -6827,10 +7665,23 @@ impl WorldState {
                     .insert(node_id.to_string(), wal_json.clone());
             }
             if let Ok(mut tx_guard) = self.tx_ctx.inner.try_lock() {
-                if let Some(AmbientTx::Memory(snapshot)) = tx_guard.as_mut() {
-                    snapshot
-                        .consensus_wal
-                        .insert(node_id.to_string(), wal_json.clone());
+                match tx_guard.as_mut() {
+                    Some(AmbientTx::Memory(snapshot)) => {
+                        snapshot
+                            .consensus_wal
+                            .insert(node_id.to_string(), wal_json.clone());
+                    }
+                    // Batch 35: same mirror for KV (was missing:
+                    // WAL is documented to survive speculative
+                    // rollbacks, but a KV rollback lost it). The
+                    // snapshot insert marks it dirty, so after
+                    // rollback the next persist writes it.
+                    Some(AmbientTx::Kv { snapshot, .. }) => {
+                        snapshot
+                            .consensus_wal
+                            .insert(node_id.to_string(), wal_json.clone());
+                    }
+                    _ => {}
                 }
             }
             return Ok(());
@@ -6914,9 +7765,9 @@ impl WorldState {
     ) -> Result<GovernanceProposalRecord, String> {
         let db = self.governance_mem()?;
         let mut db = db.lock().unwrap();
-        db.next_governance_proposal_id += 1;
+        *db.next_governance_proposal_id += 1;
         let record = GovernanceProposalRecord {
-            id: db.next_governance_proposal_id,
+            id: *db.next_governance_proposal_id,
             title: title.to_string(),
             description: description.to_string(),
             proposer: proposer.to_string(),
@@ -7023,8 +7874,8 @@ impl WorldState {
         {
             return Err("Voter has already voted on this proposal".to_string());
         }
-        db.next_governance_vote_id += 1;
-        let vote_id = db.next_governance_vote_id;
+        *db.next_governance_vote_id += 1;
+        let vote_id = *db.next_governance_vote_id;
         db.governance_votes.push(GovernanceVoteRecord {
             id: vote_id,
             proposal_id,
@@ -7458,7 +8309,7 @@ mod phase5_state_tests {
         assert!(state.persist_pending_op(&o).await.unwrap());
         assert!(!state.persist_pending_op(&o).await.unwrap());
         assert_eq!(state.load_pending_ops().await.unwrap().len(), 1);
-        let receipt = ModuleReceipt {
+        let receipt = crate::core::module_log::ModuleReceipt {
             op_id: o.id(),
             height: 4,
             index: 0,
@@ -8912,6 +9763,24 @@ mod gate4_supply_tests {
 mod batch27_kv_tests {
     use super::*;
 
+    /// Batch 35 tests: module-op fixture (same shape as the
+    /// phase5 helper, which lives in another test module).
+    fn op(nonce: u64) -> crate::core::module_log::ModuleOp {
+        crate::core::module_log::ModuleOp {
+            path: "/token/create".to_string(),
+            query: String::new(),
+            body: "{}".to_string(),
+            signer: "nusa1alice".to_string(),
+            pubkey: "0x00".to_string(),
+            nonce,
+            timestamp: 100,
+            signature: "0x00".to_string(),
+            chain_id: crate::core::nusa_tx::active_chain_id(),
+            pq_pubkey: None,
+            pq_signature: None,
+        }
+    }
+
     fn temp_kv_path(tag: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!(
@@ -9182,6 +10051,309 @@ mod batch27_kv_tests {
         assert_eq!(state.get_balance("nusa1user0042").await, Some(777));
         assert!(state.auth_nonce_claimed("nusa1user0042", 9).await.unwrap());
         drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_dirty_persist_encodes_only_changed_records() {
+        // Batch 35: persist CPU is O(changed), not O(state).
+        // 200 accounts on disk; touching one encodes one record.
+        let path = temp_kv_path("dirtyencode");
+        let state = WorldState::new_kv(&path).await.unwrap();
+        for i in 0..200 {
+            state
+                .create_account(format!("nusa1user{:04}", i), 1000 + i as u128)
+                .await;
+        }
+        state.persist_kv().await.unwrap();
+        let Backend::Kv(kv) = &state.backend else { panic!("kv backend") };
+        // Hold the gate so the background flusher cannot race
+        // the measured persists.
+        let _gate = kv.gate.clone().lock_owned().await;
+        assert_eq!(kv.persist_locked().unwrap(), 0, "no change = no writes");
+        assert_eq!(kv.last_encode_count(), 0, "no change = no encodes");
+        state.set_balance("nusa1user0042", 777).await;
+        assert_eq!(kv.persist_locked().unwrap(), 1, "one account = one write");
+        assert_eq!(
+            kv.last_encode_count(),
+            1,
+            "one changed account among 200 encodes exactly one record"
+        );
+        // Over-approximate mark (entry/get_mut with no actual
+        // change) encodes the touched record but writes nothing.
+        state.set_balance("nusa1user0042", 777).await;
+        assert_eq!(kv.persist_locked().unwrap(), 0);
+        assert_eq!(kv.last_encode_count(), 1);
+        drop(_gate);
+        drop(state);
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(state.get_balance("nusa1user0042").await, Some(777));
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_dirty_path_equivalent_to_full_scan() {
+        // Batch 35 equivalence oracle: after a varied mutation
+        // mix persisted through the dirty path, forcing the
+        // full encode+diff path must find nothing to write, the
+        // on-disk records must equal kv_encode_records exactly,
+        // and a reopen must reproduce the state hash.
+        let path = temp_kv_path("dirtyequiv");
+        let state = WorldState::new_kv(&path).await.unwrap();
+        state.create_account("nusa1alice".to_string(), 100_000).await;
+        state.create_account("nusa1bob".to_string(), 500).await;
+        state.persist_kv().await.unwrap();
+        state
+            .transfer_balance("nusa1alice", "nusa1bob", 1_234)
+            .await
+            .unwrap();
+        state
+            .save_module_state("token", &serde_json::json!({"v": 7}))
+            .await
+            .unwrap();
+        assert!(state.claim_auth_nonce("nusa1alice", 11).await.unwrap());
+        let o = op(3);
+        assert!(state.persist_pending_op(&o).await.unwrap());
+        let receipt = crate::core::module_log::ModuleReceipt {
+            op_id: o.id(),
+            height: 4,
+            index: 0,
+            success: true,
+            http_status: 200,
+            response: serde_json::json!({"ok": true}),
+        };
+        state
+            .persist_receipts(std::slice::from_ref(&o), &[receipt])
+            .await
+            .unwrap();
+        state
+            .save_consensus_wal("node-1", 4, 0, &serde_json::json!({"vote": 1}))
+            .await
+            .unwrap();
+        let proposal = state
+            .governance_insert_proposal("t", "d", "nusa1alice", 10, None, 1, 100)
+            .await
+            .unwrap();
+        state
+            .governance_record_vote(proposal.id, "nusa1bob", true, 2)
+            .await
+            .unwrap();
+        state
+            .validator_stake_apply("nusa1alice", 5_000, 1)
+            .await
+            .unwrap();
+        state
+            .validator_unstake_apply("nusa1alice", 2_000, 2, 10)
+            .await
+            .unwrap();
+        // Unbonding matures: vec shrinks via drain/replace_all,
+        // tail records must be deleted by the dirty path.
+        let released = state.process_unbonding(1_000).await.unwrap();
+        assert_eq!(released.len(), 1);
+        state.persist_kv().await.unwrap();
+        let hash = state.module_state_hash().await.unwrap();
+        let Backend::Kv(kv) = &state.backend else { panic!("kv backend") };
+        let _gate = kv.gate.clone().lock_owned().await;
+        // On-disk records == full encode of RAM, byte for byte.
+        {
+            let db = kv.db.lock().unwrap();
+            let expected = kv_encode_records(&db).unwrap();
+            let rows = kv.store.scan_prefix(b"rec/").unwrap();
+            let on_disk: BTreeMap<String, Vec<u8>> = rows
+                .into_iter()
+                .map(|(k, v)| (String::from_utf8(k).unwrap(), v))
+                .collect();
+            assert_eq!(on_disk, expected, "dirty path wrote != full encode");
+        }
+        // Forcing the full path now writes nothing.
+        kv.db.lock().unwrap().full_dirty = true;
+        assert_eq!(
+            kv.persist_locked().unwrap(),
+            0,
+            "full scan after dirty persist must be a no-op"
+        );
+        assert!(kv.last_encode_count() > 5, "full path really encoded all");
+        drop(_gate);
+        drop(state);
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(state.module_state_hash().await.unwrap(), hash);
+        assert!(state.load_pending_ops().await.unwrap().is_empty());
+        assert!(state.load_receipt(&o.id()).await.unwrap().is_some());
+        assert_eq!(
+            state.load_consensus_wal("node-1").await.unwrap(),
+            Some(serde_json::json!({"vote": 1}))
+        );
+        assert_eq!(state.governance_proposals(None).await.unwrap().len(), 1);
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_rollback_savepoint_and_wal_pending_survival() {
+        // Batch 35: dirty sets roll back with the snapshot clone;
+        // WAL + newly admitted pending ops mirror into the KV
+        // ambient snapshot (was missing) and survive rollback
+        // durably.
+        let path = temp_kv_path("dirtyrollback");
+        let state = WorldState::new_kv(&path).await.unwrap();
+        state.create_account("nusa1alice".to_string(), 1_000).await;
+        state.persist_kv().await.unwrap();
+        // Ambient tx: balance change rolls back, WAL + pending
+        // op admitted inside survive.
+        state.begin_ambient_tx().await.unwrap();
+        state.set_balance("nusa1alice", 5).await;
+        state
+            .save_consensus_wal("node-1", 9, 1, &serde_json::json!({"v": 9}))
+            .await
+            .unwrap();
+        let o = op(5);
+        assert!(state.persist_pending_op(&o).await.unwrap());
+        state.rollback_ambient_tx().await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(1_000));
+        state.persist_kv().await.unwrap();
+        // Op savepoint rollback: mutation + dirty mark revert.
+        let sp = state.begin_op_savepoint().await.unwrap();
+        state.set_balance("nusa1alice", 7).await;
+        state.rollback_op_savepoint(sp).await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(1_000));
+        // Op savepoint release persists.
+        let sp = state.begin_op_savepoint().await.unwrap();
+        state.set_balance("nusa1alice", 1_500).await;
+        state.release_op_savepoint(sp).await.unwrap();
+        drop(state);
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(1_500));
+        assert_eq!(
+            state.load_consensus_wal("node-1").await.unwrap(),
+            Some(serde_json::json!({"v": 9})),
+            "WAL survived KV ambient rollback + restart"
+        );
+        let pending = state.load_pending_ops().await.unwrap();
+        assert_eq!(pending.len(), 1, "pending op survived rollback + restart");
+        assert_eq!(pending[0].id(), o.id());
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_restore_and_import_delete_stale_records() {
+        // Batch 35 fail-closed paths: snapshot restore (full
+        // scan) and snapshot import (replace_all tombstones)
+        // must delete records absent from the incoming state,
+        // not resurrect them on reopen.
+        let path = temp_kv_path("dirtystale");
+        let state = WorldState::new_kv(&path).await.unwrap();
+        state.create_account("nusa1alice".to_string(), 1_000).await;
+        state.persist_kv().await.unwrap();
+        let snap = state.snapshot_state().await.unwrap();
+        let hash_before = state.module_state_hash().await.unwrap();
+        state.create_account("nusa1mallory".to_string(), 9_999).await;
+        state
+            .save_module_state("evil", &serde_json::json!({"x": 1}))
+            .await
+            .unwrap();
+        state.persist_kv().await.unwrap();
+        state.restore_state(&snap).await.unwrap();
+        assert_eq!(state.get_balance("nusa1mallory").await, None);
+        drop(state);
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(
+            state.get_balance("nusa1mallory").await,
+            None,
+            "restored-away account must not resurrect from disk"
+        );
+        assert_eq!(state.load_module_state("evil").await.unwrap(), None);
+        assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+
+        // Import onto a non-empty KV state.
+        let src = WorldState::new_in_memory();
+        src.create_account("nusa1alice".to_string(), 12_000).await;
+        let exported = src.export_state_snapshot(Vec::new()).await.unwrap();
+        let path = temp_kv_path("dirtyimport");
+        let dst = WorldState::new_kv(&path).await.unwrap();
+        dst.create_account("nusa1mallory".to_string(), 9_999).await;
+        dst.persist_kv().await.unwrap();
+        dst.import_state_snapshot(&exported).await.unwrap();
+        assert_eq!(dst.get_balance("nusa1mallory").await, None);
+        drop(dst);
+        let dst = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(
+            dst.get_balance("nusa1mallory").await,
+            None,
+            "imported-over account must not resurrect from disk"
+        );
+        assert_eq!(dst.get_balance("nusa1alice").await, Some(12_000));
+        drop(dst);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn kv_persist_error_keeps_dirty_for_retry() {
+        // Batch 35: a failed batch write must not clear dirty
+        // marks or advance last_persisted; the retry writes
+        // exactly the same diff.
+        use crate::core::kv_store::KvStore as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct FlakyStore {
+            inner: Arc<dyn crate::core::kv_store::KvStore>,
+            fail: AtomicBool,
+        }
+        impl crate::core::kv_store::KvStore for FlakyStore {
+            fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+                self.inner.get(key)
+            }
+            fn write_batch(
+                &self,
+                batch: &crate::core::kv_store::KvBatch,
+            ) -> Result<(), String> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err("injected write failure".to_string());
+                }
+                self.inner.write_batch(batch)
+            }
+            fn scan_prefix(
+                &self,
+                prefix: &[u8],
+            ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+                self.inner.scan_prefix(prefix)
+            }
+            fn backend_name(&self) -> &'static str {
+                "flaky-test"
+            }
+        }
+        let path = temp_kv_path("dirtyretry");
+        let store = Arc::new(FlakyStore {
+            inner: crate::core::kv_store::open_kv_store(&path).unwrap(),
+            fail: AtomicBool::new(true),
+        });
+        let mut db = MemoryDb::default();
+        db.accounts.insert(
+            "nusa1alice".to_string(),
+            MemAccount { balance: 42, nonce: 0, sequence: 0 },
+        );
+        let kv = KvBackend {
+            db: Arc::new(Mutex::new(db)),
+            store: store.clone(),
+            last_persisted: Mutex::new(HashMap::new()),
+            legacy_col_keys: Mutex::new(Vec::new()),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            last_encode_count: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert!(kv.persist_locked().is_err());
+        store.fail.store(false, Ordering::SeqCst);
+        assert_eq!(
+            kv.persist_locked().unwrap(),
+            1,
+            "retry after write failure writes the retained dirty record"
+        );
+        assert_eq!(kv.persist_locked().unwrap(), 0, "then clean");
+        let rows = store.scan_prefix(b"rec/accounts/").unwrap();
+        assert_eq!(rows.len(), 1);
+        drop(kv);
+        drop(store);
         let _ = std::fs::remove_file(&path);
     }
 
