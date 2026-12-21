@@ -477,6 +477,14 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         return body_field(body_json, "proposer");
     }
 
+    // Batch 19: replicated wasm deploy — a named deployer (the
+    // account charged the deploy fee) must be the signer, so a
+    // proposer cannot replicate a fee charge against someone
+    // else. Absent deployer = fee falls back to the signer.
+    if p == "wasm/deploy" {
+        return body_field(body_json, "deployer");
+    }
+
     if p == "nft/mint" {
         return body_field(body_json, "creator").or_else(|| body_field(body_json, "owner"));
     }

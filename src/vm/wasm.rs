@@ -276,18 +276,44 @@ impl WasmVM {
         self.gas_limit
     }
 
-    pub fn deploy_contract(&mut self, code: Vec<u8>) -> String {
-        // Next free numeric suffix, not `instances.len()`: after a
-        // restore/load with id gaps, len() could name a live
-        // contract and silently overwrite its code.
-        let next = self
-            .instances
-            .keys()
-            .filter_map(|id| id.strip_prefix("wasm_").and_then(|n| n.parse::<u64>().ok()))
-            .max()
-            .map(|max| max + 1)
-            .unwrap_or(0);
-        let contract_id = format!("wasm_{next}");
+    /// Batch 19: deterministic content-addressed contract id.
+    /// Deploy is a replicated module op, so every replica must
+    /// derive the same id from the same payload regardless of
+    /// local deploy history (the old `wasm_{counter}` id diverged
+    /// whenever nodes had different local registries). Legacy
+    /// counter ids in restored snapshots keep working; they just
+    /// never collide with a content id in practice, and
+    /// `deploy_contract_checked` rejects the crafted-collision
+    /// case instead of overwriting.
+    pub fn contract_id_for_code(code: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"nusa-wasm-contract:v1");
+        h.update((code.len() as u64).to_be_bytes());
+        h.update(code);
+        format!("wasm_{:x}", h.finalize())
+    }
+
+    /// Deploy, returning `(contract_id, already_existed)`.
+    /// Re-deploying identical bytecode is idempotent: same id,
+    /// storage preserved, nothing changes — so a duplicate op
+    /// (fresh nonce, same code) converges on every replica. An
+    /// existing *different* contract under the derived id
+    /// (crafted legacy snapshot / hash collision) is rejected,
+    /// never overwritten.
+    pub fn deploy_contract_checked(
+        &mut self,
+        code: Vec<u8>,
+    ) -> Result<(String, bool), String> {
+        let contract_id = Self::contract_id_for_code(&code);
+        if let Some(existing) = self.instances.get(&contract_id) {
+            if *existing == code {
+                return Ok((contract_id, true));
+            }
+            return Err(format!(
+                "contract id {contract_id} already exists with different bytecode"
+            ));
+        }
         // A fresh contract starts with empty storage even if a
         // restored snapshot carried an orphan entry for this id.
         self.storage.remove(&contract_id);
@@ -301,7 +327,23 @@ impl WasmVM {
             format!("kzg_{}...", &hex_commit[..hex_commit.len().min(12)])
         };
         println!("📦 WASM contract deployed: {} ({})", contract_id, commit_preview);
-        contract_id
+        Ok((contract_id, false))
+    }
+
+    /// Legacy infallible wrapper (local `/v1/wasm` route, tests).
+    /// On the crafted-collision error it returns the derived id
+    /// without storing — callers that persist must use
+    /// `deploy_contract_checked` so they never record bytecode
+    /// the VM refused.
+    pub fn deploy_contract(&mut self, code: Vec<u8>) -> String {
+        match self.deploy_contract_checked(code.clone()) {
+            Ok((id, _)) => id,
+            Err(_) => Self::contract_id_for_code(&code),
+        }
+    }
+
+    pub fn has_contract(&self, contract_id: &str) -> bool {
+        self.instances.contains_key(contract_id)
     }
 
     pub fn load_contract(&mut self, contract_id: String, code: Vec<u8>, commitment: Vec<u8>) {
@@ -1603,11 +1645,27 @@ mod tests {
     #[test]
     fn deploy_id_never_overwrites_live_contract() {
         let mut vm = WasmVM::new(1_000_000);
-        // Gap: only wasm_5 exists (e.g. after loading a subset).
+        // Legacy counter id exists (restored snapshot); a new
+        // deploy gets its content id and leaves it untouched.
         vm.load_contract("wasm_5".into(), storage_module(&set_body()), vec![]);
-        let cid = vm.deploy_contract(storage_module(&get_byte_body()));
-        assert_eq!(cid, "wasm_6");
+        let code = storage_module(&get_byte_body());
+        let cid = vm.deploy_contract(code.clone());
+        assert_eq!(cid, WasmVM::contract_id_for_code(&code));
+        assert_ne!(cid, "wasm_5");
         assert_eq!(vm.get_contract_count(), 2);
+        // Duplicate deploy is idempotent (same id, no new entry),
+        // and a crafted different-code collision is rejected.
+        let (dup, existed) = vm.deploy_contract_checked(code).unwrap();
+        assert_eq!(dup, cid);
+        assert!(existed);
+        assert_eq!(vm.get_contract_count(), 2);
+        let evil = storage_module(&set_body());
+        vm.load_contract(
+            WasmVM::contract_id_for_code(&evil),
+            storage_module(&get_byte_body()),
+            vec![],
+        );
+        assert!(vm.deploy_contract_checked(evil).is_err());
     }
 
     #[test]

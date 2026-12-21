@@ -74,15 +74,25 @@
 //! snapshot is persisted under module `"shielded"` and escrow
 //! moves through account balances, so deposit/withdraw replicate
 //! like other modules) — all signed mutating endpoints under those
-//! prefixes. Excluded, still executed locally under phase 3 auth
-//! only: `wasm/`, `v1/wasm/`, `v1/contract/`, `zkvm/` —
-//! their state is not part of the replicated module snapshots
-//! (wasm bytecode lives in a separate table; since batch 16
-//! per-contract host storage persists node-locally in
-//! `module_state` under keys excluded from the state hash, zkvm
-//! execute/prove/verify/compress are stateless apart from
-//! counters), so replicating the requests
-//! would not replicate their state and is not claimed.
+//! prefixes. Batch 19 adds exactly `wasm/deploy` and
+//! `wasm/execute`: the registry (bytecode + host storage)
+//! persists in `module_state` under `wasm-rpc-registry`, now
+//! bound into the state hash, contract ids are content-derived,
+//! and duplicate deploys are idempotent, so replicas applying
+//! the same log converge on identical registry + hash. Note the
+//! module-op body cap (256 KiB) bounds replicated deploy
+//! payloads below the 512 KiB bytecode cap: oversize deploys
+//! are rejected deterministically at admission/verification on
+//! every node rather than executed locally. Excluded, still
+//! executed locally under phase 3 auth only: `wasm/call`
+//! (read-only, writes discarded), `v1/wasm/`, `v1/contract/`,
+//! `zkvm/` — their state is not part of the replicated module
+//! snapshots (`v1/wasm` bytecode lives in a separate table with
+//! node-local storage, `v1/contract` is a file-backed registry
+//! outside the ambient transaction, zkvm execute/prove/verify/
+//! compress are stateless apart from counters), so replicating
+//! those requests would not replicate their state and is not
+//! claimed.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -310,6 +320,8 @@ pub fn affected_modules_for_path(path: &str) -> &'static [&'static str] {
         &["shielded"]
     } else if trimmed.starts_with("private-contracts/") {
         &["private-contracts"]
+    } else if trimmed == "wasm/deploy" || trimmed == "wasm/execute" {
+        &[crate::core::state::WASM_RPC_REGISTRY_STATE_KEY]
     } else {
         &[]
     }
@@ -338,6 +350,11 @@ pub fn is_replicated_path(path: &str) -> bool {
         .trim_end_matches('/');
     if p == "bridge/fee/estimate" {
         return false; // read-only estimate, unprotected in phase 3 too
+    }
+    // Batch 19: only the two state-mutating /wasm endpoints
+    // replicate; wasm/call is read-only and stays local.
+    if p == "wasm/deploy" || p == "wasm/execute" {
+        return true;
     }
     const PREFIXES: &[&str] = &[
         "token/",
@@ -2875,11 +2892,15 @@ mod tests {
             "/validator/unsuspend",
             "/shielded/deposit",
             "/shielded/withdraw",
+            "/wasm/deploy",
+            "/wasm/execute",
         ] {
             assert!(is_replicated_path(p), "{p}");
         }
         for p in [
-            "/wasm/deploy",
+            "/wasm/call",
+            "/wasm/contracts",
+            "/v1/wasm/deploy",
             "/v1/wasm/execute",
             "/v1/contract/call",
             "/privacy/tx/create",

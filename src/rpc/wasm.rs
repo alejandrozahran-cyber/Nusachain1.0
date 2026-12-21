@@ -89,16 +89,17 @@ impl WasmRpc {
         }
     }
 
-    /// Deploy a new WASM contract
-    pub async fn deploy_contract(&self, code_hex: String) -> Result<serde_json::Value, String> {
-        // Decode hex string to bytes
-        let code = hex::decode(&code_hex)
+    /// Decode + validate a deploy payload (hex or base64, size
+    /// cap, magic) without mutating anything. Shared by the
+    /// deploy itself and the route's pre-fee duplicate check, so
+    /// an invalid payload is rejected before any fee is charged
+    /// and a duplicate is never charged twice.
+    pub fn decode_deploy_code(code_hex: &str) -> Result<Vec<u8>, String> {
+        let code = hex::decode(code_hex)
             .or_else(|_| {
-                // Try base64 if hex fails
-                base64::decode(&code_hex)
+                base64::decode(code_hex)
                     .map_err(|_| "Invalid code encoding (expected hex or base64)".to_string())
             })?;
-
         if code.len() < 4 {
             return Err("WASM code too small (minimum 4 bytes)".to_string());
         }
@@ -109,17 +110,47 @@ impl WasmRpc {
                 MAX_WASM_BYTECODE_BYTES
             ));
         }
-
-        // Check WASM magic number (0x00 0x61 0x73 0x6d)
         if &code[0..4] != b"\x00asm" {
             return Err("Invalid WASM magic number".to_string());
         }
+        Ok(code)
+    }
 
+    /// `(contract_id, already_deployed)` for a payload, without
+    /// mutating. The id is content-derived (batch 19), so this
+    /// is identical on every replica.
+    pub async fn deploy_preview(&self, code_hex: &str) -> Result<(String, bool), String> {
+        let code = Self::decode_deploy_code(code_hex)?;
+        let id = WasmVM::contract_id_for_code(&code);
+        let vm = self.vm.read().await;
+        Ok((id.clone(), vm.has_contract(&id)))
+    }
+
+    /// Current registry snapshot (rollback restore hook / tests).
+    pub async fn registry_snapshot(&self) -> serde_json::Value {
+        self.vm.read().await.registry_snapshot()
+    }
+
+    /// Replace the in-memory registry from a snapshot value
+    /// WITHOUT persisting (speculative-execution rollback: the
+    /// DB row already holds / will roll back to this state).
+    pub async fn restore_from_snapshot(&self, v: &serde_json::Value) -> Result<(), String> {
+        self.vm.write().await.restore_registry(v)
+    }
+
+    /// Deploy a new WASM contract. Batch 19: replicated module
+    /// op (`wasm/deploy`); deterministic content id, duplicate
+    /// deploy idempotent (`already_deployed: true`, storage and
+    /// registry untouched).
+    pub async fn deploy_contract(&self, code_hex: String) -> Result<serde_json::Value, String> {
+        let code = Self::decode_deploy_code(&code_hex)?;
         let mut vm = self.vm.write().await;
-        let contract_id = vm.deploy_contract(code);
-        if let Err(e) = self.persist_locked(&vm).await {
-            vm.remove_contract(&contract_id);
-            return Err(format!("failed to persist WASM contract deploy: {e}"));
+        let (contract_id, already_deployed) = vm.deploy_contract_checked(code)?;
+        if !already_deployed {
+            if let Err(e) = self.persist_locked(&vm).await {
+                vm.remove_contract(&contract_id);
+                return Err(format!("failed to persist WASM contract deploy: {e}"));
+            }
         }
 
         let commitment = vm.get_contract_commitment(&contract_id)
@@ -130,7 +161,12 @@ impl WasmRpc {
             "success": true,
             "contract_id": contract_id,
             "commitment": commitment,
-            "message": "WASM contract deployed successfully"
+            "already_deployed": already_deployed,
+            "message": if already_deployed {
+                "WASM contract already deployed (idempotent)"
+            } else {
+                "WASM contract deployed successfully"
+            }
         }))
     }
 
@@ -479,7 +515,7 @@ mod tests {
             .unwrap();
         let trap_id = trap["contract_id"].as_str().unwrap().to_string();
         assert!(rpc2
-            .execute_contract(trap_id, "run".into(), None)
+            .execute_contract(trap_id.clone(), "run".into(), None)
             .await
             .is_err());
         let snap = state
@@ -487,15 +523,225 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            snap["contracts"][1]["storage"],
-            json!([]),
-            "trap writes roll back"
-        );
+        let storage_of = |id: &str| {
+            snap["contracts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["contract_id"] == id)
+                .unwrap()["storage"]
+                .clone()
+        };
+        assert_eq!(storage_of(&trap_id), json!([]), "trap writes roll back");
         // First contract's storage untouched by the second.
         assert_eq!(
-            snap["contracts"][0]["storage"],
+            storage_of(&cid),
             json!([[hex::encode(b"counter"), hex::encode(b"abc")]])
         );
+    }
+
+    // ---- Batch 19: replicated deploy/execute convergence ----
+
+    fn signed_op(path: &str, body: String, seed: u8, nonce: u64) -> crate::core::module_log::ModuleOp {
+        use crate::core::{auth, module_log::ModuleOp};
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let headers: std::collections::HashMap<String, String> =
+            auth::sign_request(&key, "POST", path, body.as_bytes(), nonce, 1_700_000_000)
+                .into_iter()
+                .collect();
+        ModuleOp {
+            path: path.to_string(),
+            query: String::new(),
+            body,
+            signer: headers[auth::HEADER_SIGNER].clone(),
+            pubkey: headers[auth::HEADER_PUBKEY].clone(),
+            nonce,
+            timestamp: 1_700_000_000,
+            signature: headers[auth::HEADER_SIGNATURE].clone(),
+            chain_id: crate::core::nusa_tx::active_chain_id(),
+            pq_pubkey: None,
+            pq_signature: None,
+        }
+    }
+
+    /// Loopback-equivalent dispatch: route the op body to this
+    /// replica's WasmRpc exactly as the warp handler does.
+    fn dispatch_for(rpc: WasmRpc) -> crate::core::module_log::ModuleDispatch {
+        Arc::new(move |op, _ts| {
+            let rpc = rpc.clone();
+            Box::pin(async move {
+                let body: serde_json::Value =
+                    serde_json::from_str(&op.body).unwrap_or(json!({}));
+                let result = match op.path.as_str() {
+                    "/wasm/deploy" => {
+                        rpc.deploy_contract(
+                            body["code"].as_str().unwrap_or_default().to_string(),
+                        )
+                        .await
+                    }
+                    "/wasm/execute" => {
+                        rpc.execute_contract(
+                            body["contract_id"].as_str().unwrap_or_default().to_string(),
+                            body["method"].as_str().unwrap_or("run").to_string(),
+                            body["params"].as_str().map(|s| s.to_string()),
+                        )
+                        .await
+                    }
+                    other => Err(format!("unexpected path {other}")),
+                };
+                Ok(match result {
+                    Ok(v) => (200, v),
+                    Err(e) => (400, json!({"success": false, "error": e})),
+                })
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn replicated_deploy_execute_two_replicas_converge() {
+        use crate::core::module_log::execute_module_ops;
+        use crate::vm::wasm::test_support::*;
+        let code_hex = hex::encode(storage_module(&set_body()));
+        let deploy = signed_op(
+            "/wasm/deploy",
+            json!({"code": code_hex}).to_string(),
+            42,
+            1,
+        );
+        // Two independent replicas, same log.
+        let mut hashes = Vec::new();
+        let mut registries = Vec::new();
+        for _ in 0..2 {
+            let state = Arc::new(WorldState::new_in_memory());
+            let rpc = WasmRpc::with_state(1_000_000, state.clone());
+            let dispatch = dispatch_for(rpc.clone());
+            let receipts = execute_module_ops(
+                &state,
+                &dispatch,
+                std::slice::from_ref(&deploy),
+                1,
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+            assert!(receipts[0].success, "{:?}", receipts[0].response);
+            let cid = receipts[0].response["contract_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                cid,
+                WasmVM::contract_id_for_code(&storage_module(&set_body())),
+                "id derived from payload, not local history"
+            );
+            // Execute (storage write) replicates too.
+            let exec = signed_op(
+                "/wasm/execute",
+                json!({"contract_id": cid, "method": "run"}).to_string(),
+                42,
+                2,
+            );
+            let receipts = execute_module_ops(&state, &dispatch, &[exec], 2, 1_700_000_060)
+                .await
+                .unwrap();
+            assert!(receipts[0].success, "{:?}", receipts[0].response);
+            registries.push(rpc.registry_snapshot().await);
+            hashes.push(state.module_state_hash().await.unwrap());
+
+            // Restart persistence: fresh RPC over same state.
+            let rpc2 = WasmRpc::with_state(1_000_000, state.clone());
+            assert_eq!(rpc2.load_persisted().await.unwrap(), 1);
+            assert_eq!(rpc2.registry_snapshot().await, registries[0]);
+        }
+        assert_eq!(registries[0], registries[1], "identical registry");
+        assert_eq!(hashes[0], hashes[1], "identical module_state_hash");
+        assert_eq!(
+            registries[0]["contracts"][0]["storage"],
+            json!([[hex::encode(b"counter"), hex::encode(b"abc")]]),
+            "execute storage replicated"
+        );
+    }
+
+    #[tokio::test]
+    async fn replicated_deploy_tamper_duplicate_and_unauthorized() {
+        use crate::core::module_log::execute_module_ops;
+        use crate::vm::wasm::test_support::*;
+        let code_hex = hex::encode(storage_module(&set_body()));
+        let state = Arc::new(WorldState::new_in_memory());
+        let rpc = WasmRpc::with_state(1_000_000, state.clone());
+        let dispatch = dispatch_for(rpc.clone());
+
+        // Tampered payload after signing: verification fails,
+        // nothing deploys.
+        let mut tampered = signed_op("/wasm/deploy", json!({"code": code_hex}).to_string(), 7, 1);
+        tampered.body = json!({"code": hex::encode(storage_module(&get_byte_body()))}).to_string();
+        let receipts = execute_module_ops(&state, &dispatch, &[tampered], 1, 1_700_000_000)
+            .await
+            .unwrap();
+        assert!(!receipts[0].success);
+        assert_eq!(rpc.list_contracts().await.unwrap()["total_contracts"], 0);
+
+        // Unauthorized: named deployer != signer is rejected at
+        // op verification (fee cannot be charged to another).
+        let evil = signed_op(
+            "/wasm/deploy",
+            json!({"code": code_hex, "deployer": "nusa1victim", "fee": "100"}).to_string(),
+            7,
+            2,
+        );
+        assert!(evil.verify(None).is_err(), "deployer binding must reject");
+
+        // Honest deploy, then duplicate with fresh nonce:
+        // idempotent, same id, still one contract.
+        let deploy = signed_op("/wasm/deploy", json!({"code": code_hex}).to_string(), 7, 3);
+        let r = execute_module_ops(&state, &dispatch, &[deploy.clone()], 2, 1_700_000_000)
+            .await
+            .unwrap();
+        assert!(r[0].success);
+        assert_eq!(r[0].response["already_deployed"], false);
+        let dup = signed_op("/wasm/deploy", json!({"code": code_hex}).to_string(), 9, 1);
+        let r = execute_module_ops(&state, &dispatch, &[dup], 3, 1_700_000_000)
+            .await
+            .unwrap();
+        assert!(r[0].success, "{:?}", r[0].response);
+        assert_eq!(r[0].response["already_deployed"], true);
+        assert_eq!(
+            r[0].response["contract_id"],
+            json!(WasmVM::contract_id_for_code(&storage_module(&set_body())))
+        );
+        assert_eq!(rpc.list_contracts().await.unwrap()["total_contracts"], 1);
+
+        // Exact replay (same signer+nonce) cannot double-execute.
+        let r = execute_module_ops(&state, &dispatch, &[deploy], 4, 1_700_000_000)
+            .await
+            .unwrap();
+        assert!(!r[0].success, "replayed nonce rejected");
+        assert_eq!(rpc.list_contracts().await.unwrap()["total_contracts"], 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_registry_loads_and_new_deploy_coexists() {
+        use crate::vm::wasm::test_support::*;
+        let state = Arc::new(WorldState::new_in_memory());
+        // Pre-batch-19 local registry with a counter id.
+        let legacy = json!({"v": 1, "contracts": [{
+            "contract_id": "wasm_5",
+            "code_hex": hex::encode(storage_module(&set_body())),
+            "commitment_hex": "",
+            "storage": [[hex::encode(b"counter"), hex::encode(b"abc")]],
+        }]});
+        state
+            .save_module_state(WASM_RPC_REGISTRY_KEY, &legacy)
+            .await
+            .unwrap();
+        let rpc = WasmRpc::with_state(1_000_000, state.clone());
+        assert_eq!(rpc.load_persisted().await.unwrap(), 1, "legacy loads");
+        let deployed = rpc
+            .deploy_contract(hex::encode(storage_module(&get_byte_body())))
+            .await
+            .unwrap();
+        assert_ne!(deployed["contract_id"], "wasm_5");
+        assert_eq!(rpc.list_contracts().await.unwrap()["total_contracts"], 2);
+        assert!(rpc.get_contract("wasm_5".into()).await.is_ok());
     }
 }

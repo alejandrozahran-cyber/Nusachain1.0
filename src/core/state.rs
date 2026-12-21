@@ -81,17 +81,24 @@ pub const UBI_CLAIM_AMOUNT: u128 = 5 * NUSA_UNIT;
 pub const UBI_COOLDOWN_SECS: i64 = 86_400;
 pub const TOKENOMICS_STATE_KEY: &str = "system:tokenomics";
 pub const UBI_STATE_KEY: &str = "system:ubi";
-/// `module_state` keys for the local-only WASM routes (batch 16):
-/// `/v1/wasm` host storage and the `/wasm` registry (bytecode +
-/// storage). These routes are excluded from replication, so
-/// their rows are node-local and MUST stay out of
-/// `module_state_hash` — otherwise a local contract write would
-/// look like replicated-state divergence to other validators
-/// (same reason auth nonces are excluded).
+/// `module_state` key for the local-only `/v1/wasm` host storage
+/// (batch 16). That route is excluded from replication, so its
+/// row is node-local and MUST stay out of `module_state_hash` —
+/// otherwise a local contract write would look like
+/// replicated-state divergence to other validators (same reason
+/// auth nonces are excluded).
 pub const WASM_STORAGE_STATE_KEY: &str = "wasm-storage";
+/// `module_state` key for the `/wasm` registry (bytecode +
+/// commitment + host storage). Batch 19: `wasm/deploy` and
+/// `wasm/execute` are replicated module ops, so this row IS
+/// replicated state and is bound into `module_state_hash` like
+/// every other module snapshot. Legacy registries written by
+/// pre-batch-19 local deploys still load, but validators must
+/// start from an identical registry (state-sync snapshot) or
+/// the prev-state-hash check will — correctly — flag the
+/// divergence instead of silently forking contract state.
 pub const WASM_RPC_REGISTRY_STATE_KEY: &str = "wasm-rpc-registry";
-pub const LOCAL_ONLY_MODULE_STATE_KEYS: &[&str] =
-    &[WASM_STORAGE_STATE_KEY, WASM_RPC_REGISTRY_STATE_KEY];
+pub const LOCAL_ONLY_MODULE_STATE_KEYS: &[&str] = &[WASM_STORAGE_STATE_KEY];
 
 /// Overflow-safe percentage `(amount * pct) / 100`.
 pub fn pct_of(amount: u128, pct: u128) -> u128 {
@@ -7404,9 +7411,10 @@ mod gate4_supply_tests {
     }
     #[tokio::test]
     async fn module_state_hash_excludes_local_only_wasm_rows() {
-        // Batch 16: /v1/wasm host storage + /wasm registry rows
-        // are node-local; they must not move the replicated
-        // state hash, while a replicated module row must.
+        // Batch 16/19: /v1/wasm host storage is node-local and
+        // must not move the replicated state hash; the /wasm
+        // registry row is replicated since batch 19 and MUST
+        // move it (checked below), like any module row.
         let state = WorldState::new_in_memory();
         let hash_before = state.module_state_hash().await.unwrap();
         for key in LOCAL_ONLY_MODULE_STATE_KEYS {
@@ -7416,6 +7424,18 @@ mod gate4_supply_tests {
                 .unwrap();
         }
         assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
+        state
+            .save_module_state(
+                WASM_RPC_REGISTRY_STATE_KEY,
+                &serde_json::json!({"v": 1, "contracts": []}),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            state.module_state_hash().await.unwrap(),
+            hash_before,
+            "replicated wasm registry must be bound into the state hash"
+        );
         state
             .save_module_state("token", &serde_json::json!({"v": 1}))
             .await

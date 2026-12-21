@@ -353,6 +353,16 @@ impl RpcServer {
                 let mut req = client
                     .post(&url)
                     .header("x-nusa-internal", secret)
+                    // Batch 19: forward the op's verified signer
+                    // so handlers that fall back to it (wasm
+                    // deploy fee payer, ubi claim, stablecoin
+                    // liquidator) behave at replicated execution
+                    // exactly as at local admission. Safe: this
+                    // header is only trusted together with the
+                    // per-process internal secret above; external
+                    // requests still go through signature
+                    // verification against this signer.
+                    .header("x-nusa-signer", op.signer.clone())
                     .header("content-type", "application/json")
                     .body(op.body.clone());
                 if let Some(key) = api_key {
@@ -1829,6 +1839,19 @@ impl RpcServer {
             .restore(private_v)
             .map_err(|e| format!("rollback restore private-contracts failed: {}", e))?;
 
+        // Batch 19: the /wasm registry is replicated state; a
+        // speculative deploy/execute must roll back in memory
+        // too, not just in the DB transaction. Absent row =
+        // empty registry (nothing was ever deployed/persisted).
+        let wasm_v = match by_name.remove(crate::rpc::wasm::WASM_RPC_REGISTRY_KEY) {
+            Some(v) => v,
+            None => serde_json::json!({"v": 1, "contracts": []}),
+        };
+        self.wasm_rpc
+            .restore_from_snapshot(&wasm_v)
+            .await
+            .map_err(|e| format!("rollback restore wasm-rpc-registry failed: {}", e))?;
+
         self.clear_dirty_modules();
         Ok(())
     }
@@ -2056,7 +2079,18 @@ impl RpcServer {
                         }
                     }
                     let mut vm = wasm_vm.lock().await;
-                    let contract_id = vm.deploy_contract(bytecode.clone());
+                    // Batch 19: content-derived id; reject the
+                    // crafted-collision case instead of persisting
+                    // bytecode the VM refused to store.
+                    let contract_id = match vm.deploy_contract_checked(bytecode.clone()) {
+                        Ok((id, _already)) => id,
+                        Err(e) => {
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": e})),
+                                warp::http::StatusCode::CONFLICT,
+                            ));
+                        }
+                    };
                     let commitment_bytes = vm
                         .get_contract_commitment(&contract_id)
                         .map(|bytes| bytes.to_vec())
@@ -4036,25 +4070,39 @@ impl RpcServer {
             .and_then(move |signer_hdr: Option<String>, req: WasmDeployRequest| {
                 let server = server_wasm_deploy.clone();
                 async move {
-                    if let Some(fee_str) = req.fee.as_deref() {
-                        match fee_str.trim().parse::<u128>() {
-                            Ok(fee) if fee > 0 => {
-                                let deployer = req
-                                    .deployer
-                                    .as_deref()
-                                    .or(signer_hdr.as_deref())
-                                    .unwrap_or("");
-                                if deployer.is_empty() {
-                                    return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "deployer address required when fee > 0"})));
-                                }
-                                if let Err(e) = server.state.apply_contract_deploy_fee(deployer, fee).await {
-                                    return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": e})));
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(_) => {
-                                return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "invalid deploy fee"})));
-                            }
+                    // Batch 19: validate + duplicate-check BEFORE
+                    // charging any deploy fee. Invalid payloads
+                    // and idempotent re-deploys are never charged,
+                    // identically on every replica.
+                    let already_deployed = match server.wasm_rpc.deploy_preview(&req.code).await {
+                        Ok((_id, already)) => already,
+                        Err(e) => {
+                            return Ok::<_, warp::Rejection>(warp::reply::json(
+                                &serde_json::json!({"success": false, "error": e}),
+                            ));
+                        }
+                    };
+                    if !already_deployed {
+                        if let Some(fee_str) = req.fee.as_deref() {
+                          match fee_str.trim().parse::<u128>() {
+                              Ok(fee) if fee > 0 => {
+                                  let deployer = req
+                                      .deployer
+                                      .as_deref()
+                                      .or(signer_hdr.as_deref())
+                                      .unwrap_or("");
+                                  if deployer.is_empty() {
+                                      return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "deployer address required when fee > 0"})));
+                                  }
+                                  if let Err(e) = server.state.apply_contract_deploy_fee(deployer, fee).await {
+                                      return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": e})));
+                                  }
+                              }
+                              Ok(_) => {}
+                              Err(_) => {
+                                  return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "invalid deploy fee"})));
+                              }
+                          }
                         }
                     }
                     match server.wasm_rpc.deploy_contract(req.code).await {
@@ -5011,12 +5059,15 @@ pub(crate) fn needs_local_mutation_guard(
         return true;
     }
     let trimmed = path.trim_start_matches('/');
-    trimmed == "wasm/deploy"
-        || trimmed == "v1/wasm/deploy"
-        // Batch 16: executes commit per-contract host storage to
-        // module_state, so they are local mutations now, not
+    // Batch 19: wasm/deploy + wasm/execute are replicated module
+    // ops — in consensus mode admission must NOT hold the
+    // execution lock while waiting for finalization (block
+    // execution needs it); mining mode is covered by the
+    // replicated-path branch above. v1/wasm stays local.
+    trimmed == "v1/wasm/deploy"
+        // Batch 16: v1 executes commit per-contract host storage
+        // to module_state, so they are local mutations, not
         // read/CPU-only. `wasm/call` stays read-only.
-        || trimmed == "wasm/execute"
         || trimmed == "v1/wasm/execute"
         || trimmed.starts_with("v1/contract/")
         || trimmed == "state/snapshot/import"
@@ -5300,7 +5351,13 @@ mod wave1_p0_regression_tests {
         // Batch 16: wasm executes persist host storage, so they
         // take the guard; the read-only call does not.
         assert!(needs_local_mutation_guard("POST", "/v1/wasm/execute", false, false));
-        assert!(needs_local_mutation_guard("POST", "/wasm/execute", false, false));
+        // Batch 19: replicated wasm ops must not hold the
+        // execution lock during consensus admission; mining
+        // (single-node) mode still guards them.
+        assert!(!needs_local_mutation_guard("POST", "/wasm/execute", false, false));
+        assert!(!needs_local_mutation_guard("POST", "/wasm/deploy", false, false));
+        assert!(needs_local_mutation_guard("POST", "/wasm/execute", false, true));
+        assert!(needs_local_mutation_guard("POST", "/wasm/deploy", false, true));
         assert!(!needs_local_mutation_guard("POST", "/wasm/call", false, false));
         assert!(needs_local_mutation_guard("POST", "/v1/wasm/deploy", false, false));
 
