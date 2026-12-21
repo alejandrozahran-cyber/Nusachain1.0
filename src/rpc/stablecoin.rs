@@ -47,6 +47,17 @@
 // oracle median directly, rejects missing/stale feeds, and adjusts
 // supply and collateral ratio around the $1.00 ± $0.01 peg. Pause/
 // unpause/rebalance are operator-only (phase 5 roles).
+//
+// Batch 17: rebalance expansion is real minting out of the reserve,
+// so it is bounded by excess collateral — post-expansion supply must
+// stay backed at the base 150% ratio by oracle-valued collateral
+// (headroom = collateral_usd / 1.50 - supply, floored; step is
+// exactly supply/100). No headroom = no expansion, no CR loosening.
+// Before any leg, circulating supply (cap - reserve balance) must
+// equal the internal ledger exactly, else rebalance fails closed.
+// Contraction burns only what the rebalance account holds, back to
+// the reserve; user balances are never touched. NUSD is separate
+// from native NUSA: no native mint path is involved (19M cap intact).
 
 use crate::core::auth;
 use crate::core::WorldState;
@@ -977,11 +988,62 @@ impl Stablecoin {
 
         Self::check_cooldown(data.last_rebalance, REBALANCE_COOLDOWN)?;
 
+        // Exact supply accounting invariant (batch 17): circulating
+        // NUSD (cap - reserve token balance) must equal the internal
+        // ledger before any rebalance leg moves. Drift (tampered or
+        // legacy-inconsistent state) fails closed with no mutation;
+        // expansion can therefore never mint unbacked NUSD against a
+        // reserve that does not actually hold it.
+        self.ensure_nusd_token(&positions).await?;
+        let reserve_bal = self.nusd_balance(NUSD_RESERVE).await;
+        let circulating = MAX_TOTAL_SUPPLY.checked_sub(reserve_bal).ok_or_else(|| {
+            "NUSD reserve balance exceeds total cap; rebalance refused".to_string()
+        })?;
+        if circulating != data.nusd_supply {
+            return Err(format!(
+                "NUSD supply accounting mismatch: ledger {} != circulating {} (cap - reserve); rebalance refused",
+                data.nusd_supply, circulating
+            ));
+        }
+
+        // Oracle value of all active collateral (fail-closed on any
+        // missing/stale collateral-asset feed, in every branch — not
+        // only the implied-peg fallback). Used both for the implied
+        // peg and for the expansion backing bound below.
+        let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
+        let total_collateral_usd = {
+            let mut active: Vec<(&String, &Position)> = positions
+                .iter()
+                .filter(|(_, p)| p.collateral_amount > 0)
+                .collect();
+            active.sort_by(|a, b| a.0.cmp(b.0));
+            if !active.is_empty() {
+                let mut sum = 0.0;
+                for (_, pos) in active {
+                    let (p_usd, _) = self.asset_price(&pos.collateral_asset).await?;
+                    Self::validate_price(p_usd)?;
+                    let c_dec = self
+                        .tokens
+                        .asset_decimals_or_default(&pos.collateral_asset)
+                        .await;
+                    sum += (pos.collateral_amount as f64 / TokenRegistry::scale_factor(c_dec))
+                        * p_usd;
+                }
+                sum
+            } else {
+                (data.nusa_reserves as f64
+                    / TokenRegistry::scale_factor(crate::rpc::token::NATIVE_DECIMALS))
+                    * nusa_price
+            }
+        };
+        if !total_collateral_usd.is_finite() || total_collateral_usd < 0.0 {
+            return Err("Invalid collateral valuation from oracle".to_string());
+        }
+
         // Determine oracle-driven NUSD peg price:
         // 1) Direct fresh NUSD/USD oracle feed if available;
         // 2) Otherwise implied peg derived from active oracle-valued collateral
         //    backing circulating NUSD at the base 150% collateral ratio.
-        let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
         let effective_nusd_price = match self.oracle.asset_price_usd(NUSD_SYMBOL).await {
             Ok((p, _)) => {
                 Self::validate_price(p)?;
@@ -989,30 +1051,6 @@ impl Stablecoin {
             }
             Err(_) if data.nusd_supply == 0 => data.target_price,
             Err(_) => {
-                let mut active: Vec<(&String, &Position)> = positions
-                    .iter()
-                    .filter(|(_, p)| p.collateral_amount > 0)
-                    .collect();
-                active.sort_by(|a, b| a.0.cmp(b.0));
-
-                let total_collateral_usd = if !active.is_empty() {
-                    let mut sum = 0.0;
-                    for (_, pos) in active {
-                        let (p_usd, _) = self.asset_price(&pos.collateral_asset).await?;
-                        let c_dec = self
-                            .tokens
-                            .asset_decimals_or_default(&pos.collateral_asset)
-                            .await;
-                        sum += (pos.collateral_amount as f64
-                            / TokenRegistry::scale_factor(c_dec))
-                            * p_usd;
-                    }
-                    sum
-                } else {
-                    (data.nusa_reserves as f64
-                        / TokenRegistry::scale_factor(crate::rpc::token::NATIVE_DECIMALS))
-                        * nusa_price
-                };
                 let nusd_whole = data.nusd_supply as f64 / TokenRegistry::scale_factor(nusd_dec);
                 let implied = (total_collateral_usd / nusd_whole) / BASE_COLLATERAL_RATIO;
                 if !implied.is_finite() {
@@ -1023,50 +1061,82 @@ impl Stablecoin {
         };
 
         // Decide the action and validate it before mutating anything.
+        // Step is exactly 1% of supply in integer base units (floor).
         enum Action {
             Expand(u128),
             Contract(u128),
+            /// Expansion signalled but no excess collateral backs it.
+            ExpandBlocked,
             None,
         }
+        let step = data.nusd_supply / 100;
         let mut new_cr = data.collateral_ratio;
         let action = if effective_nusd_price > data.target_price + 0.01 {
-            let expansion_amount = (data.nusd_supply as f64 * 0.01) as u128; // 1%
-            if data
-                .nusd_supply
-                .checked_add(expansion_amount)
-                .map_or(true, |t| t > data.max_supply_cap)
-            {
-                return Err(format!(
-                    "Cannot expand: Would exceed supply cap ({} NUSD)",
-                    data.max_supply_cap
-                ));
+            // Backing bound (batch 17): expansion is real minting out
+            // of the reserve, so post-expansion supply must stay
+            // backed at the base collateral ratio by oracle-valued
+            // collateral. Headroom = collateral_usd / BASE_CR - supply
+            // (floored, conservative). No headroom = no expansion and
+            // no CR loosening, however strong the peg signal.
+            let max_backed_whole = total_collateral_usd / BASE_COLLATERAL_RATIO;
+            let max_backed = if max_backed_whole.is_finite() && max_backed_whole > 0.0 {
+                (max_backed_whole * TokenRegistry::scale_factor(nusd_dec)).floor() as u128
+            } else {
+                0
+            };
+            let headroom = max_backed.saturating_sub(data.nusd_supply);
+            let cap_room = data.max_supply_cap.saturating_sub(data.nusd_supply);
+            let expansion_amount = step.min(headroom).min(cap_room);
+            if expansion_amount == 0 {
+                Action::ExpandBlocked
+            } else {
+                if new_cr > BASE_COLLATERAL_RATIO {
+                    new_cr = (new_cr - CR_ADJUST_STEP).max(BASE_COLLATERAL_RATIO);
+                }
+                Action::Expand(expansion_amount)
             }
-            if new_cr > BASE_COLLATERAL_RATIO {
-                new_cr = (new_cr - CR_ADJUST_STEP).max(BASE_COLLATERAL_RATIO);
-            }
-            Action::Expand(expansion_amount)
         } else if effective_nusd_price < data.target_price - 0.01 {
-            let target_contraction = (data.nusd_supply as f64 * 0.01) as u128; // 1%
             let rebalance_bal = self.nusd_balance(REBALANCE_ACCOUNT).await;
             // Only contract what the rebalance reserve holds; never touch user balances.
-            let contract_amount = std::cmp::min(target_contraction, rebalance_bal);
+            let contract_amount = std::cmp::min(step, rebalance_bal);
             new_cr = (new_cr + CR_ADJUST_STEP).min(MAX_COLLATERAL_RATIO);
             Action::Contract(contract_amount)
         } else {
             Action::None
         };
 
-        // Real NUSD leg before ledger mutation (phase 6).
+        // Pre-validate exact ledger math before moving any tokens, so
+        // a tampered ledger cannot strand a completed transfer leg.
+        match &action {
+            Action::Expand(amount) => {
+                data.nusd_supply
+                    .checked_add(*amount)
+                    .ok_or("NUSD supply overflow on expansion")?;
+                data.total_supply
+                    .checked_add(*amount)
+                    .ok_or("NUSD total supply overflow on expansion")?;
+            }
+            Action::Contract(amount) => {
+                data.nusd_supply
+                    .checked_sub(*amount)
+                    .ok_or("NUSD supply underflow on contraction")?;
+                data.total_supply
+                    .checked_sub(*amount)
+                    .ok_or("NUSD total supply underflow on contraction")?;
+            }
+            _ => {}
+        }
+
+        // Real NUSD leg before ledger mutation (phase 6). The token
+        // was ensured above for the accounting invariant.
         match &action {
             Action::Expand(amount) if *amount > 0 => {
-                self.ensure_nusd_token(&positions).await?;
                 self.tokens
                     .transfer_asset(NUSD_SYMBOL, NUSD_RESERVE, REBALANCE_ACCOUNT, *amount)
                     .await
                     .map_err(|e| format!("Rebalance expansion transfer failed: {}", e))?;
             }
             Action::Contract(amount) if *amount > 0 => {
-                self.ensure_nusd_token(&positions).await?;
                 self.tokens
                     .transfer_asset(NUSD_SYMBOL, REBALANCE_ACCOUNT, NUSD_RESERVE, *amount)
                     .await
@@ -1083,19 +1153,37 @@ impl Stablecoin {
 
         let (action_taken, supply_change) = match action {
             Action::Expand(amount) => {
-                data.nusd_supply += amount;
-                data.total_supply += amount;
+                // Amount was bounded by cap room + reserve invariant,
+                // so checked math cannot overflow; keep it exact.
+                data.nusd_supply = data
+                    .nusd_supply
+                    .checked_add(amount)
+                    .ok_or("NUSD supply overflow on expansion")?;
+                data.total_supply = data
+                    .total_supply
+                    .checked_add(amount)
+                    .ok_or("NUSD total supply overflow on expansion")?;
                 ("Supply expansion", format!("+{} NUSD", amount))
             }
             Action::Contract(amount) => {
-                data.nusd_supply = data.nusd_supply.saturating_sub(amount);
-                data.total_supply = data.total_supply.saturating_sub(amount);
+                data.nusd_supply = data
+                    .nusd_supply
+                    .checked_sub(amount)
+                    .ok_or("NUSD supply underflow on contraction")?;
+                data.total_supply = data
+                    .total_supply
+                    .checked_sub(amount)
+                    .ok_or("NUSD total supply underflow on contraction")?;
                 if amount > 0 {
                     ("Supply contraction", format!("-{} NUSD", amount))
                 } else {
                     ("Collateral ratio tightened", "0 NUSD".to_string())
                 }
             }
+            Action::ExpandBlocked => (
+                "Expansion blocked: no excess collateral",
+                "0 NUSD".to_string(),
+            ),
             Action::None => ("No action needed", "0 NUSD".to_string()),
         };
 
@@ -1926,6 +2014,100 @@ mod tests {
             .unwrap();
         assert_eq!(r3.action_taken, "Collateral ratio tightened");
         assert!(r3.collateral_ratio > r2.collateral_ratio);
+    }
+
+    /// Batch 17 adversarial: expansion is real minting out of the
+    /// reserve, so it must be backed by excess collateral at the base
+    /// 150% ratio. A peg signal alone must never create unbacked NUSD.
+    #[tokio::test]
+    async fn rebalance_expansion_requires_excess_collateral() {
+        let op = test_operator_address();
+        let whole: u128 = 1_000_000_000_000;
+        let req = |operator: Option<String>| RebalanceRequest {
+            market_price: None,
+            nusa_price: 0.0,
+            operator,
+        };
+        let reset_cooldown = |coin: Stablecoin| async move {
+            let mut snap = coin.snapshot().await;
+            snap["data"]["last_rebalance"] = json!(0);
+            coin.restore(snap).await.unwrap();
+        };
+
+        let state = Arc::new(WorldState::new_in_memory());
+        let coin = Stablecoin::new(state.clone());
+        state.set_balance("alice", 10_000 * whole).await;
+        seed_oracle(&coin, 1.0).await;
+        coin.mint(mint_req("alice", &(1500 * whole).to_string()))
+            .await
+            .unwrap();
+        assert_eq!(coin.get_stats().await.nusd_supply, (1000 * whole).to_string());
+
+        // Unauthorized / missing operator: rejected, nothing moves.
+        for bad in [None, Some("nusa1mallory".to_string())] {
+            let err = coin.rebalance(req(bad)).await.unwrap_err();
+            assert!(err.contains("403"), "unexpected: {}", err);
+        }
+        assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, 0);
+
+        // Direct NUSD feed screams expansion ($1.05) but collateral is
+        // exactly 150% of supply: zero headroom, expansion blocked —
+        // and repeated calls still cannot inflate supply.
+        let now = crate::core::module_log::deterministic_now_secs();
+        coin.oracle
+            .restore(json!({"v":1,"submissions":{
+                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
+                "NUSD":{"nusa1oracle":{"price_usd":1.05,"timestamp":now}}
+            }}))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            reset_cooldown(coin.clone()).await;
+            let r = coin.rebalance(req(Some(op.clone()))).await.unwrap();
+            assert_eq!(r.action_taken, "Expansion blocked: no excess collateral");
+            assert_eq!(r.supply_change, "0 NUSD");
+            assert_eq!(coin.get_stats().await.nusd_supply, (1000 * whole).to_string());
+            assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, 0);
+        }
+
+        // Small collateral appreciation: headroom (~5 NUSD) is below
+        // the 1% step (10 NUSD), so expansion is capped at headroom
+        // exactly, token balance and ledger move by the same amount,
+        // and the next call is blocked again (ratio back at 150%).
+        coin.oracle
+            .restore(json!({"v":1,"submissions":{
+                "NUSA":{"nusa1oracle":{"price_usd":1.005,"timestamp":now}},
+                "NUSD":{"nusa1oracle":{"price_usd":1.05,"timestamp":now}}
+            }}))
+            .await
+            .unwrap();
+        reset_cooldown(coin.clone()).await;
+        let r = coin.rebalance(req(Some(op.clone()))).await.unwrap();
+        assert_eq!(r.action_taken, "Supply expansion");
+        let expanded = coin.nusd_balance(REBALANCE_ACCOUNT).await;
+        assert!(expanded > 0 && expanded <= 5 * whole, "expanded {}", expanded);
+        assert_eq!(
+            coin.get_stats().await.nusd_supply,
+            (1000 * whole + expanded).to_string()
+        );
+        // Exact accounting: circulating == ledger after the leg.
+        assert_eq!(
+            MAX_TOTAL_SUPPLY - coin.nusd_balance(NUSD_RESERVE).await,
+            1000 * whole + expanded
+        );
+        reset_cooldown(coin.clone()).await;
+        let r = coin.rebalance(req(Some(op.clone()))).await.unwrap();
+        assert_eq!(r.action_taken, "Expansion blocked: no excess collateral");
+        assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, expanded);
+
+        // Accounting drift (tampered ledger) fails closed: no leg moves.
+        let mut snap = coin.snapshot().await;
+        snap["data"]["last_rebalance"] = json!(0);
+        snap["data"]["nusd_supply"] = json!((1000 * whole + expanded + whole).to_string());
+        coin.restore(snap).await.unwrap();
+        let err = coin.rebalance(req(Some(op))).await.unwrap_err();
+        assert!(err.contains("accounting mismatch"), "unexpected: {}", err);
+        assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, expanded);
     }
 
     #[tokio::test]
