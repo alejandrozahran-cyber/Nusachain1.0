@@ -168,6 +168,60 @@
           <div class="notice hidden" id="ubiFaucetResult"></div>
         </article>
       </div>
+
+      <!-- Ethereum wallet compatibility (EIP-3085 Add Network + eth_*) -->
+      <article class="card">
+        <h2>Ethereum Wallet (MetaMask / Trust / Rabby)</h2>
+        <p class="muted" id="ethWalletStatus">Injected wallet belum terdeteksi — Add Network &amp; kirim Ethereum butuh MetaMask/Trust/Rabby.</p>
+        <p class="muted"><strong>Kirim gaya-Ethereum dari keystore lokal dinonaktifkan:</strong> keystore browser ini Ed25519, sedangkan tx v3 Ethereum membutuhkan tanda tangan secp256k1 yang tidak dimiliki wallet ini. Injected wallet yang menandatangani <code class="mono">eth_sendTransaction</code>; atau kirim NUSA native (NusaTxV1) dari form di atas.</p>
+        <div class="grid-2">
+          <div>
+            <h3>Add Network (EIP-3085)</h3>
+            <div class="field">
+              <label for="ethNetworkSelect">Jaringan Nusa</label>
+              <select id="ethNetworkSelect">
+                <option value="1313376900" selected>Nusa Chain Mainnet (chain ID 1313376900 / 0x4e488a84)</option>
+                <option value="1313376901">Nusa Chain Testnet (chain ID 1313376901 / 0x4e488a85)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ethRpcUrlInput">RPC URL node Nusa (isi manual — tidak ada RPC publik bawaan yang diklaim live)</label>
+              <input type="text" id="ethRpcUrlInput" placeholder="https://rpc.node-kamu.example (placeholder, ganti dengan RPC kamu)" autocomplete="off" spellcheck="false" />
+            </div>
+            <div class="row">
+              <button type="button" class="btn btn-primary" id="addEthChainBtn">Add Network ke Wallet</button>
+              <button type="button" class="btn btn-chrome" id="connectEthBtn">Connect Injected Wallet</button>
+            </div>
+            <div class="quote-box">
+              <div class="between">
+                <span class="muted">Alamat eth</span>
+                <strong class="mono" id="ethAddressText">— (hubungkan injected wallet atau unlock wallet lokal)</strong>
+              </div>
+              <div class="between">
+                <span class="muted">Saldo via eth_getBalance</span>
+                <strong class="mono" id="ethBalanceValue">—</strong>
+              </div>
+            </div>
+            <button type="button" class="btn btn-chrome btn-sm" id="refreshEthBalanceBtn">Refresh Saldo Eth</button>
+          </div>
+          <div>
+            <h3>Kirim via Injected Wallet</h3>
+            <p class="muted">Chain ID node dan injected wallet diverifikasi sama sebelum tanda tangan diminta; beda chain = dibatalkan. Penerima boleh <code class="mono">0x…</code> atau <code class="mono">nusa1…</code>.</p>
+            <form id="ethSendForm">
+              <div class="field">
+                <label for="ethSendTo">Penerima (0x… / nusa1…)</label>
+                <input type="text" id="ethSendTo" placeholder="0x… atau nusa1…" required />
+              </div>
+              <div class="field">
+                <label for="ethSendAmount">Jumlah (NUSA)</label>
+                <input type="text" id="ethSendAmount" placeholder="1.5" inputmode="decimal" required />
+              </div>
+              <button type="submit" class="btn btn-primary" id="ethSendSubmit">Kirim via Injected Wallet</button>
+            </form>
+          </div>
+        </div>
+        <div class="notice hidden" id="ethNotice"></div>
+      </article>
     </section>
 
     <!-- TAB 2: DEX SWAP -->
