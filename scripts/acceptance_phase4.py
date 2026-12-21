@@ -224,7 +224,7 @@ def start_node(name, rpc_port, db, extra_env):
         "FAUCET_ENABLED": "true",
         "FAUCET_COOLDOWN_SECS": "0",
         "OPERATOR_ADDRESSES": ADDR.get("alice",""),
-        "ORACLE_ADDRESSES": ADDR.get("alice",""),
+        "ORACLE_ADDRESSES": ",".join(ADDR.get(n,"") for n in ("alice","bob","val1")),  # batch25 quorum >=3
     })
     env.update(extra_env)
     log = open(f"/tmp/p4-{name}.log", "wb")
@@ -352,8 +352,11 @@ def main():
     op(ports[0], "alice", "/lending/supply",
        {"user": ADDR["alice"], "asset": "NUSA", "amount": "500000000000"},
        "lending/supply")
-    op(ports[0], "alice", "/oracle/price",
-       {"oracle": ADDR["alice"], "asset": "NUSA", "price_usd": 1.0}, "oracle/price (phase5: stablecoin needs oracle)")
+    # Batch 25: median needs >=3 distinct fresh submitters.
+    for signer in ("alice", "bob", "val1"):
+        op(ports[0], signer, "/oracle/price",
+           {"oracle": ADDR[signer], "asset": "NUSA", "price_usd": 1.0},
+           f"oracle/price quorum {signer}")
     op(ports[1], "alice", "/stablecoin/mint",
        {"user": ADDR["alice"], "nusa_amount": "1000000000000", "nusa_price": 1.0},
        "stablecoin/mint")

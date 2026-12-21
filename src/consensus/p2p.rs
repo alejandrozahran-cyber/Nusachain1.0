@@ -529,6 +529,30 @@ impl ConsensusConfig {
                 get("UBI_REQUIRE_OPERATOR_VERIFY").as_deref(),
                 production,
             );
+        // Batch 25: oracle quorum + effective oracle set + staleness
+        // + deviation bound. The effective set already encodes the
+        // production fail-closed rule (empty ORACLE_ADDRESSES in
+        // production = nobody, operator is not auto-oracle), so two
+        // nodes disagreeing on who may set prices diverge here at
+        // handshake instead of at liquidation time.
+        let oracle_min_submitters = crate::rpc::oracle::resolve_min_submitters(
+            get("ORACLE_MIN_SUBMITTERS").as_deref(),
+            production,
+        );
+        let mut oracle_addresses = auth::resolve_oracle_addresses(
+            auth::parse_address_list(get("ORACLE_ADDRESSES").as_deref()),
+            auth::parse_address_list(get("OPERATOR_ADDRESSES").as_deref()),
+            production,
+        );
+        oracle_addresses.sort();
+        let oracle_stale_secs = get("ORACLE_STALE_SECS")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(300);
+        let oracle_max_deviation_pct = get("ORACLE_MAX_DEVIATION_PCT")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .unwrap_or(10.0);
         let mut material = String::from("nusa-consensus-config:v1\n");
         material.push_str(&format!("chain_id={}\n", crate::core::nusa_tx::active_chain_id()));
         material.push_str(&format!("genesis_hash={}\n", genesis_block_hash()));
@@ -546,6 +570,19 @@ impl ConsensusConfig {
         material.push_str(&format!(
             "ubi_require_operator_verify={}\n",
             ubi_require_operator_verify
+        ));
+        material.push_str(&format!(
+            "oracle_min_submitters={}\n",
+            oracle_min_submitters
+        ));
+        material.push_str(&format!(
+            "oracle_addresses={}\n",
+            oracle_addresses.join(",")
+        ));
+        material.push_str(&format!("oracle_stale_secs={}\n", oracle_stale_secs));
+        material.push_str(&format!(
+            "oracle_max_deviation_pct_bits={:016x}\n",
+            oracle_max_deviation_pct.to_bits()
         ));
         use sha2::{Digest, Sha256};
         format!("0x{:x}", Sha256::digest(material.as_bytes()))
@@ -4441,6 +4478,30 @@ mod wave2_p0_regression_tests {
         let env = |k: &str| -> Option<String> {
             match k {
                 "UBI_REQUIRE_OPERATOR_VERIFY" => Some("false".to_string()),
+                "NUSA_NETWORK" => Some("mainnet".to_string()),
+                _ => None,
+            }
+        };
+        assert_eq!(h, base.config_hash_with(&env));
+        // Batch 25: oracle quorum/set/staleness are bound; the
+        // production floor clamps a lowered quorum back to 3.
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "ORACLE_MIN_SUBMITTERS" => Some("5".to_string()),
+                _ => None,
+            }
+        };
+        assert_ne!(h, base.config_hash_with(&env));
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "ORACLE_ADDRESSES" => Some("nusa1ora,nusa1orb,nusa1orc".to_string()),
+                _ => None,
+            }
+        };
+        assert_ne!(h, base.config_hash_with(&env));
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "ORACLE_MIN_SUBMITTERS" => Some("1".to_string()),
                 "NUSA_NETWORK" => Some("mainnet".to_string()),
                 _ => None,
             }

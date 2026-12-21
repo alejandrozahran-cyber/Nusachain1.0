@@ -22,9 +22,22 @@
 //     tournaments prizes pay from the rewards escrow, also capped.
 //     `prize_pool` is advertised bookkeeping only; there is no method to
 //     fund a tournament prize pool directly yet.
+// - Batch 25 (GameFi rules still pending Zahran's decision —
+//   conservative defaults, no invented rewards): NFT mint requires
+//   game-developer/operator authorization for EVERY rarity (Mythic
+//   included) and the caller pays `mint_cost` into
+//   `system:gamefi:mint:{game_id}` escrow; upgrade charges the owner
+//   `upgrade_cost` into `system:gamefi:upgrade:{game_id}`. Escrows
+//   have NO withdrawal path yet (locked until GameFi rules decide
+//   treasury vs burn) — they are a cost sink, not a reward source.
+//   Tournament completion can only pay registered entrants (never
+//   the operator or the game developer), distinct ranks 1..=n,
+//   total prize bounded by the advertised `prize_pool` and by the
+//   escrow actually collected/funded. Lootbox commitment + secret
+//   are both mandatory (single draw, see below).
 // - Lootboxes (phase 5 commit + future-block-hash): `open` records a
 //   purchase committing to `sha256(secret)` (buyer-supplied
-//   `commitment`, or a derived one) at the current height; rarity is
+//   `commitment`, mandatory since batch 25) at the current height; rarity is
 //   derived only at `claim` time from the hash of block
 //   `purchase_height + 2`, which does not exist at purchase time, so
 //   neither buyer nor operator can know/grind the outcome when
@@ -32,13 +45,16 @@
 //   bias its hash by choosing block contents/timestamp within
 //   consensus rules (or withholding), so this is not a VRF/threshold
 //   beacon — documented honestly. Lootboxes grant only NFT items;
-//   the lootbox `price` is still NOT charged (known gap).
+//   the lootbox `price` is charged into the prize pool (phase 6).
+//   Batch 25: claim REQUIRES the secret matching the commitment —
+//   the old optional secret gave two draws (claim with secret vs
+//   claim with empty secret, pick the better after reveal).
 // - Operator role (phase 5): reward payout, rewards funding and
 //   tournament completion require body `operator` == signer and
 //   membership in OPERATOR_ADDRESSES (funding additionally requires
 //   funder == operator, so operators only debit themselves).
-//   NFT minting, guild treasury, and achievement rewards likewise remain
-//   bookkeeping only (no balance effect / no claim path yet).
+//   Guild treasury and achievement rewards remain bookkeeping only
+//   (no balance effect / no claim path yet).
 // - Internal state can be persisted via `snapshot`/`restore` (versioned
 //   JSON, `{"v":1,...}`; restore fully replaces current state). These are
 //   synchronous and must be called while no value-moving operation is in
@@ -88,6 +104,45 @@ pub fn tournament_escrow(tournament_id: &str) -> String {
 /// Phase 6: per-lootbox prize pool holding charged purchase prices.
 pub fn lootbox_escrow(box_id: &str) -> String {
     format!("system:gamefi:lootbox:{}", box_id)
+}
+
+/// Batch 25 mint-cost escrow per game (locked; no withdrawal path
+/// until GameFi rules are decided — see file header).
+pub fn mint_escrow(game_id: &str) -> String {
+    format!("system:gamefi:mint:{}", game_id)
+}
+
+/// Batch 25 upgrade-cost escrow per game (locked, same rule).
+pub fn upgrade_escrow(game_id: &str) -> String {
+    format!("system:gamefi:upgrade:{}", game_id)
+}
+
+/// Batch 25 conservative mint cost in native base units
+/// (1 NUSA = 1_000_000_000_000). Parameter table, pending GameFi
+/// rules decision: Common 1, Uncommon 2, Rare 5, Epic 10,
+/// Legendary 25, Mythic 100 NUSA. Paid by the authorized caller
+/// (developer/operator), never silently debited from the recipient.
+pub fn mint_cost(rarity: &Rarity) -> u128 {
+    const NUSA: u128 = 1_000_000_000_000;
+    match rarity {
+        Rarity::Common => NUSA,
+        Rarity::Uncommon => 2 * NUSA,
+        Rarity::Rare => 5 * NUSA,
+        Rarity::Epic => 10 * NUSA,
+        Rarity::Legendary => 25 * NUSA,
+        Rarity::Mythic => 100 * NUSA,
+    }
+}
+
+/// Batch 25 upgrade cost: 0.001 NUSA per experience point granted
+/// (500 XP = one level = 0.5 NUSA), paid by the NFT owner.
+pub const UPGRADE_COST_PER_XP: u128 = 1_000_000_000;
+/// Batch 25 cap on XP granted per upgrade call (stat-overflow and
+/// cost-overflow guard).
+pub const MAX_UPGRADE_XP_PER_CALL: u64 = 100_000;
+
+pub fn upgrade_cost(experience: u64) -> u128 {
+    (experience as u128).saturating_mul(UPGRADE_COST_PER_XP)
 }
 
 /// Phase 6 cash prize for one claimed item, as basis points of the
@@ -693,7 +748,49 @@ impl GameFiService {
     // NFT MANAGEMENT
     // ========================================
 
-    pub fn mint_game_nft(
+    /// Batch 25: mint a game NFT. Authorization: caller must be the
+    /// game's developer or an operator, for EVERY rarity — Mythic
+    /// included (previously anyone could mint Mythic free into any
+    /// game id, even a nonexistent game). Cost: caller pays
+    /// `mint_cost(rarity)` into the per-game mint escrow before the
+    /// NFT exists; insufficient balance mints nothing. The recipient
+    /// `owner` is never debited (they did not sign this op).
+    pub async fn mint_game_nft(
+        &self,
+        game_id: String,
+        item_type: String,
+        name: String,
+        rarity: Rarity,
+        owner: String,
+        caller: Option<&str>,
+    ) -> Result<String, String> {
+        if owner.is_empty() || is_system_address(&owner) {
+            return Err("Invalid NFT owner address".to_string());
+        }
+        // Game must exist and caller must be its developer/operator.
+        self.authorize_game_admin(&game_id, caller)?;
+        let caller = caller.map(str::trim).filter(|c| !c.is_empty()).unwrap();
+        if is_system_address(caller) {
+            return Err("Invalid mint caller address".to_string());
+        }
+        let cost = mint_cost(&rarity);
+        let _value_guard = self.value_lock.lock().await;
+        self.state
+            .transfer_balance(caller, &mint_escrow(&game_id), cost)
+            .await
+            .map_err(|e| {
+                format!(
+                    "NFT mint cost {} base units could not be charged to caller {}: {}",
+                    cost, caller, e
+                )
+            })?;
+        self.mint_game_nft_internal(game_id, item_type, name, rarity, owner)
+    }
+
+    /// Internal mint with no authorization/cost: lootbox claims only
+    /// (buyer already paid the box price; rarity is the committed
+    /// draw, not caller-chosen). Never expose this on a route.
+    fn mint_game_nft_internal(
         &self,
         game_id: String,
         item_type: String,
@@ -762,39 +859,69 @@ impl GameFiService {
         }
     }
 
-    pub fn upgrade_nft(
+    /// Batch 25: upgrade an NFT. Owner-only (existing) and now
+    /// berbiaya: owner pays `upgrade_cost(experience)` into the
+    /// per-game upgrade escrow before XP/stats move; insufficient
+    /// balance changes nothing. XP per call is capped.
+    pub async fn upgrade_nft(
         &self,
         nft_id: String,
         experience: u64,
         caller: Option<&str>,
     ) -> Result<String, String> {
+        if experience == 0 {
+            return Err("experience must be greater than zero".to_string());
+        }
+        if experience > MAX_UPGRADE_XP_PER_CALL {
+            return Err(format!(
+                "experience {} exceeds per-call cap {}",
+                experience, MAX_UPGRADE_XP_PER_CALL
+            ));
+        }
+        // Validate ownership before charging (guard dropped pre-await).
+        let (owner, game_id) = {
+            let nfts = self.nfts.lock().unwrap();
+            let nft = nfts.get(&nft_id).ok_or("NFT not found")?;
+            match caller.map(str::trim).filter(|c| !c.is_empty()) {
+                Some(c) if c == nft.owner => {}
+                Some(c) => {
+                    return Err(format!(
+                        "403: caller {} is not the owner ({}) of NFT {}",
+                        c, nft.owner, nft_id
+                    ));
+                }
+                None => return Err("403: owner/caller authorization required".to_string()),
+            }
+            (nft.owner.clone(), nft.game_id.clone())
+        };
+        let cost = upgrade_cost(experience);
+        let _value_guard = self.value_lock.lock().await;
+        self.state
+            .transfer_balance(&owner, &upgrade_escrow(&game_id), cost)
+            .await
+            .map_err(|e| {
+                format!(
+                    "NFT upgrade cost {} base units could not be charged to owner {}: {}",
+                    cost, owner, e
+                )
+            })?;
         let mut nfts = self.nfts.lock().unwrap();
         let nft = nfts.get_mut(&nft_id).ok_or("NFT not found")?;
-        match caller.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(c) if c == nft.owner => {}
-            Some(c) => {
-                return Err(format!(
-                    "403: caller {} is not the owner ({}) of NFT {}",
-                    c, nft.owner, nft_id
-                ));
-            }
-            None => return Err("403: owner/caller authorization required".to_string()),
+        // Ownership could not have changed under the value lock for
+        // value-moving paths; re-check before mutating regardless.
+        if nft.owner != owner {
+            return Err("NFT owner changed during upgrade".to_string());
         }
-
-        nft.experience += experience;
+        nft.experience = nft.experience.saturating_add(experience);
         let new_level = ((nft.experience / 500) + 1) as u32;
-
         if new_level > nft.level {
+            let levels_gained = new_level - nft.level;
             nft.level = new_level;
-
-            // Boost stats on level up
             for (_, stat_value) in nft.stats.iter_mut() {
-                *stat_value += 5;
+                *stat_value = stat_value.saturating_add(5u64.saturating_mul(levels_gained as u64));
             }
-
             println!("⬆️ NFT {} upgraded to level {}!", nft_id, new_level);
         }
-
         Ok(format!("NFT upgraded to level {}", nft.level))
     }
 
@@ -916,31 +1043,66 @@ impl GameFiService {
         Ok("Joined tournament".to_string())
     }
 
-    /// Complete a tournament and pay winners real balances. Prizes are
-    /// paid from the tournament escrow (collected entry fees) when
-    /// `entry_fee > 0`, otherwise from the rewards escrow; each prize is
-    /// capped by the escrow balance remaining at its turn, so winners
-    /// later in the list may receive a partial prize or nothing if the
-    /// escrow is short — no money is minted to cover `prize_pool`.
-    /// Bookkeeping (`total_earned`) records the amount actually paid.
-    /// A tournament can be completed only once.
+    /// Complete a tournament and pay winners real balances.
+    ///
+    /// Batch 25 winner binding (there is no on-chain game-result
+    /// oracle, so this is the strongest proof available and its
+    /// limit is documented, not hidden): every winner must be a
+    /// **registered entrant** of this tournament (entry fee escrowed
+    /// on join when `entry_fee > 0`), winners and ranks are distinct
+    /// with ranks exactly 1..=n, no winner may be the completing
+    /// operator or the game developer, and the total prize is
+    /// bounded by BOTH the advertised `prize_pool` fixed at creation
+    /// and the escrow actually collected/funded. The operator can
+    /// therefore no longer direct escrow to an arbitrary address or
+    /// invent a prize amount at completion time. Residual trust:
+    /// operator + a registered alt account, or operator/developer
+    /// collusion on who "won", remains possible until a real result
+    /// proof exists (GameFi rules decision pending).
+    ///
+    /// Prizes pay from the tournament escrow (collected entry fees)
+    /// when `entry_fee > 0`, otherwise from the rewards escrow.
+    /// Insufficient escrow rejects the whole completion (no silent
+    /// partial cap). A tournament can be completed only once.
     pub async fn complete_tournament(
         &self,
         tournament_id: String,
         winners: Vec<TournamentWinner>,
         operator: Option<&str>,
     ) -> Result<String, String> {
-        auth::require_operator(operator)?;
+        let operator = auth::require_operator(operator)?;
+        if winners.is_empty() {
+            return Err("winners list must not be empty".to_string());
+        }
         if winners
             .iter()
             .any(|w| w.player.is_empty() || is_system_address(&w.player))
         {
             return Err("Invalid winner address".to_string());
         }
+        // Distinct players, ranks exactly 1..=n.
+        {
+            let mut players: Vec<&str> = winners.iter().map(|w| w.player.as_str()).collect();
+            players.sort_unstable();
+            players.dedup();
+            if players.len() != winners.len() {
+                return Err("duplicate winner player".to_string());
+            }
+            let mut ranks: Vec<u32> = winners.iter().map(|w| w.rank).collect();
+            ranks.sort_unstable();
+            let expected: Vec<u32> = (1..=winners.len() as u32).collect();
+            if ranks != expected {
+                return Err("winner ranks must be exactly 1..=n, distinct".to_string());
+            }
+        }
+        let total_prize: u128 = winners
+            .iter()
+            .try_fold(0u128, |acc, w| acc.checked_add(w.prize))
+            .ok_or("total prize overflow")?;
         let _value_guard = self.value_lock.lock().await;
 
-        // Validate (guard dropped before the awaits below).
-        let entry_fee = {
+        // Validate against tournament + game (guards dropped pre-await).
+        let (entry_fee, prize_pool) = {
             let tournaments = self.tournaments.lock().unwrap();
             let tournament = tournaments
                 .get(&tournament_id)
@@ -954,35 +1116,53 @@ impl GameFiService {
                 }
                 TournamentStatus::Open | TournamentStatus::InProgress => {}
             }
-            tournament.entry_fee
+            for winner in &winners {
+                if !tournament.registered_players.contains(&winner.player) {
+                    return Err(format!(
+                        "winner {} is not a registered entrant of tournament {}",
+                        winner.player, tournament_id
+                    ));
+                }
+                if winner.player == operator {
+                    return Err("operator cannot be a tournament winner".to_string());
+                }
+            }
+            let games = self.games.lock().unwrap();
+            if let Some(game) = games.get(&tournament.game_id) {
+                if winners.iter().any(|w| w.player == game.developer) {
+                    return Err("game developer cannot be a tournament winner".to_string());
+                }
+            }
+            (tournament.entry_fee, tournament.prize_pool)
         };
+        if total_prize > prize_pool {
+            return Err(format!(
+                "total prize {} exceeds advertised prize_pool {}",
+                total_prize, prize_pool
+            ));
+        }
         let escrow = if entry_fee > 0 {
             tournament_escrow(&tournament_id)
         } else {
             REWARDS_ESCROW.to_string()
         };
+        let available = self.state.get_balance(&escrow).await.unwrap_or(0);
+        if total_prize > available {
+            return Err(format!(
+                "tournament escrow {} holds {} but total prize is {}; fund/collect first (no partial payout)",
+                escrow, available, total_prize
+            ));
+        }
 
-        // Pay each winner, capped by the escrow balance remaining.
+        // Pay each winner in full (total pre-validated against escrow).
         let mut paid: Vec<(String, u128)> = Vec::with_capacity(winners.len());
         for winner in &winners {
-            let available = self.state.get_balance(&escrow).await.unwrap_or(0);
-            let amount = winner.prize.min(available);
-            if amount > 0 {
-                // Cannot fail on funds (capped above, value lock held);
-                // propagate unexpected errors before mutating bookkeeping.
-                // Note: earlier winners in this loop may already have been
-                // paid if a later transfer errors for a non-funds reason.
+            if winner.prize > 0 {
                 self.state
-                    .transfer_balance(&escrow, &winner.player, amount)
+                    .transfer_balance(&escrow, &winner.player, winner.prize)
                     .await?;
             }
-            if amount < winner.prize {
-                println!(
-                    "⚠️ Tournament {} escrow short: winner {} paid {} of {} base units",
-                    tournament_id, winner.player, amount, winner.prize
-                );
-            }
-            paid.push((winner.player.clone(), amount));
+            paid.push((winner.player.clone(), winner.prize));
         }
 
         // Mutate bookkeeping only after payouts. Lock order:
@@ -1384,12 +1564,13 @@ impl GameFiService {
         Ok(box_id)
     }
 
-    /// Purchase/open a lootbox (phase 5 commit, phase 6 charged):
-    /// validates the commitment, charges `price` player -> prize
-    /// pool `system:gamefi:lootbox:{box_id}` (insufficient balance
+    /// Purchase/open a lootbox (phase 5 commit, phase 6 charged,
+    /// batch 25 commitment mandatory): validates the commitment,
+    /// charges `price` player -> prize pool
+    /// `system:gamefi:lootbox:{box_id}` (insufficient balance
     /// rejects with nothing recorded and `total_opened` unchanged),
     /// then records a pending purchase committed to `commitment`
-    /// (hex sha256 of a buyer secret; derived when omitted) at the
+    /// (hex sha256 of a buyer secret the buyer must keep) at the
     /// current chain height. No rarity is decided here — the outcome
     /// is derived at claim time from the hash of block
     /// `purchase_height + 2`, unknown at purchase time.
@@ -1402,8 +1583,10 @@ impl GameFiService {
         if player_address.is_empty() || is_system_address(&player_address) {
             return Err("Invalid player address".to_string());
         }
-        // Validate commitment before charging or counting the open
-        // (phase 5 incremented total_opened first — fixed).
+        // Batch 25: commitment is MANDATORY. A derived/public
+        // commitment plus an optional secret gave the buyer two
+        // draws after reveal (with-secret vs empty-secret seeds).
+        // Validate before charging or counting the open.
         let commitment = match commitment {
             Some(c) => {
                 let c = c.trim().trim_start_matches("0x").to_lowercase();
@@ -1413,9 +1596,14 @@ impl GameFiService {
                             .to_string(),
                     );
                 }
-                Some(c)
+                c
             }
-            None => None,
+            None => {
+                return Err(
+                    "commitment is required: hex sha256 (64 hex chars) of a buyer secret kept until claim"
+                        .to_string(),
+                )
+            }
         };
         let _value_guard = self.value_lock.lock().await;
         let purchase_height = self
@@ -1441,15 +1629,7 @@ impl GameFiService {
                     )
                 })?;
         }
-        let commitment = commitment.unwrap_or_else(|| {
-            hex::encode(Sha256::digest(
-                format!(
-                    "nusa-lootbox-commit:v1:{}:{}:{}:{}",
-                    box_id, player_address, purchase_height, seq
-                )
-                .as_bytes(),
-            ))
-        });
+
         let purchase_id = hex::encode(Sha256::digest(
             format!(
                 "nusa-lootbox-purchase:v1:{}:{}:{}:{}:{}",
@@ -1509,8 +1689,9 @@ impl GameFiService {
     /// Rarity rolls are derived deterministically from
     /// `sha256("nusa-lootbox:v1" | purchase_id | commitment |
     /// reveal_block_hash | secret)` — identical on every node, since
-    /// the reveal block hash is chain data. If the buyer supplied a
-    /// commitment, `secret` must hash to it. Grants 3 NFT items and
+    /// the reveal block hash is chain data. Batch 25: `secret` is
+    /// REQUIRED and must hash to the purchase commitment — exactly
+    /// one draw exists (no empty-secret alternative seed). Grants 3 NFT items and
     /// (phase 6) pays the rarity cash prize from the box prize pool,
     /// capped by its balance; see `lootbox_purchase` for prize_paid.
     pub async fn claim_lootbox(
@@ -1531,7 +1712,16 @@ impl GameFiService {
         if pending.claimed {
             return Err("Lootbox already claimed".to_string());
         }
-        if let Some(secret) = &secret {
+        let secret = match secret.filter(|v| !v.is_empty()) {
+            Some(secret) => secret,
+            None => {
+                return Err(
+                    "secret is required: the buyer secret matching the purchase commitment (single draw, no empty-secret claim)"
+                        .to_string(),
+                )
+            }
+        };
+        {
             let digest = hex::encode(Sha256::digest(secret.as_bytes()));
             if digest != pending.commitment {
                 return Err("secret does not match lootbox commitment".to_string());
@@ -1553,7 +1743,7 @@ impl GameFiService {
             pending.purchase_id,
             pending.commitment,
             reveal.hash,
-            secret.as_deref().unwrap_or("")
+            secret
         );
         let (game_id, weights) = {
             let lootboxes = self.lootboxes.lock().unwrap();
@@ -1613,7 +1803,7 @@ impl GameFiService {
 
         let mut rewards = Vec::new();
         for (i, rarity) in rarities.into_iter().enumerate() {
-            let nft_id = self.mint_game_nft(
+            let nft_id = self.mint_game_nft_internal(
                 game_id.clone(),
                 "Item".to_string(),
                 format!("Loot #{}", i),
@@ -1854,6 +2044,16 @@ pub struct MintNFTRequest {
     pub name: String,
     pub rarity: String,
     pub owner: String,
+    /// Batch 25: authorized caller (game developer or operator;
+    /// signer-bound, pays the mint cost). `developer`/`operator`
+    /// are accepted aliases; legacy owner-only bodies bind
+    /// owner == signer and then require owner to be developer.
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub developer: Option<String>,
+    #[serde(default)]
+    pub operator: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1943,8 +2143,8 @@ pub struct CreateLootboxRequest {
 pub struct OpenLootboxRequest {
     pub box_id: String,
     pub player_address: String,
-    /// Optional hex sha256(secret) commitment; reveal/claim then
-    /// requires the secret. Derived when omitted.
+    /// Required (batch 25) hex sha256(secret) commitment; claim
+    /// requires the secret. Missing commitment is rejected.
     #[serde(default)]
     pub commitment: Option<String>,
 }
@@ -1953,8 +2153,8 @@ pub struct OpenLootboxRequest {
 pub struct ClaimLootboxRequest {
     pub purchase_id: String,
     pub player_address: String,
-    /// Buyer secret matching the purchase commitment, if one was
-    /// supplied at open time.
+    /// Buyer secret matching the purchase commitment (required,
+    /// batch 25 single draw).
     #[serde(default)]
     pub secret: Option<String>,
 }
@@ -2350,17 +2550,41 @@ async fn handle_mint_nft(
     req: MintNFTRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    let rarity = match req.rarity.as_str() {
+    // Batch 25: unknown rarity is rejected, not silently Common.
+    let rarity = match req.rarity.to_ascii_lowercase().as_str() {
         "common" => Rarity::Common,
         "uncommon" => Rarity::Uncommon,
         "rare" => Rarity::Rare,
         "epic" => Rarity::Epic,
         "legendary" => Rarity::Legendary,
         "mythic" => Rarity::Mythic,
-        _ => Rarity::Common,
+        other => {
+            return Ok(warp::reply::json(&ApiResponse::<String> {
+                success: false,
+                data: None,
+                error: Some(format!(
+                    "invalid rarity {:?}: common|uncommon|rare|epic|legendary|mythic",
+                    other
+                )),
+            }))
+        }
     };
-
-    match service.mint_game_nft(req.game_id, req.item_type, req.name, rarity, req.owner) {
+    let caller = req
+        .caller
+        .or(req.developer)
+        .or(req.operator)
+        .or_else(|| Some(req.owner.clone()));
+    match service
+        .mint_game_nft(
+            req.game_id,
+            req.item_type,
+            req.name,
+            rarity,
+            req.owner,
+            caller.as_deref(),
+        )
+        .await
+    {
         Ok(nft_id) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(nft_id),
@@ -2379,7 +2603,7 @@ async fn handle_upgrade_nft(
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
     let caller = req.caller.or(req.owner);
-    match service.upgrade_nft(req.nft_id, req.experience, caller.as_deref()) {
+    match service.upgrade_nft(req.nft_id, req.experience, caller.as_deref()).await {
         Ok(msg) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(msg),
@@ -2706,7 +2930,7 @@ async fn handle_open_lootbox(
                 "price_paid": pending.price_paid.to_string(),
                 "prize_pool": lootbox_escrow(&pending.box_id),
                 "status": "pending",
-                "claim": "POST /gamefi/lootbox/claim {purchase_id, player_address, secret?} after reveal_height is finalized",
+                "claim": "POST /gamefi/lootbox/claim {purchase_id, player_address, secret} after reveal_height is finalized (secret required, must match commitment)",
             })),
             error: None,
         })),
@@ -2880,6 +3104,7 @@ mod tests {
             .unwrap();
         svc.register_player("buyer".to_string(), "buyer".to_string())
             .unwrap();
+        state.set_balance("dev", mint_cost(&Rarity::Rare)).await;
         let nft_id = svc
             .mint_game_nft(
                 game_id,
@@ -2887,7 +3112,9 @@ mod tests {
                 "sword".to_string(),
                 Rarity::Rare,
                 "seller".to_string(),
+                Some("dev"),
             )
+            .await
             .unwrap();
         let listing_id = svc
             .list_nft_for_sale(nft_id.clone(), "seller".to_string(), 300)
@@ -2977,13 +3204,35 @@ mod tests {
         assert_eq!(state.get_balance("alice").await, Some(800));
         assert_eq!(state.get_balance(&tournament_escrow(&tid)).await, Some(400));
 
-        // Advertised prizes (300 + 300) exceed the 400 collected:
-        // first winner paid in full, second capped at the remainder.
+        // Batch 25: prizes (300 + 300) exceeding the 400 collected
+        // reject the whole completion (no silent partial cap), and
+        // an unregistered/arbitrary winner is rejected outright.
+        assert!(svc
+            .complete_tournament(
+                tid.clone(),
+                vec![
+                    TournamentWinner { player: "alice".to_string(), rank: 1, prize: 300 },
+                    TournamentWinner { player: "bob".to_string(), rank: 2, prize: 300 },
+                ],
+                Some(&operator),
+            )
+            .await
+            .is_err());
+        assert!(svc
+            .complete_tournament(
+                tid.clone(),
+                vec![TournamentWinner { player: "mallory".to_string(), rank: 1, prize: 400 }],
+                Some(&operator),
+            )
+            .await
+            .is_err());
+        assert_eq!(state.get_balance(&tournament_escrow(&tid)).await, Some(400));
+        // Within escrow + prize_pool: paid in full.
         svc.complete_tournament(
             tid.clone(),
             vec![
                 TournamentWinner { player: "alice".to_string(), rank: 1, prize: 300 },
-                TournamentWinner { player: "bob".to_string(), rank: 2, prize: 300 },
+                TournamentWinner { player: "bob".to_string(), rank: 2, prize: 100 },
             ],
             Some(&operator),
         )
@@ -3119,9 +3368,17 @@ mod tests {
             .unwrap();
         let pool = lootbox_escrow(&box_id);
 
+        let secret = "lootbox-secret-25";
+        let commitment = hex::encode(Sha256::digest(secret.as_bytes()));
+        // Batch 25: no commitment = rejected before any charge.
+        assert!(svc
+            .open_lootbox(box_id.clone(), "alice".to_string(), None)
+            .await
+            .is_err());
+        assert_eq!(state.get_balance("alice").await, Some(1_000));
         // Insufficient balance: rejected, nothing recorded/charged.
         assert!(svc
-            .open_lootbox(box_id.clone(), "broke".to_string(), None)
+            .open_lootbox(box_id.clone(), "broke".to_string(), Some(commitment.clone()))
             .await
             .is_err());
         assert_eq!(state.get_balance("broke").await, Some(50));
@@ -3138,7 +3395,7 @@ mod tests {
         svc.restore(snap).unwrap();
 
         let pending = svc
-            .open_lootbox(box_id.clone(), "alice".to_string(), None)
+            .open_lootbox(box_id.clone(), "alice".to_string(), Some(commitment))
             .await
             .unwrap();
         assert_eq!(pending.price_paid, 100);
@@ -3155,8 +3412,17 @@ mod tests {
                 .unwrap();
             prev = hash;
         }
-        let rewards = svc
+        // Batch 25: claim without secret = no second draw.
+        assert!(svc
             .claim_lootbox(pending.purchase_id.clone(), "alice".to_string(), None)
+            .await
+            .is_err());
+        let rewards = svc
+            .claim_lootbox(
+                pending.purchase_id.clone(),
+                "alice".to_string(),
+                Some(secret.to_string()),
+            )
             .await
             .unwrap();
         assert_eq!(rewards.len(), 3);
@@ -3190,12 +3456,37 @@ mod tests {
             .create_lootbox(game_id.clone(), "box".into(), 10, Some("attacker"))
             .is_err());
 
-        // NFT upgrade checks ownership.
+        // NFT upgrade checks ownership and charges the owner.
+        state.set_balance("dev", mint_cost(&Rarity::Epic)).await;
+        state
+            .set_balance("alice", 20_000 + upgrade_cost(500))
+            .await;
         let nft_id = svc
-            .mint_game_nft(game_id.clone(), "weapon".into(), "blade".into(), Rarity::Epic, "alice".into())
+            .mint_game_nft(
+                game_id.clone(),
+                "weapon".into(),
+                "blade".into(),
+                Rarity::Epic,
+                "alice".into(),
+                Some("dev"),
+            )
+            .await
             .unwrap();
-        assert!(svc.upgrade_nft(nft_id.clone(), 500, Some("attacker")).is_err());
-        assert!(svc.upgrade_nft(nft_id, 500, Some("alice")).is_ok());
+        assert_eq!(state.get_balance("dev").await, Some(0));
+        assert_eq!(
+            state.get_balance(&mint_escrow(&game_id)).await,
+            Some(mint_cost(&Rarity::Epic))
+        );
+        assert!(svc
+            .upgrade_nft(nft_id.clone(), 500, Some("attacker"))
+            .await
+            .is_err());
+        assert!(svc.upgrade_nft(nft_id, 500, Some("alice")).await.is_ok());
+        assert_eq!(state.get_balance("alice").await, Some(20_000));
+        assert_eq!(
+            state.get_balance(&upgrade_escrow(&game_id)).await,
+            Some(upgrade_cost(500))
+        );
 
         // Staking + unstake + pending reward preservation across top-up & unstake.
         let pool_id = svc
@@ -3225,5 +3516,113 @@ mod tests {
         assert_eq!(claimed, 10_000);
         assert_eq!(state.get_balance(&staking_reward_escrow(&pool_id)).await, Some(0));
         assert_eq!(state.get_balance("alice").await, Some(30_000));
+    }
+
+    /// Batch 25: Mythic mint needs developer/operator + cost;
+    /// tournament escrow cannot go to operator/developer/arbitrary.
+    #[tokio::test]
+    async fn batch25_mythic_mint_authorized_and_paid() {
+        let operator = operator_addr();
+        let state = Arc::new(WorldState::new_in_memory());
+        let (svc, game_id) = service_with_game(state.clone());
+        svc.register_player("alice".into(), "alice".into()).unwrap();
+        // Random caller, even funded, cannot mint Mythic.
+        state.set_balance("mallory", mint_cost(&Rarity::Mythic)).await;
+        assert!(svc
+            .mint_game_nft(
+                game_id.clone(),
+                "weapon".into(),
+                "godblade".into(),
+                Rarity::Mythic,
+                "mallory".into(),
+                Some("mallory"),
+            )
+            .await
+            .is_err());
+        // Developer without the 100 NUSA cost mints nothing.
+        assert!(svc
+            .mint_game_nft(
+                game_id.clone(),
+                "weapon".into(),
+                "godblade".into(),
+                Rarity::Mythic,
+                "alice".into(),
+                Some("dev"),
+            )
+            .await
+            .is_err());
+        assert!(svc.list_player_nfts("alice".into()).is_empty());
+        // Nonexistent game rejected even for operator.
+        state.set_balance(&operator, mint_cost(&Rarity::Mythic)).await;
+        assert!(svc
+            .mint_game_nft(
+                "game_404".into(),
+                "weapon".into(),
+                "x".into(),
+                Rarity::Mythic,
+                "alice".into(),
+                Some(&operator),
+            )
+            .await
+            .is_err());
+        // Funded developer mints; cost lands in mint escrow, owner
+        // is not debited.
+        state.set_balance("dev", mint_cost(&Rarity::Mythic)).await;
+        let nft_id = svc
+            .mint_game_nft(
+                game_id.clone(),
+                "weapon".into(),
+                "godblade".into(),
+                Rarity::Mythic,
+                "alice".into(),
+                Some("dev"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(svc.get_nft(nft_id).unwrap().owner, "alice");
+        assert_eq!(state.get_balance("dev").await, Some(0));
+        assert_eq!(
+            state.get_balance(&mint_escrow(&game_id)).await,
+            Some(mint_cost(&Rarity::Mythic))
+        );
+        assert_eq!(state.get_balance("alice").await, None);
+        // Upgrade without funds fails and grants no XP.
+        let nft_id = svc.list_player_nfts("alice".into())[0].token_id.clone();
+        assert!(svc.upgrade_nft(nft_id.clone(), 500, Some("alice")).await.is_err());
+        assert_eq!(svc.get_nft(nft_id).unwrap().experience, 0);
+
+        // Tournament: operator/developer cannot be winners even if
+        // registered; total above prize_pool rejected.
+        state.set_balance("alice", 1_000).await;
+        state.set_balance(&operator, 1_000).await;
+        let tid = svc
+            .create_tournament(game_id, "cup".into(), 500, 100, 8, Some("dev"))
+            .unwrap();
+        svc.join_tournament(tid.clone(), "alice".into()).await.unwrap();
+        svc.join_tournament(tid.clone(), operator.clone()).await.unwrap();
+        assert!(svc
+            .complete_tournament(
+                tid.clone(),
+                vec![TournamentWinner { player: operator.clone(), rank: 1, prize: 200 }],
+                Some(&operator),
+            )
+            .await
+            .is_err());
+        assert!(svc
+            .complete_tournament(
+                tid.clone(),
+                vec![TournamentWinner { player: "alice".into(), rank: 1, prize: 501 }],
+                Some(&operator),
+            )
+            .await
+            .is_err());
+        svc.complete_tournament(
+            tid,
+            vec![TournamentWinner { player: "alice".into(), rank: 1, prize: 200 }],
+            Some(&operator),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.get_balance("alice").await, Some(1_100));
     }
 }

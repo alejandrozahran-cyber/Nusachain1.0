@@ -28,9 +28,13 @@
 //!   stablecoin pause/unpause/rebalance, validator unsuspend
 //!   (phase 6). Empty list = nobody is an
 //!   operator (fail closed; those endpoints reject everyone).
-//! - **Oracle** (`ORACLE_ADDRESSES`, falling back to
-//!   `OPERATOR_ADDRESSES` when unset/empty): may submit signed price
-//!   observations to `POST /oracle/price`.
+//! - **Oracle** (`ORACLE_ADDRESSES`): may submit signed price
+//!   observations to `POST /oracle/price`. Batch 25: in production
+//!   (`NUSA_NETWORK=mainnet|testnet` or `NUSA_PRODUCTION=true|1`) an
+//!   empty `ORACLE_ADDRESSES` means **nobody** is an oracle — the
+//!   operator is NOT auto-oracle (fail closed). The legacy
+//!   operator fallback survives only outside production for local
+//!   dev.
 //! - **Bridge signer** (operators ∪ `VALIDATORS`): may co-sign bridge
 //!   claims; mint/unlock needs `BRIDGE_THRESHOLD` (default 2) distinct
 //!   bridge signers over the canonical claim message (see
@@ -492,6 +496,17 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         return body_field(body_json, "creator").or_else(|| body_field(body_json, "owner"));
     }
 
+    // Batch 25: GameFi mint is a developer/operator action and the
+    // caller pays the mint cost, so the caller (not the recipient
+    // owner) must sign. Legacy bodies naming only `owner` still bind
+    // owner == signer, and the handler then requires that owner to
+    // be the game developer/operator.
+    if p == "gamefi/nft/mint" {
+        return body_field(body_json, "caller")
+            .or_else(|| body_field(body_json, "developer"))
+            .or_else(|| body_field(body_json, "operator"))
+            .or_else(|| body_field(body_json, "owner"));
+    }
     if p == "gamefi/nft/upgrade" {
         return body_field(body_json, "caller").or_else(|| body_field(body_json, "owner"));
     }
@@ -519,7 +534,6 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         "nft/approve" => "caller",
         "nft/set-approval-for-all" => "owner",
         "nft/transfer-from" => "spender",
-        "gamefi/nft/mint" => "owner",
         "marketplace/mint" | "token/create" => "creator",
         "marketplace/list" | "marketplace/auction/create" | "gamefi/marketplace/list" => "seller",
         "marketplace/buy" | "gamefi/marketplace/buy" => "buyer",
@@ -576,7 +590,9 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         | "gamefi/tournament/complete"
         | "stablecoin/pause"
         | "stablecoin/unpause"
-        | "stablecoin/rebalance" => "operator",
+        | "stablecoin/rebalance"
+        | "lending/pause"
+        | "lending/unpause" => "operator",
         // Escrow -> player payout; player signature stops third-party
         // triggering but is not operator auth (see fn docs).
         "gamefi/tournament/join"
@@ -691,15 +707,49 @@ pub fn operator_addresses() -> Vec<String> {
     env_address_list("OPERATOR_ADDRESSES")
 }
 
-/// `ORACLE_ADDRESSES`, falling back to `OPERATOR_ADDRESSES` when the
-/// oracle list is unset or empty.
-pub fn oracle_addresses() -> Vec<String> {
-    let oracle = env_address_list("ORACLE_ADDRESSES");
-    if oracle.is_empty() {
-        operator_addresses()
-    } else {
+/// Batch 25 pure resolver for the oracle set. Production + empty
+/// `ORACLE_ADDRESSES` = empty set (operator is NOT auto-oracle,
+/// fail closed: price-dependent ops then fail for lack of quorum
+/// instead of trusting one operator key). Outside production the
+/// legacy operator fallback keeps single-node dev usable.
+pub fn resolve_oracle_addresses(
+    oracle: Vec<String>,
+    operator: Vec<String>,
+    production: bool,
+) -> Vec<String> {
+    if !oracle.is_empty() {
         oracle
+    } else if production {
+        Vec::new()
+    } else {
+        operator
     }
+}
+
+/// Whether this process carries a production marker (same
+/// definition as the batch-22/23 floors).
+pub fn production_env() -> bool {
+    std::env::var("NUSA_NETWORK")
+        .map(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("mainnet") || v.eq_ignore_ascii_case("testnet")
+        })
+        .unwrap_or(false)
+        || std::env::var("NUSA_PRODUCTION")
+            .map(|v| {
+                let v = v.trim();
+                v.eq_ignore_ascii_case("true") || v == "1"
+            })
+            .unwrap_or(false)
+}
+
+/// `ORACLE_ADDRESSES` (batch 25: no operator fallback in production).
+pub fn oracle_addresses() -> Vec<String> {
+    resolve_oracle_addresses(
+        env_address_list("ORACLE_ADDRESSES"),
+        operator_addresses(),
+        production_env(),
+    )
 }
 
 /// `VALIDATORS` — static validator set (phase 3 consensus env).
@@ -740,6 +790,8 @@ pub fn required_role(path: &str) -> Option<Role> {
         | "gamefi/staking/fund"
         | "gamefi/tournament/complete"
         | "lending/pool/create"
+        | "lending/pause"
+        | "lending/unpause"
         | "stablecoin/pause"
         | "stablecoin/unpause"
         | "stablecoin/rebalance"
@@ -786,7 +838,7 @@ pub fn require_oracle(oracle: Option<&str>) -> Result<String, String> {
     match oracle.map(str::trim).filter(|s| !s.is_empty()) {
         Some(addr) if is_oracle(addr) => Ok(addr.to_string()),
         Some(addr) => Err(format!(
-            "403: {} is not an oracle (ORACLE_ADDRESSES/OPERATOR_ADDRESSES)",
+            "403: {} is not an oracle (ORACLE_ADDRESSES; operator fallback is dev-only, production fails closed)",
             addr
         )),
         None => Err("403: oracle field required".to_string()),
@@ -1706,5 +1758,32 @@ mod tests {
             &allowed,
         )
         .is_err());
+    }
+
+    #[test]
+    fn batch25_operator_not_auto_oracle_in_production() {
+        let op = vec!["nusa1operator".to_string()];
+        // Production + empty ORACLE_ADDRESSES: nobody is an oracle.
+        assert!(resolve_oracle_addresses(vec![], op.clone(), true).is_empty());
+        // Dev fallback retained.
+        assert_eq!(resolve_oracle_addresses(vec![], op.clone(), false), op);
+        // Explicit oracle set wins in both modes.
+        let ora = vec!["nusa1ora".to_string()];
+        assert_eq!(resolve_oracle_addresses(ora.clone(), op.clone(), true), ora);
+        assert_eq!(resolve_oracle_addresses(ora.clone(), op, false), ora);
+        // Lending pause is operator-only, signer-bound.
+        assert_eq!(required_role("/lending/pause"), Some(Role::Operator));
+        assert_eq!(required_role("/lending/unpause"), Some(Role::Operator));
+        let body = serde_json::json!({"operator": "nusa1operator"});
+        assert_eq!(
+            actor_for_path("/lending/pause", &body).as_deref(),
+            Some("nusa1operator")
+        );
+        // GameFi mint binds the paying caller, not the recipient.
+        let body = serde_json::json!({"caller": "nusa1dev", "owner": "nusa1player"});
+        assert_eq!(
+            actor_for_path("/gamefi/nft/mint", &body).as_deref(),
+            Some("nusa1dev")
+        );
     }
 }

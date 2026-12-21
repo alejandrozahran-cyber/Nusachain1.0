@@ -3675,6 +3675,40 @@ impl RpcServer {
             .or(dex_positions)
             .or(dex_quote_swap);
         
+        // POST /lending/pause & /lending/unpause (batch 25, operator)
+        let lending = self.lending.clone();
+        let lending_pause = warp::path!("lending" / "pause")
+            .and(warp::post())
+            .and(warp::body::bytes())
+            .and_then(move |body: bytes::Bytes| {
+                let lending = lending.clone();
+                async move {
+                    let operator = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("operator").and_then(|o| o.as_str()).map(|s| s.to_string()));
+                    match lending.pause(operator.as_deref()).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+        let lending = self.lending.clone();
+        let lending_unpause = warp::path!("lending" / "unpause")
+            .and(warp::post())
+            .and(warp::body::bytes())
+            .and_then(move |body: bytes::Bytes| {
+                let lending = lending.clone();
+                async move {
+                    let operator = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("operator").and_then(|o| o.as_str()).map(|s| s.to_string()));
+                    match lending.unpause(operator.as_deref()).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
         // Group Lending routes
         let lending_routes = lending_create_pool
             .or(lending_supply)
@@ -3686,6 +3720,8 @@ impl RpcServer {
             .or(lending_repay)
             .or(lending_flashloan)
             .or(lending_liquidate)
+            .or(lending_pause)
+            .or(lending_unpause)
             .or(lending_pool_info)
             .or(lending_list_pools)
             .or(lending_position);

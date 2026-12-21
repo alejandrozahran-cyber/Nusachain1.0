@@ -48,6 +48,18 @@
 // supply and collateral ratio around the $1.00 ± $0.01 peg. Pause/
 // unpause/rebalance are operator-only (phase 5 roles).
 //
+// Batch 25: liquidation is PARTIAL (close factor 50% of debt,
+// seize = repaid value + 5% bonus, proportional; full close only
+// when underwater, collateral value < debt). When seized collateral
+// cannot cover the remaining debt, the shortfall is written off as
+// recorded `bad_debt` (protocol + per-position ledger, snapshot
+// persisted) — NUSD supply only falls by NUSD actually repaid/
+// recovered, so unbacked supply stays visible instead of vanishing
+// from the books. Health decisions use fixed-point bps
+// (`health_bps`), f64 remains display-only. Pause blocks mint +
+// rebalance only: burn (repay/exit) and liquidation stay open so
+// users are never trapped by an emergency pause.
+//
 // Batch 17: rebalance expansion is real minting out of the reserve,
 // so it is bounded by excess collateral — post-expansion supply must
 // stay backed at the base 150% ratio by oracle-valued collateral
@@ -119,6 +131,10 @@ pub struct StablecoinStats {
     pub peg_deviation: String,
     /// Phase 6: TokenRegistry address of NUSD (`0xTOKEN_NUSD`).
     pub nusd_token_address: String,
+    /// Batch 25: cumulative NUSD debt written off as bad debt
+    /// (still circulating, explicitly unbacked until covered).
+    pub bad_debt: String,
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +150,11 @@ pub struct UserPosition {
     pub collateral_amount: String,
     /// Phase 6: user's actual NUSD TokenRegistry balance.
     pub nusd_balance: String,
+    /// Batch 25: fixed-point health, collateral/debt in bps
+    /// (12000 = 120%). Decision-grade; `collateral_ratio` is display.
+    pub health_bps: String,
+    /// Batch 25: this position's cumulative written-off bad debt.
+    pub bad_debt: String,
 }
 
 // ===== Request/Response Types =====
@@ -242,7 +263,9 @@ struct StablecoinData {
     collateral_ratio: f64,
     nusa_reserves: u128,
     nusd_supply: u128,
-    paused: bool,          // Emergency pause
+    paused: bool,          // Emergency pause (mint/rebalance only, batch 25)
+    /// Batch 25: cumulative written-off bad debt (NUSD base units).
+    bad_debt: u128,
     max_supply_cap: u128,  // Maximum NUSD supply
     last_rebalance: u64,   // Timestamp for cooldown
 }
@@ -257,6 +280,8 @@ struct Position {
     collateral_asset: String,
     /// Phase 6: collateral base units (mirrors nusa_deposited for NUSA).
     collateral_amount: u128,
+    /// Batch 25: cumulative bad debt written off from this position.
+    bad_debt: u128,
 }
 
 // ===== Safety Constants =====
@@ -279,6 +304,14 @@ const CR_ADJUST_STEP: f64 = 0.05;
 pub const USDC_COLLATERAL_ASSET: &str = "USDC";
 pub const USDC_COLLATERAL_RATIO: f64 = 1.10;
 pub const USDC_LIQUIDATION_THRESHOLD: f64 = 1.05;
+/// Batch 25 liquidation close factor: at most 50% of debt repaid
+/// per liquidation (full close only when underwater).
+pub const CLOSE_FACTOR_BPS: u128 = 5_000;
+/// Batch 25 liquidation bonus: seized value = repaid value + 5%
+/// (the pre-existing reported bonus, now actually seized).
+pub const LIQUIDATION_BONUS_BPS: u128 = 500;
+/// Health bps sentinel for a debt-free position (displayed as 100%).
+pub const HEALTH_BPS_NO_DEBT: u128 = 1_000_000;
 
 fn is_usdc_collateral(asset: &str) -> bool {
     asset.eq_ignore_ascii_case(USDC_COLLATERAL_ASSET)
@@ -346,6 +379,7 @@ impl Stablecoin {
                 nusa_reserves: 0,
                 nusd_supply: 0,
                 paused: false,
+                bad_debt: 0,
                 max_supply_cap: MAX_TOTAL_SUPPLY,
                 last_rebalance: 0,
             })),
@@ -389,6 +423,7 @@ impl Stablecoin {
                 "nusa_reserves": data.nusa_reserves.to_string(),
                 "nusd_supply": data.nusd_supply.to_string(),
                 "paused": data.paused,
+                "bad_debt": data.bad_debt.to_string(),
                 "max_supply_cap": data.max_supply_cap.to_string(),
                 "last_rebalance": data.last_rebalance,
             },
@@ -431,6 +466,11 @@ impl Stablecoin {
                 .get("paused")
                 .and_then(|x| x.as_bool())
                 .ok_or("stablecoin snapshot data missing paused")?,
+            // Batch 25 additive: pre-batch-25 snapshots have no bad_debt.
+            bad_debt: match d.get("bad_debt") {
+                Some(v) => parse_u128_value(v)?,
+                None => 0,
+            },
             max_supply_cap: get_u128("max_supply_cap")?,
             last_rebalance: d
                 .get("last_rebalance")
@@ -476,6 +516,10 @@ impl Stablecoin {
                         Some(v) => parse_u128_value(v)?,
                         None => nusa_deposited,
                     },
+                    bad_debt: match p.get("bad_debt") {
+                        Some(v) => parse_u128_value(v)?,
+                        None => 0,
+                    },
                 },
             );
         }
@@ -507,7 +551,7 @@ impl Stablecoin {
         data.paused = true;
         Ok(serde_json::json!({
             "success": true,
-            "message": "Stablecoin system PAUSED - All operations disabled"
+            "message": "Stablecoin system PAUSED - mint/rebalance disabled; burn (repay/exit) and liquidation remain open"
         }))
     }
 
@@ -808,6 +852,7 @@ impl Stablecoin {
             last_action: 0,
             collateral_asset: asset.clone(),
             collateral_amount: 0,
+            bad_debt: 0,
         });
         position.collateral_asset = asset.clone();
         position.collateral_amount = new_collateral;
@@ -845,9 +890,9 @@ impl Stablecoin {
     /// failures roll back and leave position/reserves unchanged.
     /// Price is the oracle median for the collateral asset.
     pub async fn burn(&self, req: BurnRequest) -> Result<BurnResponse, String> {
-        if self.is_paused().await {
-            return Err("System is PAUSED - Operations disabled".to_string());
-        }
+        // Batch 25: pause must never trap users — burn is repay/exit
+        // and stays open while paused (mint/rebalance are blocked).
+        let _paused = self.is_paused().await;
         let nusd_amount = req
             .nusd_amount
             .parse::<u128>()
@@ -884,15 +929,20 @@ impl Stablecoin {
             let proportional = Self::mul_div_u128(deposited, nusd_amount, minted)?;
             let remaining_coll = deposited - proportional;
             let remaining_nusd = minted - nusd_amount;
-            let remaining_coll_usd =
-                (remaining_coll as f64 / TokenRegistry::scale_factor(coll_dec)) * price;
-            let remaining_debt_usd = remaining_nusd as f64 / TokenRegistry::scale_factor(nusd_dec);
-            let required_ratio = mint_ratio_for(&asset, data.collateral_ratio);
-            if remaining_coll_usd + 1e-9 < remaining_debt_usd * required_ratio {
+            // Batch 25 fixed-point health (bps), not f64.
+            let remaining_health_bps = Self::health_bps_for(
+                remaining_coll,
+                remaining_nusd,
+                price,
+                coll_dec,
+                nusd_dec,
+            );
+            let required_bps =
+                (mint_ratio_for(&asset, data.collateral_ratio) * 10_000.0).round() as u128;
+            if remaining_health_bps < required_bps {
                 return Err(format!(
-                    "Partial burn would leave position undercollateralized (remaining ${:.4} < required ${:.4})",
-                    remaining_coll_usd,
-                    remaining_debt_usd * required_ratio
+                    "Partial burn would leave position undercollateralized (remaining health {} bps < required {} bps)",
+                    remaining_health_bps, required_bps
                 ));
             }
             proportional
@@ -1221,6 +1271,8 @@ impl Stablecoin {
             collateral_ratio_percent: format!("{:.2}%", collateral_value),
             peg_deviation: format!("{:.2}%", deviation),
             nusd_token_address: NUSD_TOKEN_ADDRESS.to_string(),
+            bad_debt: data.bad_debt.to_string(),
+            paused: data.paused,
         }
     }
 
@@ -1242,15 +1294,16 @@ impl Stablecoin {
             .await;
         let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
 
-        let health = Self::calculate_health_with_decimals(&position, price, coll_dec, nusd_dec);
-        let (safe_at, warn_at) = if is_usdc_collateral(&position.collateral_asset) {
-            (USDC_COLLATERAL_RATIO * 100.0, USDC_LIQUIDATION_THRESHOLD * 100.0)
-        } else {
-            (150.0, 120.0)
-        };
-        let health_status = if health >= safe_at {
+        let health_bps = Self::health_bps(&position, price, coll_dec, nusd_dec);
+        let (safe_at_bps, warn_at_bps): (u128, u128) =
+            if is_usdc_collateral(&position.collateral_asset) {
+                (11_000, 10_500)
+            } else {
+                (15_000, 12_000)
+            };
+        let health_status = if position.nusd_minted == 0 || health_bps >= safe_at_bps {
             "safe"
-        } else if health >= warn_at {
+        } else if health_bps >= warn_at_bps {
             "warning"
         } else {
             "liquidatable"
@@ -1273,6 +1326,8 @@ impl Stablecoin {
             collateral_asset: position.collateral_asset.clone(),
             collateral_amount: position.collateral_amount.to_string(),
             nusd_balance: self.nusd_balance(user).await.to_string(),
+            health_bps: health_bps.to_string(),
+            bad_debt: position.bad_debt.to_string(),
         })
     }
 
@@ -1302,24 +1357,21 @@ impl Stablecoin {
 
     // ===== Liquidate Position =====
 
-    /// Liquidate an unhealthy position: debt is cleared and all
-    /// seized collateral (existing math; the 5% bonus is reported but
-    /// not paid on top) is moved from collateral escrow to
-    /// `system:stablecoin:liquidated` (token holder for token
-    /// collateral). Phase 6: the user's NUSD is recovered to the
-    /// reserve up to the debt; any shortfall (NUSD transferred away)
-    /// stays circulating, backed by the liquidated collateral, and
-    /// `nusd_supply` only falls by the recovered amount. Transfers
-    /// happen before ledger mutation; failures roll back. Price is
-    /// the oracle median for the collateral asset.
+    /// Liquidate an unhealthy position (batch 25 partial):
+    /// close factor 50% of debt (full when underwater), seize
+    /// proportional collateral worth repaid + 5% bonus into
+    /// `system:stablecoin:liquidated`. NUSD is recovered user ->
+    /// reserve up to the repay target; if recovery falls short and
+    /// collateral is fully seized, the shortfall plus any uncovered
+    /// remainder is recorded as bad debt (supply only falls by the
+    /// recovered amount). If recovery is zero and the position is
+    /// not underwater, nothing is seized — use the liquidator path.
+    /// Allowed while paused (risk-reducing exit). Price is the
+    /// oracle median (quorum-gated) for the collateral asset.
     pub async fn liquidate(&self, user: &str, _caller_price: f64) -> Result<serde_json::Value, String> {
-        if self.is_paused().await {
-            return Err("Stablecoin operations are paused".to_string());
-        }
         let liquidation_threshold = *self.liquidation_threshold.read().await;
         let mut data = self.data.write().await;
         let mut positions = self.positions.write().await;
-
         let (asset, debt, collateral) = {
             let position = positions
                 .get(user)
@@ -1330,27 +1382,55 @@ impl Stablecoin {
                 position.collateral_amount,
             )
         };
+        if debt == 0 {
+            return Err("Position has no debt to liquidate".to_string());
+        }
         let (price, price_source) = self.asset_price(&asset).await?;
         let coll_dec = self.tokens.asset_decimals_or_default(&asset).await;
         let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
-        let health = {
-            let position = positions.get(user).unwrap();
-            Self::calculate_health_with_decimals(position, price, coll_dec, nusd_dec)
-        };
-        let asset_liq_threshold = liquidation_threshold_for(&asset, liquidation_threshold);
-        if health >= asset_liq_threshold * 100.0 {
+        let health_bps = Self::health_bps_for(collateral, debt, price, coll_dec, nusd_dec);
+        let threshold_bps =
+            (liquidation_threshold_for(&asset, liquidation_threshold) * 10_000.0).round() as u128;
+        if health_bps >= threshold_bps {
             return Err(format!(
-                "Position is healthy ({}% collateral ratio, threshold: {}%)",
-                health,
-                asset_liq_threshold * 100.0
+                "Position is healthy (health {} bps, threshold {} bps)",
+                health_bps, threshold_bps
             ));
         }
-        let bonus = (collateral as f64 * 0.05) as u128;
+        let (repay_target, seize, plan_bad_debt) =
+            Self::liquidation_plan(debt, collateral, health_bps);
 
-        // Recover NUSD user -> reserve up to debt, then seize
-        // collateral; roll back recovery if seizure fails.
         self.ensure_nusd_token(&positions).await?;
-        let recovered = std::cmp::min(debt, self.nusd_balance(user).await);
+        let recovered = std::cmp::min(repay_target, self.nusd_balance(user).await);
+        // Seize only against actual recovery, unless the plan fully
+        // seizes an underwater/exhausted position (bad-debt close).
+        let fully_seized = seize >= collateral;
+        if recovered == 0 && !fully_seized {
+            return Err(
+                "No NUSD recoverable from user for partial liquidation; use liquidate_with_liquidator"
+                    .to_string(),
+            );
+        }
+        let (seize_actual, bad_debt_new, debt_remaining) = if fully_seized {
+            // Position closes: uncovered debt (incl. recovery
+            // shortfall) is bad debt, recorded below.
+            (collateral, debt - recovered, 0)
+        } else if recovered < repay_target {
+            // Partial recovery: seize proportionally to what was
+            // actually recovered, remaining debt stays on position.
+            let (_, seize_prop, _) = Self::liquidation_plan(
+                debt,
+                collateral,
+                health_bps,
+            );
+            let seize_prop = Self::mul_div_u128(seize_prop, recovered, repay_target.max(1))
+                .unwrap_or(0)
+                .min(collateral);
+            (seize_prop, 0, debt - recovered)
+        } else {
+            (seize, plan_bad_debt, debt - recovered - plan_bad_debt)
+        };
+        let _ = plan_bad_debt;
         if recovered > 0 {
             self.tokens
                 .transfer_asset(NUSD_SYMBOL, user, NUSD_RESERVE, recovered)
@@ -1359,7 +1439,7 @@ impl Stablecoin {
         }
         let escrow = collateral_escrow(&asset);
         if let Err(e) = self
-            .move_collateral(&asset, &escrow, LIQUIDATED_ACCOUNT, collateral)
+            .move_collateral(&asset, &escrow, LIQUIDATED_ACCOUNT, seize_actual)
             .await
         {
             if recovered > 0 {
@@ -1374,46 +1454,58 @@ impl Stablecoin {
             ));
         }
 
-        // Mutate ledger (cannot fail from here on).
         data.nusd_supply = data.nusd_supply.saturating_sub(recovered);
         data.total_supply = data.total_supply.saturating_sub(recovered);
+        data.bad_debt = data.bad_debt.saturating_add(bad_debt_new);
         if is_native(&asset) {
-            data.nusa_reserves = data.nusa_reserves.saturating_sub(collateral);
+            data.nusa_reserves = data.nusa_reserves.saturating_sub(seize_actual);
         }
         let position = positions.get_mut(user).unwrap();
-        position.nusd_minted = 0;
-        position.collateral_amount = 0;
-        position.nusa_deposited = 0;
+        position.nusd_minted = debt_remaining;
+        position.collateral_amount = collateral - seize_actual;
+        position.nusa_deposited = if is_native(&asset) {
+            position.collateral_amount
+        } else {
+            0
+        };
+        position.bad_debt = position.bad_debt.saturating_add(bad_debt_new);
         position.last_action = crate::core::module_log::deterministic_now_secs() as u64;
+        let total_bad_debt = data.bad_debt;
 
         Ok(serde_json::json!({
             "success": true,
             "user": user,
-            "debt_cleared": debt.to_string(),
+            "debt_cleared": (debt - debt_remaining).to_string(),
+            "debt_repaid": recovered.to_string(),
+            "debt_remaining": debt_remaining.to_string(),
             "nusd_recovered": recovered.to_string(),
-            "nusd_shortfall": (debt - recovered).to_string(),
+            "nusd_shortfall": (repay_target - recovered).to_string(),
+            "bad_debt_recorded": bad_debt_new.to_string(),
+            "total_bad_debt": total_bad_debt.to_string(),
+            "partial": debt_remaining > 0,
+            "close_factor_bps": CLOSE_FACTOR_BPS.to_string(),
             "collateral_asset": asset,
-            "collateral_seized": collateral.to_string(),
+            "collateral_seized": seize_actual.to_string(),
+            "collateral_remaining": (collateral - seize_actual).to_string(),
             "collateral_moved_to": LIQUIDATED_ACCOUNT,
-            "liquidator_bonus": bonus.to_string(),
-            "health_before": format!("{:.2}%", health),
+            "health_bps_before": health_bps.to_string(),
+            "health_before": format!("{:.2}%", health_bps as f64 / 100.0),
             "price_used": price,
             "price_source": price_source
         }))
     }
 
-    /// Liquidate an undercollateralized vault position where an external
-    /// `liquidator` repays the full NUSD `debt` to `NUSD_RESERVE` and receives
-    /// the borrower's seized collateral.
+    /// Liquidate where an external `liquidator` repays NUSD to
+    /// `NUSD_RESERVE` and receives seized collateral (batch 25
+    /// partial: close factor 50%, full when underwater; repay capped
+    /// so seize value = repaid + 5% fits collateral, uncovered
+    /// remainder recorded as bad debt). Allowed while paused.
     pub async fn liquidate_with_liquidator(
         &self,
         liquidator: &str,
         user: &str,
         _caller_price: f64,
     ) -> Result<serde_json::Value, String> {
-        if self.is_paused().await {
-            return Err("Stablecoin operations are paused".to_string());
-        }
         let liq = liquidator.trim();
         if liq.is_empty() {
             return Err("liquidator address is required".to_string());
@@ -1424,7 +1516,6 @@ impl Stablecoin {
         let liquidation_threshold = *self.liquidation_threshold.read().await;
         let mut data = self.data.write().await;
         let mut positions = self.positions.write().await;
-
         let (asset, debt, collateral) = {
             let position = positions
                 .get(user)
@@ -1435,39 +1526,39 @@ impl Stablecoin {
                 position.collateral_amount,
             )
         };
+        if debt == 0 {
+            return Err("Position has no debt to liquidate".to_string());
+        }
         let (price, price_source) = self.asset_price(&asset).await?;
         let coll_dec = self.tokens.asset_decimals_or_default(&asset).await;
         let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
-        let health = {
-            let position = positions.get(user).unwrap();
-            Self::calculate_health_with_decimals(position, price, coll_dec, nusd_dec)
-        };
-        let asset_liq_threshold = liquidation_threshold_for(&asset, liquidation_threshold);
-        if health >= asset_liq_threshold * 100.0 {
+        let health_bps = Self::health_bps_for(collateral, debt, price, coll_dec, nusd_dec);
+        let threshold_bps =
+            (liquidation_threshold_for(&asset, liquidation_threshold) * 10_000.0).round() as u128;
+        if health_bps >= threshold_bps {
             return Err(format!(
-                "Position is healthy ({}% collateral ratio, threshold: {}%)",
-                health,
-                asset_liq_threshold * 100.0
+                "Position is healthy (health {} bps, threshold {} bps)",
+                health_bps, threshold_bps
             ));
         }
-        let bonus = (collateral as f64 * 0.05) as u128;
+        let (repay, seize, bad_debt_new) =
+            Self::liquidation_plan(debt, collateral, health_bps);
+        let debt_remaining = debt - repay - bad_debt_new;
+        let bonus_value = Self::mul_div_u128(repay, LIQUIDATION_BONUS_BPS, 10_000).unwrap_or(0);
 
         self.ensure_nusd_token(&positions).await?;
-        if debt > 0 {
+        if repay > 0 {
             self.tokens
-                .transfer_asset(NUSD_SYMBOL, liq, NUSD_RESERVE, debt)
+                .transfer_asset(NUSD_SYMBOL, liq, NUSD_RESERVE, repay)
                 .await
                 .map_err(|e| format!("Liquidator NUSD repayment failed: {}", e))?;
         }
         let escrow = collateral_escrow(&asset);
-        if let Err(e) = self
-            .move_collateral(&asset, &escrow, liq, collateral)
-            .await
-        {
-            if debt > 0 {
+        if let Err(e) = self.move_collateral(&asset, &escrow, liq, seize).await {
+            if repay > 0 {
                 let _ = self
                     .tokens
-                    .transfer_asset(NUSD_SYMBOL, NUSD_RESERVE, liq, debt)
+                    .transfer_asset(NUSD_SYMBOL, NUSD_RESERVE, liq, repay)
                     .await;
             }
             return Err(format!(
@@ -1476,27 +1567,42 @@ impl Stablecoin {
             ));
         }
 
-        data.nusd_supply = data.nusd_supply.saturating_sub(debt);
-        data.total_supply = data.total_supply.saturating_sub(debt);
+        data.nusd_supply = data.nusd_supply.saturating_sub(repay);
+        data.total_supply = data.total_supply.saturating_sub(repay);
+        data.bad_debt = data.bad_debt.saturating_add(bad_debt_new);
         if is_native(&asset) {
-            data.nusa_reserves = data.nusa_reserves.saturating_sub(collateral);
+            data.nusa_reserves = data.nusa_reserves.saturating_sub(seize);
         }
         let position = positions.get_mut(user).unwrap();
-        position.nusd_minted = 0;
-        position.collateral_amount = 0;
-        position.nusa_deposited = 0;
+        position.nusd_minted = debt_remaining;
+        position.collateral_amount = collateral - seize;
+        position.nusa_deposited = if is_native(&asset) {
+            position.collateral_amount
+        } else {
+            0
+        };
+        position.bad_debt = position.bad_debt.saturating_add(bad_debt_new);
         position.last_action = crate::core::module_log::deterministic_now_secs() as u64;
+        let total_bad_debt = data.bad_debt;
 
         Ok(serde_json::json!({
             "success": true,
             "liquidator": liq,
             "user": user,
-            "debt_repaid": debt.to_string(),
+            "debt_cleared": (repay + bad_debt_new).to_string(),
+            "debt_repaid": repay.to_string(),
+            "debt_remaining": debt_remaining.to_string(),
+            "bad_debt_recorded": bad_debt_new.to_string(),
+            "total_bad_debt": total_bad_debt.to_string(),
+            "partial": debt_remaining > 0,
+            "close_factor_bps": CLOSE_FACTOR_BPS.to_string(),
             "collateral_asset": asset,
-            "collateral_seized": collateral.to_string(),
+            "collateral_seized": seize.to_string(),
+            "collateral_remaining": (collateral - seize).to_string(),
             "collateral_moved_to": liq,
-            "liquidator_bonus": bonus.to_string(),
-            "health_before": format!("{:.2}%", health),
+            "liquidator_bonus_value_nusd": bonus_value.to_string(),
+            "health_bps_before": health_bps.to_string(),
+            "health_before": format!("{:.2}%", health_bps as f64 / 100.0),
             "price_used": price,
             "price_source": price_source
         }))
@@ -1548,6 +1654,61 @@ impl Stablecoin {
         }
     }
 
+    /// Batch 25 fixed-point health in bps: collateral USD value /
+    /// debt USD value * 10_000, integer arithmetic only (the f64
+    /// oracle median is converted once to price_e9, exactly as
+    /// `collateral_to_nusd` already did). 0 debt = u128::MAX-ish
+    /// sentinel via `HEALTH_BPS_NO_DEBT`; callers that display it
+    /// map back to 100%.
+    fn health_bps_for(
+        collateral_amount: u128,
+        debt: u128,
+        asset_price: f64,
+        coll_dec: u8,
+        nusd_dec: u8,
+    ) -> u128 {
+        if debt == 0 {
+            return HEALTH_BPS_NO_DEBT;
+        }
+        if !asset_price.is_finite() || asset_price <= 0.0 {
+            return 0;
+        }
+        let price_e9 = (asset_price * 1_000_000_000.0).round() as u128;
+        if price_e9 == 0 {
+            return 0;
+        }
+        // USD values scaled by 1e9.
+        let coll_usd_e9 = Self::mul_div_u128(
+            collateral_amount,
+            price_e9,
+            10u128.pow(coll_dec as u32),
+        )
+        .unwrap_or(u128::MAX);
+        let debt_usd_e9 =
+            Self::mul_div_u128(debt, 1_000_000_000, 10u128.pow(nusd_dec as u32))
+                .unwrap_or(u128::MAX);
+        if debt_usd_e9 == 0 {
+            return HEALTH_BPS_NO_DEBT;
+        }
+        Self::mul_div_u128(coll_usd_e9, 10_000, debt_usd_e9).unwrap_or(u128::MAX)
+    }
+
+    fn health_bps(
+        position: &Position,
+        asset_price: f64,
+        coll_dec: u8,
+        nusd_dec: u8,
+    ) -> u128 {
+        Self::health_bps_for(
+            position.collateral_amount,
+            position.nusd_minted,
+            asset_price,
+            coll_dec,
+            nusd_dec,
+        )
+    }
+
+    /// Display-only percent health derived from fixed-point bps.
     fn calculate_health_with_decimals(
         position: &Position,
         asset_price: f64,
@@ -1557,13 +1718,60 @@ impl Stablecoin {
         if position.nusd_minted == 0 {
             return 100.0;
         }
+        Self::health_bps(position, asset_price, coll_dec, nusd_dec) as f64 / 100.0
+    }
 
-        let collateral_value =
-            (position.collateral_amount as f64 / TokenRegistry::scale_factor(coll_dec))
-                * asset_price;
-        let debt_value = position.nusd_minted as f64 / TokenRegistry::scale_factor(nusd_dec);
-
-        (collateral_value / debt_value) * 100.0
+    /// Batch 25 partial-liquidation plan (pure, unit-tested):
+    /// returns (repay_target, seize_collateral, bad_debt_if_fully_seized).
+    /// Close factor 50% unless underwater (health < 100%), where the
+    /// full debt is targeted; repay is capped so seized value
+    /// (repay + 5% bonus) never exceeds collateral value — the
+    /// uncovered remainder becomes recorded bad debt and the
+    /// position closes instead of lingering with debt and no
+    /// collateral.
+    fn liquidation_plan(
+        debt: u128,
+        collateral: u128,
+        health_bps: u128,
+    ) -> (u128, u128, u128) {
+        if debt == 0 {
+            return (0, 0, 0);
+        }
+        let underwater = health_bps < 10_000;
+        let close_target = if underwater {
+            debt
+        } else {
+            // ceil(debt * CLOSE_FACTOR_BPS / 10_000), at least 1.
+            Self::mul_div_u128(debt, CLOSE_FACTOR_BPS, 10_000)
+                .unwrap_or(debt)
+                .max(1)
+                .min(debt)
+        };
+        // Max repay whose +bonus seize value fits the collateral:
+        // 1.05 * repay <= health * debt  =>  repay <= debt*health_bps/10_500.
+        let max_repay_for_collateral =
+            Self::mul_div_u128(debt, health_bps, 10_000 + LIQUIDATION_BONUS_BPS)
+                .unwrap_or(0)
+                .min(debt);
+        let repay = close_target.min(max_repay_for_collateral);
+        if repay < close_target || collateral == 0 {
+            // Collateral exhausted by this liquidation: seize all,
+            // write off the remaining debt as bad debt.
+            return (repay, collateral, debt - repay);
+        }
+        // Proportional seize: collateral * (1.05*repay) / (health*debt).
+        let seize = Self::mul_div_u128(
+            collateral,
+            repay.saturating_mul(10_000 + LIQUIDATION_BONUS_BPS),
+            debt.saturating_mul(health_bps.max(1)),
+        )
+        .unwrap_or(collateral)
+        .min(collateral);
+        if seize >= collateral && repay < debt {
+            (repay, collateral, debt - repay)
+        } else {
+            (repay, seize, 0)
+        }
     }
 }
 
@@ -1574,9 +1782,7 @@ mod tests {
     async fn seed_oracle(coin: &Stablecoin, price: f64) {
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
-            .restore(json!({"v":1,"submissions":{"NUSA":{
-                "nusa1oracle":{"price_usd":price,"timestamp":now}
-            }}}))
+            .restore(json!({"v":1,"submissions":{"NUSA":{"nusa1oracle":{"price_usd":price,"timestamp":now},"nusa1oracle2":{"price_usd":price,"timestamp":now},"nusa1oracle3":{"price_usd":price,"timestamp":now}}}}))
             .await
             .unwrap();
     }
@@ -1831,8 +2037,8 @@ mod tests {
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "DEMO":{"nusa1oracle":{"price_usd":2.0,"timestamp":now}}
+                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "DEMO":{"nusa1oracle":{"price_usd":2.0,"timestamp":now},"nusa1oracle2":{"price_usd":2.0,"timestamp":now},"nusa1oracle3":{"price_usd":2.0,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -1910,9 +2116,7 @@ mod tests {
         // 2) Stale oracle -> must also fail without touching state.
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
-            .restore(json!({"v":1,"submissions":{"NUSA":{
-                "nusa1oracle":{"price_usd":1.5,"timestamp":now - 100_000}
-            }}}))
+            .restore(json!({"v":1,"submissions":{"NUSA":{"nusa1oracle":{"price_usd":1.5,"timestamp":now - 100_000},"nusa1oracle2":{"price_usd":1.5,"timestamp":now - 100_000},"nusa1oracle3":{"price_usd":1.5,"timestamp":now - 100_000}}}}))
             .await
             .unwrap();
         let err = coin
@@ -1981,8 +2185,8 @@ mod tests {
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "NUSD":{"nusa1oracle":{"price_usd":0.95,"timestamp":now}}
+                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "NUSD":{"nusa1oracle":{"price_usd":0.95,"timestamp":now},"nusa1oracle2":{"price_usd":0.95,"timestamp":now},"nusa1oracle3":{"price_usd":0.95,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -2056,8 +2260,8 @@ mod tests {
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "NUSD":{"nusa1oracle":{"price_usd":1.05,"timestamp":now}}
+                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "NUSD":{"nusa1oracle":{"price_usd":1.05,"timestamp":now},"nusa1oracle2":{"price_usd":1.05,"timestamp":now},"nusa1oracle3":{"price_usd":1.05,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -2076,8 +2280,8 @@ mod tests {
         // and the next call is blocked again (ratio back at 150%).
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.005,"timestamp":now}},
-                "NUSD":{"nusa1oracle":{"price_usd":1.05,"timestamp":now}}
+                "NUSA":{"nusa1oracle":{"price_usd":1.005,"timestamp":now},"nusa1oracle2":{"price_usd":1.005,"timestamp":now},"nusa1oracle3":{"price_usd":1.005,"timestamp":now}},
+                "NUSD":{"nusa1oracle":{"price_usd":1.05,"timestamp":now},"nusa1oracle2":{"price_usd":1.05,"timestamp":now},"nusa1oracle3":{"price_usd":1.05,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -2144,9 +2348,9 @@ mod tests {
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "USDC":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "WETH":{"nusa1oracle":{"price_usd":3000.0,"timestamp":now}}
+                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "USDC":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "WETH":{"nusa1oracle":{"price_usd":3000.0,"timestamp":now},"nusa1oracle2":{"price_usd":3000.0,"timestamp":now},"nusa1oracle3":{"price_usd":3000.0,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -2217,8 +2421,8 @@ mod tests {
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "USDC":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}}
+                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "USDC":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -2265,8 +2469,8 @@ mod tests {
         // Remaining: 55 USDC backing 50 NUSD (110%). At $0.98 USDC -> 107.8% (warning, above 105% threshold).
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "USDC":{"nusa1oracle":{"price_usd":0.98,"timestamp":now}}
+                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "USDC":{"nusa1oracle":{"price_usd":0.98,"timestamp":now},"nusa1oracle2":{"price_usd":0.98,"timestamp":now},"nusa1oracle3":{"price_usd":0.98,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -2281,15 +2485,25 @@ mod tests {
         // At $0.94 USDC -> 103.4% (< 105% USDC_LIQUIDATION_THRESHOLD) -> liquidatable.
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "USDC":{"nusa1oracle":{"price_usd":0.94,"timestamp":now}}
+                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "USDC":{"nusa1oracle":{"price_usd":0.94,"timestamp":now},"nusa1oracle2":{"price_usd":0.94,"timestamp":now},"nusa1oracle3":{"price_usd":0.94,"timestamp":now}}
             }}))
             .await
             .unwrap();
         let pos_liq = coin.get_position("usdc_user", 0.0).await.unwrap();
         assert_eq!(pos_liq.health_status, "liquidatable");
+        // Batch 25 partial: repay 50% of 50 NUSD debt, seize
+        // proportional USDC worth 25*1.05 USD at $0.94; position
+        // remains with half the debt.
         let liq = coin.liquidate("usdc_user", 0.0).await.unwrap();
-        assert_eq!(liq["collateral_seized"], (55 * usdc_whole).to_string());
+        assert_eq!(liq["partial"], true);
+        assert_eq!(liq["debt_repaid"], (25 * nusa_whole).to_string());
+        assert_eq!(liq["debt_remaining"], (25 * nusa_whole).to_string());
+        assert_eq!(liq["bad_debt_recorded"], "0");
+        let seized: u128 = liq["collateral_seized"].as_str().unwrap().parse().unwrap();
+        assert!(seized > 27 * usdc_whole && seized < 29 * usdc_whole, "seized {}", seized);
+        let pos_after = coin.get_position("usdc_user", 0.0).await.unwrap();
+        assert_eq!(pos_after.nusd_minted, (25 * nusa_whole).to_string());
     }
 
     #[tokio::test]
@@ -2384,10 +2598,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(liq["liquidator"], json!("liquidator"));
-        assert_eq!(liq["debt_repaid"], json!((100 * whole).to_string()));
-        assert_eq!(liq["collateral_seized"], json!((150 * whole).to_string()));
+        // Batch 25 partial: 50% close factor at 105% health.
+        assert_eq!(liq["partial"], true);
+        assert_eq!(liq["debt_repaid"], json!((50 * whole).to_string()));
+        assert_eq!(liq["debt_remaining"], json!((50 * whole).to_string()));
+        assert_eq!(liq["bad_debt_recorded"], json!("0"));
+        // Seize worth 50*1.05 USD at $0.70 = 75 NUSA exactly.
+        assert_eq!(liq["collateral_seized"], json!((75 * whole).to_string()));
         assert_eq!(liq["collateral_moved_to"], json!("liquidator"));
-        assert_eq!(coin.nusd_balance("liquidator").await, 0);
-        assert_eq!(state.get_balance("liquidator").await, Some(150 * whole));
+        assert_eq!(coin.nusd_balance("liquidator").await, 50 * whole);
+        assert_eq!(state.get_balance("liquidator").await, Some(75 * whole));
+        let pos = coin.get_position("borrower", 0.0).await.unwrap();
+        assert_eq!(pos.nusd_minted, (50 * whole).to_string());
+        assert_eq!(pos.collateral_amount, (75 * whole).to_string());
+    }
+
+    #[test]
+    fn batch25_liquidation_plan_partial_and_bad_debt() {
+        // Healthy-ish liquidation zone 110%: repay half, seize
+        // proportional, no bad debt, position survives.
+        let (repay, seize, bad) = Stablecoin::liquidation_plan(100, 110, 11_000);
+        assert_eq!(repay, 50);
+        assert_eq!(bad, 0);
+        assert!(seize > 50 && seize < 60, "seize {}", seize);
+        // Underwater 75%: repay capped at debt*7500/10500 = 71,
+        // seize all collateral, remainder is bad debt.
+        let (repay, seize, bad) = Stablecoin::liquidation_plan(100, 75, 7_500);
+        assert_eq!(repay, 71);
+        assert_eq!(seize, 75);
+        assert_eq!(bad, 29);
+        // No collateral: full write-off.
+        let (repay, seize, bad) = Stablecoin::liquidation_plan(100, 0, 0);
+        assert_eq!((repay, seize, bad), (0, 0, 100));
+        // Health bps fixed point: 150 coll @ $0.70 vs 100 debt = 105%.
+        assert_eq!(
+            Stablecoin::health_bps_for(150_000_000_000_000, 100_000_000_000_000, 0.70, 12, 12),
+            10_500
+        );
+    }
+
+    /// Batch 25: underwater liquidation records bad debt, supply
+    /// only falls by repaid amount; pause blocks mint but burn
+    /// (exit) and liquidation still work.
+    #[tokio::test]
+    async fn batch25_bad_debt_and_pause_allows_exit() {
+        let operator = {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+            let addr = crate::core::NusaTxV1::address_from_pubkey(
+                &key.verifying_key().to_bytes(),
+            );
+            let key12 = ed25519_dalek::SigningKey::from_bytes(&[12u8; 32]);
+            let addr12 = crate::core::NusaTxV1::address_from_pubkey(
+                &key12.verifying_key().to_bytes(),
+            );
+            std::env::set_var("OPERATOR_ADDRESSES", format!("{},{}", addr, addr12));
+            addr
+        };
+        let state = Arc::new(WorldState::new_in_memory());
+        let coin = Stablecoin::new(state.clone());
+        let whole: u128 = 1_000_000_000_000;
+        state.set_balance("alice", 1_000 * whole).await;
+        state.set_balance("bob", 1_000 * whole).await;
+        coin.ensure_nusd_initialized().await.unwrap();
+        seed_oracle(&coin, 1.0).await;
+        coin.mint(mint_req("alice", &(150 * whole).to_string())).await.unwrap();
+        coin.mint(mint_req("bob", &(150 * whole).to_string())).await.unwrap();
+        // Alice sends her NUSD away: system liquidation can recover 0.
+        coin.tokens
+            .transfer_asset(NUSD_SYMBOL, "alice", "bob", 100 * whole)
+            .await
+            .unwrap();
+        // Crash to $0.40: collateral $60 vs $100 debt (underwater).
+        seed_oracle(&coin, 0.40).await;
+        // Pause: mint blocked, liquidation + burn still open.
+        coin.pause(Some(&operator)).await.unwrap();
+        assert!(coin.mint(mint_req("bob", &(150 * whole).to_string())).await.is_err());
+        let liq = coin.liquidate("alice", 0.0).await.unwrap();
+        assert_eq!(liq["collateral_seized"], (150 * whole).to_string());
+        assert_eq!(liq["debt_repaid"], "0");
+        // Entire unrecovered debt is recorded bad debt, not erased.
+        assert_eq!(liq["bad_debt_recorded"], (100 * whole).to_string());
+        assert_eq!(coin.get_stats().await.bad_debt, (100 * whole).to_string());
+        // Supply: 200 minted, 0 recovered -> still 200 circulating.
+        assert_eq!(coin.get_stats().await.nusd_supply, (200 * whole).to_string());
+        // Bob exits fully while paused (burn = repay/exit).
+        let mut snap = coin.snapshot().await;
+        snap["positions"]["bob"]["last_action"] = json!(0);
+        // Bad debt survives snapshot/restore.
+        coin.restore(snap).await.unwrap();
+        assert_eq!(coin.get_stats().await.bad_debt, (100 * whole).to_string());
+        let burned = coin
+            .burn(BurnRequest {
+                user: "bob".into(),
+                nusd_amount: (100 * whole).to_string(),
+                nusa_price: 0.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(burned.collateral_returned, (150 * whole).to_string());
+        coin.unpause(Some(&operator)).await.unwrap();
     }
 }

@@ -3,7 +3,9 @@
 //! evidence, per-asset staleness).
 //!
 //! Model:
-//! - Oracles (env `ORACLE_ADDRESSES`, fallback `OPERATOR_ADDRESSES`)
+//! - Oracles (env `ORACLE_ADDRESSES`; batch 25: operator fallback is
+//!   dev-only — in production an empty list means nobody is an
+//!   oracle, fail closed)
 //!   submit observations via `POST /oracle/price`
 //!   `{"oracle":"nusa1...","asset":"NUSA","price_usd":1.25,"timestamp":123}`.
 //!   The signed-request envelope binds signer == `oracle`
@@ -56,6 +58,13 @@
 //!   CHANGES-PHASE7-HARDENING.md); 2/3 of active oracles colluding
 //!   can move the price, the same trust assumption as BFT quorum;
 //!   evidence proves deviation from the then-median, not intent.
+//! - Batch 25 quorum: the median is only an effective price when at
+//!   least `ORACLE_MIN_SUBMITTERS` **distinct** oracles have fresh
+//!   submissions (default 3; production floor 3, cannot be lowered
+//!   there). One or two submitters = no price, exactly like a stale
+//!   feed — a single compromised/operator key can no longer set the
+//!   price lending/stablecoin liquidate against. Stale submissions
+//!   never count toward quorum.
 //! - The effective price per asset is the **median** of submissions
 //!   that are fresh relative to the deterministic execution clock
 //!   (`deterministic_now_secs`, i.e. block timestamp during replicated
@@ -69,7 +78,8 @@
 //!   borrow/liquidate) fail with a clear error. There is **no silent
 //!   fallback** to a caller-supplied price. The only escape hatch is
 //!   an explicit dev seed: env `NUSA_PRICE_USD` is honoured **only**
-//!   when `ORACLE_ALLOW_ENV_PRICE=1` (default off), and responses
+//!   when `ORACLE_ALLOW_ENV_PRICE=1` (default off) **and never in
+//!   production** (batch 25: it would bypass quorum), and responses
 //!   then report `price_source: "env:NUSA_PRICE_USD (dev seed)"`.
 //!   All validators must share the setting or state hashes diverge.
 //!
@@ -157,6 +167,34 @@ pub fn crash_band_pct() -> f64 {
 /// corroborates itself).
 pub fn crash_quorum(active_oracles: usize) -> usize {
     ((2 * active_oracles + 2) / 3).max(2)
+}
+
+/// Batch 25 default oracle quorum: distinct fresh submitters
+/// required before a median counts as a price.
+pub const DEFAULT_MIN_SUBMITTERS: usize = 3;
+
+/// Batch 25 pure resolver for `ORACLE_MIN_SUBMITTERS`: default 3;
+/// explicit values below 3 are honoured only outside production
+/// (local dev with one oracle); production clamps to >= 3.
+pub fn resolve_min_submitters(raw: Option<&str>, production: bool) -> usize {
+    let v = raw
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_MIN_SUBMITTERS);
+    if production {
+        v.max(DEFAULT_MIN_SUBMITTERS)
+    } else {
+        v
+    }
+}
+
+/// Effective oracle quorum for this process. Must be identical on
+/// all validators (bound into the consensus config hash).
+pub fn min_submitters() -> usize {
+    resolve_min_submitters(
+        std::env::var("ORACLE_MIN_SUBMITTERS").ok().as_deref(),
+        auth::production_env(),
+    )
 }
 
 /// Normalize an asset symbol: trim, upper-case, 1..=16 chars of
@@ -639,6 +677,11 @@ impl OracleService {
     /// Dev-seed price, only when explicitly enabled. Never silent:
     /// callers report the source string returned alongside.
     fn env_seed_price() -> Option<Result<f64, String>> {
+        // Batch 25: the dev seed bypasses quorum by construction, so
+        // it is dead in production even if explicitly enabled.
+        if auth::production_env() {
+            return None;
+        }
         let allow = std::env::var("ORACLE_ALLOW_ENV_PRICE")
             .map(|v| v.trim() == "1")
             .unwrap_or(false);
@@ -673,9 +716,17 @@ impl OracleService {
             .filter(|(_, _, _, fresh)| *fresh)
             .map(|(_, price, _, _)| price)
             .collect();
-        if let Some(price) = median(&fresh) {
-            return Ok((price, "oracle:median"));
+        let quorum = min_submitters();
+        if fresh.len() >= quorum {
+            if let Some(price) = median(&fresh) {
+                return Ok((price, "oracle:median"));
+            }
         }
+        // Below quorum (or none fresh): only the explicit dev seed
+        // may substitute, and it is dead in production. Distinct
+        // submitters only — submissions are keyed by oracle, so one
+        // oracle resubmitting cannot inflate the count; stale
+        // submissions were filtered out above and never count.
         if asset == "NUSA" {
             match Self::env_seed_price() {
                 Some(Ok(price)) => return Ok((price, "env:NUSA_PRICE_USD (dev seed)")),
@@ -683,9 +734,17 @@ impl OracleService {
                 None => {}
             }
         }
+        if !fresh.is_empty() {
+            return Err(format!(
+                "oracle quorum not met for {}: {} distinct fresh submitter(s), need >= {} (ORACLE_MIN_SUBMITTERS); median of fewer is not a price",
+                asset,
+                fresh.len(),
+                quorum
+            ));
+        }
         Err(format!(
-            "no fresh oracle price for {}: submit POST /oracle/price              (oracle role, asset={}) first; caller-supplied prices are not accepted",
-            asset, asset
+            "no fresh oracle price for {}: submit POST /oracle/price (oracle role, asset={}, >= {} distinct fresh submitters) first; caller-supplied prices are not accepted",
+            asset, asset, quorum
         ))
     }
 
@@ -725,13 +784,15 @@ impl OracleService {
             .filter(|(_, _, _, fresh)| *fresh)
             .map(|(_, price, _, _)| *price)
             .collect();
+        let quorum = min_submitters();
+        let quorum_met = fresh_prices.len() >= quorum;
         let (price, source): (Option<f64>, Option<&str>) = match median(&fresh_prices) {
-            Some(p) => (Some(p), Some("oracle:median")),
-            None if asset == "NUSA" => match Self::env_seed_price() {
+            Some(p) if quorum_met => (Some(p), Some("oracle:median")),
+            _ if asset == "NUSA" => match Self::env_seed_price() {
                 Some(Ok(p)) => (Some(p), Some("env:NUSA_PRICE_USD (dev seed)")),
                 _ => (None, None),
             },
-            None => (None, None),
+            _ => (None, None),
         };
         let pending_json: Vec<serde_json::Value> = self
             .pending
@@ -757,7 +818,9 @@ impl OracleService {
             "asset": asset,
             "price_usd": price,
             "submissions": fresh_prices.len(),
-            "stale": fresh_prices.is_empty(),
+            "min_submitters": quorum,
+            "quorum_met": quorum_met,
+            "stale": !quorum_met,
             "source": source,
             "stale_window_secs": stale_window_secs_for(&asset),
             "max_deviation_pct": max_deviation_pct(),
@@ -795,18 +858,20 @@ mod tests {
             .restore(json!({"v":1,"submissions":{"NUSA":{
                 "nusa1a":{"price_usd":1.0,"timestamp":now},
                 "nusa1b":{"price_usd":3.0,"timestamp":now},
+                "nusa1d":{"price_usd":2.0,"timestamp":now},
                 "nusa1c":{"price_usd":99.0,"timestamp":now-100_000}
             }}}))
             .await
             .unwrap();
-        // Fresh median of [1,3] = 2; stale 99 excluded.
+        // Fresh median of [1,3,2] = 2 (quorum 3); stale 99 excluded.
         let (price, source) = oracle.nusa_price_usd().await.unwrap();
         assert_eq!(price, 2.0);
         assert_eq!(source, "oracle:median");
         let view = oracle.price_view().await;
-        assert_eq!(view["submissions"], 2);
+        assert_eq!(view["submissions"], 3);
         assert_eq!(view["stale"], false);
-        assert_eq!(view["observations"].as_array().unwrap().len(), 3);
+        assert_eq!(view["quorum_met"], true);
+        assert_eq!(view["observations"].as_array().unwrap().len(), 4);
 
         let snap = oracle.snapshot().await;
         let oracle2 = OracleService::new();
@@ -834,10 +899,15 @@ mod tests {
         let now = deterministic_now_secs();
         oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1a":{"price_usd":1.0,"timestamp":now}},
+                "NUSA":{
+                    "nusa1a":{"price_usd":1.0,"timestamp":now},
+                    "nusa1b":{"price_usd":1.0,"timestamp":now},
+                    "nusa1c":{"price_usd":1.0,"timestamp":now}
+                },
                 "DEMO":{
                     "nusa1a":{"price_usd":2.0,"timestamp":now},
                     "nusa1b":{"price_usd":4.0,"timestamp":now},
+                    "nusa1d":{"price_usd":3.0,"timestamp":now},
                     "nusa1c":{"price_usd":99.0,"timestamp":now-100_000}
                 }
             }}))
@@ -853,7 +923,7 @@ mod tests {
         assert!(err.contains("NOPE"), "unexpected: {}", err);
         let view = oracle.price_view().await;
         assert_eq!(view["assets"]["DEMO"]["price_usd"], 3.0);
-        assert_eq!(view["assets"]["DEMO"]["submissions"], 2);
+        assert_eq!(view["assets"]["DEMO"]["submissions"], 3);
         assert_eq!(normalize_asset(" demo ").unwrap(), "DEMO");
         assert!(normalize_asset("bad symbol!").is_err());
         assert!((deviation_pct(1.1, 1.0) - 10.0).abs() < 1e-9);
@@ -881,7 +951,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("deviates"), "unexpected: {}", err);
-        assert_eq!(oracle.asset_price_usd("DEMO").await.unwrap().0, 2.0);
+        // Batch 25: only 2 fresh submitters remain, so there is no
+        // effective price at all until a third distinct oracle lands.
+        let qerr = oracle.asset_price_usd("DEMO").await.unwrap_err();
+        assert!(qerr.contains("quorum"), "unexpected: {}", qerr);
         let evidence = oracle.slash_evidence().await;
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0].oracle, "nusa1orc");
@@ -977,5 +1050,52 @@ mod tests {
         assert_eq!(oracle.asset_price_usd("WILD").await.unwrap().0, 2.0);
         assert_eq!(oracle.slash_evidence().await.len(), 2);
         assert_eq!(oracle.pending_deviations().await.len(), 2);
+    }
+
+    #[test]
+    fn batch25_min_submitters_production_floor() {
+        assert_eq!(resolve_min_submitters(None, false), 3);
+        assert_eq!(resolve_min_submitters(None, true), 3);
+        assert_eq!(resolve_min_submitters(Some("1"), false), 1);
+        // Production cannot lower the quorum below 3.
+        assert_eq!(resolve_min_submitters(Some("1"), true), 3);
+        assert_eq!(resolve_min_submitters(Some("2"), true), 3);
+        assert_eq!(resolve_min_submitters(Some("5"), true), 5);
+        assert_eq!(resolve_min_submitters(Some("junk"), true), 3);
+        assert_eq!(resolve_min_submitters(Some("0"), false), 3);
+    }
+
+    /// Batch 25: 1-2 distinct fresh submitters = no price; the third
+    /// distinct fresh submitter unlocks the median; a stale third
+    /// does not count.
+    #[tokio::test]
+    async fn batch25_quorum_three_distinct_fresh_submitters() {
+        let now = deterministic_now_secs();
+        let one = OracleService::new();
+        one.restore(json!({"v":1,"submissions":{"NUSA":{
+            "nusa1a":{"price_usd":1.0,"timestamp":now}
+        }}})).await.unwrap();
+        let err = one.nusa_price_usd().await.unwrap_err();
+        assert!(err.contains("quorum"), "unexpected: {}", err);
+        assert!(one.price_view().await["price_usd"].is_null());
+        assert_eq!(one.price_view().await["quorum_met"], false);
+
+        let two_fresh_one_stale = OracleService::new();
+        two_fresh_one_stale.restore(json!({"v":1,"submissions":{"NUSA":{
+            "nusa1a":{"price_usd":1.0,"timestamp":now},
+            "nusa1b":{"price_usd":1.1,"timestamp":now},
+            "nusa1c":{"price_usd":1.2,"timestamp":now-100_000}
+        }}})).await.unwrap();
+        assert!(two_fresh_one_stale.nusa_price_usd().await.is_err());
+
+        let three = OracleService::new();
+        three.restore(json!({"v":1,"submissions":{"NUSA":{
+            "nusa1a":{"price_usd":1.0,"timestamp":now},
+            "nusa1b":{"price_usd":3.0,"timestamp":now},
+            "nusa1c":{"price_usd":2.0,"timestamp":now}
+        }}})).await.unwrap();
+        assert_eq!(three.nusa_price_usd().await.unwrap().0, 2.0);
+        assert_eq!(three.price_view().await["quorum_met"], true);
+        assert_eq!(three.price_view().await["min_submitters"], 3);
     }
 }

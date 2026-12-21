@@ -21,6 +21,19 @@
 // automatically via pool supply/borrow indices before every state
 // mutation and on position/pool queries.
 //
+// Batch 25: liquidation is PARTIAL (close factor 50% of the debt
+// asset, seize proportional collateral worth repaid + 5% bonus;
+// full close only when total collateral value < total debt value).
+// When collateral is exhausted with debt remaining, the remainder
+// is written off into per-pool `bad_debt` (snapshot-persisted,
+// exposed on pool responses) instead of lingering as phantom
+// borrowed. Health decisions use fixed-point bps
+// (`health_bps_internal`); f64 health_factor is display-only.
+// Operator pause (`/lending/pause`) blocks supply/borrow/
+// deposit-collateral/flash-loan/create-pool only — repay, withdraw,
+// withdraw-collateral and liquidation (exit/risk-reducing) stay
+// open while paused.
+//
 // Flash loans: the borrower may register an in-process callback hook
 // (`register_flash_loan_callback`, keyed by borrower account). When
 // registered, the loan is disbursed escrow -> borrower, the callback
@@ -128,6 +141,8 @@ fn mul_div_u128(a: u128, b: u128, denom: u128) -> Result<u128, String> {
 }
 
 pub const MAX_COLLATERAL_FACTOR: f64 = 0.90;
+/// Batch 25 liquidation close factor (50% of debt asset per call).
+pub const CLOSE_FACTOR_BPS: u128 = 5_000;
 const RESERVE_FACTOR_BPS: u128 = 500; // 5% reserve factor -> suppliers earn 95% of borrow interest
 
 fn mul_div_u128_ceil(a: u128, b: u128, denom: u128) -> Result<u128, String> {
@@ -206,6 +221,8 @@ pub struct LendingPool {
     pub last_accrual_block: u64,
     pub supply_index: String,
     pub borrow_index: String,
+    /// Batch 25: cumulative bad debt written off in this pool.
+    pub bad_debt: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,6 +361,14 @@ pub struct LiquidateResponse {
     pub debt_cleared: String,
     pub bonus: String,
     pub new_health_factor: f64,
+    /// Batch 25: amount actually repaid by the liquidator.
+    pub debt_repaid: String,
+    /// Batch 25: debt of this asset remaining after liquidation.
+    pub debt_remaining: String,
+    /// Batch 25: bad debt recorded by this liquidation (all assets).
+    pub bad_debt_recorded: String,
+    pub partial: bool,
+    pub health_bps_before: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -382,6 +407,8 @@ struct PoolData {
     last_accrual_block: u64,
     supply_index: u128,
     borrow_index: u128,
+    /// Batch 25: cumulative written-off bad debt in this pool.
+    bad_debt: u128,
 }
 
 #[derive(Debug, Clone)]
@@ -489,6 +516,8 @@ struct LendingParams {
     liquidation_threshold: f64,  // 1.2 = 120%
     liquidation_bonus: f64,      // 0.05 = 5%
     flash_loan_fee: f64,         // 0.0009 = 0.09%
+    /// Batch 25 emergency pause (risk-increasing ops only).
+    paused: bool,
 }
 
 #[derive(Clone)]
@@ -539,6 +568,7 @@ impl LendingProtocol {
                 liquidation_threshold: 1.2,
                 liquidation_bonus: 0.05,
                 flash_loan_fee: 0.0009,
+                paused: false,
             })),
             flash_callbacks: Arc::new(RwLock::new(HashMap::new())),
             flash_wasm_callbacks: Arc::new(RwLock::new(HashMap::new())),
@@ -726,6 +756,35 @@ impl LendingProtocol {
     /// Reject lending mutations while a flash loan callback is
     /// running (reentrancy guard; nested flash loans are rejected in
     /// `flash_loan` itself).
+    /// Batch 25 operator pause. Blocks risk-increasing ops only;
+    /// repay/withdraw/withdraw-collateral/liquidate stay open.
+    pub async fn pause(&self, operator: Option<&str>) -> Result<serde_json::Value, String> {
+        crate::core::auth::require_operator(operator)?;
+        self.params.write().await.paused = true;
+        Ok(json!({"success": true, "paused": true,
+            "message": "Lending PAUSED - supply/borrow/deposit/flash-loan disabled; repay/withdraw/liquidate remain open"}))
+    }
+
+    pub async fn unpause(&self, operator: Option<&str>) -> Result<serde_json::Value, String> {
+        crate::core::auth::require_operator(operator)?;
+        self.params.write().await.paused = false;
+        Ok(json!({"success": true, "paused": false}))
+    }
+
+    pub async fn is_paused(&self) -> bool {
+        self.params.read().await.paused
+    }
+
+    async fn ensure_not_paused(&self, op: &str) -> Result<(), String> {
+        if self.is_paused().await {
+            return Err(format!(
+                "Lending is PAUSED: {} disabled (repay/withdraw/liquidate remain open)",
+                op
+            ));
+        }
+        Ok(())
+    }
+
     fn ensure_no_flash_loan_active(&self, op: &str) -> Result<(), String> {
         if self.flash_active.load(Ordering::SeqCst) {
             return Err(format!(
@@ -774,6 +833,7 @@ impl LendingProtocol {
                         "last_accrual_block": pool.last_accrual_block,
                         "supply_index": pool.supply_index.to_string(),
                         "borrow_index": pool.borrow_index.to_string(),
+                        "bad_debt": pool.bad_debt.to_string(),
                     }),
                 )
             })
@@ -807,6 +867,7 @@ impl LendingProtocol {
             "liquidation_threshold": params.liquidation_threshold,
             "liquidation_bonus": params.liquidation_bonus,
             "flash_loan_fee": params.flash_loan_fee,
+            "paused": params.paused,
         })
     }
 
@@ -895,6 +956,10 @@ impl LendingProtocol {
                     last_accrual_block,
                     supply_index,
                     borrow_index,
+                    bad_debt: match p.get("bad_debt") {
+                        Some(val) => parse_u128_value(val)?,
+                        None => 0,
+                    },
                 },
             );
         }
@@ -1009,6 +1074,9 @@ impl LendingProtocol {
         }
         if let Some(x) = flash_loan_fee {
             live_params.flash_loan_fee = x;
+        }
+        if let Some(paused) = obj.get("paused").and_then(|x| x.as_bool()) {
+            live_params.paused = paused;
         }
         Ok(())
     }
@@ -1135,6 +1203,53 @@ impl LendingProtocol {
         } else {
             raw as u128
         }
+    }
+
+    /// Batch 25 fixed-point USD value scaled by 1e9:
+    /// amount / 10^decimals * price_e9, integer arithmetic (f64
+    /// oracle median converted once). Missing price = 0 (callers on
+    /// price-dependent paths fetch via `prices_for` first).
+    fn value_usd_e9(
+        asset: &str,
+        amount: u128,
+        prices: &HashMap<String, f64>,
+        decimals: &HashMap<String, u8>,
+    ) -> u128 {
+        let key = Self::price_key(asset);
+        let Some(price) = prices.get(&key) else { return 0 };
+        if !price.is_finite() || *price <= 0.0 {
+            return 0;
+        }
+        let price_e9 = (price * 1_000_000_000.0).round() as u128;
+        let dec = decimals
+            .get(&key)
+            .copied()
+            .unwrap_or(crate::rpc::token::DEFAULT_DECIMALS);
+        mul_div_u128(amount, price_e9, 10u128.pow(dec as u32)).unwrap_or(u128::MAX)
+    }
+
+    /// Inverse of `value_usd_e9`: base units worth `usd_e9`.
+    fn amount_for_usd_e9(
+        asset: &str,
+        usd_e9: u128,
+        prices: &HashMap<String, f64>,
+        decimals: &HashMap<String, u8>,
+    ) -> u128 {
+        let key = Self::price_key(asset);
+        let Some(price) = prices.get(&key) else { return 0 };
+        if !price.is_finite() || *price <= 0.0 || usd_e9 == 0 {
+            return 0;
+        }
+        let price_e9 = (price * 1_000_000_000.0).round() as u128;
+        if price_e9 == 0 {
+            return 0;
+        }
+        let dec = decimals
+            .get(&key)
+            .copied()
+            .unwrap_or(crate::rpc::token::DEFAULT_DECIMALS);
+        // amount = usd_e9 * 10^dec / price_e9 (mul_div 256-bit).
+        mul_div_u128(usd_e9, 10u128.pow(dec as u32), price_e9).unwrap_or(u128::MAX)
     }
 
     /// Current deterministic block height (pinned during replicated
@@ -1352,6 +1467,7 @@ impl LendingProtocol {
     
     pub async fn create_pool(&self, req: CreatePoolRequest) -> Result<LendingPool, String> {
         self.ensure_no_flash_loan_active("create_pool")?;
+        self.ensure_not_paused("create_pool").await?;
         crate::core::auth::require_operator(req.operator.as_deref())?;
         let asset = canonical_asset(&req.asset)?;
         if !req.collateral_factor.is_finite()
@@ -1385,6 +1501,7 @@ impl LendingProtocol {
             last_accrual_block: current_block,
             supply_index: INDEX_SCALE,
             borrow_index: INDEX_SCALE,
+            bad_debt: 0,
         };
         
         pools.insert(asset, pool.clone());
@@ -1430,6 +1547,7 @@ impl LendingProtocol {
     /// pool/position unchanged.
     pub async fn supply(&self, req: SupplyRequest) -> Result<SupplyResponse, String> {
         self.ensure_no_flash_loan_active("supply")?;
+        self.ensure_not_paused("supply").await?;
         let asset = canonical_asset(&req.asset)?;
         let amount = req.amount.parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
@@ -1630,6 +1748,7 @@ impl LendingProtocol {
     /// factor >= liquidation_threshold; paid out of pool escrow.
     pub async fn borrow(&self, req: BorrowRequest) -> Result<BorrowResponse, String> {
         self.ensure_no_flash_loan_active("borrow")?;
+        self.ensure_not_paused("borrow").await?;
         let asset_name = canonical_asset(&req.asset)?;
         let amount = req.amount.parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
@@ -1698,10 +1817,14 @@ impl LendingProtocol {
         projected_pos.borrowed.insert(asset_name.clone(), total_borrowed);
         let projected_hf =
             self.calculate_health_factor_internal(&projected_pos, &accrued_pools, &prices, &decimals);
-        if projected_hf < min_hf {
+        // Batch 25: decision on fixed-point bps, not f64.
+        let projected_bps =
+            self.health_bps_internal(&projected_pos, &accrued_pools, &prices, &decimals);
+        let min_bps = (min_hf * 10_000.0).round() as u128;
+        if projected_bps < min_bps {
             return Err(format!(
-                "Borrow would leave health factor below liquidation threshold ({:.4} < {:.2})",
-                projected_hf, min_hf
+                "Borrow would leave health below liquidation threshold ({} bps < {} bps)",
+                projected_bps, min_bps
             ));
         }
 
@@ -1742,6 +1865,7 @@ impl LendingProtocol {
     /// any ledger mutation; insufficient balance fails with position unchanged.
     pub async fn deposit_collateral(&self, req: DepositCollateralRequest) -> Result<PositionResponse, String> {
         self.ensure_no_flash_loan_active("deposit_collateral")?;
+        self.ensure_not_paused("deposit_collateral").await?;
         let asset = canonical_asset(&req.asset)?;
         let amount = req.amount.parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
@@ -1869,10 +1993,12 @@ impl LendingProtocol {
                 .prices_for(price_assets.iter().map(|a| a.as_str()))
                 .await?;
             let new_hf = self.calculate_health_factor_internal(&pos, &accrued_pools, &p, &decimals);
-            if new_hf < min_hf {
+            let new_bps = self.health_bps_internal(&pos, &accrued_pools, &p, &decimals);
+            let min_bps = (min_hf * 10_000.0).round() as u128;
+            if new_bps < min_bps {
                 return Err(format!(
-                    "Collateral withdrawal would drop health factor to {:.4} (minimum {:.4})",
-                    new_hf, min_hf
+                    "Collateral withdrawal would drop health to {} bps (minimum {} bps)",
+                    new_bps, min_bps
                 ));
             }
             pos.health_factor = new_hf;
@@ -2029,6 +2155,7 @@ impl LendingProtocol {
     }
 
     async fn flash_loan_inner(&self, req: FlashLoanRequest) -> Result<FlashLoanResponse, String> {
+        self.ensure_not_paused("flash_loan").await?;
         let asset = canonical_asset(&req.asset)?;
         let amount = req
             .amount
@@ -2282,11 +2409,17 @@ impl LendingProtocol {
 
     // ===== Liquidations =====
     
-    /// Liquidate an unhealthy position at oracle median prices:
-    /// forbids self-liquidation, debits `debt` from `req.liquidator` into
-    /// the debt pool escrow first, then transfers seized collateral (+5%
-    /// bonus) from each collateral escrow to `req.liquidator`. Any leg
-    /// failure rolls back prior transfers and leaves state unchanged.
+    /// Liquidate an unhealthy position at oracle median prices
+    /// (batch 25 partial): close factor 50% of the debt asset (full
+    /// close only when total collateral value < total debt value),
+    /// liquidator repays that amount into the debt pool escrow and
+    /// receives seized collateral worth repaid + bonus, proportional
+    /// across collateral assets (debt asset first, then sorted).
+    /// If collateral is exhausted with debt remaining (any asset),
+    /// the remainder is written off into each pool's `bad_debt`
+    /// ledger instead of lingering as phantom borrowed. Forbids
+    /// self-liquidation; allowed while paused. Any leg failure
+    /// rolls back prior transfers and leaves state unchanged.
     pub async fn liquidate(&self, req: LiquidateRequest) -> Result<LiquidateResponse, String> {
         self.ensure_no_flash_loan_active("liquidate")?;
         if req.liquidator == req.user {
@@ -2317,60 +2450,111 @@ impl LendingProtocol {
             .await?;
         let decimals = self.decimals_for(&price_assets).await;
 
-        // Validate + compute seizure legs (asset, amount) before moving.
-        let (debt, seize_legs, bonus_usd) = {
-            let health = self.calculate_health_factor_internal(&pos, &accrued_pools, &prices, &decimals);
-            if health >= params.liquidation_threshold {
-                return Err(format!(
-                    "Position is healthy (health factor: {:.2}, threshold: {:.2})",
-                    health, params.liquidation_threshold
-                ));
-            }
-
-            let debt = pos.borrowed.get(&debt_asset).copied().unwrap_or(0);
-            if debt == 0 {
-                return Err("No debt to liquidate".to_string());
-            }
-
-            let debt_usd = Self::value_usd(&debt_asset, debt, &prices, &decimals);
-            let bonus_usd = debt_usd * params.liquidation_bonus;
-            let mut remaining_usd = debt_usd + bonus_usd;
-
-            // Debt asset first, then other collateral sorted by name
-            // (deterministic on every validator).
-            let mut collateral_assets: Vec<&String> = pos.collateral.keys().collect();
-            collateral_assets.sort();
-            collateral_assets.sort_by_key(|a| *a != &debt_asset);
-            let mut seize_legs: Vec<(String, u128)> = Vec::new();
-            for asset in collateral_assets {
-                if remaining_usd <= 0.0 {
-                    break;
-                }
-                let available = pos.collateral.get(asset).copied().unwrap_or(0);
-                if available == 0 {
-                    continue;
-                }
-                let seize = std::cmp::min(
-                    available,
-                    Self::amount_for_usd(asset, remaining_usd, &prices, &decimals),
-                );
-                if seize > 0 {
-                    remaining_usd -= Self::value_usd(asset, seize, &prices, &decimals);
-                    seize_legs.push((asset.clone(), seize));
-                }
-            }
-            (debt, seize_legs, bonus_usd)
+        // Validate + plan (fixed-point USD e9 throughout).
+        let health_bps = self.health_bps_internal(&pos, &accrued_pools, &prices, &decimals);
+        let threshold_bps = (params.liquidation_threshold * 10_000.0).round() as u128;
+        if health_bps >= threshold_bps {
+            return Err(format!(
+                "Position is healthy (health {} bps, threshold {} bps)",
+                health_bps, threshold_bps
+            ));
+        }
+        let debt = pos.borrowed.get(&debt_asset).copied().unwrap_or(0);
+        if debt == 0 {
+            return Err("No debt to liquidate".to_string());
+        }
+        let bonus_bps = (params.liquidation_bonus * 10_000.0).round() as u128;
+        // Totals for the underwater (full-close) test.
+        let mut collateral_value_e9: u128 = 0;
+        for (asset, &amount) in pos.collateral.iter() {
+            collateral_value_e9 = collateral_value_e9
+                .saturating_add(Self::value_usd_e9(asset, amount, &prices, &decimals));
+        }
+        let mut total_debt_value_e9: u128 = 0;
+        for (asset, &amount) in pos.borrowed.iter() {
+            total_debt_value_e9 = total_debt_value_e9
+                .saturating_add(Self::value_usd_e9(asset, amount, &prices, &decimals));
+        }
+        let underwater = collateral_value_e9 < total_debt_value_e9;
+        let close_target = if underwater {
+            debt
+        } else {
+            mul_div_u128(debt, CLOSE_FACTOR_BPS, 10_000)
+                .unwrap_or(debt)
+                .max(1)
+                .min(debt)
         };
-        let bonus = Self::amount_for_usd(&debt_asset, bonus_usd, &prices, &decimals);
+        // Cap repay so seized value (repay + bonus) fits collateral.
+        let max_seize_value_e9 = collateral_value_e9;
+        let max_repay_value_e9 =
+            mul_div_u128(max_seize_value_e9, 10_000, 10_000 + bonus_bps).unwrap_or(0);
+        let max_repay = Self::amount_for_usd_e9(
+            &debt_asset,
+            max_repay_value_e9,
+            &prices,
+            &decimals,
+        )
+        .min(debt);
+        let repay = close_target.min(max_repay);
+        let repay_value_e9 = Self::value_usd_e9(&debt_asset, repay, &prices, &decimals);
+        // If repay was capped by collateral value, seize ALL
+        // collateral explicitly: recomputing seize from the capped
+        // repay loses dust to rounding and would leave the position
+        // with debt + dust collateral instead of a bad-debt close.
+        let seize_target_e9 = if repay < close_target {
+            collateral_value_e9
+        } else {
+            mul_div_u128(repay_value_e9, 10_000 + bonus_bps, 10_000).unwrap_or(0)
+        };
+        let bonus_value_e9 = seize_target_e9.saturating_sub(repay_value_e9);
+        let bonus = Self::amount_for_usd_e9(&debt_asset, bonus_value_e9, &prices, &decimals);
 
-        // Step 1: Liquidator repays the outstanding debt into pool escrow.
+        // Seize legs proportional to seize_target_e9 (debt asset
+        // first, then other collateral sorted by name).
+        let mut collateral_assets: Vec<String> = pos.collateral.keys().cloned().collect();
+        collateral_assets.sort();
+        collateral_assets.sort_by_key(|a| *a != debt_asset);
+        let mut seize_legs: Vec<(String, u128)> = Vec::new();
+        let mut remaining_e9 = seize_target_e9;
+        for asset in &collateral_assets {
+            if remaining_e9 == 0 {
+                break;
+            }
+            let available = pos.collateral.get(asset).copied().unwrap_or(0);
+            if available == 0 {
+                continue;
+            }
+            let seize = available.min(Self::amount_for_usd_e9(
+                asset,
+                remaining_e9,
+                &prices,
+                &decimals,
+            ));
+            if seize > 0 {
+                remaining_e9 = remaining_e9
+                    .saturating_sub(Self::value_usd_e9(asset, seize, &prices, &decimals));
+                seize_legs.push((asset.clone(), seize));
+            }
+        }
+        // Collateral exhausted? (every collateral balance seized)
+        let collateral_exhausted = collateral_assets.iter().all(|asset| {
+            let available = pos.collateral.get(asset).copied().unwrap_or(0);
+            let seized = seize_legs
+                .iter()
+                .find(|(a, _)| a == asset)
+                .map(|(_, amt)| *amt)
+                .unwrap_or(0);
+            seized >= available
+        });
+
+        // Step 1: liquidator repays into pool escrow.
         let debt_escrow = pool_escrow_account(&debt_asset);
-        self.move_leg(&debt_asset, &req.liquidator, &debt_escrow, debt)
-            .await
-            .map_err(|e| format!("Liquidation debt repayment failed: {}", e))?;
-
-        // Step 2: Pay seized collateral from isolated collateral escrow to the liquidator;
-        // failure rolls back completed seizure legs AND the debt repayment.
+        if repay > 0 {
+            self.move_leg(&debt_asset, &req.liquidator, &debt_escrow, repay)
+                .await
+                .map_err(|e| format!("Liquidation debt repayment failed: {}", e))?;
+        }
+        // Step 2: seized collateral to liquidator; rollback on failure.
         let mut done: Vec<(String, String, u128)> = Vec::new();
         for (asset, amount) in &seize_legs {
             let col_escrow = collateral_escrow_account(asset);
@@ -2378,7 +2562,9 @@ impl LendingProtocol {
                 for (a, esc, amt) in done.iter().rev() {
                     let _ = self.move_leg(a, &req.liquidator, esc, *amt).await;
                 }
-                let _ = self.move_leg(&debt_asset, &debt_escrow, &req.liquidator, debt).await;
+                if repay > 0 {
+                    let _ = self.move_leg(&debt_asset, &debt_escrow, &req.liquidator, repay).await;
+                }
                 return Err(format!(
                     "Liquidation payout failed (escrow insufficient?): {}",
                     e
@@ -2387,20 +2573,73 @@ impl LendingProtocol {
             done.push((asset.clone(), col_escrow, *amount));
         }
 
-        // Mutate ledger (cannot fail from here on).
-        let cur_bshares = pos.borrow_shares.get(&debt_asset).copied().unwrap_or(0);
-        let borrow_index = {
-            let pool = accrued_pools.get_mut(&debt_asset).unwrap();
-            pool.total_borrowed = pool.total_borrowed.saturating_sub(debt);
-            pool.total_borrow_shares = pool.total_borrow_shares.saturating_sub(cur_bshares);
-            Self::update_pool_rates_static(pool);
-            pool.borrow_index
-        };
+        // Mutate ledger. Debt cleared = repaid + bad debt written
+        // off. Bad debt only when collateral is exhausted and debt
+        // remains (this asset and/or others): those remainders are
+        // recorded per-pool and cleared from the position.
+        let mut bad_debt_total: u128 = 0;
+        let mut debt_cleared_this_asset = repay;
+        // Remaining borrowed after repay, per asset.
+        let mut remaining_borrowed: Vec<(String, u128)> = pos
+            .borrowed
+            .iter()
+            .map(|(asset, &amount)| {
+                let remaining = if *asset == debt_asset {
+                    amount.saturating_sub(repay)
+                } else {
+                    amount
+                };
+                (asset.clone(), remaining)
+            })
+            .collect();
+        remaining_borrowed.sort();
+        let write_off_all = collateral_exhausted
+            && remaining_borrowed.iter().any(|(_, amt)| *amt > 0);
+        for (asset, remaining) in &remaining_borrowed {
+            let cleared = if *asset == debt_asset {
+                repay + if write_off_all { *remaining } else { 0 }
+            } else if write_off_all {
+                *remaining
+            } else {
+                0
+            };
+            if cleared == 0 {
+                continue;
+            }
+            let bad = if write_off_all { *remaining } else { 0 };
+            bad_debt_total = bad_debt_total.saturating_add(bad);
+            if *asset == debt_asset {
+                debt_cleared_this_asset = cleared;
+            }
+            // Pool accounting + borrow shares proportional to cleared.
+            let pos_debt_before = pos.borrowed.get(asset).copied().unwrap_or(0);
+            let cur_bshares = pos.borrow_shares.get(asset).copied().unwrap_or(0);
+            let shares_cleared = if cleared >= pos_debt_before {
+                cur_bshares
+            } else {
+                mul_div_u128(cur_bshares, cleared, pos_debt_before.max(1)).unwrap_or(0)
+            };
+            if let Some(pool) = accrued_pools.get_mut(asset) {
+                pool.total_borrowed = pool.total_borrowed.saturating_sub(cleared);
+                pool.total_borrow_shares =
+                    pool.total_borrow_shares.saturating_sub(shares_cleared);
+                pool.bad_debt = pool.bad_debt.saturating_add(bad);
+                Self::update_pool_rates_static(pool);
+            }
+            pos.borrow_shares.insert(
+                asset.clone(),
+                cur_bshares.saturating_sub(shares_cleared),
+            );
+            pos.borrowed.insert(
+                asset.clone(),
+                pos_debt_before.saturating_sub(cleared),
+            );
+        }
+        // Borrow index refresh for the debt asset.
+        if let Some(pool) = accrued_pools.get(&debt_asset) {
+            pos.borrow_index.insert(debt_asset.clone(), pool.borrow_index);
+        }
         *pools = accrued_pools;
-
-        pos.borrowed.insert(debt_asset.clone(), 0);
-        pos.borrow_shares.insert(debt_asset.clone(), 0);
-        pos.borrow_index.insert(debt_asset, borrow_index);
         for (asset, amount) in &seize_legs {
             let current = pos.collateral.get(asset).copied().unwrap_or(0);
             pos.collateral
@@ -2409,15 +2648,21 @@ impl LendingProtocol {
         pos.health_factor =
             self.calculate_health_factor_internal(&pos, &pools, &prices, &decimals);
         let new_health_factor = pos.health_factor;
+        let debt_remaining = pos.borrowed.get(&debt_asset).copied().unwrap_or(0);
         positions.insert(req.user.clone(), pos);
 
         Ok(LiquidateResponse {
             success: true,
             liquidator: req.liquidator,
             user: req.user,
-            debt_cleared: debt.to_string(),
+            debt_cleared: debt_cleared_this_asset.to_string(),
             bonus: bonus.to_string(),
             new_health_factor,
+            debt_repaid: repay.to_string(),
+            debt_remaining: debt_remaining.to_string(),
+            bad_debt_recorded: bad_debt_total.to_string(),
+            partial: debt_remaining > 0,
+            health_bps_before: health_bps.to_string(),
         })
     }
 
@@ -2492,6 +2737,42 @@ impl LendingProtocol {
             .sum()
     }
     
+    /// Batch 25 fixed-point health in bps: borrow power (collateral
+    /// value * collateral factor, per asset) / total borrowed value
+    /// * 10_000, integer arithmetic, sorted iteration. No debt =
+    /// 1_000_000 bps sentinel (displayed as health_factor 100.0).
+    fn health_bps_internal(
+        &self,
+        position: &Position,
+        pools: &HashMap<String, PoolData>,
+        prices: &HashMap<String, f64>,
+        decimals: &HashMap<String, u8>,
+    ) -> u128 {
+        let mut borrowed_e9: u128 = 0;
+        let mut borrowed: Vec<(&String, &u128)> = position.borrowed.iter().collect();
+        borrowed.sort_by(|a, b| a.0.cmp(b.0));
+        for (asset, &amount) in borrowed {
+            borrowed_e9 = borrowed_e9
+                .saturating_add(Self::value_usd_e9(asset, amount, prices, decimals));
+        }
+        if borrowed_e9 == 0 {
+            return 1_000_000;
+        }
+        let mut power_e9: u128 = 0;
+        let mut collateral: Vec<(&String, &u128)> = position.collateral.iter().collect();
+        collateral.sort_by(|a, b| a.0.cmp(b.0));
+        for (asset, &amount) in collateral {
+            if let Some(pool) = pools.get(asset) {
+                let cf_bps = (pool.collateral_factor * 10_000.0).round() as u128;
+                let value = Self::value_usd_e9(asset, amount, prices, decimals);
+                power_e9 = power_e9
+                    .saturating_add(mul_div_u128(value, cf_bps, 10_000).unwrap_or(0));
+            }
+        }
+        mul_div_u128(power_e9, 10_000, borrowed_e9).unwrap_or(u128::MAX)
+    }
+
+    /// Display health factor derived from fixed-point bps.
     fn calculate_health_factor_internal(
         &self,
         position: &Position,
@@ -2499,14 +2780,12 @@ impl LendingProtocol {
         prices: &HashMap<String, f64>,
         decimals: &HashMap<String, u8>,
     ) -> f64 {
-        let total_borrowed = self.calculate_total_borrowed_internal(position, prices, decimals);
-        
-        if total_borrowed == 0.0 {
-            return 100.0;
+        let bps = self.health_bps_internal(position, pools, prices, decimals);
+        if bps >= 1_000_000 {
+            100.0
+        } else {
+            bps as f64 / 10_000.0
         }
-        
-        let borrow_power = self.calculate_borrow_power_internal(position, pools, prices, decimals);
-        borrow_power / total_borrowed
     }
     
     fn update_pool_rates_internal(&self, pool: &mut PoolData) {
@@ -2528,6 +2807,7 @@ impl LendingProtocol {
             last_accrual_block: pool.last_accrual_block,
             supply_index: pool.supply_index.to_string(),
             borrow_index: pool.borrow_index.to_string(),
+            bad_debt: pool.bad_debt.to_string(),
         }
     }
     
@@ -2613,9 +2893,7 @@ mod tests {
         let now = crate::core::module_log::deterministic_now_secs();
         lending
             .oracle
-            .restore(json!({"v":1,"submissions":{"NUSA":{
-                "nusa1oracle":{"price_usd":1.0,"timestamp":now}
-            }}}))
+            .restore(json!({"v":1,"submissions":{"NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}}}}))
             .await
             .unwrap();
         lending
@@ -3587,8 +3865,8 @@ mod tests {
         lending
             .oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "DEMO":{"nusa1oracle":{"price_usd":2.0,"timestamp":now}}
+                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "DEMO":{"nusa1oracle":{"price_usd":2.0,"timestamp":now},"nusa1oracle2":{"price_usd":2.0,"timestamp":now},"nusa1oracle3":{"price_usd":2.0,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -3786,12 +4064,21 @@ mod tests {
             .await
             .unwrap();
         assert!(liq.success);
+        // Batch 25 partial: close factor 50% of accrued debt, the
+        // position survives with the other half and health recovers.
+        assert!(liq.partial);
+        assert_eq!(liq.bad_debt_recorded, "0");
         let cleared: u128 = liq.debt_cleared.parse().unwrap();
-        assert!(cleared > initial_debt);
-        assert_eq!(
-            lending.get_position("borrower").await.unwrap().borrowed["NUSA"],
-            "0"
-        );
+        assert!(cleared > initial_debt / 2 && cleared < initial_debt);
+        let remaining: u128 = lending
+            .get_position("borrower")
+            .await
+            .unwrap()
+            .borrowed["NUSA"]
+            .parse()
+            .unwrap();
+        assert!(remaining > 0 && remaining < initial_debt);
+        assert!(liq.new_health_factor >= 1.2, "hf {}", liq.new_health_factor);
         // Pool escrow gained debt repayment; collateral escrow paid debt + 5% bonus;
         // liquidator netted +5% bonus rather than getting free debt+collateral.
         assert_eq!(
@@ -3860,9 +4147,9 @@ mod tests {
         lending
             .oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "USDC":{"nusa1oracle":{"price_usd":1.0,"timestamp":now}},
-                "WETH":{"nusa1oracle":{"price_usd":2000.0,"timestamp":now}}
+                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "USDC":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "WETH":{"nusa1oracle":{"price_usd":2000.0,"timestamp":now},"nusa1oracle2":{"price_usd":2000.0,"timestamp":now},"nusa1oracle3":{"price_usd":2000.0,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -4095,5 +4382,164 @@ mod tests {
             .unwrap();
         assert!(pos.collateral.is_empty());
         assert_eq!(state.get_balance("borrower").await, Some(200 * whole));
+    }
+
+    /// Batch 25: pause blocks borrow/supply but repay/withdraw/
+    /// liquidate stay open; underwater liquidation records bad debt.
+    #[tokio::test]
+    async fn batch25_pause_allows_exit_and_bad_debt_recorded() {
+        let (state, lending) = setup().await;
+        let whole: u128 = 1_000_000_000_000;
+        state.set_balance("supplier", 1_000 * whole).await;
+        state.set_balance("borrower", 1_000 * whole).await;
+        state.set_balance("liquidator", 1_000 * whole).await;
+        lending
+            .supply(SupplyRequest {
+                user: "supplier".into(),
+                asset: "NUSA".into(),
+                amount: (500 * whole).to_string(),
+            })
+            .await
+            .unwrap();
+        lending
+            .deposit_collateral(DepositCollateralRequest {
+                user: "borrower".into(),
+                asset: "NUSA".into(),
+                amount: (100 * whole).to_string(),
+            })
+            .await
+            .unwrap();
+        // Borrow 60 (power 75, HF 1.25).
+        lending
+            .borrow(BorrowRequest {
+                user: "borrower".into(),
+                asset: "NUSA".into(),
+                amount: (60 * whole).to_string(),
+            })
+            .await
+            .unwrap();
+
+        // Pause: borrow/supply blocked, repay/withdraw open.
+        lending.pause(Some(&test_op())).await.unwrap();
+        assert!(lending
+            .borrow(BorrowRequest {
+                user: "borrower".into(),
+                asset: "NUSA".into(),
+                amount: whole.to_string(),
+            })
+            .await
+            .is_err());
+        assert!(lending
+            .supply(SupplyRequest {
+                user: "supplier".into(),
+                asset: "NUSA".into(),
+                amount: whole.to_string(),
+            })
+            .await
+            .is_err());
+        lending
+            .repay(RepayRequest {
+                user: "borrower".into(),
+                asset: "NUSA".into(),
+                amount: (10 * whole).to_string(),
+            })
+            .await
+            .unwrap();
+        // Supplier withdraws some supplied while paused.
+        lending
+            .withdraw(WithdrawRequest {
+                user: "supplier".into(),
+                asset: "NUSA".into(),
+                amount: (10 * whole).to_string(),
+            })
+            .await
+            .unwrap();
+
+        lending.unpause(Some(&test_op())).await.unwrap();
+
+        // Bad debt, cross-asset: collateral DEMO crashes vs NUSA debt.
+        let (state2, lending2) = setup().await;
+        state2.set_balance("supplier", 10_000 * whole).await;
+        state2.set_balance("liquidator", 10_000 * whole).await;
+        lending2
+            .tokens
+            .create_system_token(crate::rpc::token::CreateTokenRequest {
+                creator: Some("borrower".into()),
+                name: "Demo".into(),
+                symbol: "DEMO".into(),
+                total_supply: 10_000 * whole,
+                token_type: "ERC20".into(),
+                decimals: Some(12),
+            })
+            .await
+            .unwrap();
+        lending2
+            .create_pool(CreatePoolRequest {
+                asset: "DEMO".into(),
+                collateral_factor: 0.75,
+                operator: Some(test_op()),
+            })
+            .await
+            .unwrap();
+        let now = crate::core::module_log::deterministic_now_secs();
+        let seed = |demo_price: f64| {
+            json!({"v":1,"submissions":{
+                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "DEMO":{"nusa1oracle":{"price_usd":demo_price,"timestamp":now},"nusa1oracle2":{"price_usd":demo_price,"timestamp":now},"nusa1oracle3":{"price_usd":demo_price,"timestamp":now}}
+            }})
+        };
+        lending2.oracle.restore(seed(2.0)).await.unwrap();
+        lending2
+            .supply(SupplyRequest {
+                user: "supplier".into(),
+                asset: "NUSA".into(),
+                amount: (1_000 * whole).to_string(),
+            })
+            .await
+            .unwrap();
+        // 100 DEMO @ $2 = $200 collateral, power $150; borrow 100 NUSA.
+        lending2
+            .deposit_collateral(DepositCollateralRequest {
+                user: "borrower".into(),
+                asset: "DEMO".into(),
+                amount: (100 * whole).to_string(),
+            })
+            .await
+            .unwrap();
+        lending2
+            .borrow(BorrowRequest {
+                user: "borrower".into(),
+                asset: "NUSA".into(),
+                amount: (100 * whole).to_string(),
+            })
+            .await
+            .unwrap();
+        // DEMO crashes to $0.50: collateral $50 < debt $100 underwater.
+        lending2.oracle.restore(seed(0.5)).await.unwrap();
+        let liq = lending2
+            .liquidate(LiquidateRequest {
+                liquidator: "liquidator".into(),
+                user: "borrower".into(),
+                asset: "NUSA".into(),
+            })
+            .await
+            .unwrap();
+        // Collateral exhausted, remainder written off as bad debt:
+        // repay capped at $50/1.05 = 47.61 NUSA, bad debt ~52.38.
+        assert!(!liq.partial);
+        assert_eq!(liq.debt_remaining, "0");
+        let bad: u128 = liq.bad_debt_recorded.parse().unwrap();
+        assert!(bad > 50 * whole && bad < 55 * whole, "bad {}", bad);
+        let repaid: u128 = liq.debt_repaid.parse().unwrap();
+        assert_eq!(repaid + bad, 100 * whole);
+        let pool = lending2.get_pool("NUSA").await.unwrap();
+        assert_eq!(pool.bad_debt, liq.bad_debt_recorded);
+        // Bad debt + pause survive snapshot/restore.
+        lending2.pause(Some(&test_op())).await.unwrap();
+        let snap = lending2.snapshot().await;
+        let lending3 = LendingProtocol::new(state2.clone());
+        lending3.restore(snap).await.unwrap();
+        assert!(lending3.is_paused().await);
+        assert_eq!(lending3.get_pool("NUSA").await.unwrap().bad_debt, pool.bad_debt);
     }
 }

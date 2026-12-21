@@ -78,10 +78,14 @@ def main():
        {"oracle": ADDR["alice"], "asset": "NUSA", "price_usd": 1.20}, "oracle NUSA alice")
     op(ports[1], "bob", "/oracle/price",
        {"oracle": ADDR["bob"], "asset": "NUSA", "price_usd": 1.30}, "oracle NUSA bob")
+    op(ports[2], "val3", "/oracle/price",
+       {"oracle": ADDR["val3"], "asset": "NUSA", "price_usd": 1.25}, "oracle NUSA val3 (quorum)")
     op(ports[0], "alice", "/oracle/price",
        {"oracle": ADDR["alice"], "asset": "DEMO", "price_usd": 2.0}, "oracle DEMO alice")
     op(ports[1], "bob", "/oracle/price",
        {"oracle": ADDR["bob"], "asset": "DEMO", "price_usd": 2.0}, "oracle DEMO bob")
+    op(ports[2], "val3", "/oracle/price",
+       {"oracle": ADDR["val3"], "asset": "DEMO", "price_usd": 2.0}, "oracle DEMO val3 (quorum)")
     code, view, _ = http(ports[2], "GET", "/oracle/price?asset=DEMO")
     check("oracle DEMO median 2.0 on val3",
           code == 200 and abs(float(view.get("price_usd") or 0) - 2.0) < 1e-9,

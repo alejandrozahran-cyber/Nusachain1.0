@@ -56,7 +56,7 @@ def main():
     base_env = {
         "GENESIS_ALLOCATIONS": genesis, "VALIDATORS": validators,
         "OPERATOR_ADDRESSES": f"{ADDR['alice']},{ADDR['bob']}",
-        "ORACLE_ADDRESSES": f"{ADDR['alice']},{ADDR['bob']}",
+        "ORACLE_ADDRESSES": f"{ADDR['alice']},{ADDR['bob']},{ADDR['val1']}",
         "BRIDGE_THRESHOLD": "2", "EPOCH_BLOCKS": "1000",
         "CONSENSUS_ROUND_TIMEOUT_MS": "3000",
     }
@@ -79,14 +79,16 @@ def main():
               f"code={code} height={hdrs.get('x-nusa-block-height')} resp={json.dumps(resp)[:200]}")
         return code, resp, hdrs
 
-    # Oracle median from two oracles on different nodes.
+    # Batch 25: oracle median needs >=3 distinct fresh submitters.
     op(ports[0], "alice", "/oracle/price",
        {"oracle": ADDR["alice"], "asset": "NUSA", "price_usd": 1.20}, "oracle alice 1.20")
     op(ports[1], "bob", "/oracle/price",
        {"oracle": ADDR["bob"], "asset": "NUSA", "price_usd": 1.30}, "oracle bob 1.30")
+    op(ports[2], "val1", "/oracle/price",
+       {"oracle": ADDR["val1"], "asset": "NUSA", "price_usd": 1.25}, "oracle val1 1.25 (quorum)")
     # Phase 7: wait for val3 to apply bob's op before reading its
     # oracle view (apply-lag race exposed by faster finalization).
-    h.wait_converged(ports, h.latest(ports[1])["height"], timeout=60)
+    h.wait_converged(ports, h.latest(ports[2])["height"], timeout=60)
     code, view, _ = http(ports[2], "GET", "/oracle/price")
     check("oracle median 1.25 visible on val3",
           code == 200 and abs((view.get("price_usd") or 0) - 1.25) < 1e-9
