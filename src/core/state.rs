@@ -142,10 +142,34 @@ pub fn dev_fund_vesting(genesis_ts: i64, now_ts: i64, dev_fund_balance: u128) ->
     (dev_fund_balance.saturating_sub(locked), locked)
 }
 
+/// Supply accounting (gate 4): ONE invariant for every native-unit
+/// creation path — `total_minted <= MAX_SUPPLY` (19M, unchanged) and
+/// every credited unit is counted exactly once in `total_minted`:
+/// dev-fund genesis (950k, in `Default`), `GENESIS_ALLOCATIONS`
+/// (`apply_genesis_allocation`, marker map below), BFT block rewards
+/// (`apply_block_economics`, capped), PoW miner rewards
+/// (`Miner::credit_reward_ops`, capped to remaining supply) and the
+/// dev faucet (`mint_with_cap`, strict reject over cap). Everything
+/// else that credits a native balance is a transfer of already-minted
+/// units (UBI claim = pool debit, bridge/rollup/gamefi/governance/
+/// shielded = escrow debit, tx-fee validator/UBI shares = re-credit of
+/// the sender-debited fee, slashing = stake -> treasury) and must NOT
+/// touch `total_minted`. Fee burn (post-50% supply) is the only burn:
+/// the burned share is debited from the sender and credited nowhere,
+/// counted in `total_burned`, so `total_supply = minted - burned`.
+/// Raw `add_balance`/`create_account`/`set_balance` remain unaccounted
+/// primitives for tests/bench/snapshot-restore only — production
+/// credit paths must go through the accounted helpers above.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenomicsState {
     pub genesis_timestamp: i64,
     pub total_minted: u128,
+    /// Genesis allocations already counted into `total_minted`,
+    /// address -> amount. Marker makes restart re-application a
+    /// no-op (no double-count, no re-credit) and lets a legacy chain
+    /// whose allocations were credited unaccounted be backfilled into
+    /// `total_minted` exactly once (counted, not re-credited).
+    pub genesis_allocations: BTreeMap<String, u128>,
     pub total_burned: u128,
     pub total_block_rewards: u128,
     pub total_ubi_funded: u128,
@@ -158,6 +182,7 @@ impl Default for TokenomicsState {
         Self {
             genesis_timestamp: 0,
             total_minted: DEV_FUND_GENESIS_ALLOCATION,
+            genesis_allocations: BTreeMap::new(),
             total_burned: 0,
             total_block_rewards: 0,
             total_ubi_funded: 0,
@@ -173,6 +198,9 @@ impl TokenomicsState {
             "v": 1,
             "genesis_timestamp": self.genesis_timestamp,
             "total_minted": self.total_minted.to_string(),
+            "genesis_allocations": self.genesis_allocations.iter()
+                .map(|(a, v)| (a.clone(), serde_json::Value::String(v.to_string())))
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
             "total_burned": self.total_burned.to_string(),
             "total_block_rewards": self.total_block_rewards.to_string(),
             "total_ubi_funded": self.total_ubi_funded.to_string(),
@@ -195,15 +223,58 @@ impl TokenomicsState {
                 _ => Err(format!("invalid tokenomics field {}", key)),
             }
         };
-        Ok(Self {
+        let mut genesis_allocations = BTreeMap::new();
+        if let Some(obj) = v.get("genesis_allocations") {
+            let obj = obj.as_object().ok_or_else(|| {
+                "invalid tokenomics field genesis_allocations".to_string()
+            })?;
+            for (addr, amt) in obj {
+                let amt = amt
+                    .as_str()
+                    .and_then(|s| s.parse::<u128>().ok())
+                    .ok_or_else(|| {
+                        format!("invalid genesis allocation amount for {}", addr)
+                    })?;
+                genesis_allocations.insert(addr.clone(), amt);
+            }
+        }
+        let state = Self {
             genesis_timestamp: v.get("genesis_timestamp").and_then(|x| x.as_i64()).unwrap_or(0),
             total_minted: parse_u128("total_minted", DEV_FUND_GENESIS_ALLOCATION)?,
+            genesis_allocations,
             total_burned: parse_u128("total_burned", 0)?,
             total_block_rewards: parse_u128("total_block_rewards", 0)?,
             total_ubi_funded: parse_u128("total_ubi_funded", 0)?,
             total_validator_fees: parse_u128("total_validator_fees", 0)?,
             last_reward_height: v.get("last_reward_height").and_then(|x| x.as_u64()).unwrap_or(0),
-        })
+        };
+        // Fail closed on persisted supply state that already breaks
+        // the invariant (tampered snapshot / manual DB edit): no
+        // caller may mint, claim economics, or report supply from it.
+        if state.total_minted > MAX_SUPPLY {
+            return Err(format!(
+                "supply invariant violated: total_minted {} exceeds MAX_SUPPLY {}",
+                state.total_minted, MAX_SUPPLY
+            ));
+        }
+        if state.total_burned > state.total_minted {
+            return Err(format!(
+                "supply invariant violated: total_burned {} exceeds total_minted {}",
+                state.total_burned, state.total_minted
+            ));
+        }
+        let genesis_sum = state
+            .genesis_allocations
+            .values()
+            .try_fold(0u128, |acc, v| acc.checked_add(*v))
+            .ok_or_else(|| "genesis allocations overflow".to_string())?;
+        if genesis_sum > state.total_minted {
+            return Err(format!(
+                "supply invariant violated: genesis allocations {} exceed total_minted {}",
+                genesis_sum, state.total_minted
+            ));
+        }
+        Ok(state)
     }
 }
 
@@ -1938,6 +2009,130 @@ impl WorldState {
             .await
     }
 
+    /// Create account with `balance` only if absent; returns whether
+    /// it was created. Genesis helper (see `apply_genesis_allocation`).
+    async fn create_account_if_absent(&self, address: &str, balance: u128) -> Result<bool, String> {
+        if let Some(db) = self.mem() {
+            let mut db = db.lock().unwrap();
+            if db.accounts.contains_key(address) {
+                return Ok(false);
+            }
+            db.accounts.insert(address.to_string(), MemAccount { balance, nonce: 0, sequence: 0 });
+            drop(db);
+            self.invalidate_account_cache();
+            return Ok(true);
+        }
+        let result = sqlx::query(
+            r#"
+            INSERT INTO accounts (address, balance, nonce, sequence)
+            VALUES ($1, $2, 0, 0)
+            ON CONFLICT (address) DO NOTHING
+            "#,
+        )
+        .bind(address)
+        .bind(BigDecimal::from(balance))
+        .exec_on(self)
+        .await
+        .map_err(|e| format!("create_account_if_absent({}): {}", address, e))?;
+        self.invalidate_account_cache();
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Accounted mint (gate 4): credit `amount` of NEW native units
+    /// to `address`, counted in `total_minted`, strict fail-closed
+    /// at the cap — if `total_minted + amount > MAX_SUPPLY` nothing
+    /// is credited or counted. Reserve-first (tokenomics saved
+    /// before the credit, rolled back best-effort if the credit
+    /// fails) so a crash can over-count but never credit uncounted
+    /// units. Caller MUST serialize against other mint/economics
+    /// paths (execution/local-mutation guard or ambient block tx,
+    /// as the faucet and miner already do): the load-check-save is
+    /// not atomic across concurrent callers.
+    pub async fn mint_with_cap(&self, address: &str, amount: u128, source: &str) -> Result<(), String> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let mut tok = self.load_tokenomics_state().await?;
+        let new_minted = tok.total_minted.checked_add(amount).filter(|v| *v <= MAX_SUPPLY)
+            .ok_or_else(|| format!(
+                "supply cap exceeded: {} mint of {} would bring total_minted {} over MAX_SUPPLY {}",
+                source, amount, tok.total_minted, MAX_SUPPLY
+            ))?;
+        let prev = tok.clone();
+        tok.total_minted = new_minted;
+        self.save_tokenomics_state(&tok).await?;
+        if let Err(e) = self.add_balance(address, amount).await {
+            let _ = self.save_tokenomics_state(&prev).await;
+            return Err(format!("{} mint credit failed (reservation rolled back): {}", source, e));
+        }
+        Ok(())
+    }
+
+    /// Apply one `GENESIS_ALLOCATIONS` entry under the supply
+    /// invariant. Returns "credited" (new account funded),
+    /// "backfilled" (account already existed without a marker —
+    /// legacy unaccounted credit or crash between credit and
+    /// accounting: counted now, NOT re-credited), or
+    /// "already-counted" (restart no-op). Over-cap allocations and
+    /// spec changes for an already-counted address fail closed with
+    /// nothing credited or counted. Startup-only; caller serializes.
+    pub async fn apply_genesis_allocation(&self, address: &str, amount: u128) -> Result<&'static str, String> {
+        if address.starts_with("system:") {
+            return Err(format!(
+                "genesis allocation to system account {} rejected (system accounts are funded by tokenomics, not genesis spec)",
+                address
+            ));
+        }
+        if amount == 0 {
+            return Ok("already-counted");
+        }
+        let mut tok = self.load_tokenomics_state().await?;
+        if let Some(counted) = tok.genesis_allocations.get(address) {
+            if *counted != amount {
+                return Err(format!(
+                    "genesis allocation for {} changed: {} already counted, spec now says {} (genesis spec is chain identity; refusing)",
+                    address, counted, amount
+                ));
+            }
+            return Ok("already-counted");
+        }
+        let new_minted = tok.total_minted.checked_add(amount).filter(|v| *v <= MAX_SUPPLY)
+            .ok_or_else(|| format!(
+                "genesis allocation over supply cap: {} for {} would bring total_minted {} over MAX_SUPPLY {}",
+                amount, address, tok.total_minted, MAX_SUPPLY
+            ))?;
+        // Credit-if-absent BEFORE saving accounting: a crash in
+        // between is healed on restart by the backfill branch
+        // (account exists, no marker -> counted, not re-credited),
+        // so the allocation is credited and counted exactly once.
+        let created = self.create_account_if_absent(address, amount).await?;
+        tok.total_minted = new_minted;
+        tok.genesis_allocations.insert(address.to_string(), amount);
+        self.save_tokenomics_state(&tok).await?;
+        Ok(if created { "credited" } else { "backfilled" })
+    }
+
+    /// Sum of all account balances (native base units). Audit/test
+    /// helper for the supply invariant; excludes validator stake /
+    /// unbonding (debited from balances while staked), so on a chain
+    /// with active stake `sum + stake + unbonding + burned == minted`
+    /// is the full equality, not `sum + burned == minted`.
+    pub async fn total_account_balances(&self) -> Result<u128, String> {
+        if let Some(db) = self.mem() {
+            let db = db.lock().unwrap();
+            return db.accounts.values().try_fold(0u128, |acc, a| acc.checked_add(a.balance))
+                .ok_or_else(|| "account balances overflow u128".to_string());
+        }
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT COALESCE(SUM(balance), 0)::text FROM accounts",
+        )
+        .fetch_optional_on(self)
+        .await
+        .map_err(|e| format!("total_account_balances: {}", e))?;
+        row.and_then(|r| r.0.parse::<u128>().ok())
+            .ok_or_else(|| "total_account_balances: unparseable sum".to_string())
+    }
+
     /// Deterministically mint capped halving block rewards (98% proposer, 2% UBI pool)
     /// and distribute transaction gas fees (30% UBI pool, 70% proposer; or after 50%
     /// supply minted: 50% burn, 30% UBI pool, 20% proposer).
@@ -2082,6 +2277,8 @@ impl WorldState {
             "current_block_reward_nusa": (current_block_reward as f64) / (NUSA_UNIT as f64),
             "deflation_threshold": DEFLATION_THRESHOLD_SUPPLY.to_string(),
             "deflation_active": deflation_active,
+            "genesis_allocations_total": tok.genesis_allocations.values().sum::<u128>().to_string(),
+            "supply_invariant_ok": tok.total_minted <= MAX_SUPPLY && tok.total_burned <= tok.total_minted,
         }))
     }
 
@@ -4022,6 +4219,207 @@ pub struct ExportedStateSnapshot {
     pub module_op_ids: Vec<String>,
     #[serde(default)]
     pub last_commit_signers: Vec<String>,
+    /// HMAC-SHA256 (hex) over the canonical snapshot payload (this
+    /// field cleared), keyed by `NUSA_SNAPSHOT_MAC_KEY`. Empty only
+    /// for legacy/dev snapshots; production import/export fail
+    /// closed without a key. See `apply_snapshot_mac`.
+    #[serde(default)]
+    pub snapshot_mac: String,
+}
+
+/// Env var holding the snapshot MAC key: 32+ byte hex (optional
+/// `0x`) recommended, or a raw passphrase of at least 16 bytes.
+/// All nodes that exchange snapshots must share the same key; it
+/// is a symmetric secret, so anyone holding it can forge a MAC —
+/// the +2/3 precommit quorum remains the trust anchor, the MAC
+/// only proves the payload was not altered after export.
+pub const SNAPSHOT_MAC_KEY_ENV: &str = "NUSA_SNAPSHOT_MAC_KEY";
+const SNAPSHOT_MAC_DOMAIN: &[u8] = b"nusa-snapshot-mac-v1\0";
+
+/// HMAC-SHA256 (RFC 2104) built on the existing `sha2` dep; no
+/// new dependency. Keys longer than the 64-byte block are hashed.
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        key_block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(key_block.iter().map(|b| b ^ 0x36).collect::<Vec<u8>>());
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(key_block.iter().map(|b| b ^ 0x5c).collect::<Vec<u8>>());
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+/// Production-like mode for snapshot MAC enforcement, mirroring
+/// `core::upgrade` detection plus public testnet (batch-10 limit:
+/// no unsigned snapshots before public testnet):
+/// `NUSA_NETWORK=mainnet|testnet`, non-empty `VALIDATORS`, or
+/// `NUSA_PRODUCTION=true|1`.
+fn snapshot_production_mode(get: &impl Fn(&str) -> Option<String>) -> bool {
+    get("NUSA_NETWORK")
+        .map(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("mainnet") || v.eq_ignore_ascii_case("testnet")
+        })
+        .unwrap_or(false)
+        || get("VALIDATORS").map(|v| !v.trim().is_empty()).unwrap_or(false)
+        || get("NUSA_PRODUCTION")
+            .map(|v| {
+                let v = v.trim();
+                v.eq_ignore_ascii_case("true") || v == "1"
+            })
+            .unwrap_or(false)
+}
+
+/// Parse the MAC key: hex (optional `0x`, even length, >= 32 hex
+/// chars) is decoded; anything else is taken as raw bytes. Keys
+/// under 16 bytes are rejected outright — a configured-but-weak
+/// key must never silently downgrade to unsigned.
+fn snapshot_mac_key_from(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<Vec<u8>>, String> {
+    let raw = match get(SNAPSHOT_MAC_KEY_ENV) {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => return Ok(None),
+    };
+    let hex_part = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"));
+    let key = match hex_part {
+        Some(h) => hex::decode(h)
+            .map_err(|e| format!("{}: invalid hex key: {}", SNAPSHOT_MAC_KEY_ENV, e))?,
+        None if raw.len() >= 32
+            && raw.len() % 2 == 0
+            && raw.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            hex::decode(&raw)
+                .map_err(|e| format!("{}: invalid hex key: {}", SNAPSHOT_MAC_KEY_ENV, e))?
+        }
+        None => raw.into_bytes(),
+    };
+    if key.len() < 16 {
+        return Err(format!(
+            "{} is too short ({} bytes); use at least 16 bytes, 32-byte hex recommended",
+            SNAPSHOT_MAC_KEY_ENV,
+            key.len()
+        ));
+    }
+    Ok(Some(key))
+}
+
+impl ExportedStateSnapshot {
+    /// Canonical bytes covered by the MAC: domain separator plus
+    /// the JSON serialization with `snapshot_mac` cleared. Struct
+    /// field order is fixed and `serde_json` maps are key-sorted,
+    /// so export and import derive identical bytes.
+    fn canonical_mac_payload(&self) -> Result<Vec<u8>, String> {
+        let mut unsigned = self.clone();
+        unsigned.snapshot_mac.clear();
+        let json = serde_json::to_vec(&unsigned)
+            .map_err(|e| format!("snapshot MAC canonical serialization: {}", e))?;
+        let mut payload = Vec::with_capacity(SNAPSHOT_MAC_DOMAIN.len() + json.len());
+        payload.extend_from_slice(SNAPSHOT_MAC_DOMAIN);
+        payload.extend_from_slice(&json);
+        Ok(payload)
+    }
+
+    /// Sign with an explicit key (tests / re-signing after the
+    /// certified-export header fields are filled in).
+    pub fn sign_snapshot_mac_with_key(&mut self, key: &[u8]) -> Result<(), String> {
+        let mac = hmac_sha256(key, &self.canonical_mac_payload()?);
+        self.snapshot_mac = hex::encode(mac);
+        Ok(())
+    }
+
+    /// Verify against an explicit key. Constant-time comparison;
+    /// a missing MAC is an error, never a pass.
+    pub fn verify_snapshot_mac_with_key(&self, key: &[u8]) -> Result<(), String> {
+        if self.snapshot_mac.trim().is_empty() {
+            return Err(
+                "snapshot missing snapshot_mac (unsigned snapshot rejected)".to_string(),
+            );
+        }
+        let expected = hmac_sha256(key, &self.canonical_mac_payload()?);
+        let provided = hex::decode(self.snapshot_mac.trim())
+            .map_err(|_| "snapshot_mac is not valid hex".to_string())?;
+        if provided.len() != expected.len() {
+            return Err("snapshot_mac length mismatch (tampered snapshot?)".to_string());
+        }
+        let mut diff = 0u8;
+        for (a, b) in provided.iter().zip(expected.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(
+                "snapshot_mac verification failed (tampered snapshot or wrong NUSA_SNAPSHOT_MAC_KEY)"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Sign on export using `NUSA_SNAPSHOT_MAC_KEY`. Production
+    /// (mainnet/testnet/VALIDATORS/NUSA_PRODUCTION) fails closed
+    /// without a key; dev warns and exports unsigned.
+    pub fn apply_snapshot_mac(&mut self) -> Result<(), String> {
+        self.apply_snapshot_mac_from(&|k| std::env::var(k).ok())
+    }
+
+    pub fn apply_snapshot_mac_from(
+        &mut self,
+        get: &impl Fn(&str) -> Option<String>,
+    ) -> Result<(), String> {
+        match snapshot_mac_key_from(get)? {
+            Some(key) => self.sign_snapshot_mac_with_key(&key),
+            None if snapshot_production_mode(get) => Err(format!(
+                "{} is not set but this node is in production mode \
+                 (NUSA_NETWORK=mainnet/testnet, VALIDATORS non-empty, or \
+                 NUSA_PRODUCTION=true); refusing to export an unsigned snapshot",
+                SNAPSHOT_MAC_KEY_ENV
+            )),
+            None => {
+                eprintln!(
+                    "⚠️ {} not set (dev mode): exporting UNSIGNED state snapshot",
+                    SNAPSHOT_MAC_KEY_ENV
+                );
+                self.snapshot_mac.clear();
+                Ok(())
+            }
+        }
+    }
+
+    /// Verify on import using `NUSA_SNAPSHOT_MAC_KEY`. With a key
+    /// configured the MAC must be present and valid; production
+    /// without a key fails closed; dev without a key warns and
+    /// accepts (legacy unsigned snapshots stay importable locally).
+    pub fn verify_snapshot_mac(&self) -> Result<(), String> {
+        self.verify_snapshot_mac_from(&|k| std::env::var(k).ok())
+    }
+
+    pub fn verify_snapshot_mac_from(
+        &self,
+        get: &impl Fn(&str) -> Option<String>,
+    ) -> Result<(), String> {
+        match snapshot_mac_key_from(get)? {
+            Some(key) => self.verify_snapshot_mac_with_key(&key),
+            None if snapshot_production_mode(get) => Err(format!(
+                "{} is not set but this node is in production mode \
+                 (NUSA_NETWORK=mainnet/testnet, VALIDATORS non-empty, or \
+                 NUSA_PRODUCTION=true); refusing to import an unverified snapshot",
+                SNAPSHOT_MAC_KEY_ENV
+            )),
+            None => {
+                eprintln!(
+                    "⚠️ {} not set (dev mode): importing state snapshot WITHOUT MAC verification",
+                    SNAPSHOT_MAC_KEY_ENV
+                );
+                Ok(())
+            }
+        }
+    }
 }
 
 impl WorldState {
@@ -4119,7 +4517,7 @@ impl WorldState {
                 .collect();
             validator_epochs.sort_by_key(|e| e.epoch);
 
-            return Ok(ExportedStateSnapshot {
+            let mut snap = ExportedStateSnapshot {
                 version: 1,
                 chain_id,
                 height: tip.height as u64,
@@ -4142,7 +4540,10 @@ impl WorldState {
                 tx_hashes: Vec::new(),
                 module_op_ids: Vec::new(),
                 last_commit_signers: Vec::new(),
-            });
+                snapshot_mac: String::new(),
+            };
+            snap.apply_snapshot_mac()?;
+            return Ok(snap);
         }
 
         let snap = match self.snapshot_state().await?.inner {
@@ -4262,7 +4663,7 @@ impl WorldState {
             })
             .collect();
 
-        Ok(ExportedStateSnapshot {
+        let mut snap = ExportedStateSnapshot {
             version: 1,
             chain_id,
             height: tip.height as u64,
@@ -4285,7 +4686,10 @@ impl WorldState {
             tx_hashes: Vec::new(),
             module_op_ids: Vec::new(),
             last_commit_signers: Vec::new(),
-        })
+            snapshot_mac: String::new(),
+        };
+        snap.apply_snapshot_mac()?;
+        Ok(snap)
     }
 
     /// Atomically import an [`ExportedStateSnapshot`] and verify that the
@@ -4311,6 +4715,9 @@ impl WorldState {
         if snap.block_hash.trim().is_empty() || snap.module_state_hash_post.trim().is_empty() {
             return Err("snapshot missing block_hash or module_state_hash_post".to_string());
         }
+        // Batch 11: authenticate the payload before trusting any of
+        // it. Production fails closed without NUSA_SNAPSHOT_MAC_KEY.
+        snap.verify_snapshot_mac()?;
 
         let mut parsed_accounts = HashMap::with_capacity(snap.accounts.len());
         for a in &snap.accounts {
@@ -6387,6 +6794,95 @@ mod phase6_state_tests {
     }
 
     #[tokio::test]
+    async fn snapshot_mac_valid_tamper_and_wrong_key() {
+        // RFC 4231 test case 1 sanity for the manual HMAC.
+        assert_eq!(
+            hex::encode(hmac_sha256(&[0x0b; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        let src = WorldState::new_in_memory();
+        src.create_account("nusa1alice".to_string(), 9_000).await;
+        let tip = src.latest_block().await.unwrap();
+        src.insert_block(1, "0xblk1", &tip.hash, 1_700_000_001, 2)
+            .await
+            .unwrap();
+        let mut snap = src.export_state_snapshot(vec![]).await.unwrap();
+        let key = b"batch11-test-mac-key-0123456789";
+        snap.sign_snapshot_mac_with_key(key).unwrap();
+        assert_eq!(snap.snapshot_mac.len(), 64);
+        // Valid MAC passes, incl. after a JSON wire round-trip.
+        snap.verify_snapshot_mac_with_key(key).unwrap();
+        let wire: ExportedStateSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snap).unwrap()).unwrap();
+        wire.verify_snapshot_mac_with_key(key).unwrap();
+        // Flip one byte of the payload (balance digit) -> rejected.
+        let mut tampered = snap.clone();
+        let mut bal = tampered.accounts[0].balance.clone().into_bytes();
+        bal[0] ^= 1;
+        tampered.accounts[0].balance = String::from_utf8(bal).unwrap();
+        assert!(tampered.verify_snapshot_mac_with_key(key).is_err());
+        // Flip a MAC hex digit -> rejected.
+        let mut bad_mac = snap.clone();
+        let mut mac = bad_mac.snapshot_mac.clone().into_bytes();
+        mac[0] = if mac[0] == b'a' { b'b' } else { b'a' };
+        bad_mac.snapshot_mac = String::from_utf8(mac).unwrap();
+        assert!(bad_mac.verify_snapshot_mac_with_key(key).is_err());
+        // Wrong key -> rejected; unsigned -> rejected when key set.
+        assert!(snap
+            .verify_snapshot_mac_with_key(b"wrong-key-wrong-key-wrong-key!")
+            .is_err());
+        let mut unsigned = snap.clone();
+        unsigned.snapshot_mac.clear();
+        assert!(unsigned.verify_snapshot_mac_with_key(key).is_err());
+    }
+
+    #[tokio::test]
+    async fn snapshot_mac_production_fail_closed_dev_warns() {
+        let src = WorldState::new_in_memory();
+        src.create_account("nusa1alice".to_string(), 100).await;
+        let mut snap = src.export_state_snapshot(vec![]).await.unwrap();
+        let lookup = |pairs: Vec<(&'static str, &'static str)>| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        // Production variants without a key: export+import refuse.
+        for prod in [
+            vec![("NUSA_NETWORK", "mainnet")],
+            vec![("NUSA_NETWORK", "testnet")],
+            vec![("VALIDATORS", "nusa1val1,nusa1val2")],
+            vec![("NUSA_PRODUCTION", "true")],
+        ] {
+            let get = lookup(prod);
+            assert!(snap.clone().apply_snapshot_mac_from(&get).is_err());
+            assert!(snap.verify_snapshot_mac_from(&get).is_err());
+        }
+        // Dev without a key: warn + pass, exported unsigned.
+        let dev = lookup(vec![]);
+        snap.apply_snapshot_mac_from(&dev).unwrap();
+        assert!(snap.snapshot_mac.is_empty());
+        snap.verify_snapshot_mac_from(&dev).unwrap();
+        // Production with a key: sign + verify pass; tamper fails.
+        let prod_key = lookup(vec![
+            ("NUSA_NETWORK", "mainnet"),
+            (SNAPSHOT_MAC_KEY_ENV, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+        ]);
+        snap.apply_snapshot_mac_from(&prod_key).unwrap();
+        assert_eq!(snap.snapshot_mac.len(), 64);
+        snap.verify_snapshot_mac_from(&prod_key).unwrap();
+        let mut tampered = snap.clone();
+        tampered.height += 1;
+        assert!(tampered.verify_snapshot_mac_from(&prod_key).is_err());
+        // Configured-but-weak key is an error even in dev.
+        let weak = lookup(vec![(SNAPSHOT_MAC_KEY_ENV, "short")]);
+        assert!(snap.clone().apply_snapshot_mac_from(&weak).is_err());
+        assert!(snap.verify_snapshot_mac_from(&weak).is_err());
+    }
+
+    #[tokio::test]
     async fn tokenomics_halving_reward_split_fee_burn_vesting_and_deploy_tax() {
         assert_eq!(NUSA_DECIMALS, 12);
         assert_eq!(NUSA_UNIT, 1_000_000_000_000);
@@ -6544,5 +7040,157 @@ mod phase6_state_tests {
         assert_eq!(state.get_balance("nusa1cache").await, Some(31));
         assert_eq!(state.get_sequence("nusa1cache").await, Some(1));
         assert_eq!(state.get_balance("nusa1other").await, Some(10));
+    }
+}
+
+/// Gate 4 adversarial supply-invariant tests: every native mint path
+/// counted exactly once under MAX_SUPPLY, fail-closed at the cap.
+#[cfg(test)]
+mod gate4_supply_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn faucet_mint_with_cap_counted_and_rejected_at_cap() {
+        let state = WorldState::new_in_memory();
+        state.mint_with_cap("nusa1faucet", 100, "faucet").await.unwrap();
+        assert_eq!(state.get_balance("nusa1faucet").await, Some(100));
+        let tok = state.load_tokenomics_state().await.unwrap();
+        assert_eq!(tok.total_minted, DEV_FUND_GENESIS_ALLOCATION + 100);
+
+        // Near cap: over-cap mint credits and counts NOTHING.
+        let mut tok = tok;
+        tok.total_minted = MAX_SUPPLY - 50;
+        state.save_tokenomics_state(&tok).await.unwrap();
+        let err = state.mint_with_cap("nusa1faucet", 51, "faucet").await.unwrap_err();
+        assert!(err.contains("supply cap"), "unexpected: {}", err);
+        assert_eq!(state.get_balance("nusa1faucet").await, Some(100));
+        assert_eq!(state.load_tokenomics_state().await.unwrap().total_minted, MAX_SUPPLY - 50);
+
+        // Exactly to cap succeeds; one more unit fails closed.
+        state.mint_with_cap("nusa1faucet", 50, "faucet").await.unwrap();
+        assert_eq!(state.load_tokenomics_state().await.unwrap().total_minted, MAX_SUPPLY);
+        assert!(state.mint_with_cap("nusa1faucet", 1, "faucet").await.is_err());
+        assert_eq!(state.get_balance("nusa1faucet").await, Some(150));
+    }
+
+    #[tokio::test]
+    async fn genesis_over_cap_rejected_restart_no_double_count_legacy_backfilled() {
+        let state = WorldState::new_in_memory();
+        // Over cap (dev fund already counted): nothing credited/counted.
+        let over = MAX_SUPPLY - DEV_FUND_GENESIS_ALLOCATION + 1;
+        assert!(state.apply_genesis_allocation("nusa1gen", over).await.is_err());
+        assert_eq!(state.get_balance("nusa1gen").await, None);
+        assert_eq!(
+            state.load_tokenomics_state().await.unwrap().total_minted,
+            DEV_FUND_GENESIS_ALLOCATION
+        );
+        // System accounts cannot be genesis-allocated (double-count guard).
+        assert!(state.apply_genesis_allocation(DEV_FUND_ACCOUNT, 1).await.is_err());
+
+        // Normal allocation credited + counted exactly once.
+        assert_eq!(state.apply_genesis_allocation("nusa1gen", 1_000).await.unwrap(), "credited");
+        assert_eq!(state.get_balance("nusa1gen").await, Some(1_000));
+        assert_eq!(
+            state.load_tokenomics_state().await.unwrap().total_minted,
+            DEV_FUND_GENESIS_ALLOCATION + 1_000
+        );
+        // Restart re-application: no re-credit, no double-count.
+        assert_eq!(
+            state.apply_genesis_allocation("nusa1gen", 1_000).await.unwrap(),
+            "already-counted"
+        );
+        assert_eq!(state.get_balance("nusa1gen").await, Some(1_000));
+        assert_eq!(
+            state.load_tokenomics_state().await.unwrap().total_minted,
+            DEV_FUND_GENESIS_ALLOCATION + 1_000
+        );
+        // Changed spec for a counted address fails closed.
+        assert!(state.apply_genesis_allocation("nusa1gen", 2_000).await.is_err());
+        assert_eq!(state.get_balance("nusa1gen").await, Some(1_000));
+
+        // Legacy chain: balance credited unaccounted before gate 4.
+        // Backfill counts it once WITHOUT re-crediting.
+        state.create_account("nusa1legacy".to_string(), 777).await;
+        assert_eq!(
+            state.apply_genesis_allocation("nusa1legacy", 777).await.unwrap(),
+            "backfilled"
+        );
+        assert_eq!(state.get_balance("nusa1legacy").await, Some(777));
+        assert_eq!(
+            state.load_tokenomics_state().await.unwrap().total_minted,
+            DEV_FUND_GENESIS_ALLOCATION + 1_000 + 777
+        );
+        assert_eq!(
+            state.apply_genesis_allocation("nusa1legacy", 777).await.unwrap(),
+            "already-counted"
+        );
+    }
+
+    #[tokio::test]
+    async fn burn_reduces_supply_and_balances_sum_to_minted_minus_burned() {
+        let state = WorldState::new_in_memory();
+        state.create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION).await;
+        state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
+        // Genesis up to exactly the 50% deflation threshold.
+        let genesis = DEFLATION_THRESHOLD_SUPPLY - DEV_FUND_GENESIS_ALLOCATION;
+        state.apply_genesis_allocation("nusa1alice", genesis).await.unwrap();
+        // Faucet mint counted too.
+        state.mint_with_cap("nusa1bob", 5 * NUSA_UNIT, "faucet").await.unwrap();
+
+        // Alice pays a 10 NUSA fee (debited, credited nowhere yet).
+        state.apply_nusa_tx("nusa1alice", "nusa1bob", 0, 0, 10 * NUSA_UNIT).await.unwrap();
+        // Block economics: +50 reward minted; fee split 20/30/50 burn.
+        let r = state.apply_block_economics(1, 1_700_000_000, "nusa1val", 10 * NUSA_UNIT).await.unwrap();
+        assert_eq!(r.burned_fees, 5 * NUSA_UNIT);
+        // Same height again: no double reward, no double burn.
+        let r2 = state.apply_block_economics(1, 1_700_000_001, "nusa1val", 10 * NUSA_UNIT).await.unwrap();
+        assert_eq!(r2.block_reward, 0);
+        assert_eq!(r2.burned_fees, 0);
+
+        // UBI claim is a pool debit, not a mint: top pool up via an
+        // accounted mint, claim, minted must not move on the claim.
+        state.mint_with_cap(UBI_POOL_ACCOUNT, 5 * NUSA_UNIT, "faucet").await.unwrap();
+        let minted_before_claim = state.load_tokenomics_state().await.unwrap().total_minted;
+        state.ubi_verify_identity("nusa1alice", "worldid", "wid-gate4-001", 1_700_000_100).await.unwrap();
+        state.ubi_claim("nusa1alice", None, None, 1_700_000_200, 2).await.unwrap();
+        let tok = state.load_tokenomics_state().await.unwrap();
+        assert_eq!(tok.total_minted, minted_before_claim, "UBI claim must not mint");
+        assert!(tok.total_minted <= MAX_SUPPLY);
+
+        // Full equality (no active stake in this scenario):
+        // sum(balances) + burned == minted.
+        let sum = state.total_account_balances().await.unwrap();
+        assert_eq!(sum + tok.total_burned, tok.total_minted);
+        let summary = state.supply_summary(1_700_000_300).await.unwrap();
+        assert_eq!(summary["supply_invariant_ok"], serde_json::json!(true));
+        assert_eq!(
+            summary["total_supply"],
+            serde_json::json!((tok.total_minted - tok.total_burned).to_string())
+        );
+    }
+
+    #[test]
+    fn tokenomics_from_json_rejects_invariant_violations() {
+        let mut v = TokenomicsState::default().to_json();
+        v["total_minted"] = serde_json::json!((MAX_SUPPLY + 1).to_string());
+        assert!(TokenomicsState::from_json(&v).is_err());
+
+        let mut v = TokenomicsState::default().to_json();
+        v["total_burned"] = serde_json::json!((DEV_FUND_GENESIS_ALLOCATION + 1).to_string());
+        assert!(TokenomicsState::from_json(&v).is_err());
+
+        // Genesis markers exceeding minted (tampered snapshot).
+        let mut v = TokenomicsState::default().to_json();
+        v["genesis_allocations"] = serde_json::json!({
+            "nusa1x": (DEV_FUND_GENESIS_ALLOCATION + 1).to_string()
+        });
+        assert!(TokenomicsState::from_json(&v).is_err());
+
+        // Legacy persisted state without the marker field still loads.
+        let mut v = TokenomicsState::default().to_json();
+        v.as_object_mut().unwrap().remove("genesis_allocations");
+        let loaded = TokenomicsState::from_json(&v).unwrap();
+        assert!(loaded.genesis_allocations.is_empty());
+        assert_eq!(loaded.total_minted, DEV_FUND_GENESIS_ALLOCATION);
     }
 }

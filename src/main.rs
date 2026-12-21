@@ -64,8 +64,9 @@ async fn async_main() {
     // Genesis allocations for real (bech32) accounts, configured via env:
     //   GENESIS_ALLOCATIONS="nusa1...=1000000000000000,nusa1...=500000000000000"
     // Amounts are in base units (1 NUSA = 1_000_000_000_000 units).
-    // Applied with ON CONFLICT DO NOTHING, so restarts never re-mint or
-    // reset an existing balance. For local dev without a genesis account,
+    // Applied via apply_genesis_allocation: counted in total_minted
+    // under MAX_SUPPLY exactly once (restart = no-op, never re-mint
+    // or reset an existing balance; over-cap spec refuses startup). For local dev without a genesis account,
     // use the dev faucet instead (FAUCET_ENABLED=true, nusa_faucet RPC).
     // (The old hardcoded 0x... genesis accounts could never be used via
     // RPC, which requires bech32 nusa1... addresses.)
@@ -80,8 +81,18 @@ async fn async_main() {
                         let addr = addr.trim();
                         match (core::NusaTxV1::address_to_bytes(addr), amount.trim().parse::<u128>()) {
                             (Ok(_), Ok(amount)) => {
-                                state.create_account(addr.to_string(), amount).await;
-                                println!("   🌱 {} += {} units (genesis)", addr, amount);
+                                // Gate 4: counted in total_minted under the
+                                // 19M cap, exactly once across restarts
+                                // (marker in tokenomics state). Over-cap or
+                                // changed spec fails closed: refuse to start
+                                // rather than run with unaccounted supply.
+                                match state.apply_genesis_allocation(addr, amount).await {
+                                    Ok(outcome) => println!("   🌱 {} {} units (genesis, {})", addr, amount, outcome),
+                                    Err(e) => {
+                                        eprintln!("❌ Genesis allocation refused: {e}");
+                                        std::process::exit(1);
+                                    }
+                                }
                             }
                             _ => eprintln!("   ⚠️ Skipping invalid genesis allocation: {}", entry),
                         }
@@ -102,6 +113,8 @@ async fn async_main() {
     
     // Development Fund account (950K NUSA = 5% of 19M max supply)
     // Used for: development, marketing, partnerships, exchange listings
+    // Already counted in total_minted via TokenomicsState::default
+    // (DEV_FUND_GENESIS_ALLOCATION) — do NOT also genesis-allocate it.
     state
         .create_account(
             "system:dev-fund".to_string(),
@@ -134,7 +147,7 @@ async fn async_main() {
 
     println!("✅ WASM VM ready");
     println!("✅ Crypto module: AES-256-GCM (scrypt KDF in password mode)");
-    println!("✅ Contract call executes deployed WASM in the sandboxed VM (in-memory registry, zero-param ABI)");
+    println!("✅ Contract call executes deployed WASM in the sandboxed VM (registry persisted if NUSA_CONTRACT_REGISTRY_PATH set, typed ABI)");
     println!("✅ Governance module ready (1-account-1-vote, quorum 1 — hardening pending)");
     println!("{}", upgrade_startup.status_line());
     println!("✅ Token/NFT modules ready (no ERC-20 allowance semantics yet)");

@@ -349,10 +349,24 @@ impl Miner {
                     .to_string(),
             );
         }
+        // Gate 4 supply invariant: miner reward is NEW supply, counted
+        // in the same total_minted as BFT block economics / genesis /
+        // faucet, and capped to the remaining supply exactly like
+        // capped_block_reward — at MAX_SUPPLY the reward is 0 and the
+        // block still produces (liveness), never an unaccounted or
+        // over-cap credit. Only units actually credited are counted
+        // (pool integer-division remainder stays unminted).
+        let mut tok = self.state.load_tokenomics_state().await?;
+        let capped_total = ops
+            .total_reward
+            .min(crate::core::state::MAX_SUPPLY.saturating_sub(tok.total_minted));
+        let ubi_amount = (capped_total * UBI_TAX_RATE) / 100;
+        let miner_amount = capped_total - ubi_amount;
+        let mut credited: u128 = 0;
         match &self.pool {
             Some(pool) => {
                 // Pool mode: this miner's share for the round is the
-                // block difficulty; payout splits ops.miner_amount
+                // block difficulty; payout splits miner_amount
                 // across all submitted shares (pool fee to the pool
                 // address), inside the same ambient transaction.
                 pool.register_miner(ops.miner_address.clone()).await;
@@ -361,30 +375,47 @@ impl Miner {
                     *self.current_difficulty.read().await,
                 )
                 .await;
-                pool.distribute_reward_in_tx(ops.miner_amount, Arc::clone(&self.state))
+                credited += pool
+                    .distribute_reward_in_tx(miner_amount, Arc::clone(&self.state))
                     .await
                     .map_err(|e| format!("Failed to distribute pool reward: {}", e))?;
                 println!(
                     "   💰 Mining reward: {} units (98%) → pool {}",
-                    ops.miner_amount, pool.pool_address
+                    miner_amount, pool.pool_address
                 );
             }
             None => {
-                self.state
-                    .add_balance(&ops.miner_address, ops.miner_amount)
-                    .await
-                    .map_err(|e| format!("Failed to award mining reward: {}", e))?;
+                if miner_amount > 0 {
+                    self.state
+                        .add_balance(&ops.miner_address, miner_amount)
+                        .await
+                        .map_err(|e| format!("Failed to award mining reward: {}", e))?;
+                    credited += miner_amount;
+                }
                 println!(
                     "   💰 Mining reward: {} units (98%) → {}",
-                    ops.miner_amount, ops.miner_address
+                    miner_amount, ops.miner_address
                 );
             }
         }
-        self.state
-            .add_balance(&ops.ubi_pool_address, ops.ubi_amount)
-            .await
-            .map_err(|e| format!("Failed to add UBI tax: {}", e))?;
-        println!("   🌍 UBI contribution: {} units (2%)", ops.ubi_amount);
+        if ubi_amount > 0 {
+            self.state
+                .add_balance(&ops.ubi_pool_address, ubi_amount)
+                .await
+                .map_err(|e| format!("Failed to add UBI tax: {}", e))?;
+            credited += ubi_amount;
+        }
+        println!("   🌍 UBI contribution: {} units (2%)", ubi_amount);
+        // Accounting inside the same ambient transaction: commit or
+        // roll back together with the credits and the block. Marking
+        // last_reward_height also stops BFT apply_block_economics
+        // from paying a second reward for this height if the chain
+        // switches producer mode / replays the height.
+        tok.total_minted = tok.total_minted.saturating_add(credited);
+        tok.total_block_rewards = tok.total_block_rewards.saturating_add(credited);
+        tok.total_ubi_funded = tok.total_ubi_funded.saturating_add(ubi_amount);
+        tok.last_reward_height = tok.last_reward_height.max(ops.block_number as u64);
+        self.state.save_tokenomics_state(&tok).await?;
         Ok(())
     }
 
@@ -538,6 +569,92 @@ mod tests {
         assert_eq!(state.get_balance("nusa1pooladdr").await, Some(fee));
         assert_eq!(state.get_balance(UBI_POOL_ADDRESS).await, Some(ops.ubi_amount));
     }
+
+    /// Gate 4: miner reward counted in total_minted; at MAX_SUPPLY
+    /// the reward is 0 (block still credits nothing, no over-cap
+    /// mint); near cap it is capped to exactly the remaining supply.
+    #[tokio::test]
+    async fn miner_reward_counted_and_capped_at_max_supply() {
+        use crate::core::state::{DEV_FUND_GENESIS_ALLOCATION, MAX_SUPPLY, NUSA_UNIT};
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let miner = Miner::new("nusa1capminer".to_string(), mempool, state.clone());
+
+        // Normal: 50 NUSA reward counted once.
+        state.begin_ambient_tx().await.unwrap();
+        miner.credit_reward_ops(&miner.reward_ops(1)).await.unwrap();
+        state.commit_ambient_tx().await.unwrap();
+        let tok = state.load_tokenomics_state().await.unwrap();
+        assert_eq!(tok.total_minted, DEV_FUND_GENESIS_ALLOCATION + 50 * NUSA_UNIT);
+        assert_eq!(tok.total_block_rewards, 50 * NUSA_UNIT);
+        assert_eq!(tok.total_ubi_funded, 1 * NUSA_UNIT);
+        assert_eq!(tok.last_reward_height, 1);
+
+        // Near cap: only the remaining 10 NUSA is minted (9.8 / 0.2).
+        let mut tok = tok;
+        tok.total_minted = MAX_SUPPLY - 10 * NUSA_UNIT;
+        state.save_tokenomics_state(&tok).await.unwrap();
+        let miner_before = state.get_balance("nusa1capminer").await.unwrap();
+        let ubi_before = state.get_balance(UBI_POOL_ADDRESS).await.unwrap();
+        state.begin_ambient_tx().await.unwrap();
+        miner.credit_reward_ops(&miner.reward_ops(2)).await.unwrap();
+        state.commit_ambient_tx().await.unwrap();
+        assert_eq!(
+            state.get_balance("nusa1capminer").await,
+            Some(miner_before + 98 * NUSA_UNIT / 10)
+        );
+        assert_eq!(
+            state.get_balance(UBI_POOL_ADDRESS).await,
+            Some(ubi_before + 2 * NUSA_UNIT / 10)
+        );
+        assert_eq!(state.load_tokenomics_state().await.unwrap().total_minted, MAX_SUPPLY);
+
+        // At cap: zero reward, zero mint, height still marked so BFT
+        // economics cannot pay this height a second time.
+        state.begin_ambient_tx().await.unwrap();
+        miner.credit_reward_ops(&miner.reward_ops(3)).await.unwrap();
+        state.commit_ambient_tx().await.unwrap();
+        assert_eq!(state.get_balance("nusa1capminer").await, Some(miner_before + 98 * NUSA_UNIT / 10));
+        let tok = state.load_tokenomics_state().await.unwrap();
+        assert_eq!(tok.total_minted, MAX_SUPPLY);
+        assert_eq!(tok.last_reward_height, 3);
+    }
+
+    /// Gate 4: pool mode counts only units actually credited — the
+    /// integer-division remainder stays unminted, so
+    /// total_minted == dev-fund genesis + sum(credited balances).
+    #[tokio::test]
+    async fn miner_pool_remainder_not_counted_as_minted() {
+        use crate::core::state::DEV_FUND_GENESIS_ALLOCATION;
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let mut miner = Miner::new("nusa1poolcap".to_string(), mempool, state.clone());
+        let pool = Arc::new(MiningPool::new("nusa1poolcapaddr".to_string(), 2));
+        pool.register_miner("nusa1sharealice".to_string()).await;
+        pool.register_miner("nusa1sharebob".to_string()).await;
+        pool.submit_share("nusa1sharealice".to_string(), 1).await;
+        pool.submit_share("nusa1sharebob".to_string(), 1).await;
+        *miner.current_difficulty.write().await = 1;
+        miner.pool = Some(pool);
+
+        state.begin_ambient_tx().await.unwrap();
+        miner.credit_reward_ops(&miner.reward_ops(1)).await.unwrap();
+        state.commit_ambient_tx().await.unwrap();
+
+        let mut credited: u128 = 0;
+        for a in [
+            "nusa1poolcap",
+            "nusa1sharealice",
+            "nusa1sharebob",
+            "nusa1poolcapaddr",
+            UBI_POOL_ADDRESS,
+        ] {
+            credited += state.get_balance(a).await.unwrap_or(0);
+        }
+        let tok = state.load_tokenomics_state().await.unwrap();
+        assert_eq!(tok.total_minted, DEV_FUND_GENESIS_ALLOCATION + credited);
+        assert!(credited <= BLOCK_REWARD);
+    }
 }
 
 /// Mining pool for coordinating multiple miners
@@ -604,6 +721,12 @@ impl MiningPool {
         println!("📊 Share submitted by: {} (difficulty: {})", miner_address, difficulty);
     }
 
+    /// NOTE (gate 4): standalone distribution credits balances
+    /// WITHOUT supply accounting — production rewards must go
+    /// through Miner::credit_reward_ops (capped + counted). This
+    /// wrapper remains for pool tests/manual payout of an already
+    /// accounted amount.
+    ///
     /// Distribute mining reward to pool participants atomically
     /// (phase 7): all credits run in one ambient transaction under
     /// the execution guard; any failure rolls every credit back and
@@ -619,7 +742,7 @@ impl MiningPool {
         let _guard = crate::core::module_log::execution_guard().await;
         state.begin_ambient_tx().await?;
         match self.distribute_reward_in_tx(total_reward, Arc::clone(&state)).await {
-            Ok(()) => state.commit_ambient_tx().await,
+            Ok(_credited) => state.commit_ambient_tx().await,
             Err(e) => {
                 let _ = state.rollback_ambient_tx().await;
                 Err(e)
@@ -635,11 +758,14 @@ impl MiningPool {
     /// back after this returns Ok, credits roll back with the block
     /// but shares were already reset — the retry round re-submits
     /// its share, so no payout is lost or doubled.
+    /// Returns units actually credited (pool fee + share payouts);
+    /// the integer-division remainder is not credited and, per the
+    /// supply invariant, must not be counted as minted by callers.
     pub async fn distribute_reward_in_tx(
         &self,
         total_reward: u128,
         state: Arc<WorldState>,
-    ) -> Result<(), String> {
+    ) -> Result<u128, String> {
         if !state.ambient_tx_active() {
             return Err(
                 "distribute_reward_in_tx requires an ambient block transaction".to_string(),
@@ -652,7 +778,7 @@ impl MiningPool {
         let total_shares: u64 = shares_snapshot.iter().map(|(_, s)| *s).sum();
         if total_shares == 0 {
             println!("⚠️  No shares to distribute");
-            return Ok(());
+            return Ok(0);
         }
 
         // Pool fee
@@ -669,12 +795,14 @@ impl MiningPool {
         println!("   Distributable: {} NUSA", whole(distributable));
 
         let result = async {
+            let mut credited: u128 = 0;
             for (miner, miner_shares) in &shares_snapshot {
                 let miner_reward =
                     (distributable * *miner_shares as u128) / total_shares as u128;
                 state.add_balance(miner, miner_reward).await.map_err(|e| {
                     format!("Failed to pay {}: {}", miner, e)
                 })?;
+                credited += miner_reward;
                 println!("   💸 {} NUSA → {}", whole(miner_reward), miner);
             }
             if pool_fee > 0 {
@@ -682,15 +810,16 @@ impl MiningPool {
                     .add_balance(&self.pool_address, pool_fee)
                     .await
                     .map_err(|e| format!("Failed to pay pool fee: {}", e))?;
+                credited += pool_fee;
             }
-            Ok::<(), String>(())
+            Ok::<u128, String>(credited)
         }
         .await;
         match result {
-            Ok(()) => {
+            Ok(credited) => {
                 // Reset shares only after every credit succeeded.
                 self.shares.write().await.clear();
-                Ok(())
+                Ok(credited)
             }
             Err(e) => Err(e),
         }

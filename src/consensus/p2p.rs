@@ -845,6 +845,10 @@ impl P2pNode {
                 snap.tx_hashes = tx_hashes;
             }
         }
+        // Header fields above changed the payload after
+        // export_state_snapshot signed it; re-sign the final form
+        // (production fails closed without NUSA_SNAPSHOT_MAC_KEY).
+        snap.apply_snapshot_mac()?;
         Ok(snap)
     }
 
@@ -852,6 +856,9 @@ impl P2pNode {
         &self,
         snap: &ExportedStateSnapshot,
     ) -> Result<String, String> {
+        // Batch 11: reject tampered/unsigned snapshots before any
+        // quorum work (import_state_snapshot re-verifies).
+        snap.verify_snapshot_mac()?;
         let expected_chain = crate::core::nusa_tx::active_chain_id();
         if snap.chain_id != expected_chain {
             return Err(format!(

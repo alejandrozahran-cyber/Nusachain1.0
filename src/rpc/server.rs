@@ -962,7 +962,11 @@ impl RpcServer {
                             if !cooldown_ok {
                                 (serde_json::Value::Null, Some(json!({"code": -32000, "message": format!("Faucet cooldown: wait {}s between claims for this address", self.faucet_cooldown_secs)})))
                             } else {
-                                match state.add_balance(&address, amount).await {
+                                // Gate 4: faucet units are NEW supply — counted in
+                                // total_minted and rejected at MAX_SUPPLY, never
+                                // credited unaccounted (even though the faucet is
+                                // dev-only / forced off on mainnet+validators).
+                                match state.mint_with_cap(&address, amount, "faucet").await {
                                     Ok(_) => {
                                         let balance = state.get_balance(&address).await.unwrap_or(0);
                                         (json!({
@@ -971,7 +975,12 @@ impl RpcServer {
                                             "balance": balance.to_string(),
                                         }), None)
                                     }
-                                    Err(err) => (serde_json::Value::Null, Some(json!({"code": -32000, "message": err}))),
+                                    Err(err) => {
+                                        // Failed mint (e.g. supply cap) must not
+                                        // consume the cooldown.
+                                        self.faucet_last_claim.lock().await.remove(&address);
+                                        (serde_json::Value::Null, Some(json!({"code": -32000, "message": err})))
+                                    }
                                 }
                             }
                         }

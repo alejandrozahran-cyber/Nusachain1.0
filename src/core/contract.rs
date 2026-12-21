@@ -32,20 +32,41 @@
 //!   silently ignored, and zero-parameter contracts behave exactly
 //!   as before.
 //!
-//! Note: this registry is in-memory only (unlike `/v1/wasm/deploy`,
-//! which also persists via `WorldState`); contracts do not survive a
-//! node restart. That persistence gap is pre-existing and unchanged.
+//! Persistence (batch 11C): the registry can survive a restart two
+//! ways, both using the same versioned JSON snapshot format
+//! (`{"v":1,"next_id":N,"contracts":[...]}` with hex bytecode):
+//!
+//! - [`ContractEngine::snapshot`] / [`ContractEngine::restore`]
+//!   follow the module-state pattern used by the other registries
+//!   (DEX, private contracts, ...), so the RPC layer can persist
+//!   the value in Postgres `module_state` like theirs. Wiring that
+//!   into the server's module list is deliberately NOT done here.
+//! - A file store: [`ContractEngine::open_store`] loads the
+//!   snapshot from a JSON file at startup and rewrites it
+//!   atomically (tmp file + fsync + rename) on every deploy.
+//!   [`ContractEngine::new`] uses it when the
+//!   `NUSA_CONTRACT_REGISTRY_PATH` env var is set, so a node can
+//!   opt in with no code change; unset = in-memory only, as
+//!   before. A corrupted store fails closed (load error / panic
+//!   in `new`) instead of silently starting empty and overwriting
+//!   the evidence on the next deploy.
+//!
+//! Honest limits: `/v1/contract/deploy` is a local RPC, not a
+//! replicated module op, so this persistence is per-node —
+//! validators do not converge on the same contract set through
+//! consensus. Contract `storage` is persisted as-is, but nothing
+//! currently writes it during execution.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
 use wasmtime::{Config, Engine, Module};
 
-use crate::core::abi::{
-    decode_call, decode_return, encode_call, AbiError, AbiValue, ContractAbi,
-};
+use crate::core::abi::{decode_call, decode_return, encode_call, AbiError, AbiValue, ContractAbi};
 use crate::vm::wasm::{
     validate_contract_imports, WasmVM, DEFAULT_WASM_FUEL, MAX_WASM_BYTECODE_BYTES,
 };
@@ -63,7 +84,10 @@ pub enum ContractError {
     UnknownMethod(String),
     /// `method` is exported but entrypoint resolution would run a
     /// higher-priority entrypoint instead.
-    ShadowedMethod { method: String, resolved: String },
+    ShadowedMethod {
+        method: String,
+        resolved: String,
+    },
     /// No ABI is registered for this contract, so raw params
     /// cannot be interpreted and would be ignored.
     UnsupportedParams,
@@ -72,6 +96,9 @@ pub enum ContractError {
     Abi(AbiError),
     /// Execution trapped / ran out of fuel / bad return shape.
     Execution(String),
+    /// Persisting the registry to its file store failed; the
+    /// deploy was rolled back rather than reported as durable.
+    Persistence(String),
 }
 
 impl From<AbiError> for ContractError {
@@ -98,12 +125,16 @@ impl fmt::Display for ContractError {
             ),
             ContractError::Abi(err) => write!(f, "{err}"),
             ContractError::Execution(msg) => write!(f, "contract execution failed: {msg}"),
+            ContractError::Persistence(msg) => {
+                write!(f, "contract registry persistence failed: {msg}")
+            }
         }
     }
 }
 
 impl std::error::Error for ContractError {}
 
+#[derive(Clone)]
 pub struct Contract {
     pub address: String,
     pub code: Vec<u8>,
@@ -113,10 +144,31 @@ pub struct Contract {
     pub abi: ContractAbi,
 }
 
+/// Env var opting `ContractEngine::new` into the file store.
+pub const CONTRACT_REGISTRY_PATH_ENV: &str = "NUSA_CONTRACT_REGISTRY_PATH";
+/// Sanity cap on contracts accepted from a persisted snapshot, so
+/// a corrupted/hostile store cannot force unbounded allocation.
+/// Each contract's bytecode is separately capped by
+/// `MAX_WASM_BYTECODE_BYTES` during restore validation.
+const MAX_PERSISTED_CONTRACTS: usize = 100_000;
+
+#[derive(Default, Clone)]
+struct RegistryState {
+    contracts: HashMap<String, Contract>,
+    /// Monotonic address counter. Persisted with the snapshot:
+    /// deriving the next address from `contracts.len()` would
+    /// collide (and silently overwrite a live contract) after a
+    /// restore whose addresses have gaps.
+    next_id: u64,
+}
+
 pub struct ContractEngine {
-    contracts: Arc<RwLock<HashMap<String, Contract>>>,
+    state: Arc<RwLock<RegistryState>>,
     engine: Engine,
     fuel_limit: u64,
+    /// JSON snapshot file rewritten on every deploy/restore;
+    /// `None` = in-memory only.
+    store_path: Option<PathBuf>,
 }
 
 impl Default for ContractEngine {
@@ -126,11 +178,77 @@ impl Default for ContractEngine {
 }
 
 impl ContractEngine {
+    /// In-memory engine, unless `NUSA_CONTRACT_REGISTRY_PATH` is
+    /// set, in which case the registry is loaded from that file
+    /// (missing file = empty registry) and persisted back on every
+    /// deploy. A corrupted store panics — fail-closed at startup
+    /// beats silently starting empty (same posture as the bridge
+    /// light-client config check in the RPC server). Use
+    /// [`ContractEngine::open_store`] to handle the error instead.
     pub fn new() -> Self {
-        Self::with_fuel(DEFAULT_WASM_FUEL)
+        match std::env::var(CONTRACT_REGISTRY_PATH_ENV) {
+            Ok(path) if !path.trim().is_empty() => Self::open_store(path.trim()).unwrap_or_else(|e| {
+                panic!("contract registry store ({CONTRACT_REGISTRY_PATH_ENV}) failed to load: {e}")
+            }),
+            _ => Self::with_fuel(DEFAULT_WASM_FUEL),
+        }
     }
 
     pub fn with_fuel(fuel_limit: u64) -> Self {
+        Self::build(fuel_limit, None, RegistryState::default())
+    }
+
+    /// Open a file-backed registry: load the snapshot at `path`
+    /// if it exists (parent directories are created), start empty
+    /// if it does not, and persist atomically on every deploy.
+    /// A present-but-corrupted file is an error and is left
+    /// untouched — never silently reset.
+    pub fn open_store(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::open_store_with_fuel(path, DEFAULT_WASM_FUEL)
+    }
+
+    pub fn open_store_with_fuel(path: impl AsRef<Path>, fuel_limit: u64) -> Result<Self, String> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "cannot create contract registry directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let engine = Self::build(fuel_limit, Some(path.clone()), RegistryState::default());
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+                    format!(
+                        "contract registry store {} is corrupted (invalid JSON): {e}",
+                        path.display()
+                    )
+                })?;
+                let state = engine.parse_snapshot(&value).map_err(|e| {
+                    format!(
+                        "contract registry store {} is corrupted: {e}",
+                        path.display()
+                    )
+                })?;
+                // Fresh engine, no contention; block on the lock
+                // via try_write to stay synchronous at startup.
+                *engine
+                    .state
+                    .try_write()
+                    .expect("fresh contract engine state lock") = state;
+                Ok(engine)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(engine),
+            Err(e) => Err(format!(
+                "cannot read contract registry store {}: {e}",
+                path.display()
+            )),
+        }
+    }
+
+    fn build(fuel_limit: u64, store_path: Option<PathBuf>, state: RegistryState) -> Self {
         // Same engine configuration as WasmVM::new, so bytecode that
         // validates here executes under identical sandbox rules.
         let mut config = Config::new();
@@ -138,10 +256,20 @@ impl ContractEngine {
         config.cranelift_nan_canonicalization(true);
         let engine = Engine::new(&config).expect("failed to initialize contract WASM engine");
         ContractEngine {
-            contracts: Arc::new(RwLock::new(HashMap::new())),
+            state: Arc::new(RwLock::new(state)),
             engine,
-            fuel_limit: if fuel_limit == 0 { DEFAULT_WASM_FUEL } else { fuel_limit },
+            fuel_limit: if fuel_limit == 0 {
+                DEFAULT_WASM_FUEL
+            } else {
+                fuel_limit
+            },
+            store_path,
         }
+    }
+
+    /// Whether this engine persists to a file store, and where.
+    pub fn store_path(&self) -> Option<&Path> {
+        self.store_path.as_deref()
     }
 
     /// Validate + store WASM bytecode, returning its address.
@@ -172,9 +300,12 @@ impl ContractEngine {
                     .to_string(),
             )));
         }
-        let mut contracts = self.contracts.write().await;
-        let address = format!("0xContract{}", contracts.len());
-        contracts.insert(
+        let mut state = self.state.write().await;
+        let address = format!("0xContract{}", state.next_id);
+        state.next_id = state.next_id.checked_add(1).ok_or_else(|| {
+            ContractError::Persistence("contract address counter overflow".into())
+        })?;
+        state.contracts.insert(
             address.clone(),
             Contract {
                 address: address.clone(),
@@ -183,7 +314,222 @@ impl ContractEngine {
                 abi,
             },
         );
+        // Persist while still holding the write lock so concurrent
+        // deploys cannot write snapshots out of order (an older
+        // snapshot landing last would drop the newer contract).
+        // Deploy is not a hot path; the brief reader stall is the
+        // price of that ordering guarantee. On failure the deploy
+        // is rolled back: reporting an address that would vanish
+        // on restart would be a lie.
+        if let Err(e) = self.persist_locked(&state) {
+            state.contracts.remove(&address);
+            state.next_id -= 1;
+            return Err(ContractError::Persistence(e));
+        }
         Ok(address)
+    }
+
+    /// Versioned JSON snapshot of the whole registry (bytecode and
+    /// storage hex-encoded, ABI in its deploy-time JSON shape),
+    /// following the module-state pattern of the other registries
+    /// so the RPC layer can persist it in `module_state`.
+    /// Contracts are sorted by address for a deterministic value.
+    pub async fn snapshot(&self) -> serde_json::Value {
+        Self::snapshot_of(&*self.state.read().await)
+    }
+
+    fn snapshot_of(state: &RegistryState) -> serde_json::Value {
+        let mut contracts: Vec<&Contract> = state.contracts.values().collect();
+        contracts.sort_by(|a, b| a.address.cmp(&b.address));
+        serde_json::json!({
+            "v": 1,
+            "next_id": state.next_id,
+            "contracts": contracts.iter().map(|c| {
+                let storage: serde_json::Map<String, serde_json::Value> = c
+                    .storage
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::json!(hex::encode(v))))
+                    .collect();
+                serde_json::json!({
+                    "address": c.address,
+                    "code_hex": hex::encode(&c.code),
+                    "abi": c.abi,
+                    "storage": storage,
+                })
+            }).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Replace ALL registry state from a `snapshot()` value.
+    /// Everything is parsed and re-validated (bytecode must still
+    /// compile with a supported entrypoint, ABI must still be
+    /// valid for the module, addresses unique, `next_id` ahead of
+    /// every issued address) before live state is touched, so a
+    /// corrupted snapshot leaves the registry unchanged. If a
+    /// file store is configured the restored state is persisted
+    /// too, with the same rollback-on-failure rule as deploy.
+    pub async fn restore(&self, v: serde_json::Value) -> Result<(), String> {
+        let parsed = self.parse_snapshot(&v)?;
+        let mut state = self.state.write().await;
+        let previous = state.clone();
+        *state = parsed;
+        if let Err(e) = self.persist_locked(&state) {
+            *state = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn parse_snapshot(&self, v: &serde_json::Value) -> Result<RegistryState, String> {
+        let obj = v
+            .as_object()
+            .ok_or("contract registry snapshot must be a JSON object")?;
+        if obj.get("v").and_then(|x| x.as_u64()) != Some(1) {
+            return Err("unsupported contract registry snapshot version".to_string());
+        }
+        let next_id = obj
+            .get("next_id")
+            .and_then(|x| x.as_u64())
+            .ok_or("contract registry snapshot missing 'next_id'")?;
+        let entries = obj
+            .get("contracts")
+            .and_then(|x| x.as_array())
+            .ok_or("contract registry snapshot missing 'contracts' array")?;
+        if entries.len() > MAX_PERSISTED_CONTRACTS {
+            return Err(format!(
+                "contract registry snapshot has too many contracts ({} > {MAX_PERSISTED_CONTRACTS})",
+                entries.len()
+            ));
+        }
+        let mut contracts = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            let entry = entry
+                .as_object()
+                .ok_or("contract registry snapshot entry must be an object")?;
+            let address = entry
+                .get("address")
+                .and_then(|x| x.as_str())
+                .filter(|a| !a.is_empty())
+                .ok_or("contract registry snapshot entry missing 'address'")?
+                .to_string();
+            // A next_id at or behind an issued address would let a
+            // future deploy overwrite that contract.
+            if let Some(id) = address
+                .strip_prefix("0xContract")
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                if next_id <= id {
+                    return Err(format!(
+                        "contract registry snapshot next_id {next_id} does not exceed issued address {address}"
+                    ));
+                }
+            }
+            let code_hex = entry
+                .get("code_hex")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| format!("contract {address} missing 'code_hex'"))?;
+            let code = hex::decode(code_hex.strip_prefix("0x").unwrap_or(code_hex))
+                .map_err(|e| format!("contract {address} has invalid code_hex: {e}"))?;
+            let abi: ContractAbi = match entry.get("abi") {
+                Some(abi_v) => serde_json::from_value(abi_v.clone())
+                    .map_err(|e| format!("contract {address} has invalid abi: {e}"))?,
+                None => ContractAbi::default(),
+            };
+            abi.validate()
+                .map_err(|e| format!("contract {address} has invalid abi: {e}"))?;
+            // Re-run deploy-time validation: persisted bytecode
+            // that no longer compiles / has no entrypoint, or an
+            // ABI declaring returns the module cannot produce, is
+            // corruption, not a contract to serve calls for.
+            let exports = self
+                .validate(&code)
+                .map_err(|e| format!("contract {address} failed re-validation: {e}"))?;
+            if abi.methods.iter().any(|m| m.returns.is_some())
+                && !exports.iter().any(|e| e == "nusa_execute" || e == "run")
+            {
+                return Err(format!(
+                    "contract {address} ABI declares return values but the module only exports _start"
+                ));
+            }
+            let mut storage = HashMap::new();
+            if let Some(storage_v) = entry.get("storage") {
+                let storage_obj = storage_v
+                    .as_object()
+                    .ok_or_else(|| format!("contract {address} 'storage' must be an object"))?;
+                for (key, value) in storage_obj {
+                    let value_hex = value
+                        .as_str()
+                        .ok_or_else(|| format!("contract {address} storage {key:?} must be hex"))?;
+                    let bytes = hex::decode(value_hex.strip_prefix("0x").unwrap_or(value_hex))
+                        .map_err(|e| {
+                            format!("contract {address} storage {key:?} has invalid hex: {e}")
+                        })?;
+                    storage.insert(key.clone(), bytes);
+                }
+            }
+            if contracts
+                .insert(
+                    address.clone(),
+                    Contract {
+                        address: address.clone(),
+                        code,
+                        storage,
+                        abi,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!("duplicate contract address in snapshot: {address}"));
+            }
+        }
+        Ok(RegistryState { contracts, next_id })
+    }
+
+    /// Rewrite the file store from `state` (no-op when in-memory).
+    /// Caller must hold the state write lock (see deploy). Atomic:
+    /// write a tmp file in the same directory, fsync, rename over
+    /// the store, fsync the directory — a crash mid-write leaves
+    /// either the old or the new snapshot, never a torn file.
+    fn persist_locked(&self, state: &RegistryState) -> Result<(), String> {
+        let Some(path) = &self.store_path else {
+            return Ok(());
+        };
+        let text = serde_json::to_string(&Self::snapshot_of(state))
+            .map_err(|e| format!("cannot serialize contract registry: {e}"))?;
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let tmp_name = format!(
+            ".{}.tmp-{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("contracts.json"),
+            std::process::id()
+        );
+        let tmp_path = match dir {
+            Some(dir) => dir.join(&tmp_name),
+            None => PathBuf::from(&tmp_name),
+        };
+        let write_result = (|| -> Result<(), String> {
+            let mut file = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("cannot write {}: {e}", tmp_path.display()))?;
+            file.write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|e| format!("cannot write {}: {e}", tmp_path.display()))?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)
+                .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+            if let Some(dir) = dir {
+                // Best-effort directory fsync so the rename itself
+                // is durable; some filesystems reject it.
+                if let Ok(dir_file) = std::fs::File::open(dir) {
+                    let _ = dir_file.sync_all();
+                }
+            }
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_result
     }
 
     fn validate(&self, code: &[u8]) -> Result<Vec<String>, ContractError> {
@@ -205,7 +551,10 @@ impl ContractEngine {
         // imports at deploy instead of failing every call.
         validate_contract_imports(&module).map_err(ContractError::UnsupportedCode)?;
         let exports: Vec<String> = module.exports().map(|e| e.name().to_string()).collect();
-        if !ENTRYPOINTS.iter().any(|entry| exports.iter().any(|e| e == entry)) {
+        if !ENTRYPOINTS
+            .iter()
+            .any(|entry| exports.iter().any(|e| e == entry))
+        {
             return Err(ContractError::UnsupportedCode(
                 "no supported entrypoint exported (expected nusa_execute, run, or _start)"
                     .to_string(),
@@ -215,8 +564,9 @@ impl ContractEngine {
     }
 
     async fn lookup(&self, address: &str) -> Result<(Vec<u8>, ContractAbi), ContractError> {
-        let contracts = self.contracts.read().await;
-        contracts
+        let state = self.state.read().await;
+        state
+            .contracts
             .get(address)
             .map(|c| (c.code.clone(), c.abi.clone()))
             .ok_or_else(|| ContractError::NotFound(address.to_string()))
@@ -236,7 +586,14 @@ impl ContractEngine {
         let method_owned = method.to_string();
         let fuel = self.fuel_limit;
         tokio::task::spawn_blocking(move || {
-            WasmVM::execute_code_with_fuel(&engine, &address_owned, &code, &method_owned, params, fuel)
+            WasmVM::execute_code_with_fuel(
+                &engine,
+                &address_owned,
+                &code,
+                &method_owned,
+                params,
+                fuel,
+            )
         })
         .await
         .map_err(|e| ContractError::Execution(format!("wasm task failed: {e}")))?
@@ -281,7 +638,9 @@ impl ContractEngine {
                     return Err(ContractError::UnknownMethod(method.to_string()));
                 }
             }
-            return self.execute(address, code, &abi_method.name.clone(), params).await;
+            return self
+                .execute(address, code, &abi_method.name.clone(), params)
+                .await;
         }
 
         // Method honesty: "call" = default resolution. A named
@@ -363,23 +722,25 @@ impl ContractEngine {
             })?);
         }
         let result = self.call_typed(address, method, typed).await?;
-        Ok(result.map(|v| v.to_json()).unwrap_or(serde_json::Value::Null))
+        Ok(result
+            .map(|v| v.to_json())
+            .unwrap_or(serde_json::Value::Null))
     }
 
     /// The ABI registered for a contract, if the contract exists
     /// (empty ABI = legacy zero-parameter contract).
     pub async fn get_abi(&self, address: &str) -> Option<ContractAbi> {
-        let contracts = self.contracts.read().await;
-        contracts.get(address).map(|c| c.abi.clone())
+        let state = self.state.read().await;
+        state.contracts.get(address).map(|c| c.abi.clone())
     }
 
     pub async fn get_code(&self, address: &str) -> Option<Vec<u8>> {
-        let contracts = self.contracts.read().await;
-        contracts.get(address).map(|c| c.code.clone())
+        let state = self.state.read().await;
+        state.contracts.get(address).map(|c| c.code.clone())
     }
 
     pub async fn contract_count(&self) -> usize {
-        self.contracts.read().await.len()
+        self.state.read().await.contracts.len()
     }
 }
 
@@ -414,7 +775,10 @@ mod tests {
         // Code section: body = no locals, i32.const value, end.
         let mut code_payload = vec![exports.len() as u8];
         for (_, value) in exports {
-            assert!((0..64).contains(value), "test helper only encodes small consts");
+            assert!(
+                (0..64).contains(value),
+                "test helper only encodes small consts"
+            );
             code_payload.extend_from_slice(&[4, 0, 0x41, *value as u8, 0x0b]);
         }
         wasm.extend(section(10, &code_payload));
@@ -424,8 +788,14 @@ mod tests {
     #[tokio::test]
     async fn call_returns_real_execution_result_that_differs_by_code() {
         let engine = ContractEngine::new();
-        let seven = engine.deploy(module_returning(&[("run", 7)])).await.unwrap();
-        let forty_two = engine.deploy(module_returning(&[("run", 42)])).await.unwrap();
+        let seven = engine
+            .deploy(module_returning(&[("run", 7)]))
+            .await
+            .unwrap();
+        let forty_two = engine
+            .deploy(module_returning(&[("run", 42)]))
+            .await
+            .unwrap();
 
         let a = engine.call(&seven, "call", vec![]).await.unwrap();
         let b = engine.call(&forty_two, "run", vec![]).await.unwrap();
@@ -451,13 +821,20 @@ mod tests {
             engine.deploy(module_returning(&[("helper", 1)])).await,
             Err(ContractError::UnsupportedCode(_))
         ));
-        assert_eq!(engine.contract_count().await, 0, "rejected code must not be stored");
+        assert_eq!(
+            engine.contract_count().await,
+            0,
+            "rejected code must not be stored"
+        );
     }
 
     #[tokio::test]
     async fn call_rejects_unknown_contract_method_and_params() {
         let engine = ContractEngine::new();
-        let addr = engine.deploy(module_returning(&[("run", 7)])).await.unwrap();
+        let addr = engine
+            .deploy(module_returning(&[("run", 7)]))
+            .await
+            .unwrap();
 
         assert_eq!(
             engine.call("0xContract999", "call", vec![]).await,
@@ -478,7 +855,9 @@ mod tests {
         // Typed call on a contract with no ABI: unknown method.
         assert_eq!(
             engine.call_typed(&addr, "add", vec![]).await,
-            Err(ContractError::Abi(AbiError::UnknownMethod("add".to_string())))
+            Err(ContractError::Abi(AbiError::UnknownMethod(
+                "add".to_string()
+            )))
         );
     }
 
@@ -499,7 +878,9 @@ mod tests {
         // Types: () -> i32, (i32) -> i32, () -> (i32, i32).
         wasm.extend(section(
             1,
-            &[3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 2, 0x7f, 0x7f],
+            &[
+                3, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 2, 0x7f, 0x7f,
+            ],
         ));
         // Imports: nusa.input_len (type 0), nusa.input_read (type 1).
         let mut imports = vec![2];
@@ -531,13 +912,13 @@ mod tests {
         let body: &[u8] = &[
             0, // no locals
             0x10, 0, // call input_len
-            0x41, 26, // i32.const 26
+            0x41, 26,   // i32.const 26
             0x47, // i32.ne
             0x04, 0x40, // if
             0x00, // unreachable
             0x0b, // end if
             0x41, 0, // i32.const 0
-            0x10, 1, // call input_read
+            0x10, 1,    // call input_read
             0x1a, // drop
             0x41, 0x80, 0x08, // i32.const 1024
             0x41, 1, // i32.const 1 (format version)
@@ -549,11 +930,11 @@ mod tests {
             0x41, 9, // i32.const 9
             0x29, 0, 0, // i64.load
             0x41, 18, // i32.const 18
-            0x29, 0, 0, // i64.load
+            0x29, 0, 0,    // i64.load
             0x7c, // i64.add
             0x37, 0, 0, // i64.store
             0x41, 0x80, 0x08, // i32.const 1024
-            0x41, 10, // i32.const 10
+            0x41, 10,   // i32.const 10
             0x0b, // end
         ];
         let mut code = vec![1, body.len() as u8];
@@ -592,7 +973,11 @@ mod tests {
         );
         assert_eq!(
             engine
-                .call_typed_json(&addr, "add", &[serde_json::json!(100), serde_json::json!(23)])
+                .call_typed_json(
+                    &addr,
+                    "add",
+                    &[serde_json::json!(100), serde_json::json!(23)]
+                )
                 .await
                 .unwrap(),
             serde_json::json!(123)
@@ -625,7 +1010,9 @@ mod tests {
             engine
                 .call_typed(&addr, "sub", vec![AbiValue::U64(1), AbiValue::U64(2)])
                 .await,
-            Err(ContractError::Abi(AbiError::UnknownMethod("sub".to_string())))
+            Err(ContractError::Abi(AbiError::UnknownMethod(
+                "sub".to_string()
+            )))
         );
         assert!(matches!(
             engine
@@ -634,12 +1021,22 @@ mod tests {
             Err(ContractError::Abi(AbiError::TypeMismatch { .. }))
         ));
         assert!(matches!(
-            engine.call_typed(&addr, "add", vec![AbiValue::U64(1)]).await,
-            Err(ContractError::Abi(AbiError::ArgCount { expected: 2, got: 1, .. }))
+            engine
+                .call_typed(&addr, "add", vec![AbiValue::U64(1)])
+                .await,
+            Err(ContractError::Abi(AbiError::ArgCount {
+                expected: 2,
+                got: 1,
+                ..
+            }))
         ));
         assert!(matches!(
             engine
-                .call_typed_json(&addr, "add", &[serde_json::json!("nope"), serde_json::json!(2)])
+                .call_typed_json(
+                    &addr,
+                    "add",
+                    &[serde_json::json!("nope"), serde_json::json!(2)]
+                )
                 .await,
             Err(ContractError::Abi(AbiError::TypeMismatch { .. }))
         ));
@@ -689,8 +1086,218 @@ mod tests {
                 resolved: "nusa_execute".to_string(),
             })
         );
-        assert_eq!(engine.call(&addr, "nusa_execute", vec![]).await.unwrap(), b"ok:9");
+        assert_eq!(
+            engine.call(&addr, "nusa_execute", vec![]).await.unwrap(),
+            b"ok:9"
+        );
         assert_eq!(engine.call(&addr, "call", vec![]).await.unwrap(), b"ok:9");
+    }
+
+    /// Unique temp store path per test (no tempfile dependency in
+    /// this crate); caller removes the directory when done.
+    fn temp_store(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nusa-contract-registry-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        dir.join("nested").join("contracts.json")
+    }
+
+    #[tokio::test]
+    async fn deployed_contracts_and_abi_survive_restart_via_file_store() {
+        let path = temp_store("restart");
+        let (add_addr, legacy_addr) = {
+            let engine = ContractEngine::open_store(&path).unwrap();
+            assert_eq!(engine.store_path(), Some(path.as_path()));
+            let add_addr = engine
+                .deploy_with_abi(add_contract_module(), add_abi())
+                .await
+                .unwrap();
+            let legacy_addr = engine
+                .deploy(module_returning(&[("run", 7)]))
+                .await
+                .unwrap();
+            assert_eq!(engine.contract_count().await, 2);
+            (add_addr, legacy_addr)
+            // engine dropped: simulated node restart
+        };
+
+        let engine = ContractEngine::open_store(&path).unwrap();
+        assert_eq!(engine.contract_count().await, 2);
+        // ABI retrievable and identical after restart.
+        assert_eq!(engine.get_abi(&add_addr).await, Some(add_abi()));
+        assert_eq!(
+            engine.get_abi(&legacy_addr).await,
+            Some(ContractAbi::default())
+        );
+        // Typed and legacy calls execute the restored bytecode.
+        assert_eq!(
+            engine
+                .call_typed(&add_addr, "add", vec![AbiValue::U64(40), AbiValue::U64(2)])
+                .await
+                .unwrap(),
+            Some(AbiValue::U64(42))
+        );
+        assert_eq!(
+            engine.call(&legacy_addr, "call", vec![]).await.unwrap(),
+            b"ok:7"
+        );
+        // Address counter survived too: no collision with restored
+        // contracts, and the new deploy is itself persisted.
+        let third = engine
+            .deploy(module_returning(&[("run", 42)]))
+            .await
+            .unwrap();
+        assert_ne!(third, add_addr);
+        assert_ne!(third, legacy_addr);
+        drop(engine);
+
+        let engine = ContractEngine::open_store(&path).unwrap();
+        assert_eq!(engine.contract_count().await, 3);
+        assert_eq!(engine.call(&third, "call", vec![]).await.unwrap(), b"ok:42");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn corrupted_store_fails_closed_and_is_left_untouched() {
+        let path = temp_store("corrupt");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        for garbage in [
+            "not json at all",
+            "",
+            "{\"v\":99,\"next_id\":0,\"contracts\":[]}",
+        ] {
+            std::fs::write(&path, garbage).unwrap();
+            let err = ContractEngine::open_store(&path).err().unwrap();
+            assert!(err.contains("corrupted"), "unexpected error: {err}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                garbage,
+                "corrupted store must not be overwritten/reset"
+            );
+        }
+
+        // Valid JSON, tampered bytecode (not WASM): re-validation
+        // on load must reject it instead of serving the contract.
+        let tampered = serde_json::json!({
+            "v": 1,
+            "next_id": 1,
+            "contracts": [{
+                "address": "0xContract0",
+                "code_hex": hex::encode(b"not wasm"),
+                "abi": {"methods": []},
+                "storage": {},
+            }],
+        });
+        std::fs::write(&path, tampered.to_string()).unwrap();
+        assert!(ContractEngine::open_store(&path).is_err());
+
+        // next_id behind an issued address would allow a future
+        // deploy to overwrite that contract: rejected.
+        let engine = ContractEngine::new();
+        let addr = engine
+            .deploy(module_returning(&[("run", 7)]))
+            .await
+            .unwrap();
+        let mut snap = engine.snapshot().await;
+        snap["next_id"] = serde_json::json!(0);
+        std::fs::write(&path, snap.to_string()).unwrap();
+        assert!(ContractEngine::open_store(&path).is_err());
+        assert_eq!(addr, "0xContract0");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn snapshot_restore_round_trip_and_bad_snapshot_leaves_state() {
+        let engine = ContractEngine::new();
+        let add_addr = engine
+            .deploy_with_abi(add_contract_module(), add_abi())
+            .await
+            .unwrap();
+        let snap = engine.snapshot().await;
+
+        let restored = ContractEngine::new();
+        restored.restore(snap.clone()).await.unwrap();
+        assert_eq!(restored.contract_count().await, 1);
+        assert_eq!(restored.get_abi(&add_addr).await, Some(add_abi()));
+        assert_eq!(
+            restored
+                .call_typed(&add_addr, "add", vec![AbiValue::U64(1), AbiValue::U64(2)])
+                .await
+                .unwrap(),
+            Some(AbiValue::U64(3))
+        );
+        assert_eq!(restored.snapshot().await, snap);
+
+        // Bad snapshots are rejected without touching live state.
+        assert!(restored
+            .restore(serde_json::json!({"v": 99}))
+            .await
+            .is_err());
+        let mut dup = snap.clone();
+        let entry = dup["contracts"][0].clone();
+        dup["contracts"].as_array_mut().unwrap().push(entry);
+        assert!(restored.restore(dup).await.is_err());
+        assert_eq!(restored.snapshot().await, snap);
+
+        // A restored counter with a gap is honoured: the next
+        // deploy must not reuse an existing address.
+        let mut gapped = snap;
+        gapped["next_id"] = serde_json::json!(10);
+        restored.restore(gapped).await.unwrap();
+        let addr = restored
+            .deploy(module_returning(&[("run", 7)]))
+            .await
+            .unwrap();
+        assert_eq!(addr, "0xContract10");
+        assert_eq!(restored.contract_count().await, 2);
+    }
+
+    #[tokio::test]
+    async fn deploy_rolls_back_when_persisting_fails() {
+        let path = temp_store("rollback");
+        let engine = ContractEngine::open_store(&path).unwrap();
+        let first = engine
+            .deploy(module_returning(&[("run", 7)]))
+            .await
+            .unwrap();
+
+        // Replace the store file with a directory so the atomic
+        // rename onto it fails (works even running as root).
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let err = engine
+            .deploy(module_returning(&[("run", 42)]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ContractError::Persistence(_)), "got {err:?}");
+        assert_eq!(
+            engine.contract_count().await,
+            1,
+            "failed deploy must roll back"
+        );
+
+        // Store writable again: the rolled-back id is reused, the
+        // first contract is still there, and both persist.
+        std::fs::remove_dir(&path).unwrap();
+        let second = engine
+            .deploy(module_returning(&[("run", 42)]))
+            .await
+            .unwrap();
+        assert_eq!(second, "0xContract1");
+        drop(engine);
+        let engine = ContractEngine::open_store(&path).unwrap();
+        assert_eq!(engine.contract_count().await, 2);
+        assert_eq!(engine.call(&first, "call", vec![]).await.unwrap(), b"ok:7");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[tokio::test]
