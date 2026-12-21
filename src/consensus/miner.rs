@@ -12,7 +12,13 @@ use crate::core::{Block, Mempool, TransactionExecutor, WorldState};
 // so ~1 in 16 hashes passed and thousands of blocks were "mined" per
 // second without ever being stored.)
 const DEFAULT_DIFFICULTY_BITS: u32 = 16;
-const BLOCK_REWARD: u128 = 50_000_000_000_000; // 50 NUSA per block (native 12 decimals)
+// Batch 26: reward/halving come from the canonical tokenomics
+// constants in core::state (50 NUSA, era = 190_000 blocks) so the
+// PoW miner and BFT block economics can never drift apart. The
+// miner previously kept its own copies AND halved one block early
+// (`block_number / 190_000` pays 25 NUSA at height 190_000, while
+// the canonical schedule pays 50 for heights 1..=190_000).
+const BLOCK_REWARD: u128 = crate::core::state::INITIAL_BLOCK_REWARD;
 
 /// Phase 7: the reward credits for one mined block, as data. The
 /// coordinator/producer integration point if rewards ever move into
@@ -29,7 +35,7 @@ pub struct MiningRewardOps {
     pub ubi_pool_address: String,
     pub ubi_amount: u128,
 }
-const HALVING_INTERVAL: u128 = 190_000; // Halve reward every 190k blocks (adjusted for 19M supply)
+const HALVING_INTERVAL: u128 = crate::core::state::HALVING_INTERVAL_BLOCKS as u128;
 const UBI_TAX_RATE: u128 = 2; // 2% of mining rewards go to UBI pool
 /// Batch 12B fix: this was a stranded placeholder address
 /// (`0xUBI_POOL_...`) that no claim/supply path ever read, so the
@@ -428,10 +434,12 @@ impl Miner {
         Ok(())
     }
 
-    /// Calculate block reward (with halving)
+    /// Calculate block reward (with halving). Delegates to the
+    /// canonical schedule: 50 NUSA for heights 1..=190_000, halving
+    /// every 190_000 blocks, 0 at height 0 (batch 26 off-by-one fix).
     fn calculate_block_reward(&self, block_number: u128) -> u128 {
-        let halvings = block_number / HALVING_INTERVAL;
-        BLOCK_REWARD >> halvings.min(64)
+        let height = u64::try_from(block_number).unwrap_or(u64::MAX);
+        crate::core::state::block_reward_for_height(height)
     }
 
     pub async fn get_hashrate(&self) -> u64 {
@@ -458,6 +466,30 @@ mod tests {
         assert_eq!(leading_zero_bits("0x80"), 0);
         assert_eq!(leading_zero_bits("0x00"), 8);
         assert_eq!(leading_zero_bits("not-hex"), 0);
+    }
+
+    /// Batch 26: miner halving boundary matches BFT canonical
+    /// schedule exactly (era = 190_000 blocks, 50 NUSA era 0).
+    #[test]
+    fn miner_halving_boundary_matches_canonical_schedule() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let miner = Miner::new("nusa1miner-halving".to_string(), mempool, state);
+        let unit = crate::core::state::NUSA_UNIT;
+        assert_eq!(miner.calculate_block_reward(0), 0);
+        assert_eq!(miner.calculate_block_reward(1), 50 * unit);
+        assert_eq!(miner.calculate_block_reward(190_000), 50 * unit);
+        assert_eq!(miner.calculate_block_reward(190_001), 25 * unit);
+        assert_eq!(miner.calculate_block_reward(380_000), 25 * unit);
+        assert_eq!(miner.calculate_block_reward(380_001), 12 * unit + unit / 2);
+        assert_eq!(BLOCK_REWARD, 50 * unit);
+        assert_eq!(HALVING_INTERVAL, 190_000);
+        for h in [1u64, 189_999, 190_000, 190_001, 836_000] {
+            assert_eq!(
+                miner.calculate_block_reward(h as u128),
+                crate::core::state::block_reward_for_height(h)
+            );
+        }
     }
 
     #[tokio::test]

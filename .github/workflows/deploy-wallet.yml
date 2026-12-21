@@ -10,10 +10,11 @@ on:
       - ".github/workflows/deploy-wallet.yml"
   workflow_dispatch:
 
+# Batch 26 hardening: top level is read-only; only the deploy job
+# (below) gets pages/id-token write. Actions are tag-referenced,
+# not SHA-pinned (verified SHAs were not available; see ci.yml).
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
@@ -25,6 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -55,6 +58,10 @@ jobs:
 
   deploy:
     name: Deploy to GitHub Pages
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

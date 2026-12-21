@@ -30,7 +30,9 @@ never broadcast, and `swap()` was a stub. Use this CLI instead.
   The password is never logged or written anywhere. A wrong password
   fails with a clear error and a non-zero exit; there is **no password
   recovery** — lose it and the key is gone. Back up keyfile and
-  password separately.
+  password separately. New keyfiles require a password of at least
+  **12 characters** (batch 26, same as the web wallet); existing
+  keyfiles keep decrypting with their original shorter password.
 - Legacy plaintext v1 keyfiles still load for signing, and
   `migrate` converts them to encrypted v2 (in place by default,
   verifying the address is unchanged before overwriting).

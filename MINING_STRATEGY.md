@@ -1,4 +1,4 @@
-> **SUPERSEDED (20 Dec 2026):** The claims below do not reflect the current code and must not be quoted as current state (this includes any production-ready/mainnet, high-TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, mining-pool, or quantum-resistant end-to-end claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only.
+> **SUPERSEDED (20 Dec 2026):** The claims below do not reflect the current code and must not be quoted as current state (this includes any production-ready/mainnet, high-TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, mining-pool, or quantum-resistant end-to-end claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only. Corrected emission math (batch 26): see `TOKENOMICS.md` — era 190,000 blocks ≈ 264 days @120s / 26.4 days @12s, emission ends height 836,000.
 
 # 🎯 NUSA CHAIN - MINING-BASED BLOCKCHAIN (PERFECT FOR ZERO CAPITAL!)
 
@@ -107,11 +107,11 @@ Kamu sekarang punya blockchain yang **bisa ditambang kayak Bitcoin** - perfect u
 ### Halving Schedule
 | Blocks | Reward | Duration | Total Mined |
 |--------|--------|----------|-------------|
-| 1 - 190K | 50 NUSA | ~6.5 months | 9.5M NUSA |
-| 190K - 380K | 25 NUSA | ~6.5 months | 14.25M NUSA |
-| 380K - 570K | 12.5 NUSA | ~6.5 months | 16.625M NUSA |
+| 1 - 190K | 50 NUSA | ~264 days @120s design / ~26.4 days @12s code default (batch 26 correction) | 9.5M NUSA |
+| 190K - 380K | 25 NUSA | ~264 days @120s design / ~26.4 days @12s code default (batch 26 correction) | 14.25M NUSA |
+| 380K - 570K | 12.5 NUSA | ~264 days @120s design / ~26.4 days @12s code default (batch 26 correction) | 16.625M NUSA |
 | ... | ... | ... | ... |
-| Final | 0 NUSA | +30 years | 19M NUSA |
+| 760,001–836,000 (cap truncates era 4) | 3.125 NUSA | ~76,000 blocks | 18.05M block rewards + 950k dev = 19M cap |
 
 ### Value Projection
 **Scenario 1: NUSA = $0.10**

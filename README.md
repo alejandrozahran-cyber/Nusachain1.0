@@ -2,11 +2,11 @@
 
 Experimental **3-Layer blockchain architecture** (pre-mainnet, not production-hardened) combining a Rust Layer-1 node (`src/`), an embedded WebAssembly Layer-2 rollup VM (`l2-vm/`), Python Layer-3 agents (`l3-ai/` — rollup watchdog in the default stack; trading bot is a profile-gated, dry-run-default polling loop, not in the default stack), a Go block explorer with a real indexer (`explorer-backend/` + `explorer-frontend/`, not publicly deployed), a zero-dependency Node.js CLI wallet (`wallet-app/`), a one-way committee-attested EVM bridge relayer (`bridge-relayer/`), and an external validator distribution kit (`validator-kit/`).
 
-> **Status & Security Notice (21 Dec 2026):** This is a pre-mainnet codebase, **not a live mainnet and not production-hardened**. The official deployment stack is single-node; seed peers and the independent validator set are still placeholders, the public RPC is not live, the **public testnet is OFF** (not launched), and there has been **no external security audit yet** (internal audits only; 588 Rust workspace tests passing at batch 20). Publication gates 1–2 (10 independent validators, identical state roots, safety with offline/equivocating validators) are proven **in-process only**, including stake-weighted epoch execution (batch 20); multi-machine proof still requires a public testnet with independent validators. The bridge is a **committee-attested bridge**, not a trustless EVM light client: a committee of Ed25519 signers attests to external-chain headers, and the committee seeds currently live on one relayer host. Post-quantum coverage is limited: Dilithium2 applies to hybrid tx v2 and signed module requests only, is **off by default** (`NUSA_REQUIRE_PQ=false`), and does not cover consensus, L3, the bridge, or the web wallet — this is not quantum-resistant end-to-end. Do not deploy with real value until an independent third-party audit, a public testnet, and independent validators exist.
+> **Status & Security Notice (21 Dec 2026):** This is a pre-mainnet codebase, **not a live mainnet and not production-hardened**. The official deployment stack is single-node; seed peers and the independent validator set are still placeholders, the public RPC is not live, the **public testnet is OFF** (not launched), and there has been **no external security audit yet** (internal audits only; 620 Rust workspace tests passing at batch 26). Publication gates 1–2 (10 independent validators, identical state roots, safety with offline/equivocating validators) are proven **in-process only**, including stake-weighted epoch execution (batch 20); multi-machine proof still requires a public testnet with independent validators. The bridge is a **committee-attested bridge**, not a trustless EVM light client: a committee of Ed25519 signers attests to external-chain headers, and the committee seeds currently live on one relayer host. Post-quantum coverage is limited: Dilithium2 applies to hybrid tx v2 and signed module requests only, is **off by default** (`NUSA_REQUIRE_PQ=false`), and does not cover consensus, L3, the bridge, or the web wallet — this is not quantum-resistant end-to-end. Do not deploy with real value until an independent third-party audit, a public testnet, and independent validators exist.
 
 ---
 
-**Tokenomics:** NUSA hard cap is **19,000,000 NUSA** (decided 21 Dec 2026), enforced in code as `MAX_SUPPLY = 19_000_000 * 10^12` base units on every native mint path (genesis, block reward, miner, faucet) via the supply invariant `total_minted <= MAX_SUPPLY`. See `TOKENOMICS.md`.
+**Tokenomics:** NUSA hard cap is **19,000,000 NUSA** (decided 21 Dec 2026), enforced in code as `MAX_SUPPLY = 19_000_000 * 10^12` base units on every native mint path (genesis, block reward, miner, faucet) via the supply invariant `total_minted <= MAX_SUPPLY`. Inside the cap: 950,000 dev fund (5%, genesis, vesting reporting only) + 18,050,000 block rewards (98% producer = 17,689,000 / 2% UBI pool = 361,000 over the whole emission). Reward 50 NUSA halving every 190,000 blocks; the cap truncates era 4, so emission ends at height 836,000 — ~3.2 years at the 120s design block time, ~116 days at the 12s code-default minimum (final block time pending decision), **not** ~30 years. 5 NUSA/day UBI is deficit-bound beyond ~144 claimants/day in era 0 at 120s. Full corrected math: [`TOKENOMICS.md`](TOKENOMICS.md).
 
 ## 3-Layer Architecture
 
@@ -55,18 +55,18 @@ Supporting Services & Kits:
 
 ### Layer-1 (`src/` — Rust Node)
 
-* **BFT Consensus, Decentralization & P2P ([`src/consensus/bft.rs`](https://www.google.com/search?q=src/consensus/bft.rs), [`src/consensus/p2p.rs`](https://www.google.com/search?q=src/consensus/p2p.rs)):**
+* **BFT Consensus, Decentralization & P2P ([`src/consensus/bft.rs`](src/consensus/bft.rs), [`src/consensus/p2p.rs`](src/consensus/p2p.rs)):**
 * Tendermint-style multi-round voting (`Prevote` + `Precommit`) with stake-weighted quorum, round-robin proposer rotation, `BftLockState` locking rules, and `VoteTracker` equivocation slashing bound to `NUSA_CHAIN_ID`. Stake-weighted epoch execution is proven end-to-end **in-process** (10 replicas, epoch rotation, whale-offline safe halt, minority-weight equivocation cannot finalize conflicts; batch 20) — multi-machine behaviour is not yet proven.
 * **Validator Set & Liveness (code implemented; no live independent validator set yet):** Automatic Top-50 active validator rotation (`MAX_ACTIVE_VALIDATORS`), per-block liveness tracking (`LIVENESS_WINDOW_BLOCKS`), automatic jailing for offline validators without slashing stake, and cooldown-protected `/validator/unjail`. Seed peers/validators in the shipped configs are placeholders.
 * **Fast State-Sync & PEX:** Quorum-certified state snapshots (`GET /state/snapshot/export`, `POST /state/snapshot/import`, P2P `GetSnapshot`/`SnapshotChunk`), rate-limited Peer Exchange (`GetPeers`/`Peers`), peer scoring, and `SENTRY_MODE` / `PRIVATE_PEERS` isolation.
 
 
-* **Transactions, Hybrid PQC & Parallel Verification ([`src/core/nusa_tx.rs`](https://www.google.com/search?q=src/core/nusa_tx.rs), [`src/core/mempool.rs`](https://www.google.com/search?q=src/core/mempool.rs)):**
+* **Transactions, Hybrid PQC & Parallel Verification ([`src/core/nusa_tx.rs`](src/core/nusa_tx.rs), [`src/core/mempool.rs`](src/core/mempool.rs)):**
 * Binary `NusaTxV1` format signed with Ed25519 over BLAKE3 plus optional **Dilithium2** post-quantum signatures on hybrid tx v2 / signed module requests only, off by default (`NUSA_REQUIRE_PQ=false`); consensus, L3, bridge, and web wallet are not PQ-covered.
 * Domain-separated v2 hybrid address derivation (`blake3("nusa-addr:v2" || ed25519_pubkey || pq_pubkey)[0..20]`) and parallel signature verification via `rayon` (`2,500` txs/block capacity).
 
 
-* **State Persistence & Module Replication ([`src/core/state.rs`](https://www.google.com/search?q=src/core/state.rs), [`src/core/auth.rs`](https://www.google.com/search?q=src/core/auth.rs), [`src/core/module_log.rs`](https://www.google.com/search?q=src/core/module_log.rs)):**
+* **State Persistence & Module Replication ([`src/core/state.rs`](src/core/state.rs), [`src/core/auth.rs`](src/core/auth.rs), [`src/core/module_log.rs`](src/core/module_log.rs)):**
 * PostgreSQL-backed `WorldState` with ambient block transactions, **dirty-module tracking** (only modified modules are serialized and persisted), and multi-row `UNNEST` batch inserts for transactions and receipts.
 * Mutating module routes enforce `v2` `x-nusa-*` Ed25519/PQ request signatures, `x-nusa-chain-id` binding, actor binding, and replay-protected nonces.
 
@@ -74,14 +74,14 @@ Supporting Services & Kits:
 * **Application Modules, Cross-Chain Bridge, zkVM & Privacy (`src/rpc/`):**
 * **DeFi & Token Suite:** Dynamic-decimal Token Registry (with reserved system tickers `NUSA`, `NUSD`, `USDC`, `USDT`, `WETH`) including ERC-20-like `approve`/`allowance`/`transferFrom` (batch 14) and ERC-721-like NFT `approve`/`setApprovalForAll`/`transferFrom` (batch 15), actor-bound and persisted in snapshots; fungible mint/burn authority is **not** implemented (pending decision). 256-bit constant-product DEX (`0.05%` stable pairs `NUSD/USDC`, `0.30%` `NUSA/USDC`), collateralized Lending (normalized shares, reserve factor, fixed-point health-bps checks, partial liquidation with recorded bad debt; batch 25), and NUSD stablecoin (primary `NUSA` + secondary `USDC` collateral vaults) with collateral-backed rebalance: expansion is capped by excess collateral at the 150% base ratio and fails closed on stale/below-quorum oracle feeds (batches 17+25). Pause (stablecoin + lending) blocks risk-increasing ops only — repay/burn/withdraw/liquidate stay open.
 * **WASM Contracts:** Per-contract host storage via `nusa.storage_*` imports (capped key/value/entries, commit-on-success, trap rollback; batch 16). `POST /wasm/deploy` + `/wasm/execute` are replicated module ops with content-addressed contract ids, and the registry is bound into `module_state_hash` (batch 19); `/wasm/call` stays read-only local. This is WASM-only — there is no EVM.
-* **Committee-Attested Bridge ([`src/rpc/bridge.rs`](https://www.google.com/search?q=src/rpc/bridge.rs)):** A committee of Ed25519 signers attests to domain-separated EVM header commitments (`nusa-ext-header:v2` with `state_root`/`receipts_root`); this is **not** a trustless EVM light client (no Ethereum consensus / Merkle-Patricia receipt / sync-committee verification), and committee seeds currently sit on one relayer host. Includes checkpoint age bounds, cross-chain replay protection (`{chain_id}:{event_id}`), and per-asset daily outflow rate limits (`MAX_DAILY_BRIDGE_OUTFLOW`). One-way only: no Solidity vault contract or withdraw relayer yet.
+* **Committee-Attested Bridge ([`src/rpc/bridge.rs`](src/rpc/bridge.rs)):** A committee of Ed25519 signers attests to domain-separated EVM header commitments (`nusa-ext-header:v2` with `state_root`/`receipts_root`); this is **not** a trustless EVM light client (no Ethereum consensus / Merkle-Patricia receipt / sync-committee verification), and committee seeds currently sit on one relayer host. Includes checkpoint age bounds, cross-chain replay protection (`{chain_id}:{event_id}`), and per-asset daily outflow rate limits (`MAX_DAILY_BRIDGE_OUTFLOW`). One-way only: no Solidity vault contract or withdraw relayer yet.
 * **Oracle, Governance, GameFi, zkVM & Privacy:** Signed median price oracle (batch 25: median only with >=3 distinct fresh submitters, production floor 3, operator is not auto-oracle in production) with deviation slashing, on-chain governance, GameFi staking (`stake`/`unstake`/reward pools), tournaments (winners bound to registered entrants + advertised prize pool), developer/operator-authorized paid NFT mint/upgrade and commitment+secret lootboxes (single draw), Winterfell 0.13 STARK prover/verifier (`src/rpc/zkvm_real.rs`, incl. `/zkvm/compress` batch proof compression: 2-5 v1 executions into one aggregate STARK, verified via `/zkvm/compress/verify`; not block compression or recursive aggregation), and `ShieldedPool` (gated behind `NUSA_ENABLE_EXPERIMENTAL_ZK=true`; the legacy `/privacy/*` stub endpoints were removed).
 
 
 
 ### Layer-2 (`l2-vm/` — Wasmtime Rollup VM)
 
-* Implemented as the workspace crate `nusa-vm` ([`l2-vm/src/lib.rs`](https://www.google.com/search?q=l2-vm/src/lib.rs)) and wired directly into Layer-1's [`RollupService`](https://www.google.com/search?q=src/rpc/rollups.rs) via `Arc<nusa_vm::NusaVM>`.
+* Implemented as the workspace crate `nusa-vm` ([`l2-vm/src/lib.rs`](l2-vm/src/lib.rs)) and wired directly into Layer-1's [`RollupService`](src/rpc/rollups.rs) via `Arc<nusa_vm::NusaVM>`.
 * **Hardened Deterministic Execution:** Runs WASM payloads (`\0asm`) inside Wasmtime 14.0 with `consume_fuel(true)` (`DEFAULT_FUEL_LIMIT = 1_000_000`), `cranelift_nan_canonicalization(true)`, `StoreLimitsBuilder` (`16 MiB` memory cap), `512 KiB` bytecode limit, and an LRU compiled module cache (`256` modules keyed by BLAKE3 bytecode hash).
 * **Isolated L2 State & BLAKE3 Roots:** Maintains per-`rollup_id` `L2State` (`balances` + namespaced KV storage `ns:{to}:{from}:{key}`) with deterministic BLAKE3 state roots (`nusa-l2-state-root:v1`).
 * **Bridge Escrow & Proof Verification:**
@@ -94,16 +94,16 @@ Supporting Services & Kits:
 ### Layer-3 (`l3-ai/` — Python Agents; watchdog deployed, trading bot not)
 
 * Runs as the `nusa-l3-ai` FastAPI service on internal port `8000` protected by Bearer/API-Key authentication (`hmac.compare_digest`), `256 KiB` request body limits, strict Pydantic input validation, bounded `deque(maxlen=1000)` history buffers, and monotonic `DRY_RUN` enforcement.
-* **Rollup Watchdog Auditor ([`l3-ai/src/auditor.py`](https://www.google.com/search?q=l3-ai/src/auditor.py)):** Continuously polls `GET /rollups`, verifies Optimistic batch linkage, `tx_count`, balances, and deterministic BLAKE3 roots, and submits signed challenges to `POST /rollups/proof/fraud`.
-* **AI Trading Bot ([`l3-ai/src/trading_bot.py`](https://www.google.com/search?q=l3-ai/src/trading_bot.py)) — profile-gated, dry-run by default, not in the default stack:** Polling loop (`docker compose --profile trading`) with kill switch and daily position/loss limits; queries L1 balances, DEX pools, oracle prices, and L2 rollup state via RPC, enforcing per-trade caps (`MAX_TRADE_AMOUNT`), 24h rolling volume limits (`MAX_DAILY_VOLUME`), risk levels, and oracle-vs-AMM price deviation circuit breakers. Live trading is not enabled. The only autonomous agent in the default stack is the rollup watchdog above.
-* **Contract Auditor ([`l3-ai/src/auditor.py`](https://www.google.com/search?q=l3-ai/src/auditor.py)):** Heuristic rule engine — Solidity rules NUSA000-016 plus a structural WAT parser with rules NUSA101-113 (batch 18), grounded in the real `nusa.*` host-import allowlist; malformed WAT fails closed (`analyzed=False`). Heuristics, not a proof of safety.
+* **Rollup Watchdog Auditor ([`l3-ai/src/auditor.py`](l3-ai/src/auditor.py)):** Continuously polls `GET /rollups`, verifies Optimistic batch linkage, `tx_count`, balances, and deterministic BLAKE3 roots, and submits signed challenges to `POST /rollups/proof/fraud`.
+* **AI Trading Bot ([`l3-ai/src/trading_bot.py`](l3-ai/src/trading_bot.py)) — profile-gated, dry-run by default, not in the default stack:** Polling loop (`docker compose --profile trading`) with kill switch and daily position/loss limits; queries L1 balances, DEX pools, oracle prices, and L2 rollup state via RPC, enforcing per-trade caps (`MAX_TRADE_AMOUNT`), 24h rolling volume limits (`MAX_DAILY_VOLUME`), risk levels, and oracle-vs-AMM price deviation circuit breakers. Live trading is not enabled. The only autonomous agent in the default stack is the rollup watchdog above.
+* **Contract Auditor ([`l3-ai/src/auditor.py`](l3-ai/src/auditor.py)):** Heuristic rule engine — Solidity rules NUSA000-016 plus a structural WAT parser with rules NUSA101-113 (batch 18), grounded in the real `nusa.*` host-import allowlist; malformed WAT fails closed (`analyzed=False`). Heuristics, not a proof of safety.
 
 ### Supporting Tools & Kits
 
-* **Explorer ([`explorer-backend/indexer.go`](https://www.google.com/search?q=explorer-backend/indexer.go), [`explorer-frontend/index.html`](https://www.google.com/search?q=explorer-frontend/index.html)):** Go stdlib indexer (batch 10): fail-closed RPC poller, persistent JSONL store, reorg rollback, API served from the index, plus the retained proxy mode with HTTP timeouts, per-IP token-bucket rate limiting, and bounded LRU block cache; same-origin static HTML UI on `127.0.0.1:8090`. Not publicly deployed.
-* **CLI Wallet ([`wallet-app/nusa-wallet.mjs`](https://www.google.com/search?q=wallet-app/nusa-wallet.mjs), [`wallet-app/README.md`](https://www.google.com/search?q=wallet-app/README.md)):** Node.js ≥ 18 zero-dependency wallet supporting BIP39 mnemonics, scrypt + AES-256-GCM encrypted v2 keyfiles, raw `NusaTxV1` transfers, hybrid PQ signing flags, and `v2` `x-nusa-chain-id` signed module requests.
-* **Bridge Relayer ([`bridge-relayer/relayer.mjs`](https://www.google.com/search?q=bridge-relayer/relayer.mjs), [`bridge-relayer/README.md`](https://www.google.com/search?q=bridge-relayer/README.md)):** Zero-dependency Node.js one-way EVM→Nusa deposit watcher and committee-signed checkpoint submitter (`DRY_RUN=true` by default; no withdraw path).
-* **Validator Kit ([`validator-kit/`](https://www.google.com/search?q=validator-kit/README.md)):** Standalone `docker-compose.validator.yml` and `init-validator.sh` key generator for external node operators.
+* **Explorer ([`explorer-backend/indexer.go`](explorer-backend/indexer.go), [`explorer-frontend/index.html`](explorer-frontend/index.html)):** Go stdlib indexer (batch 10): fail-closed RPC poller, persistent JSONL store, reorg rollback, API served from the index, plus the retained proxy mode with HTTP timeouts, per-IP token-bucket rate limiting, and bounded LRU block cache; same-origin static HTML UI on `127.0.0.1:8090`. Not publicly deployed.
+* **CLI Wallet ([`wallet-app/nusa-wallet.mjs`](wallet-app/nusa-wallet.mjs), [`wallet-app/README.md`](wallet-app/README.md)):** Node.js ≥ 18 zero-dependency wallet supporting BIP39 mnemonics, scrypt + AES-256-GCM encrypted v2 keyfiles, raw `NusaTxV1` transfers, hybrid PQ signing flags, and `v2` `x-nusa-chain-id` signed module requests.
+* **Bridge Relayer ([`bridge-relayer/relayer.mjs`](bridge-relayer/relayer.mjs), [`bridge-relayer/README.md`](bridge-relayer/README.md)):** Zero-dependency Node.js one-way EVM→Nusa deposit watcher and committee-signed checkpoint submitter (`DRY_RUN=true` by default; no withdraw path).
+* **Validator Kit ([`validator-kit/`](validator-kit/README.md)):** Standalone `docker-compose.validator.yml` and `init-validator.sh` key generator for external node operators.
 
 ---
 
@@ -161,8 +161,8 @@ docker compose up -d --build
 Quick health verification:
 
 ```bash
-curl -s [http://127.0.0.1:8545/health](http://127.0.0.1:8545/health)
-curl -s [http://127.0.0.1:8090/health](http://127.0.0.1:8090/health)
+curl -s http://127.0.0.1:8545/health
+curl -s http://127.0.0.1:8090/health
 
 ```
 
@@ -215,12 +215,12 @@ python3 -m unittest discover -s l3-ai/tests -v
 ## Documentation
 
 * [`ROADMAP-IMPLEMENTASI-20DES.md`](ROADMAP-IMPLEMENTASI-20DES.md) — current honest state, remaining work, and publication gates. [`TOKENOMICS.md`](TOKENOMICS.md) — 19,000,000 NUSA hard cap and design allocation (vesting/allocation pending decision). [`docs/WHITEPAPER.md`](docs/WHITEPAPER.md) is a superseded historical draft — do not quote it as current state.
-* [`CHANGES-FOUNDATION.md`](https://www.google.com/search?q=CHANGES-FOUNDATION.md), [`CHANGES-PHASE2.md`](https://www.google.com/search?q=CHANGES-PHASE2.md), [`CHANGES-PHASE3.md`](https://www.google.com/search?q=CHANGES-PHASE3.md), [`CHANGES-PHASE4.md`](https://www.google.com/search?q=CHANGES-PHASE4.md), [`CHANGES-PHASE5.md`](https://www.google.com/search?q=CHANGES-PHASE5.md), [`CHANGES-PHASE6.md`](https://www.google.com/search?q=CHANGES-PHASE6.md) — phase-by-phase engineering records.
-* [`validator-kit/README.md`](https://www.google.com/search?q=validator-kit/README.md) — external validator setup, sentry architecture, fast state-sync, and unjail guide.
-* [`bridge-relayer/README.md`](https://www.google.com/search?q=bridge-relayer/README.md) — one-way committee-attested bridge relayer configuration and operation.
-* [`wallet-app/README.md`](https://www.google.com/search?q=wallet-app/README.md) — CLI wallet usage, keyfile v2 encryption, Hybrid PQ signing, and BIP39 recovery.
-* [`explorer-backend/README.md`](https://www.google.com/search?q=explorer-backend/README.md) — Go explorer API and endpoints.
+* [`CHANGES-FOUNDATION.md`](CHANGES-FOUNDATION.md), [`CHANGES-PHASE2.md`](CHANGES-PHASE2.md), [`CHANGES-PHASE3.md`](CHANGES-PHASE3.md), [`CHANGES-PHASE4.md`](CHANGES-PHASE4.md), [`CHANGES-PHASE5.md`](CHANGES-PHASE5.md), [`CHANGES-PHASE6.md`](CHANGES-PHASE6.md) — phase-by-phase engineering records.
+* [`validator-kit/README.md`](validator-kit/README.md) — external validator setup, sentry architecture, fast state-sync, and unjail guide.
+* [`bridge-relayer/README.md`](bridge-relayer/README.md) — one-way committee-attested bridge relayer configuration and operation.
+* [`wallet-app/README.md`](wallet-app/README.md) — CLI wallet usage, keyfile v2 encryption, Hybrid PQ signing, and BIP39 recovery.
+* [`explorer-backend/README.md`](explorer-backend/README.md) — Go explorer API and endpoints.
 
 ## License
 
-MIT — see [`LICENSE`](https://www.google.com/search?q=LICENSE).
+MIT — see [`LICENSE`](LICENSE).

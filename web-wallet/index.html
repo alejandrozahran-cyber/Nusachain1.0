@@ -23,10 +23,10 @@
       <div class="status-strip">
         <span class="pill" id="rpcStatusPill">
           <span class="dot offline" id="rpcDot"></span>
-          <span id="rpcStatusText">Connecting RPC…</span>
+          <span id="rpcStatusText">RPC lokal belum terhubung</span>
         </span>
         <span class="pill mono">Block <strong id="blockHeight">-</strong></span>
-        <span class="pill mono"><strong id="networkLabel">nusa-mainnet-1</strong> · Chain ID <strong id="chainIdBadge">1313376900</strong></span>
+        <span class="pill mono"><strong id="networkLabel">node lokal (belum terverifikasi)</strong> · Chain ID <strong id="chainIdBadge">1313376900</strong></span>
         <button type="button" class="btn btn-chrome btn-sm mono hidden" id="copyAddrBtn" title="Copy active address">
           <span id="addrBadgeText">nusa1…</span>
         </button>
@@ -487,7 +487,7 @@
       <div id="modalWalletPane" class="hidden">
         <div class="field">
           <label for="walletPassword">Keystore Password (PBKDF2 + AES-GCM)</label>
-          <input type="password" id="walletPassword" placeholder="Minimum 4 characters" autocomplete="current-password" />
+          <input type="password" id="walletPassword" placeholder="Minimum 12 karakter (keystore baru)" autocomplete="new-password" />
         </div>
         <div class="field" id="pqKeyFieldWrap">
           <label for="pqPubkeyInput">Optional Dilithium2 Public Key Hex (for Hybrid PQ v2 display)</label>
@@ -544,21 +544,42 @@
 
         <div class="field">
           <label for="importPassword" id="importPasswordLabel">Backup Password (or new local encryption password)</label>
-          <input type="password" id="importPassword" placeholder="Minimum 4 characters" autocomplete="new-password" />
+          <input type="password" id="importPassword" placeholder="Minimum 12 karakter untuk enkripsi baru (keystore lama: password aslinya)" autocomplete="new-password" />
         </div>
         <button type="button" class="btn btn-primary" id="modalConfirmImportBtn">Import &amp; Encrypt Locally</button>
       </div>
 
+      <!-- One-time mnemonic backup panel (batch 26 create flow) -->
+      <div id="modalMnemonicPane" class="hidden">
+        <p class="muted"><strong>PERINGATAN:</strong> 24 kata di bawah adalah satu-satunya
+          seed phrase pemulihan wallet <span class="mono" id="mnemonicAddress"></span>.
+          Ditampilkan <strong>sekali saja</strong> dan tidak disimpan di browser/server mana pun.
+          Siapa pun yang punya kata-kata ini mengendalikan dana Anda — catat offline (kertas),
+          jangan screenshot, jangan kirim ke siapa pun, dan jangan masukkan ke situs lain.
+          Lupa password keystore + kehilangan phrase ini = wallet tidak bisa dipulihkan.</p>
+        <div class="field">
+          <label for="mnemonicWords">Seed Phrase (24 kata, urutan persis)</label>
+          <textarea id="mnemonicWords" rows="4" readonly autocomplete="off" spellcheck="false"></textarea>
+        </div>
+        <div class="field">
+          <label for="mnemonicAck">
+            <input type="checkbox" id="mnemonicAck" />
+            Saya sudah mencatat 24 kata ini offline dan paham phrase ini tidak akan ditampilkan lagi.
+          </label>
+        </div>
+        <button type="button" class="btn btn-primary" id="mnemonicDoneBtn" disabled>Selesai — Hapus Phrase dari Layar</button>
+      </div>
+
       <!-- RPC / UBI Settings panel -->
       <div id="modalRpcPane" class="hidden">
-        <p class="muted">Permitted endpoints: same-origin relative paths (<code class="mono">/rpc</code>), loopback/LAN (<code class="mono">127.0.0.1</code> / <code class="mono">localhost</code>), or public <code class="mono">https://</code> Mainnet RPC endpoints.</p>
+        <p class="muted"><strong>Belum ada RPC publik/mainnet/testnet Nusa yang live.</strong> Default adalah node lokal Anda sendiri (<code class="mono">http://127.0.0.1:8545</code>). Isi endpoint <code class="mono">https://</code> hanya jika itu node Anda sendiri / yang Anda percaya. Permitted endpoints: same-origin relative paths (<code class="mono">/rpc</code>), loopback/LAN (<code class="mono">127.0.0.1</code> / <code class="mono">localhost</code>), or public <code class="mono">https://</code> endpoints you enter yourself.</p>
         <div class="field">
           <label for="rpcUrlInput">Nusa L1 Node RPC URL</label>
-          <input type="text" id="rpcUrlInput" value="https://rpc.zahran.live" />
+          <input type="text" id="rpcUrlInput" value="http://127.0.0.1:8545" />
         </div>
         <div class="field">
           <label for="ubiUrlInput">UBI Service Base URL (Unified Rust L1 Node)</label>
-          <input type="text" id="ubiUrlInput" value="https://rpc.zahran.live" />
+          <input type="text" id="ubiUrlInput" value="http://127.0.0.1:8545" />
         </div>
         <div class="field">
           <label for="rpcApiKeyInput">Optional Node x-api-key</label>

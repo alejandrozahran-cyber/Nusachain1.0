@@ -1,5 +1,15 @@
 name: Nusa Chain CI
 
+# Batch 26 hardening: least-privilege token for every job (CI only
+# reads the repo; nothing here pushes, releases, or comments).
+# Action pinning: actions are still referenced by major-version
+# tag, NOT commit SHA — pinning requires verified SHAs for each
+# action/version, which were not available when this was written;
+# inventing SHAs would be worse. Pinning is queued as follow-up
+# (verify each SHA against the action's official repo first).
+permissions:
+  contents: read
+
 on:
   push:
     branches:
@@ -12,8 +22,11 @@ jobs:
   rust-workspace:
     name: Rust workspace (cargo test --workspace --locked)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Whole workspace: root package (nusa-chain) + l2-vm + pq-ffi.
@@ -24,6 +37,7 @@ jobs:
   go-modules:
     name: Go ${{ matrix.module }} (go test ./...)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -36,6 +50,8 @@ jobs:
         working-directory: ${{ matrix.module }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           # Matches the `go 1.21` directive in every go.mod.
@@ -49,8 +65,11 @@ jobs:
   python-l3-ai:
     name: Python l3-ai (unittest)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           # Matches l3-ai/Dockerfile (python:3.11-slim); the pinned
@@ -69,8 +88,11 @@ jobs:
   node-suites:
     name: JS Syntax & Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -97,6 +119,7 @@ jobs:
   docker-build:
     name: Docker build ${{ matrix.name }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -117,12 +140,15 @@ jobs:
             context: l3-ai
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Build image (no push)
         run: docker build --file "${{ matrix.file }}" --tag "nusa-ci:${{ strategy.job-index }}" "${{ matrix.context }}"
 
   boot-test-postgres:
     name: Node boot + restart persistence (Postgres)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16-alpine
@@ -139,6 +165,8 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build node binary
@@ -153,3 +181,45 @@ jobs:
         env:
           DATABASE_URL: postgres://nusa:nusa-ci-scratch@127.0.0.1:5432/nusa_boot_test
         run: python3 scripts/boot_test_postgres.py --pg-integration-tests
+
+  lint-vuln-nonblocking:
+    # Batch 26: fmt/clippy/vuln visibility WITHOUT gating merges
+    # yet. continue-on-error is deliberate and honest: the tree is
+    # not fmt/clippy-clean today and cargo-audit findings have not
+    # been triaged, so a blocking job would be permanently red
+    # and ignored. Each step is individually non-blocking so one
+    # failure never hides the others. Promote to blocking only
+    # after a cleanup/triage batch makes it green.
+    name: Lint & vuln scan (non-blocking, batch 26)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt --check (non-blocking)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+      - name: cargo clippy workspace (non-blocking)
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo audit (non-blocking; installs cargo-audit)
+        continue-on-error: true
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: pip-audit l3-ai requirements (non-blocking)
+        continue-on-error: true
+        run: |
+          pip install pip-audit
+          pip-audit -r l3-ai/requirements.txt

@@ -1,4 +1,4 @@
-> **SUPERSEDED (20 Dec 2026):** The claims below do not reflect the current code and must not be quoted as current state (this includes any production-ready/mainnet, high-TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, mining-pool, or quantum-resistant end-to-end claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only.
+> **SUPERSEDED (20 Dec 2026):** The claims below do not reflect the current code and must not be quoted as current state (this includes any production-ready/mainnet, high-TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, mining-pool, or quantum-resistant end-to-end claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only. Corrected emission math (batch 26): see `TOKENOMICS.md` — era 190,000 blocks ≈ 264 days @120s / 26.4 days @12s, emission ends height 836,000.
 
 # ⛏️ NUSA CHAIN - MINING GUIDE
 
@@ -13,7 +13,7 @@ NUSA Chain sekarang **bisa ditambang kayak Bitcoin**! Zero modal needed - siapa 
 ### Block Reward
 - **Initial Reward:** 50 NUSA per block
 - **Block Time:** ~2 minutes (target)
-- **Halving:** Every 190,000 blocks (~6.5 bulan)
+- **Halving:** Every 190,000 blocks (~264 hari @120s design / ~26,4 hari @12s code default (batch 26 correction))
 - **Halving Schedule:**
   - Block 1-190,000: 50 NUSA
   - Block 190,001-380,000: 25 NUSA
@@ -27,7 +27,7 @@ NUSA Chain sekarang **bisa ditambang kayak Bitcoin**! Zero modal needed - siapa 
 
 ### Total Supply (with Mining)
 - **Max Supply:** 19,000,000 NUSA
-- **Mining Period:** ~30 years until all mined
+- **Mining Period:** emission ends at height 836,000 — ~3.2 years @120s design / ~116 days @12s code default (batch 26 correction; NOT ~30 years)
 - **After Mining:** Transaction fees only
 
 ---
@@ -404,7 +404,7 @@ A: Pool if you want steady income. Solo if you like gambling (higher variance).
 A: ~100W for typical CPU. At $0.12/kWh = $0.012/hour = $8.64/month
 
 **Q: When will mining end?**
-A: After ~30 years when 19M NUSA mined. Then validators earn transaction fees only.
+A: At height 836,000 when the 19M cap is reached (~3.2 years @120s design / ~116 days @12s code default; batch 26 correction). Then validators earn transaction fees only.
 
 **Q: Can I mine multiple coins simultaneously?**
 A: Yes! NUSA uses different algorithm, no conflict with Bitcoin/Ethereum mining.

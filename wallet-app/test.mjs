@@ -136,6 +136,28 @@ assert.deepEqual(
   signedModuleHeaders(decrypted, "/token/transfer", "{}", "42", 1700000000),
   headers);
 
+// Batch 26: new keyfiles require >= 12 chars; legacy short-password
+// keyfiles still decrypt (crafted manually, encrypt now refuses).
+assert.throws(() => encryptKeyfile(kp, "short-pass"), /at least 12 characters/);
+{
+  const salt = Buffer.alloc(16, 9);
+  const iv = Buffer.alloc(12, 8);
+  const key = crypto.scryptSync("abcd", salt, 32,
+    { N: 65536, r: 8, p: 1, maxmem: 128 * 1024 * 1024 });
+  const pubkeyHex = "0x" + kp.publicKeyBytes.toString("hex");
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from(`nusa-keyfile-v2\n${kp.address}\n${pubkeyHex}`, "utf8"));
+  const ciphertext = Buffer.concat([cipher.update(kp.seed), cipher.final()]);
+  const legacy = {
+    version: 2, address: kp.address, pubkey: pubkeyHex,
+    kdf: { name: "scrypt", N: 65536, r: 8, p: 1, keylen: 32, salt: salt.toString("hex") },
+    cipher: { name: "aes-256-gcm", iv: iv.toString("hex"),
+              auth_tag: cipher.getAuthTag().toString("hex"),
+              ciphertext: ciphertext.toString("hex") },
+  };
+  assert.equal(decryptKeyfile(legacy, "abcd").address, kp.address);
+}
+
 // Wrong password and tampering fail cleanly; empty password rejected.
 assert.throws(() => decryptKeyfile(encrypted, "wrong password"), /wrong password/);
 assert.throws(() => decryptKeyfile(encrypted, ""), /password is required/);

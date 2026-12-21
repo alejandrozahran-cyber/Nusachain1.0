@@ -54,10 +54,10 @@ Total Max Supply: 19,000,000 NUSA
 │
 └─ Mineable Supply: 18,050,000 NUSA (95%)
     │
-    ├─ Direct to Miners: 17,688,100 NUSA (98%)
+    ├─ Direct to Miners: 17,689,000 NUSA (98%)
     │
-    └─ UBI Pool Funding: 361,900 NUSA (2%)
-        └─ Accumulated over 30 years
+    └─ UBI Pool Funding: 361,000 NUSA (2%)
+        └─ Accumulated over the whole emission (ends height 836,000; NOT 30 years)
         └─ Replenished by tx fees
 ```
 

@@ -11,6 +11,20 @@ export const DEFAULT_CHAIN_ID = 1313376900;
 export const VERSION_ED25519 = 1;
 export const PBKDF2_ITERATIONS = 310_000;
 export const KEYSTORE_STORAGE_KEY = "nusa_web_keystore_v1";
+// Batch 26: NEW keystores require >= 12 characters. Decrypting an
+// existing keystore keeps accepting its original (possibly shorter,
+// pre-batch-26) password so nobody is locked out of their funds;
+// the minimum is enforced on encrypt/create/import-re-encrypt only.
+export const MIN_KEYSTORE_PASSWORD_LENGTH = 12;
+
+export function assertNewKeystorePassword(password) {
+  if (typeof password !== "string" || password.length < MIN_KEYSTORE_PASSWORD_LENGTH) {
+    throw new Error(
+      `Password keystore baru harus minimal ${MIN_KEYSTORE_PASSWORD_LENGTH} karakter ` +
+      "(keystore lama tetap bisa dibuka dengan password aslinya)",
+    );
+  }
+}
 
 const webCrypto = globalThis.crypto;
 if (!webCrypto || !webCrypto.subtle || !webCrypto.getRandomValues) {
@@ -617,8 +631,10 @@ export async function importWalletFromSeedHex(seedHex, keystorePassword, { pqPub
 // ---------------------------------------------------------------- Encrypted Browser Keystore (PBKDF2 + AES-GCM)
 
 async function deriveAesKey(password, salt, usages, iterations = PBKDF2_ITERATIONS, hash = "SHA-256") {
-  if (typeof password !== "string" || password.length < 4) {
-    throw new Error("Password must be at least 4 characters");
+  // Non-empty only here: encryptKeystore enforces the >= 12 rule for
+  // new keystores, decryptKeystore must accept legacy passwords.
+  if (typeof password !== "string" || password.length === 0) {
+    throw new Error("Password must be a non-empty string");
   }
   const baseKey = await webCrypto.subtle.importKey(
     "raw",
@@ -642,6 +658,7 @@ async function deriveAesKey(password, salt, usages, iterations = PBKDF2_ITERATIO
 }
 
 export async function encryptKeystore(seedBytes, password, meta = {}) {
+  assertNewKeystorePassword(password);
   const seed = seedBytes instanceof Uint8Array ? seedBytes : new Uint8Array(seedBytes);
   if (seed.length !== 32) throw new Error("Ed25519 seed must be 32 bytes");
 
@@ -688,15 +705,27 @@ export async function encryptKeystore(seedBytes, password, meta = {}) {
   };
 }
 
+/**
+ * Create a NEW wallet from a fresh 24-word BIP39 mnemonic
+ * (batch 26). Previously creation used a random seed with NO
+ * recovery phrase at all — losing the browser keystore or its
+ * password meant losing the wallet. The mnemonic is returned
+ * exactly once for the show-and-confirm warning flow in app.js;
+ * it is never stored in the keystore or localStorage. Recovery:
+ * importWalletFromMnemonic(mnemonic, newPassword) at account 0
+ * with no BIP39 passphrase derives the same address.
+ */
 export async function createEncryptedWallet(password, meta = {}) {
-  const seed = generateWalletSeed();
-  try {
-    const keystore = await encryptKeystore(seed, password, meta);
-    const keypair = await decryptKeystore(keystore, password);
-    return { keystore, keypair };
-  } finally {
-    seed.fill(0);
-  }
+  // Validate BEFORE generating/showing a phrase: a rejected
+  // password must never leave a displayed-but-unsaved mnemonic.
+  assertNewKeystorePassword(password);
+  const mnemonic = await generateMnemonic(24);
+  const { keystore, keypair } = await importWalletFromMnemonic(
+    mnemonic,
+    password,
+    meta.pqPubkeyHex ? { pqPubkeyHex: meta.pqPubkeyHex } : {},
+  );
+  return { keystore, keypair, mnemonic };
 }
 
 export async function decryptKeystore(keystore, password) {

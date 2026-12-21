@@ -49,7 +49,18 @@ class FakeBot:
             {"mode": mode, "token_in": token_in, "amount_in": amount_in,
              "dry_run": dry_run}
         )
-        return {"dry_run": dry_run, "receipt": "mock"}
+        # Receipt shape mirrors AITradingBot.execute_trade records:
+        # dry-run carries no amount_out (simulated fill), live
+        # carries token_out + amount_out from the DEX receipt.
+        token_out = "NUSA" if token_in == "USDC" else "USDC"
+        if dry_run:
+            return {"dry_run": True, "token_in": token_in,
+                    "token_out": token_out, "receipt": {"dry_run": True}}
+        amount_out = 400_000 if token_out == "NUSA" else 900_000
+        return {"dry_run": False, "token_in": token_in,
+                "token_out": token_out, "amount_out": str(amount_out),
+                "receipt": {"success": True, "token_out": token_out,
+                            "amount_out": str(amount_out)}}
 
 
 def make_loop(bot, **kw):
@@ -159,3 +170,79 @@ class TestTradingLoop(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTradingDirectionAndReceipt(unittest.TestCase):
+    """Batch 26: BUY spends quote, SELL spends NUSA, position only
+    moves on a confirmed receipt."""
+
+    def setUp(self):
+        self._env = mock.patch.dict(os.environ, {}, clear=False)
+        self._env.start()
+        os.environ.pop("TRADING_LIVE_ENABLED", None)
+        os.environ.pop("TRADING_KILL_SWITCH", None)
+
+    def tearDown(self):
+        self._env.stop()
+
+    def test_buy_spends_quote_sell_spends_nusa(self):
+        bot = FakeBot(price=2.0)
+        loop = make_loop(bot, max_position=10**15)
+        buy = loop.run_once()
+        self.assertEqual(buy["action"], "buy")
+        self.assertEqual(bot.trades[0]["token_in"], "USDC")
+        self.assertEqual(buy["token_out"], "NUSA")
+        self.assertTrue(buy["simulated"])  # dry-run fill
+        bot.signal = "SELL"
+        bot.price = 3.0
+        sell = loop.run_once()
+        self.assertEqual(sell["action"], "sell")
+        self.assertEqual(bot.trades[1]["token_in"], "NUSA")
+        self.assertEqual(sell["token_out"], "USDC")
+
+    def test_live_position_grows_by_receipt_amount_out_not_request(self):
+        os.environ["TRADING_LIVE_ENABLED"] = "true"
+        bot = FakeBot(price=2.0, dry_run=False)
+        loop = make_loop(bot, max_position=10**15)
+        result = loop.run_once()
+        self.assertEqual(result["action"], "buy")
+        self.assertFalse(result["simulated"])
+        # FakeBot live receipt amount_out=400_000 NUSA base units.
+        self.assertEqual(loop.position_amount, 400_000)
+        self.assertEqual(result["amount_out"], 400_000)
+
+    def test_live_unconfirmed_receipt_halts_position_unchanged(self):
+        os.environ["TRADING_LIVE_ENABLED"] = "true"
+        bot = FakeBot(price=2.0, dry_run=False)
+        bot.execute_trade = lambda **kw: {"dry_run": False, "receipt": {}}
+        loop = make_loop(bot, max_position=10**15)
+        result = loop.run_once()
+        self.assertEqual(result["action"], "buy_receipt_unconfirmed")
+        self.assertEqual(loop.position_amount, 0)
+        self.assertTrue(loop.halted)
+
+    def test_live_wrong_token_out_halts_position_unchanged(self):
+        os.environ["TRADING_LIVE_ENABLED"] = "true"
+        bot = FakeBot(price=2.0, dry_run=False)
+        bot.execute_trade = lambda **kw: {
+            "dry_run": False, "token_out": "USDC",
+            "receipt": {"success": True, "token_out": "USDC",
+                        "amount_out": "123"},
+        }
+        loop = make_loop(bot, max_position=10**15)
+        loop.position_amount = 500_000
+        loop.position_entry_price = 2.0
+        bot.signal = "BUY"
+        result = loop.run_once()
+        self.assertEqual(result["action"], "buy_receipt_unconfirmed")
+        self.assertEqual(loop.position_amount, 500_000)
+
+    def test_execute_failure_leaves_position_unchanged(self):
+        bot = FakeBot(price=2.0)
+        def boom(**kw):
+            raise RuntimeError("rpc down")
+        bot.execute_trade = boom
+        loop = make_loop(bot, max_position=10**15)
+        with self.assertRaises(RuntimeError):
+            loop.run_once()
+        self.assertEqual(loop.position_amount, 0)

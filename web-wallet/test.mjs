@@ -30,6 +30,9 @@ import {
   isMainnetNetwork,
   parseNodeChainId,
   sanitizeSafeOrigin,
+  resolveStoredEndpoint,
+  LEGACY_DEFAULT_RPC_URL,
+  NO_PUBLIC_RPC_NOTICE,
 } from "./app.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -190,8 +193,13 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
     assert.equal(sanitizeSafeOrigin("/rpc/../secret"), null);
     assert.equal(sanitizeSafeOrigin("javascript:alert(1)"), null);
 
-    assert.equal(DEFAULT_RPC_URL, "https://rpc.zahran.live");
-    assert.equal(DEFAULT_UBI_URL, "https://rpc.zahran.live");
+    // Batch 26: no live public RPC exists; default is the local
+    // node, and the old baked-in zahran.live default migrates.
+    assert.equal(DEFAULT_RPC_URL, "http://127.0.0.1:8545");
+    assert.equal(DEFAULT_UBI_URL, "http://127.0.0.1:8545");
+    assert.equal(resolveStoredEndpoint(LEGACY_DEFAULT_RPC_URL), DEFAULT_RPC_URL);
+    assert.equal(resolveStoredEndpoint("https://node.example.com"), "https://node.example.com");
+    assert.ok(NO_PUBLIC_RPC_NOTICE.includes("Belum ada RPC publik"));
 
     assert.equal(isMainnetNetwork(1313376900), true);
     assert.equal(isMainnetNetwork(20260106, "testnet"), false);
@@ -205,11 +213,16 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
     const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
     assert.ok(html.includes("Content-Security-Policy"));
     assert.ok(html.includes("https:"));
-    assert.ok(html.includes("nusa-mainnet-1"));
+    assert.ok(html.includes("node lokal (belum terverifikasi)"), "initial network label must not claim a live mainnet");
     assert.ok(html.includes('id="claimFaucetBtn" disabled'));
     assert.ok(html.includes("img-src 'self' data:"));
-    assert.ok(html.includes('id="rpcUrlInput" value="https://rpc.zahran.live"'), "RPC URL must default to Mainnet zahran.live");
-    assert.ok(html.includes('id="ubiUrlInput" value="https://rpc.zahran.live"'), "UBI URL must default to unified Rust L1 node");
+    assert.ok(html.includes('id="rpcUrlInput" value="http://127.0.0.1:8545"'), "RPC URL must default to the local node (no live public RPC)");
+    assert.ok(html.includes('id="ubiUrlInput" value="http://127.0.0.1:8545"'), "UBI URL must default to the local node");
+    assert.ok(!html.includes("rpc.zahran.live"), "HTML must not claim a live zahran.live RPC");
+    assert.ok(html.includes("Belum ada RPC publik"), "RPC panel must state no public RPC is live");
+    assert.ok(html.includes('id="modalMnemonicPane"'), "create flow must have the mnemonic warning pane");
+    assert.ok(html.includes('id="mnemonicAck"'), "mnemonic pane must require acknowledgement");
+    assert.ok(html.includes("Minimum 12 karakter"), "password fields must state the 12-char minimum");
     assert.ok(!/style="/.test(html), "HTML must not contain inline style attributes");
     assert.ok(!/<script(?![^>]*src=)/.test(html), "HTML must not contain inline scripts");
   });
@@ -468,5 +481,55 @@ describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendT
     // Send path retains node chain-id verification before signing.
     const sendFn = appJs.slice(appJs.indexOf("async function onSendEth"));
     assert.ok(sendFn.indexOf("await assertVerifiedChainId()") < sendFn.indexOf("await sendEthViaInjectedWallet("));
+  });
+});
+
+
+describe("batch 26 keystore password + mnemonic create flow", () => {
+  it("rejects new keystores under 12 chars, still decrypts legacy short-password keystores", async () => {
+    await assert.rejects(
+      () => webCryptoMod.createEncryptedWallet("short-pass"),
+      /minimal 12 karakter/,
+    );
+    await assert.rejects(
+      () => webCryptoMod.importWalletFromSeedHex("0x" + "3c".repeat(32), "short-pass"),
+      /minimal 12 karakter/,
+    );
+    // Legacy keystore crafted with a 4-char password (pre-batch-26
+    // minimum) must still decrypt — no lockout.
+    const seed = new Uint8Array(32).fill(7);
+    const kp = await webCryptoMod.keypairFromSeed(seed);
+    const salt = new Uint8Array(16).fill(5);
+    const iv = new Uint8Array(12).fill(6);
+    const baseKey = await crypto.subtle.importKey(
+      "raw", new TextEncoder().encode("abcd"), "PBKDF2", false, ["deriveKey"]);
+    const aes = await crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt, iterations: 310_000, hash: "SHA-256" },
+      baseKey, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+    const aad = new TextEncoder().encode(`${kp.address}|${kp.publicKeyHex}`);
+    const ct = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 }, aes, seed);
+    const legacyKs = {
+      version: 1, format: "nusa-web-keystore-v1",
+      address: kp.address, pubkey: kp.publicKeyHex,
+      kdf: { name: "PBKDF2", hash: "SHA-256", iterations: 310_000,
+             salt: webCryptoMod.bytesToHex(salt) },
+      cipher: { name: "AES-GCM", iv: webCryptoMod.bytesToHex(iv),
+                ciphertext: webCryptoMod.bytesToBase64(new Uint8Array(ct)) },
+    };
+    const unlocked = await webCryptoMod.decryptKeystore(legacyKs, "abcd");
+    assert.equal(unlocked.address, kp.address);
+  });
+
+  it("create returns a 24-word mnemonic that recovers the same address, never stored in keystore", async () => {
+    const { keystore, keypair, mnemonic } =
+      await webCryptoMod.createEncryptedWallet("a-long-enough-password");
+    assert.equal(mnemonic.split(" ").length, 24);
+    assert.equal(cliLib.isValidMnemonic(mnemonic), true);
+    assert.ok(!JSON.stringify(keystore).includes(mnemonic.split(" ")[0] + " " + mnemonic.split(" ")[1]));
+    const recovered = await webCryptoMod.importWalletFromMnemonic(
+      mnemonic, "another-long-password");
+    assert.equal(recovered.keypair.address, keypair.address);
+    assert.equal(recovered.keystore.address, keystore.address);
   });
 });

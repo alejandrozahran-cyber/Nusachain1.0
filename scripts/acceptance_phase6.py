@@ -330,7 +330,7 @@ def main():
 
     # --- Wallet BIP39: create -> import fresh -> same address ---
     with tempfile.TemporaryDirectory() as td:
-        env = dict(os.environ, NUSA_WALLET_PASSWORD="p6-pass-1")
+        env = dict(os.environ, NUSA_WALLET_PASSWORD="acceptance-test-password")
         out = subprocess.run(["node", "wallet-app/nusa-wallet.mjs", "create",
                               "--words", "12", "--out", f"{td}/k1.json"],
                              cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
@@ -340,7 +340,7 @@ def main():
             parts = line.strip().split()
             if len(parts) == 2 and parts[0].rstrip(".").isdigit():
                 words.append(parts[1])
-        env2 = dict(os.environ, NUSA_WALLET_PASSWORD="p6-pass-2",
+        env2 = dict(os.environ, NUSA_WALLET_PASSWORD="acceptance-test-password",
                     NUSA_MNEMONIC=" ".join(words))
         out2 = subprocess.run(["node", "wallet-app/nusa-wallet.mjs", "import-mnemonic",
                                "--out", f"{td}/k2.json"],

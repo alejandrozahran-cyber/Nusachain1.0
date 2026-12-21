@@ -20,8 +20,33 @@ const $ = (id) => document.getElementById(id);
 
 const SETTINGS_STORAGE_KEY = "nusa_web_wallet_settings_v1";
 const NONCE_STORAGE_KEY = "nusa_web_wallet_nonce_v1";
-export const DEFAULT_RPC_URL = "https://rpc.zahran.live";
+// Batch 26 honest default: there is NO live public Nusa RPC /
+// mainnet / testnet yet, so the wallet defaults to a LOCAL node
+// the user runs themselves (same default as wallet-app,
+// web3-client, bridge-relayer and the explorer). It previously
+// defaulted to https://rpc.zahran.live, implying a live public
+// mainnet endpoint that does not exist. Users with their own
+// node can enter its https:// endpoint in RPC settings; the
+// choice is stored locally and never sent anywhere else.
+export const DEFAULT_RPC_URL = "http://127.0.0.1:8545";
 export const DEFAULT_UBI_URL = DEFAULT_RPC_URL;
+export const LEGACY_DEFAULT_RPC_URL = "https://rpc.zahran.live";
+export const NO_PUBLIC_RPC_NOTICE =
+  "Belum ada RPC publik/mainnet/testnet Nusa yang live. Default wallet ini node lokal " +
+  "http://127.0.0.1:8545 (jalankan node Anda sendiri), atau isi endpoint https node Anda " +
+  "sendiri di pengaturan RPC.";
+
+/**
+ * Resolve a stored endpoint: the pre-batch-26 baked-in default is
+ * migrated to the local default (it was never a live public RPC);
+ * any other user-entered endpoint is kept as-is.
+ */
+export function resolveStoredEndpoint(raw) {
+  const clean = sanitizeSafeOrigin(raw);
+  if (!clean) return null;
+  if (clean === LEGACY_DEFAULT_RPC_URL) return DEFAULT_RPC_URL;
+  return clean;
+}
 export const MAINNET_NETWORK_ID = "nusa-mainnet-1";
 export const MAINNET_CHAIN_ID = DEFAULT_CHAIN_ID;
 export const TESTNET_NETWORK_ID = "nusa-testnet-1";
@@ -527,8 +552,8 @@ function loadSavedSettings() {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      const rpc = sanitizeSafeOrigin(parsed.rpcUrl);
-      const ubi = sanitizeSafeOrigin(parsed.ubiUrl);
+      const rpc = resolveStoredEndpoint(parsed.rpcUrl);
+      const ubi = resolveStoredEndpoint(parsed.ubiUrl);
       if (rpc) state.rpcUrl = rpc;
       if (ubi) state.ubiUrl = ubi;
     }
@@ -619,12 +644,17 @@ function openModal(mode) {
   $("modalWalletPane").classList.add("hidden");
   $("modalImportPane").classList.add("hidden");
   $("modalRpcPane").classList.add("hidden");
+  $("modalMnemonicPane").classList.add("hidden");
+  clearMnemonicPane();
 
   if (mode === "create" || mode === "unlock") {
     $("modalTitle").textContent = mode === "create"
       ? "Create Encrypted Browser Wallet"
       : `Unlock ${shortAddr(state.keystore?.address || "")}`;
     $("walletPassword").value = "";
+    $("walletPassword").placeholder = mode === "create"
+      ? "Minimum 12 karakter (password keystore baru)"
+      : "Password keystore Anda (keystore lama tetap bisa dibuka)";
     $("pqKeyFieldWrap").classList.toggle("hidden", mode !== "create");
     $("modalDeleteKeystoreBtn").classList.toggle("hidden", mode === "create" || !state.keystore);
     $("modalConfirmWalletBtn").textContent = mode === "create" ? "Generate & Encrypt" : "Unlock";
@@ -643,9 +673,34 @@ function openModal(mode) {
   $("modalBackdrop").classList.remove("hidden");
 }
 
+function clearMnemonicPane() {
+  const words = $("mnemonicWords");
+  if (words) words.value = "";
+  const ack = $("mnemonicAck");
+  if (ack) ack.checked = false;
+  const done = $("mnemonicDoneBtn");
+  if (done) done.disabled = true;
+}
+
 function closeModal() {
+  // Never leave a recovery phrase sitting in the DOM.
+  clearMnemonicPane();
   $("modalBackdrop").classList.add("hidden");
   state.modalMode = null;
+}
+
+/** Show the one-time recovery phrase with its warning + ack gate. */
+function showMnemonicPane(mnemonic, address) {
+  $("modalWalletPane").classList.add("hidden");
+  $("modalImportPane").classList.add("hidden");
+  $("modalRpcPane").classList.add("hidden");
+  $("modalTitle").textContent = "Catat Seed Phrase — Ditampilkan Sekali";
+  $("mnemonicAddress").textContent = address;
+  $("mnemonicWords").value = mnemonic;
+  $("mnemonicAck").checked = false;
+  $("mnemonicDoneBtn").disabled = true;
+  $("modalMnemonicPane").classList.remove("hidden");
+  $("modalBackdrop").classList.remove("hidden");
 }
 
 async function handleWalletModalConfirm() {
@@ -653,14 +708,16 @@ async function handleWalletModalConfirm() {
   try {
     if (state.modalMode === "create") {
       const pqHex = $("pqPubkeyInput").value.trim();
-      const { keystore, keypair } = await createEncryptedWallet(pwd, pqHex ? { pqPubkeyHex: pqHex } : {});
+      const { keystore, keypair, mnemonic } = await createEncryptedWallet(pwd, pqHex ? { pqPubkeyHex: pqHex } : {});
       state.keystore = keystore;
       state.unlocked = keypair;
+      // Save the encrypted keystore BEFORE showing the phrase, so a
+      // shown phrase always belongs to a wallet that exists. The
+      // phrase itself is never stored anywhere.
       localStorage.setItem(KEYSTORE_STORAGE_KEY, JSON.stringify(keystore));
       updateWalletChrome();
-      closeModal();
+      showMnemonicPane(mnemonic, keypair.address);
       showNotice($("globalNotice"), `Wallet created & encrypted locally: ${keypair.address}`, "ok");
-      await refreshAll();
     } else if (state.modalMode === "unlock") {
       if (!state.keystore) throw new Error("No local keystore saved");
       state.unlocked = await decryptKeystore(state.keystore, pwd);
@@ -673,6 +730,9 @@ async function handleWalletModalConfirm() {
     showNotice($("modalNotice"), err.message || String(err), "err");
   } finally {
     $("walletPassword").value = "";
+    $("walletPassword").placeholder = mode === "create"
+      ? "Minimum 12 karakter (password keystore baru)"
+      : "Password keystore Anda (keystore lama tetap bisa dibuka)";
   }
 }
 
@@ -1447,6 +1507,14 @@ function initUI() {
 
   // Modals
   $("modalCloseBtn").addEventListener("click", closeModal);
+  $("mnemonicAck").addEventListener("change", () => {
+    $("mnemonicDoneBtn").disabled = !$("mnemonicAck").checked;
+  });
+  $("mnemonicDoneBtn").addEventListener("click", async () => {
+    if (!$("mnemonicAck").checked) return;
+    closeModal(); // clears the phrase from the DOM
+    await refreshAll();
+  });
   $("modalConfirmWalletBtn").addEventListener("click", handleWalletModalConfirm);
   $("modalDeleteKeystoreBtn").addEventListener("click", () => {
     localStorage.removeItem(KEYSTORE_STORAGE_KEY);

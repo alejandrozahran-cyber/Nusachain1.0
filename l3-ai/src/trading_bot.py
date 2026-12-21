@@ -355,9 +355,13 @@ class AITradingBot:
 
             self._check_oracle_circuit_breaker(target_pool, token_in)
 
+            quoted_out: Optional[int] = None
+            quoted_token_out: Optional[str] = None
             if min_amount_out is None:
                 quote = self.client.get_dex_quote(target_pool, token_in, int(amount_in))
                 quoted_out = int(quote.get("amount_out", 0))
+                if quote.get("token_out"):
+                    quoted_token_out = str(quote["token_out"]).upper()
                 if quoted_out <= 0:
                     raise ValueError("swap rejected: quoted_out <= 0")
                 slippage_factor = max(0, 10_000 - self.max_slippage_bps)
@@ -375,13 +379,33 @@ class AITradingBot:
                 min_amount_out=int(min_amount_out),
                 dry_run=effective_dry_run,
             )
+            # Batch 26: surface token_out / amounts so callers can
+            # verify swap DIRECTION and update positions from the
+            # receipt, never from the request alone. The live DEX
+            # receipt carries token_out + amount_out; a dry-run
+            # receipt carries neither, so the quote is reported
+            # separately as quoted_amount_out (simulated).
+            receipt_token_out = (
+                str(receipt["token_out"]).upper()
+                if isinstance(receipt, dict) and receipt.get("token_out")
+                else None
+            )
             record = {
                 "timestamp": ts,
                 "mode": "dex",
                 "pool_id": target_pool,
-                "token_in": token_in,
+                "token_in": str(token_in).upper(),
+                "token_out": receipt_token_out or quoted_token_out,
                 "amount_in": str(amount_in),
                 "min_amount_out": str(min_amount_out),
+                "quoted_amount_out": (
+                    str(quoted_out) if quoted_out is not None else None
+                ),
+                "amount_out": (
+                    str(receipt["amount_out"])
+                    if isinstance(receipt, dict) and receipt.get("amount_out") is not None
+                    else None
+                ),
                 "dry_run": effective_dry_run,
                 "receipt": receipt,
             }
@@ -511,6 +535,92 @@ class TradingLoop:
         self._log(event)
         return {"action": "halted", "reason": reason}
 
+    @staticmethod
+    def _pool_tokens(snapshot: Dict[str, Any]) -> Tuple[str, Optional[str], int]:
+        """(base, quote, quote_decimals) for the selected pool.
+
+        Base is NUSA (the tracked position); quote is the other
+        side of the pool. Returns quote=None when the selected
+        pool does not contain NUSA at all — trading it would book
+        a NUSA position from a non-NUSA swap. With no pool in the
+        snapshot (unit tests / oracle-only), defaults to the
+        canonical NUSA/USDC pair (USDC = 6 decimals).
+        """
+        pool = snapshot.get("selected_pool")
+        if not isinstance(pool, dict) or not pool.get("token_a"):
+            return "NUSA", "USDC", 6
+        token_a = str(pool.get("token_a") or "").upper()
+        token_b = str(pool.get("token_b") or "").upper()
+        default_decimals = {"NUSA": 12, "NUSD": 12, "USDC": 6, "USDT": 6}
+        if token_a == "NUSA" and token_b:
+            dec = int(pool.get("decimals_b", default_decimals.get(token_b, 12)))
+            return "NUSA", token_b, dec
+        if token_b == "NUSA" and token_a:
+            dec = int(pool.get("decimals_a", default_decimals.get(token_a, 12)))
+            return "NUSA", token_a, dec
+        return "NUSA", None, 6
+
+    @staticmethod
+    def _confirmed_fill(
+        record: Any, expected_token_out: str
+    ) -> Optional[Tuple[Optional[int], bool]]:
+        """Validate a swap receipt before touching the position.
+
+        Returns (amount_out, simulated), or None when a LIVE
+        receipt does not confirm the expected direction/amount
+        (caller must halt, position untouched). Dry-run records
+        are simulated fills: amount_out comes from the quote when
+        present, else None (caller substitutes its target).
+        """
+        if not isinstance(record, dict):
+            return None
+        receipt = record.get("receipt")
+        receipt = receipt if isinstance(receipt, dict) else {}
+        if receipt.get("success") is False or record.get("success") is False:
+            return None
+        token_out = receipt.get("token_out") or record.get("token_out")
+        if token_out is not None and str(token_out).upper() != expected_token_out:
+            return None
+        raw_out = receipt.get("amount_out", record.get("amount_out"))
+        amount_out: Optional[int] = None
+        if raw_out is not None:
+            try:
+                amount_out = int(str(raw_out))
+            except (TypeError, ValueError):
+                return None
+            if amount_out <= 0:
+                return None
+        dry = bool(record.get("dry_run", receipt.get("dry_run", False)))
+        if dry:
+            if amount_out is None and record.get("quoted_amount_out") is not None:
+                try:
+                    quoted = int(str(record["quoted_amount_out"]))
+                    amount_out = quoted if quoted > 0 else None
+                except (TypeError, ValueError):
+                    amount_out = None
+            return amount_out, True
+        # Live: only a receipt amount_out in the expected token
+        # confirms the fill. No amount_out / wrong token_out =
+        # unknown position -> halt, never guess.
+        if amount_out is None or token_out is None:
+            return None
+        return amount_out, False
+
+    def _halt_unconfirmed(
+        self, result: Dict[str, Any], side: str, record: Any
+    ) -> Dict[str, Any]:
+        reason = (
+            f"{side} receipt did not confirm expected token_out/amount_out; "
+            "position left unchanged, loop halted for manual reconciliation"
+        )
+        halted = self._halt(reason)
+        result.update(
+            action=f"{side}_receipt_unconfirmed", receipt=record,
+            position_amount=self.position_amount,
+        )
+        self._log({"event": "iteration", **result, "ts": int(self.clock())})
+        return {**result, **halted, "action": f"{side}_receipt_unconfirmed"}
+
     def run_once(self) -> Dict[str, Any]:
         if self.halted:
             return {"action": "halted", "reason": self.halt_reason}
@@ -543,36 +653,98 @@ class TradingLoop:
             self._log({"event": "iteration", **result, "ts": int(self.clock())})
             return result
 
+        # Batch 26 direction + receipt rules. Position is NUSA
+        # (base, 12 decimals) priced in the pool quote token
+        # (e.g. USDC, 6 decimals):
+        # - BUY spends the QUOTE token: token_in=quote,
+        #   token_out=NUSA. (Previously BUY also sent token_in=NUSA,
+        #   i.e. it sold NUSA while booking a long position.)
+        # - SELL spends NUSA: token_in=NUSA, token_out=quote.
+        # - Position/PnL change ONLY after a receipt confirms the
+        #   swap: live trades require receipt token_out matching
+        #   the expected direction and amount_out > 0 (BUY position
+        #   grows by the receipt amount_out, not the request);
+        #   an unconfirmed live receipt halts the loop with the
+        #   position untouched. Dry-run receipts carry no
+        #   amount_out, so dry-run uses the quote/request as an
+        #   explicitly simulated fill.
+        base_token, quote_token, quote_decimals = self._pool_tokens(snapshot)
+        if signal in ("BUY", "SELL") and quote_token is None:
+            result["action"] = "rejected_no_nusa_pool"
+            self._log({"event": "iteration", **result, "ts": int(self.clock())})
+            return result
+
         if signal == "BUY":
             room = self.max_position - self.position_amount
-            amount = min(room, self.bot.effective_max_trade_amount())
-            if amount <= 0:
+            target_base = min(room, self.bot.effective_max_trade_amount())
+            if target_base <= 0:
                 result["action"] = "rejected_max_position"
                 self._log({"event": "iteration", **result, "ts": int(self.clock())})
                 return result
-            receipt = self.bot.execute_trade(
-                mode="dex", token_in="NUSA", amount_in=int(amount), dry_run=dry_run
+            # Quote amount that buys ~target_base NUSA at spot.
+            amount_in = max(
+                1,
+                math.ceil(
+                    (target_base / BASE_UNITS_PER_NUSA)
+                    * float(price)
+                    * (10 ** quote_decimals)
+                ),
             )
-            # Weighted-average entry price for the enlarged position.
-            prev_value = (self.position_entry_price or price) * self.position_amount
-            self.position_amount += int(amount)
-            self.position_entry_price = (prev_value + price * amount) / self.position_amount
+            record = self.bot.execute_trade(
+                mode="dex", token_in=quote_token, amount_in=int(amount_in),
+                dry_run=dry_run,
+            )
+            fill = self._confirmed_fill(record, expected_token_out=base_token)
+            if fill is None:
+                return self._halt_unconfirmed(result, "buy", record)
+            amount_out, simulated = fill
+            if amount_out is None:  # dry-run without quote: simulated target
+                amount_out = int(target_base)
+            cost_quote = amount_in / (10 ** quote_decimals)
+            fill_price = (
+                cost_quote / (amount_out / BASE_UNITS_PER_NUSA)
+                if amount_out > 0 and not simulated
+                else float(price)
+            )
+            prev_value = (self.position_entry_price or fill_price) * self.position_amount
+            self.position_amount += int(amount_out)
+            self.position_entry_price = (
+                prev_value + fill_price * amount_out
+            ) / self.position_amount
             result.update(
-                action="buy", amount_in=int(amount), receipt=receipt,
+                action="buy", token_in=quote_token, token_out=base_token,
+                amount_in=int(amount_in), amount_out=int(amount_out),
+                simulated=simulated, receipt=record,
                 position_amount=self.position_amount,
             )
         elif signal == "SELL" and self.position_amount > 0:
             amount = min(self.position_amount, self.bot.effective_max_trade_amount())
-            receipt = self.bot.execute_trade(
-                mode="dex", token_in="NUSA", amount_in=int(amount), dry_run=dry_run
+            record = self.bot.execute_trade(
+                mode="dex", token_in=base_token, amount_in=int(amount),
+                dry_run=dry_run,
             )
+            fill = self._confirmed_fill(record, expected_token_out=quote_token)
+            if fill is None:
+                return self._halt_unconfirmed(result, "sell", record)
+            amount_out, simulated = fill
             entry = self.position_entry_price or price
-            self.realized_pnl += (price - entry) * (amount / BASE_UNITS_PER_NUSA)
+            if amount_out is not None and not simulated:
+                proceeds = amount_out / (10 ** quote_decimals)
+                self.realized_pnl += proceeds - entry * (
+                    amount / BASE_UNITS_PER_NUSA
+                )
+            else:
+                self.realized_pnl += (price - entry) * (
+                    amount / BASE_UNITS_PER_NUSA
+                )
             self.position_amount -= int(amount)
             if self.position_amount == 0:
                 self.position_entry_price = None
             result.update(
-                action="sell", amount_in=int(amount), receipt=receipt,
+                action="sell", token_in=base_token, token_out=quote_token,
+                amount_in=int(amount),
+                amount_out=(int(amount_out) if amount_out is not None else None),
+                simulated=simulated, receipt=record,
                 position_amount=self.position_amount,
                 realized_pnl=self.realized_pnl,
             )

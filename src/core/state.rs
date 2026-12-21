@@ -7675,6 +7675,34 @@ mod phase6_state_tests {
         assert_eq!(block_reward_for_height(380_001), 12_500_000_000_000);
         assert_eq!(block_reward_for_height(570_001), 6_250_000_000_000);
 
+        // Batch 26 emission math (TOKENOMICS.md sync): dev fund is
+        // INSIDE the cap, so block rewards can mint at most
+        // 19_000_000 - 950_000 = 18_050_000 NUSA. The uncapped
+        // geometric series (50 NUSA x 190_000 x 2) would reach
+        // 19_000_000, so the cap truncates era 4 (3.125 NUSA):
+        // cumulative through era 3 is 17_812_500, leaving 237_500
+        // = 76_000 blocks of era 4. Rewards therefore end at
+        // height 836_000 if dev genesis + block rewards are the
+        // only mints (faucet/genesis allocations end them sooner).
+        assert_eq!(DEV_FUND_GENESIS_ALLOCATION, 950_000 * NUSA_UNIT);
+        let mineable = MAX_SUPPLY - DEV_FUND_GENESIS_ALLOCATION;
+        assert_eq!(mineable, 18_050_000 * NUSA_UNIT);
+        // 98/2 split of the mineable supply (docs previously had
+        // 17_688_100 / 361_900, off by 900 each way).
+        assert_eq!(mineable * 98 / 100, 17_689_000 * NUSA_UNIT);
+        assert_eq!(mineable * 2 / 100, 361_000 * NUSA_UNIT);
+        let mut minted = DEV_FUND_GENESIS_ALLOCATION;
+        let mut last_reward_height = 0u64;
+        for height in 1..=900_000u64 {
+            let reward = capped_block_reward(height, minted);
+            if reward > 0 {
+                last_reward_height = height;
+            }
+            minted += reward;
+        }
+        assert_eq!(minted, MAX_SUPPLY);
+        assert_eq!(last_reward_height, 836_000);
+
         // Cap at MAX_SUPPLY
         assert_eq!(capped_block_reward(1, MAX_SUPPLY - 10 * NUSA_UNIT), 10 * NUSA_UNIT);
         assert_eq!(capped_block_reward(1, MAX_SUPPLY), 0);

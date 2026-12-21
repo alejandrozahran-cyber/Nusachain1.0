@@ -409,9 +409,17 @@ function deriveKeyfileKey(password, { N, r, p, keylen }, salt) {
   return crypto.scryptSync(password, salt, keylen, { N, r, p, maxmem });
 }
 
+// Batch 26: NEW keyfiles require >= 12 characters (mirrors the web
+// wallet). decryptKeyfile still accepts a legacy shorter password
+// so existing keyfiles are never locked out.
+export const MIN_KEYFILE_PASSWORD_LENGTH = 12;
+
 export function encryptKeyfile(keypair, password, params = KEYFILE_SCRYPT_DEFAULTS) {
-  if (typeof password !== "string" || password.length === 0) {
-    throw new Error("keyfile password must be a non-empty string");
+  if (typeof password !== "string" || password.length < MIN_KEYFILE_PASSWORD_LENGTH) {
+    throw new Error(
+      `keyfile password must be at least ${MIN_KEYFILE_PASSWORD_LENGTH} characters ` +
+      "(existing keyfiles keep decrypting with their original password)",
+    );
   }
   const { N, r, p, keylen } = { ...KEYFILE_SCRYPT_DEFAULTS, ...params };
   const salt = crypto.randomBytes(16);
