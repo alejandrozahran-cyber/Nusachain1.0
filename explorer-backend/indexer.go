@@ -1,13 +1,15 @@
 // Nusa Chain explorer backend (phase 4; tx/address history phase 5).
 //
-// Honest design: this is a STATELESS RPC proxy with a small in-memory
-// cache, not a database indexer. The old version claimed to index into
-// PostgreSQL but never actually fetched a single block (the indexing loop
-// was `select {}`), hardcoded a wrong DB URL/password, and its handlers
-// returned {"status":"ok"} stubs. The node already stores blocks/txs in
-// its own Postgres and serves them over JSON-RPC (nusa_getBlock,
-// nusa_getLatestBlock, nusa_getTx, nusa_getBalance, nusa_getSequence),
-// so the explorer API is a thin, honest translation layer over that RPC:
+// Design (batch 10): a real indexer. A poller (poller.go) follows the
+// node RPC, validates header vs tx detail, and appends blocks/txs to a
+// persistent append-only JSONL store (store.go) with reorg rollback to
+// the common ancestor. Block/tx/address-history/stats endpoints are
+// served from that index, so they keep working (labelled stale) while
+// the node is down and survive backend restarts. Balance/sequence and
+// supply/UBI/validators/token endpoints remain live node proxies —
+// current account state is not derivable from the block index alone.
+// Setting EXPLORER_INDEX_ENABLED=false restores the previous stateless
+// RPC-proxy behaviour (small in-memory LRU cache) for every endpoint.
 //
 //	GET /health                      -> {"status":"ok", ...}
 //	GET /api/status                  -> tip height/hash + node RPC URL
@@ -16,14 +18,16 @@
 //	GET /api/blocks/{height}/txs     -> block detail incl. txs + module ops
 //	GET /api/tx/{hash}               -> one tx (404 if unknown)
 //	GET /api/address/{addr}          -> balance + sequence for a nusa1... address
-//	GET /api/address/{addr}/history  -> balance + tx/module-op history
+//	GET /api/address/{addr}/history  -> balance + tx/module-op history (from index)
+//	GET /api/address/{addr}/txs      -> native txs for address (from index)
+//	GET /api/stats                   -> index stats + poller health
 //
-// The two history endpoints proxy the node's HTTP explorer endpoints
-// (GET /explorer/block/{height}, GET /explorer/address/{addr}/history,
-// phase 5) and pass their JSON through, only guaranteeing that the
-// txs/module_ops/history arrays are present. Against an older node
-// without those routes they degrade to 502 (never crash, never fake
-// data); a node JSON error keeps its 400/404 semantics.
+// In proxy mode the two history endpoints proxy the node's HTTP
+// explorer endpoints and pass their JSON through. In indexed mode the
+// poller itself consumes GET /explorer/block/{height}; against an
+// older node without that route indexing refuses to advance
+// (fail-closed) and /api/status + /api/stats report the error instead
+// of serving partial or fake data.
 //
 // Config (env):
 //
@@ -31,8 +35,15 @@
 //	EXPLORER_LISTEN    listen address     (default 127.0.0.1:8090)
 //	EXPLORER_STATIC_DIR  optional: also serve the static frontend from
 //	                   this directory at / (same-origin mode)
-//	RPC_API_KEY         optional node API key, forwarded on JSON-RPC POSTs
-//	DATABASE_URL       accepted for compatibility but NOT used (no DB);
+//	EXPLORER_INDEX_ENABLED  default true; false = stateless proxy mode
+//	EXPLORER_INDEX_DIR  index store dir (default ./explorer-index-data)
+//	EXPLORER_INDEX_START_HEIGHT  first height on an empty store (default 0)
+//	EXPLORER_POLL_INTERVAL  node poll interval (default 2s, Go duration)
+//	EXPLORER_POLL_MAX_BACKOFF  failure backoff cap (default 60s)
+//	EXPLORER_INDEX_BATCH  max blocks indexed per poll (default 500)
+//	RPC_API_KEY         optional node API key, forwarded to the node
+//	DATABASE_URL       accepted for compatibility but NOT used (the
+//	                   index is a local JSONL store, not Postgres);
 //	                   a warning is logged if it is set.
 //
 // Stdlib only — no external modules, so `go build` works offline.
@@ -52,21 +63,25 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 const defaultMaxBlockCache = 10000
 
 type Block struct {
-	Height   uint64 `json:"height"`
-	Hash     string `json:"hash"`
-	PrevHash string `json:"prev_hash"`
-	Ts       int64  `json:"ts"`
-	TxCount  uint64 `json:"tx_count"`
+	Height    uint64 `json:"height"`
+	Hash      string `json:"hash"`
+	PrevHash  string `json:"prev_hash"`
+	Ts        int64  `json:"ts"`
+	TxCount   uint64 `json:"tx_count"`
+	Proposer  string `json:"proposer,omitempty"`
+	StateRoot string `json:"state_root,omitempty"`
 }
 
 type Tx struct {
@@ -264,7 +279,11 @@ func (c *rpcClient) addressInfo(ctx context.Context, addr string) (balance, sequ
 
 // ---------------------------------------------------------------- HTTP API
 
-type server struct{ rpc *rpcClient }
+type server struct {
+	rpc     *rpcClient
+	index   *indexStore // nil = stateless proxy mode
+	indexer *indexer    // nil when index is nil (tests may set index alone)
+}
 
 func writeJSON(w http.ResponseWriter, status int, value interface{}) {
 	w.Header().Set("Content-Type", "application/json")
@@ -356,13 +375,111 @@ func (s *server) proxyExplorer(w http.ResponseWriter, r *http.Request, nodePath 
 	writeJSON(w, http.StatusOK, obj)
 }
 
-func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status": "ok", "service": "nusa-explorer-backend", "rpc_url": s.rpc.base,
+// indexUnavailable writes the fail-closed 503 used when the index has
+// not synced yet: unknown is reported as unknown, never as empty/404.
+func (s *server) indexUnavailable(w http.ResponseWriter) {
+	msg := "index not yet synced"
+	if s.indexer != nil {
+		if st := s.indexer.status(); st.LastError != "" {
+			msg += ": " + st.LastError
+		}
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
+		"error": msg, "indexed": false, "rpc_url": s.rpc.base,
 	})
 }
 
+func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	body := map[string]interface{}{
+		"status": "ok", "service": "nusa-explorer-backend", "rpc_url": s.rpc.base,
+		"indexed": s.index != nil,
+	}
+	status := http.StatusOK
+	if s.index != nil {
+		stats := s.index.Stats()
+		body["indexed_tip_height"] = nil
+		if stats.Indexed {
+			body["indexed_tip_height"] = stats.TipHeight
+		}
+		if s.indexer != nil {
+			if st := s.indexer.status(); st.LastError != "" {
+				body["status"] = "degraded"
+				body["last_poll_error"] = st.LastError
+				if !stats.Indexed {
+					status = http.StatusServiceUnavailable
+				}
+			}
+		}
+	}
+	writeJSON(w, status, body)
+}
+
+func (s *server) handleStats(w http.ResponseWriter, r *http.Request) {
+	if s.index == nil {
+		writeError(w, http.StatusServiceUnavailable, "indexer disabled (EXPLORER_INDEX_ENABLED=false); no index stats")
+		return
+	}
+	stats := s.index.Stats()
+	body := map[string]interface{}{
+		"indexed": stats.Indexed, "rpc_url": s.rpc.base,
+		"block_count": stats.BlockCount, "tx_count": stats.TxCount,
+		"module_op_count": stats.ModuleOpCount, "address_count": stats.AddressCount,
+		"total_fees": stats.TotalFees,
+		"tip_height": nil, "tip_hash": nil, "tip_ts": nil, "first_height": nil,
+		"node_tip_height": nil, "node_tip_hash": nil,
+		"last_poll_success_at": nil, "last_poll_error": "",
+		"reorg_count": 0, "blocks_dropped_reorg": 0, "stale": true,
+	}
+	if stats.Indexed {
+		body["tip_height"] = stats.TipHeight
+		body["tip_hash"] = stats.TipHash
+		body["tip_ts"] = stats.TipTs
+		body["first_height"] = stats.FirstHeight
+	}
+	if s.indexer != nil {
+		st := s.indexer.status()
+		body["last_poll_error"] = st.LastError
+		body["reorg_count"] = st.ReorgCount
+		body["blocks_dropped_reorg"] = st.BlocksDropped
+		body["stale"] = st.LastError != "" || st.LastSuccessAt.IsZero() ||
+			(st.NodeTip != nil && (!stats.Indexed || stats.TipHeight < st.NodeTip.Height))
+		if !st.LastSuccessAt.IsZero() {
+			body["last_poll_success_at"] = st.LastSuccessAt.Unix()
+		}
+		if st.NodeTip != nil {
+			body["node_tip_height"] = st.NodeTip.Height
+			body["node_tip_hash"] = st.NodeTip.Hash
+		}
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if s.index != nil {
+		stats := s.index.Stats()
+		if !stats.Indexed {
+			s.indexUnavailable(w)
+			return
+		}
+		body := map[string]interface{}{
+			"tip_height": stats.TipHeight, "tip_hash": stats.TipHash,
+			"tip_ts": stats.TipTs, "rpc_url": s.rpc.base, "indexed": true,
+			"indexed_block_count": stats.BlockCount, "indexed_tx_count": stats.TxCount,
+			"stale": false, "last_poll_error": "",
+		}
+		if s.indexer != nil {
+			st := s.indexer.status()
+			body["last_poll_error"] = st.LastError
+			body["stale"] = st.LastError != "" ||
+				(st.NodeTip != nil && stats.TipHeight < st.NodeTip.Height)
+			if st.NodeTip != nil {
+				body["node_tip_height"] = st.NodeTip.Height
+				body["node_tip_hash"] = st.NodeTip.Hash
+			}
+		}
+		writeJSON(w, http.StatusOK, body)
+		return
+	}
 	tip, err := s.rpc.latestBlock(r.Context())
 	if err != nil {
 		s.nodeError(w, err)
@@ -390,6 +507,17 @@ func (s *server) handleBlocks(w http.ResponseWriter, r *http.Request) {
 	}
 	if limit > 100 {
 		limit = 100
+	}
+	if s.index != nil {
+		stats := s.index.Stats()
+		if !stats.Indexed {
+			s.indexUnavailable(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"tip_height": stats.TipHeight, "blocks": s.index.Blocks(limit), "indexed": true,
+		})
+		return
 	}
 	tip, err := s.rpc.latestBlock(r.Context())
 	if err != nil {
@@ -429,6 +557,34 @@ func (s *server) handleBlock(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "block height must be a non-negative integer")
 		return
 	}
+	if s.index != nil {
+		block, ok := s.index.Block(height)
+		if !ok {
+			if !s.index.Stats().Indexed {
+				s.indexUnavailable(w)
+				return
+			}
+			writeError(w, http.StatusNotFound, fmt.Sprintf("block %d not in index (beyond indexed tip?)", height))
+			return
+		}
+		if wantTxs {
+			body := map[string]interface{}{
+				"height": block.Height, "hash": block.Hash, "prev_hash": block.PrevHash,
+				"timestamp": block.Ts, "ts": block.Ts, "tx_count": block.TxCount,
+				"txs": block.Txs, "module_ops": block.ModuleOps,
+			}
+			if block.Proposer != "" {
+				body["proposer"] = block.Proposer
+			}
+			if block.StateRoot != "" {
+				body["state_root"] = block.StateRoot
+			}
+			writeJSON(w, http.StatusOK, body)
+			return
+		}
+		writeJSON(w, http.StatusOK, block.Block)
+		return
+	}
 	if wantTxs {
 		// {height,hash,prev_hash,timestamp,txs:[{hash,from,to,amount,
 		// fee,sequence,status}],module_ops:[{op_id,path,signer,success}]}
@@ -453,6 +609,19 @@ func (s *server) handleTx(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "tx hash required")
 		return
 	}
+	if s.index != nil {
+		tx, ok := s.index.Tx(hash)
+		if !ok {
+			if !s.index.Stats().Indexed {
+				s.indexUnavailable(w)
+				return
+			}
+			writeError(w, http.StatusNotFound, "tx not found in index")
+			return
+		}
+		writeJSON(w, http.StatusOK, tx)
+		return
+	}
 	tx, err := s.rpc.tx(r.Context(), hash)
 	if err != nil {
 		s.nodeError(w, err)
@@ -468,9 +637,62 @@ func (s *server) handleTx(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleAddress(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/address/")
 	wantHistory := strings.HasSuffix(rest, "/history")
-	addr := strings.TrimSuffix(rest, "/history")
+	wantTxs := strings.HasSuffix(rest, "/txs")
+	addr := strings.TrimSuffix(strings.TrimSuffix(rest, "/history"), "/txs")
 	if addr == "" || strings.Contains(addr, "/") {
 		writeError(w, http.StatusBadRequest, "address required")
+		return
+	}
+	if wantTxs {
+		if s.index == nil {
+			writeError(w, http.StatusServiceUnavailable, "indexer disabled (EXPLORER_INDEX_ENABLED=false); address txs need the index")
+			return
+		}
+		if !s.index.Stats().Indexed {
+			s.indexUnavailable(w)
+			return
+		}
+		limit := 100
+		if raw := r.URL.Query().Get("limit"); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 {
+				writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+				return
+			}
+			limit = n
+		}
+		if limit > 1000 {
+			limit = 1000
+		}
+		txs := s.index.AddressTxs(addr, limit)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"address": addr, "txs": txs, "count": len(txs),
+			"indexed_tip_height": s.index.Stats().TipHeight,
+		})
+		return
+	}
+	if wantHistory && s.index != nil {
+		if !s.index.Stats().Indexed {
+			s.indexUnavailable(w)
+			return
+		}
+		// History comes from the index; balance is live node state.
+		// If the node is down, history is still served honestly with
+		// balance null + the error named (never a fabricated balance).
+		body := map[string]interface{}{
+			"address": addr, "balance": nil,
+			"history":            s.index.AddressHistory(addr, 200),
+			"indexed_tip_height": s.index.Stats().TipHeight,
+		}
+		if balance, _, err := s.rpc.addressInfo(r.Context(), addr); err == nil {
+			body["balance"] = balance
+		} else if strings.Contains(err.Error(), "Invalid address") {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		} else {
+			body["balance_error"] = err.Error()
+		}
+		writeJSON(w, http.StatusOK, body)
 		return
 	}
 	if wantHistory {
@@ -483,9 +705,14 @@ func (s *server) handleAddress(w http.ResponseWriter, r *http.Request) {
 		s.nodeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	body := map[string]interface{}{
 		"address": addr, "balance": balance, "sequence": sequence,
-	})
+	}
+	if s.index != nil && s.index.Stats().Indexed {
+		body["indexed_tx_count"] = s.index.AddressTxCount(addr)
+		body["indexed_tip_height"] = s.index.Stats().TipHeight
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *server) handleSupply(w http.ResponseWriter, r *http.Request) {
@@ -680,6 +907,7 @@ func (s *server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/api/status", s.handleStatus)
+	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/api/blocks", s.handleBlocks)
 	mux.HandleFunc("/api/blocks/", s.handleBlock)
 	mux.HandleFunc("/api/tx/", s.handleTx)
@@ -700,15 +928,64 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+func envDuration(key string, fallback time.Duration) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if v, err := time.ParseDuration(raw); err == nil && v > 0 {
+			return v
+		}
+		log.Printf("warning: ignoring invalid %s=%q (want Go duration like 2s)", key, raw)
+	}
+	return fallback
+}
+
+func envUint(key string, fallback uint64) uint64 {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if v, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			return v
+		}
+		log.Printf("warning: ignoring invalid %s=%q", key, raw)
+	}
+	return fallback
+}
+
 func main() {
 	rpcURL := envOr("EXPLORER_RPC_URL", "http://127.0.0.1:8545")
 	rpcAPIKey := os.Getenv("RPC_API_KEY")
 	listen := envOr("EXPLORER_LISTEN", "127.0.0.1:8090")
 	if os.Getenv("DATABASE_URL") != "" {
-		log.Println("note: DATABASE_URL is set but unused — explorer backend is a stateless RPC proxy (no DB indexing)")
+		log.Println("note: DATABASE_URL is set but unused — the explorer index is a local JSONL store (EXPLORER_INDEX_DIR), not Postgres")
 	}
 
 	s := &server{rpc: newRPCClient(rpcURL, rpcAPIKey)}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("EXPLORER_INDEX_ENABLED")), "false") {
+		indexDir := envOr("EXPLORER_INDEX_DIR", "./explorer-index-data")
+		store, err := openIndexStore(indexDir)
+		if err != nil {
+			// Fail closed: never silently fall back to proxying when
+			// the operator asked for an index that cannot be trusted.
+			log.Fatalf("explorer index store %s: %v", indexDir, err)
+		}
+		defer store.Close()
+		s.index = store
+		s.indexer = newIndexer(s.rpc, store,
+			envDuration("EXPLORER_POLL_INTERVAL", 2*time.Second),
+			envDuration("EXPLORER_POLL_MAX_BACKOFF", 60*time.Second),
+			int(envUint("EXPLORER_INDEX_BATCH", 500)),
+			envUint("EXPLORER_INDEX_START_HEIGHT", 0))
+		if stats := store.Stats(); stats.Indexed {
+			log.Printf("explorer index loaded from %s: %d blocks, tip %d (%s), %d txs",
+				indexDir, stats.BlockCount, stats.TipHeight, stats.TipHash, stats.TxCount)
+		} else {
+			log.Printf("explorer index at %s is empty; polling node %s to sync", indexDir, rpcURL)
+		}
+		go s.indexer.Run(ctx)
+	} else {
+		log.Println("EXPLORER_INDEX_ENABLED=false: stateless RPC proxy mode (no persistent index)")
+	}
+
 	mux := s.routes()
 	if staticDir := strings.TrimSpace(os.Getenv("EXPLORER_STATIC_DIR")); staticDir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(staticDir)))
@@ -717,9 +994,9 @@ func main() {
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]interface{}{
 				"service": "nusa-explorer-backend",
-				"endpoints": []string{"/health", "/api/status", "/api/blocks?limit=20",
+				"endpoints": []string{"/health", "/api/status", "/api/stats", "/api/blocks?limit=20",
 					"/api/blocks/{height}", "/api/blocks/{height}/txs", "/api/tx/{hash}",
-					"/api/address/{addr}", "/api/address/{addr}/history"},
+					"/api/address/{addr}", "/api/address/{addr}/history", "/api/address/{addr}/txs"},
 			})
 		})
 	}
@@ -740,5 +1017,13 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 	}
-	log.Fatal(srv.ListenAndServe())
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
 }

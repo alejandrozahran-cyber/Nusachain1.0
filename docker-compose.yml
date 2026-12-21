@@ -79,6 +79,9 @@ services:
       RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY is required; set a strong value in .env}"
     ports:
       - "127.0.0.1:8090:8090"
+    volumes:
+      # Persistent explorer index (JSONL store); survives recreation.
+      - explorer_index_data:/app/explorer-index-data
     security_opt:
       - no-new-privileges:true
     mem_limit: 256m
@@ -258,6 +261,7 @@ networks:
     driver: bridge
 
 volumes:
+  explorer_index_data:
   postgres_data:
   grafana_data:
   prometheus_data:

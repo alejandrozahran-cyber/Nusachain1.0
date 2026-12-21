@@ -1,0 +1,2 @@
+# Local indexer store (EXPLORER_INDEX_DIR default) — runtime data, never commit
+explorer-index-data/
