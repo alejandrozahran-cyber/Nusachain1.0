@@ -2139,6 +2139,9 @@ impl RpcServer {
                 let wasm_vm = wasm_vm_deploy.clone();
                 let wasm_state = wasm_state.clone();
                 async move {
+                    if let Some(reply) = local_contract_route_gate() {
+                        return Ok::<_, warp::Rejection>(reply);
+                    }
                     let bytecode_hex = body
                         .get("bytecode")
                         .and_then(|v| v.as_str())
@@ -2329,6 +2332,9 @@ impl RpcServer {
                 let wasm_state = wasm_exec_state.clone();
                 let sem = wasm_exec_sem.clone();
                 async move {
+                    if let Some(reply) = local_contract_route_gate() {
+                        return Ok::<_, warp::Rejection>(reply);
+                    }
                     let contract_id = body
                         .get("contract_id")
                         .and_then(|v| v.as_str())
@@ -2437,6 +2443,7 @@ impl RpcServer {
                             "method": method,
                             "result": format!("0x{}", hex::encode(result)),
                             "result_utf8": utf8,
+                            "replicated": false,
                         })),
                         warp::http::StatusCode::OK,
                     ))
@@ -2482,6 +2489,9 @@ impl RpcServer {
             .and_then(move |body: serde_json::Value| {
                 let engine = contract_engine_deploy.clone();
                 async move {
+                    if let Some(reply) = local_contract_route_gate() {
+                        return Ok::<_, warp::Rejection>(reply);
+                    }
                     let code_hex = body
                         .get("bytecode")
                         .or_else(|| body.get("code"))
@@ -2544,6 +2554,9 @@ impl RpcServer {
             .and_then(move |body: serde_json::Value| {
                 let engine = contract_engine_call.clone();
                 async move {
+                    if let Some(reply) = local_contract_route_gate() {
+                        return Ok::<_, warp::Rejection>(reply);
+                    }
                     let address = body
                         .get("address")
                         .and_then(|v| v.as_str())
@@ -2569,6 +2582,7 @@ impl RpcServer {
                                     "address": address,
                                     "method": method,
                                     "result": value,
+                                    "replicated": false,
                                 })),
                                 warp::http::StatusCode::OK,
                             ),
@@ -2605,6 +2619,7 @@ impl RpcServer {
                             "address": address,
                             "method": method,
                             "result": format!("0x{}", hex::encode(result)),
+                            "replicated": false,
                         })),
                         warp::http::StatusCode::OK,
                     ))
@@ -5298,6 +5313,40 @@ fn cors_preflight_response(
         })
 }
 
+
+/// Batch 29: legacy local-only contract routes
+/// (`/v1/wasm/deploy|execute`, `/v1/contract/deploy|call`)
+/// mutate node-local state that is NOT replicated and NOT in
+/// the committed state hash — on a multi-validator network
+/// they silently diverge balances/storage between nodes.
+/// The replicated path is `/wasm/deploy` + `/wasm/execute`
+/// (batch 19). These legacy mutating routes therefore fail
+/// closed by default (410 Gone, pointing at the replicated
+/// routes); a single-node dev operator can explicitly opt in
+/// with `NUSA_ALLOW_LOCAL_CONTRACT_ROUTES=1`, accepting that
+/// the state is local-only. Read-only legacy GETs
+/// (commit/list/code/abi) stay available.
+pub(crate) fn local_contract_routes_allowed(value: Option<&str>) -> bool {
+    matches!(value, Some("1") | Some("true") | Some("TRUE") | Some("yes"))
+}
+
+fn local_contract_route_gate(
+) -> Option<warp::reply::WithStatus<warp::reply::Json>> {
+    if local_contract_routes_allowed(
+        std::env::var("NUSA_ALLOW_LOCAL_CONTRACT_ROUTES").ok().as_deref(),
+    ) {
+        return None;
+    }
+    Some(warp::reply::with_status(
+        warp::reply::json(&json!({
+            "error": "legacy local-only contract route disabled (not replicated, would diverge state); use POST /wasm/deploy and /wasm/execute, or set NUSA_ALLOW_LOCAL_CONTRACT_ROUTES=1 on a single-node dev node",
+            "replicated": false,
+            "replicated_alternative": ["/wasm/deploy", "/wasm/execute"],
+        })),
+        warp::http::StatusCode::GONE,
+    ))
+}
+
 /// Batch 23: resolve who pays a wasm deploy fee. The payer is
 /// always the verified signer: a body `deployer` naming anyone
 /// else is rejected (victim fee drain), and a fee with no signer
@@ -5697,6 +5746,19 @@ mod wave1_p0_regression_tests {
     /// verified signer — naming a victim as `deployer` (the old
     /// /v1/wasm/deploy drain) is rejected, as is a fee with no
     /// signer at all.
+        #[test]
+    fn local_contract_routes_fail_closed_by_default() {
+        // Batch 29: only explicit opt-in values enable the
+        // legacy local-only mutating routes.
+        assert!(!local_contract_routes_allowed(None));
+        assert!(!local_contract_routes_allowed(Some("")));
+        assert!(!local_contract_routes_allowed(Some("0")));
+        assert!(!local_contract_routes_allowed(Some("false")));
+        assert!(!local_contract_routes_allowed(Some("anything")));
+        assert!(local_contract_routes_allowed(Some("1")));
+        assert!(local_contract_routes_allowed(Some("true")));
+    }
+
     #[test]
     fn batch23_deploy_payer_is_signer_victim_cannot_be_charged() {
         // Victim named, attacker signs: rejected.
