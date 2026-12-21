@@ -31,7 +31,16 @@ pub struct MiningRewardOps {
 }
 const HALVING_INTERVAL: u128 = 190_000; // Halve reward every 190k blocks (adjusted for 19M supply)
 const UBI_TAX_RATE: u128 = 2; // 2% of mining rewards go to UBI pool
-const UBI_POOL_ADDRESS: &str = "0xUBI_POOL_000000000000000000000000000000";
+/// Batch 12B fix: this was a stranded placeholder address
+/// (`0xUBI_POOL_...`) that no claim/supply path ever read, so the
+/// miner 2% UBI tax was credited where it could never be claimed
+/// and `supply_summary` under-reported the pool. The canonical UBI
+/// pool is `system:ubi-pool` (BFT block economics, UBI claim debit
+/// and main.rs genesis all use it); miner rewards must land there.
+/// Rate/amount unchanged — destination bug fix, not a UBI policy
+/// change. Pre-existing balances at the old placeholder address
+/// (dev chains only) are not migrated.
+const UBI_POOL_ADDRESS: &str = crate::core::state::UBI_POOL_ACCOUNT;
 /// Default minimum time between mined blocks, so local dev mining cannot
 /// inflate balances with thousands of blocks per second regardless of
 /// hashrate. Override with MINING_BLOCK_INTERVAL_MS.
@@ -476,9 +485,12 @@ mod tests {
         // Reward credited exactly once per stored block (98% of 50 NUSA).
         let expected = 2 * (BLOCK_REWARD - BLOCK_REWARD * UBI_TAX_RATE / 100);
         assert_eq!(state.get_balance("nusa1miner").await, Some(expected));
-        // UBI pool got 2% per block, in the same transactions.
+        // UBI pool got 2% per block, in the same transactions, at
+        // the canonical claimable pool account (batch 12B: was a
+        // stranded `0xUBI_POOL_...` placeholder).
+        assert_eq!(UBI_POOL_ADDRESS, "system:ubi-pool");
         assert_eq!(
-            state.get_balance(UBI_POOL_ADDRESS).await,
+            state.get_balance("system:ubi-pool").await,
             Some(2 * (BLOCK_REWARD * UBI_TAX_RATE / 100))
         );
     }

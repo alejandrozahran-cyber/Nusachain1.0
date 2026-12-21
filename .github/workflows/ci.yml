@@ -145,10 +145,11 @@ jobs:
         run: cargo build --locked --bin nusa-node
       # Boots the node against the service Postgres, waits for blocks,
       # restarts it, and verifies height/block hash/faucet balance
-      # persisted. Also runs the ignored governance-escrow integration
-      # test (pg_governance_cancel_refunds_escrow_proposer_only)
-      # against the same scratch database.
+      # persisted. Also runs every ignored Postgres integration test
+      # (ambient-tx atomicity, snapshot restore, governance escrow,
+      # batch-11 supply counters + snapshot MAC; latency benchmark
+      # excluded) sequentially against the same scratch database.
       - name: Boot / restart persistence test
         env:
           DATABASE_URL: postgres://nusa:nusa-ci-scratch@127.0.0.1:5432/nusa_boot_test
-        run: python3 scripts/boot_test_postgres.py --governance-test
+        run: python3 scripts/boot_test_postgres.py --pg-integration-tests

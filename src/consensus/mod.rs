@@ -6,4 +6,6 @@ pub mod miner;
 pub use producer::BlockProducer;
 pub use miner::Miner;
 pub use p2p::{BlockPayload, ConsensusConfig, P2pNode};
-// pub use miner::MiningPool;  // TODO: Implement mining pool
+
+#[cfg(test)]
+mod gate_tests;

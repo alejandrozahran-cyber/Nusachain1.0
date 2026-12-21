@@ -16,7 +16,16 @@ What it proves (against a scratch database):
      resumes from the persisted tip).
 
 Optionally (--governance-test) it also runs the ignored governance
-escrow integration test against the same scratch database:
+escrow integration test against the same scratch database.
+--pg-integration-tests (batch 12B, what CI runs) runs every ignored
+Postgres integration test except the latency benchmark, one cargo
+invocation per test so they execute sequentially against the shared
+scratch database (they mutate replicated state / set env vars):
+pg_ambient_tx_atomicity_and_sequence_reset,
+pg_snapshot_restore_round_trip,
+pg_governance_cancel_refunds_escrow_proposer_only, and
+pg_batch11_supply_and_snapshot_mac_restart (last: it imports a
+snapshot, replacing replicated tables with the exported contents).
   NUSA_TEST_DATABASE_URL=... cargo test --locked pg_governance_cancel \
       -- --ignored --nocapture
 
@@ -641,16 +650,39 @@ def run_boot_test(binary: Path, pg: Postgres, workdir: Path) -> None:
         node.stop()
 
 
-def run_governance_test(pg: Postgres) -> None:
-    log("running ignored governance escrow test against scratch DB")
+# Ignored Postgres integration tests, in run order. The latency
+# benchmark (pg_apply_latency_benchmark) is deliberately excluded:
+# it seeds thousands of rows and asserts nothing.
+PG_INTEGRATION_TESTS = [
+    "pg_ambient_tx_atomicity_and_sequence_reset",
+    "pg_snapshot_restore_round_trip",
+    "pg_governance_cancel_refunds_escrow_proposer_only",
+    # Batch 11 helpers on PG (supply counters + snapshot MAC).
+    # Last: imports a snapshot over the scratch DB.
+    "pg_batch11_supply_and_snapshot_mac_restart",
+]
+
+
+def run_pg_test(pg: Postgres, name: str) -> None:
+    log(f"running ignored Postgres integration test {name}")
     env = dict(os.environ, NUSA_TEST_DATABASE_URL=pg.url)
     proc = subprocess.run(
-        ["cargo", "test", "--locked", "pg_governance_cancel",
+        ["cargo", "test", "--locked", name,
          "--", "--ignored", "--nocapture"],
         cwd=REPO_ROOT, env=env)
     if proc.returncode != 0:
-        raise Failure(f"governance escrow test failed (exit {proc.returncode})")
-    log("governance escrow test passed")
+        raise Failure(f"Postgres integration test {name} failed "
+                      f"(exit {proc.returncode})")
+    log(f"Postgres integration test {name} passed")
+
+
+def run_governance_test(pg: Postgres) -> None:
+    run_pg_test(pg, "pg_governance_cancel_refunds_escrow_proposer_only")
+
+
+def run_pg_integration_tests(pg: Postgres) -> None:
+    for name in PG_INTEGRATION_TESTS:
+        run_pg_test(pg, name)
 
 
 def main() -> int:
@@ -664,6 +696,10 @@ def main() -> int:
                     help="cargo build the node binary if missing")
     ap.add_argument("--governance-test", action="store_true",
                     help="also run the ignored pg_governance_cancel test")
+    ap.add_argument("--pg-integration-tests", action="store_true",
+                    help="also run all ignored Postgres integration "
+                         "tests (except the latency benchmark), "
+                         "sequentially; includes --governance-test")
     ap.add_argument("--keep", action="store_true",
                     help="keep the temp workdir (logs + pgdata) for debugging")
     ap.add_argument("--check-only", action="store_true",
@@ -680,7 +716,9 @@ def main() -> int:
             log(f"CHECK OK: postgres={pg.description}")
             return 0
         run_boot_test(binary, pg, workdir)
-        if args.governance_test:
+        if args.pg_integration_tests:
+            run_pg_integration_tests(pg)
+        elif args.governance_test:
             run_governance_test(pg)
         log("PASS: boot + block production + restart persistence verified")
         return 0

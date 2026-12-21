@@ -183,12 +183,62 @@ impl WasmRpc {
     }
 }
 
-// Base64 decode helper (simple implementation)
+// Base64 decode helper (batch 12B: was a stub returning
+// "Base64 not implemented" even though DeployRequest /
+// ExecuteRequest advertise "Base64 or hex"). Strict RFC 4648
+// standard alphabet with canonical padding; no new dependency.
+// Note callers try hex first, so a string that is valid hex
+// decodes as hex even if it is also valid base64 (pre-existing
+// behaviour, unchanged).
 mod base64 {
-    pub fn decode(_s: &str) -> Result<Vec<u8>, String> {
-        // Simple base64 decode (you might want to use a proper crate)
-        // For now, we'll just return an error to force hex usage
-        Err("Base64 not implemented, use hex encoding".to_string())
+    fn val(c: u8) -> Result<u32, String> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("invalid base64 character: {:?}", c as char)),
+        }
+    }
+
+    pub fn decode(s: &str) -> Result<Vec<u8>, String> {
+        let bytes = s.trim().as_bytes();
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if bytes.len() % 4 != 0 {
+            return Err("invalid base64 length (must be a multiple of 4)".to_string());
+        }
+        let padding = bytes.iter().rev().take_while(|&&c| c == b'=').count();
+        if padding > 2 {
+            return Err("invalid base64 padding".to_string());
+        }
+        let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+        for (i, chunk) in bytes.chunks(4).enumerate() {
+            let last = (i + 1) * 4 == bytes.len();
+            let pad = if last { padding } else { 0 };
+            if chunk.contains(&b'=') && pad == 0 {
+                return Err("base64 padding only allowed at the end".to_string());
+            }
+            let mut acc: u32 = 0;
+            for (j, &c) in chunk.iter().enumerate() {
+                acc <<= 6;
+                if j < 4 - pad {
+                    acc |= val(c)?;
+                } else if c != b'=' {
+                    return Err("invalid base64 padding".to_string());
+                }
+            }
+            out.push((acc >> 16) as u8);
+            if pad < 2 {
+                out.push((acc >> 8) as u8);
+            }
+            if pad < 1 {
+                out.push(acc as u8);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -220,6 +270,34 @@ mod tests {
         
         let json = result.unwrap();
         assert_eq!(json["success"], true);
+    }
+
+    #[test]
+    fn test_base64_decode_vectors_and_rejects() {
+        // RFC 4648 vectors.
+        assert_eq!(base64::decode("").unwrap(), b"");
+        assert_eq!(base64::decode("Zg==").unwrap(), b"f");
+        assert_eq!(base64::decode("Zm8=").unwrap(), b"fo");
+        assert_eq!(base64::decode("Zm9v").unwrap(), b"foo");
+        assert_eq!(base64::decode("Zm9vYg==").unwrap(), b"foob");
+        assert_eq!(base64::decode("Zm9vYmE=").unwrap(), b"fooba");
+        assert_eq!(base64::decode("Zm9vYmFy").unwrap(), b"foobar");
+        // WASM magic + version, as a deploy payload would arrive.
+        assert_eq!(
+            base64::decode("AGFzbQEAAAA=").unwrap(),
+            vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+        );
+        for bad in ["Zg", "Zg=", "Z===", "====", "Zm9v====", "Zm=v", "Zm9*", "Zm9v Yg=="] {
+            assert!(base64::decode(bad).is_err(), "must reject {:?}", bad);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wasm_rpc_deploy_base64() {
+        let rpc = WasmRpc::new(1_000_000);
+        // "\0asm" + version in base64 (not valid hex: contains 'G').
+        let result = rpc.deploy_contract("AGFzbQEAAAA=".to_string()).await;
+        assert!(result.is_ok(), "base64 deploy failed: {:?}", result.err());
     }
 
     #[tokio::test]

@@ -2914,6 +2914,12 @@ impl WorldState {
         })
     }
 
+    /// Create-if-absent with an initial balance (existing account is
+    /// left untouched). UNACCOUNTED primitive (gate 4): the balance
+    /// is not counted in `total_minted`. Production genesis funding
+    /// must go through `apply_genesis_allocation` / `mint_with_cap`;
+    /// this stays `pub` only because `src/bin/tps_bench` and
+    /// `examples/` (separate crates) seed accounts with it.
     pub async fn create_account(&self, address: String, balance: u128) {
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
@@ -2942,8 +2948,12 @@ impl WorldState {
     }
 
     /// Test/dev helper: set an account balance directly (creates the
-    /// account if needed). Not exposed over RPC.
-    pub async fn set_balance(&self, address: &str, balance: u128) {
+    /// account if needed). Not exposed over RPC. UNACCOUNTED
+    /// primitive (gate 4) — batch 12B: `pub(crate)`, every caller
+    /// (tests, `state_batched::batch_commit`) is crate-internal, so
+    /// no external crate can rewrite balances around supply
+    /// accounting.
+    pub(crate) async fn set_balance(&self, address: &str, balance: u128) {
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             db.accounts.entry(address.to_string()).or_default().balance = balance;
@@ -2966,7 +2976,8 @@ impl WorldState {
     }
 
     /// Test/dev helper: set an account sequence directly.
-    pub async fn set_sequence(&self, address: &str, sequence: u64) {
+    /// `pub(crate)` for the same reason as `set_balance` (batch 12B).
+    pub(crate) async fn set_sequence(&self, address: &str, sequence: u64) {
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             db.accounts.entry(address.to_string()).or_default().sequence = sequence;
@@ -3048,9 +3059,15 @@ impl WorldState {
         })
     }
 
-    /// Add balance to account (mining rewards, dev faucet).
-    /// Creates the account if it does not exist yet.
-    pub async fn add_balance(&self, address: &str, amount: u128) -> Result<(), String> {
+    /// Add balance to account. Creates the account if it does not
+    /// exist yet. UNACCOUNTED primitive (gate 4): credits are NOT
+    /// counted in `total_minted` — production mint paths must use
+    /// `mint_with_cap` / `apply_block_economics` /
+    /// `Miner::credit_reward_ops`, which count before/while calling
+    /// this. Batch 12B: `pub(crate)` (all callers are
+    /// crate-internal: miner rewards + the accounted helpers above),
+    /// so the raw credit cannot be reached from bin/example crates.
+    pub(crate) async fn add_balance(&self, address: &str, amount: u128) -> Result<(), String> {
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             let acc = db.accounts.entry(address.to_string()).or_default();
@@ -6448,6 +6465,165 @@ mod phase5_state_tests {
             .iter()
             .all(|p| p.id() != o.id()));
         assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
+    }
+
+    /// Batch 12B: Postgres integration for the batch-11 helpers
+    /// (gate-4 supply counters, snapshot MAC) whose PG paths had
+    /// only in-memory coverage. Ignored by default; run against a
+    /// scratch DB (CI: boot-test-postgres job via
+    /// `scripts/boot_test_postgres.py --pg-integration-tests`):
+    ///   NUSA_TEST_DATABASE_URL=postgres://... \
+    ///     cargo test pg_batch11_supply_and_snapshot_mac -- --ignored --nocapture
+    ///
+    /// Proves against real Postgres: `mint_with_cap` /
+    /// `apply_genesis_allocation` counters persist in
+    /// `module_state` across a restart (fresh `WorldState`, new
+    /// pool + cache), genesis re-application after restart is a
+    /// no-op (no double-count/re-credit), `total_account_balances`
+    /// PG SUM tracks the mint exactly, tampered persisted
+    /// tokenomics fail closed on load, and snapshot export signs
+    /// with `NUSA_SNAPSHOT_MAC_KEY`, tampered import is rejected
+    /// before any mutation, and a valid signed snapshot imports
+    /// back with supply counters intact.
+    ///
+    /// Delta-based + unique addresses so it also passes on the
+    /// shared scratch DB the boot test already wrote to. Run it
+    /// alone (one test per process, as the boot script does): it
+    /// sets `NUSA_SNAPSHOT_MAC_KEY` and imports a snapshot, which
+    /// replaces replicated tables with the exported contents.
+    /// Contract registry is file-backed, not PG — its restart
+    /// persistence is covered by normal tests in
+    /// `core::contract` (`deployed_contracts_and_abi_survive_restart_via_file_store`).
+    #[tokio::test]
+    #[ignore]
+    async fn pg_batch11_supply_and_snapshot_mac_restart() {
+        let url = std::env::var("NUSA_TEST_DATABASE_URL")
+            .expect("set NUSA_TEST_DATABASE_URL to a scratch Postgres DB");
+        std::env::set_var("DATABASE_URL", &url);
+        // 32-byte hex test key (not a secret; scratch DB only).
+        std::env::set_var(
+            SNAPSHOT_MAC_KEY_ENV,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
+        let uniq = format!(
+            "{}{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let mint_addr = format!("nusa1pgb12mint{}", uniq);
+        let genesis_addr = format!("nusa1pgb12gen{}", uniq);
+
+        let state = WorldState::new().await;
+        assert!(state.is_postgres());
+        let tok0 = state.load_tokenomics_state().await.unwrap();
+        let sum0 = state.total_account_balances().await.unwrap();
+
+        // Accounted mint: counted once, credited once, PG SUM moves
+        // by exactly the minted amount.
+        state
+            .mint_with_cap(&mint_addr, 123_456, "pg-batch12b-test")
+            .await
+            .unwrap();
+        assert_eq!(state.get_balance(&mint_addr).await, Some(123_456));
+        assert_eq!(
+            state.load_tokenomics_state().await.unwrap().total_minted,
+            tok0.total_minted + 123_456
+        );
+        assert_eq!(
+            state.total_account_balances().await.unwrap(),
+            sum0 + 123_456
+        );
+
+        // Genesis allocation: credited + marker persisted.
+        assert_eq!(
+            state
+                .apply_genesis_allocation(&genesis_addr, 77_000)
+                .await
+                .unwrap(),
+            "credited"
+        );
+        assert_eq!(state.get_balance(&genesis_addr).await, Some(77_000));
+        let tok1 = state.load_tokenomics_state().await.unwrap();
+        assert_eq!(tok1.total_minted, tok0.total_minted + 123_456 + 77_000);
+        assert_eq!(tok1.genesis_allocations.get(&genesis_addr), Some(&77_000));
+        drop(state);
+
+        // Restart: fresh pool/cache against the same database.
+        // Counters and balances must come from Postgres, and
+        // genesis re-application must be a no-op.
+        let state = WorldState::new().await;
+        assert_eq!(state.load_tokenomics_state().await.unwrap(), tok1);
+        assert_eq!(state.get_balance(&mint_addr).await, Some(123_456));
+        assert_eq!(state.get_balance(&genesis_addr).await, Some(77_000));
+        assert_eq!(
+            state
+                .apply_genesis_allocation(&genesis_addr, 77_000)
+                .await
+                .unwrap(),
+            "already-counted"
+        );
+        assert_eq!(state.load_tokenomics_state().await.unwrap(), tok1);
+        assert_eq!(state.get_balance(&genesis_addr).await, Some(77_000));
+
+        // Tampered persisted tokenomics fail closed on load, then
+        // the original row is restored exactly (restore before
+        // asserting so a failure cannot leave the DB tampered).
+        let original = state
+            .load_module_state(TOKENOMICS_STATE_KEY)
+            .await
+            .unwrap()
+            .expect("tokenomics row persisted by mint/genesis above");
+        let mut tampered = original.clone();
+        tampered["total_minted"] =
+            serde_json::Value::String((MAX_SUPPLY + 1).to_string());
+        state
+            .save_module_state(TOKENOMICS_STATE_KEY, &tampered)
+            .await
+            .unwrap();
+        let load_result = state.load_tokenomics_state().await;
+        state
+            .save_module_state(TOKENOMICS_STATE_KEY, &original)
+            .await
+            .unwrap();
+        let err = load_result.expect_err("over-cap persisted total_minted must fail closed");
+        assert!(err.contains("supply invariant"), "unexpected: {}", err);
+        assert_eq!(state.load_tokenomics_state().await.unwrap(), tok1);
+
+        // Snapshot MAC over the PG export path: signed on export,
+        // verifies, tampering is rejected on import before any
+        // mutation, valid snapshot imports with counters intact.
+        let snap = state.export_state_snapshot(Vec::new()).await.unwrap();
+        assert_eq!(snap.snapshot_mac.len(), 64, "export must be MAC-signed");
+        snap.verify_snapshot_mac().unwrap();
+        let mut bad = snap.clone();
+        let victim = bad
+            .accounts
+            .iter_mut()
+            .find(|a| a.address == mint_addr)
+            .expect("mint account in exported snapshot");
+        victim.balance = "999999999".to_string();
+        assert!(bad.verify_snapshot_mac().is_err());
+        let import_err = state
+            .import_state_snapshot(&bad)
+            .await
+            .expect_err("tampered snapshot import must be rejected");
+        assert!(
+            import_err.contains("snapshot_mac"),
+            "unexpected: {}",
+            import_err
+        );
+        assert_eq!(state.get_balance(&mint_addr).await, Some(123_456));
+        assert_eq!(state.load_tokenomics_state().await.unwrap(), tok1);
+
+        state.import_state_snapshot(&snap).await.unwrap();
+        assert_eq!(state.get_balance(&mint_addr).await, Some(123_456));
+        assert_eq!(state.get_balance(&genesis_addr).await, Some(77_000));
+        assert_eq!(state.load_tokenomics_state().await.unwrap(), tok1);
+
+        std::env::remove_var(SNAPSHOT_MAC_KEY_ENV);
     }
 
     #[tokio::test]

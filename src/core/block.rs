@@ -51,6 +51,15 @@ impl Block {
 
     pub fn set_module_state_hashes(&mut self, prev: String, post: String) {
         self.module_state_hash_prev = prev;
+        // `state_root` is the post-execution state commitment: mirror
+        // `module_state_hash_post` (already bound into the block hash)
+        // instead of leaving the `"0x0"` placeholder from `Block::new`.
+        // Empty post (legacy payloads) keeps the placeholder.
+        self.state_root = if post.is_empty() {
+            String::from("0x0")
+        } else {
+            post.clone()
+        };
         self.module_state_hash_post = post;
         self.hash = self.calculate_hash();
     }
@@ -176,9 +185,12 @@ mod tests {
         let base_hash = block.hash.clone();
         assert!(block.verify());
 
+        assert_eq!(block.state_root, "0x0");
         block.set_module_state_hashes("0xprev1".to_string(), "0xpost1".to_string());
         assert_ne!(block.hash, base_hash);
         assert!(block.verify());
+        // state_root mirrors the committed post-execution state hash.
+        assert_eq!(block.state_root, "0xpost1");
 
         let committed_hash = block.hash.clone();
         block.module_state_hash_post = "0xevil".to_string();
