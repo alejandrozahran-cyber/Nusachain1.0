@@ -16,7 +16,14 @@
 // - `submit_fraud_proof` (Optimistic) re-executes the disputed batch via
 //   `NusaVM` from `pre_batch_state`; if execution fails or the recomputed
 //   root diverges from the claimed root, the batch is reverted along with
-//   `rollup.state_root` and `l2_states[rollup_id]`.
+//   `rollup.state_root` and `l2_states[rollup_id]`. Gate 3 note: the proof
+//   payload itself is NOT trusted or parsed — the verdict is pure
+//   re-execution over node-stored batch data, so a forged/mutated/replayed
+//   payload cannot revert a valid batch (it can only trigger re-execution
+//   of the batch it names). Transactions from cascade-reverted batches
+//   return to the pending pool (`reverted_pending`) so a sequencer claiming
+//   a fake root cannot destroy valid transactions; they can be re-batched
+//   under an honest root.
 // - `submit_validity_proof` (ZK Rollup) verifies a real Winterfell STARK proof
 //   via `crate::rpc::zkvm_real::verify_proof` bound to
 //   `(prev_state_root, state_root, batch_id, tx_count)`.
@@ -34,6 +41,14 @@ use warp::{Filter, Rejection, Reply};
 use crate::core::WorldState;
 use crate::rpc::zkvm_real;
 use nusa_vm::{L2State, L2StateSnapshot, NusaVM, DEFAULT_FUEL_LIMIT};
+
+/// Maximum transactions per batch. Bounds create-batch and fraud-proof
+/// re-execution work (both run under the rollups lock); excess pending
+/// transactions stay pending for the next batch.
+pub const MAX_BATCH_TXS: usize = 1_000;
+/// Maximum accepted fraud-proof payload. The payload is untrusted and not
+/// parsed (verdict = re-execution), so this only bounds stored/snapshot size.
+pub const MAX_FRAUD_PROOF_BYTES: usize = 64 * 1024;
 
 /// Native-balance escrow account for a rollup's bridged deposits.
 pub fn rollup_escrow(rollup_id: &str) -> String {
@@ -181,6 +196,11 @@ pub struct RollupTransaction {
     pub execution_output: Option<String>,
     #[serde(default)]
     pub fuel_consumed: u64,
+    /// True while this tx sits in the pending pool because its batch was
+    /// cascade-reverted by a fraud proof. Such txs encumber the sender's
+    /// withdrawable balance but do not block other users' exits.
+    #[serde(default)]
+    pub reverted_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -483,6 +503,7 @@ impl RollupService {
             batch_id: 0, // Will be assigned when batched
             execution_output,
             fuel_consumed,
+            reverted_pending: false,
         };
 
         rollup.transactions.push(tx);
@@ -533,11 +554,15 @@ impl RollupService {
             .map(|(idx, _)| idx)
             .collect();
 
-        let selected_indices: Vec<usize> = if tx_count == 0 {
-            pending_indices
+        // tx_count == 0 means "all pending", capped at MAX_BATCH_TXS so a
+        // single batch (and its fraud-proof re-execution) stays bounded;
+        // the remainder stays pending for the next batch.
+        let take = if tx_count == 0 {
+            MAX_BATCH_TXS
         } else {
-            pending_indices.into_iter().take(tx_count).collect()
+            tx_count.min(MAX_BATCH_TXS)
         };
+        let selected_indices: Vec<usize> = pending_indices.into_iter().take(take).collect();
 
         let mut batch_txs: Vec<RollupTransaction> = selected_indices
             .iter()
@@ -573,6 +598,7 @@ impl RollupService {
         for (&idx, executed_tx) in selected_indices.iter().zip(batch_txs.iter()) {
             let target = &mut rollup.transactions[idx];
             target.batch_id = batch_id;
+            target.reverted_pending = false;
             target.execution_output = executed_tx.execution_output.clone();
             target.fuel_consumed = executed_tx.fuel_consumed;
         }
@@ -614,6 +640,12 @@ impl RollupService {
     ) -> Result<String, String> {
         if fraud_proof.is_empty() {
             return Err("Invalid fraud proof: proof payload cannot be empty".to_string());
+        }
+        if fraud_proof.len() > MAX_FRAUD_PROOF_BYTES {
+            return Err(format!(
+                "Invalid fraud proof: proof payload exceeds {} bytes",
+                MAX_FRAUD_PROOF_BYTES
+            ));
         }
 
         // Lock order: rollups -> l2_states.
@@ -676,6 +708,19 @@ impl RollupService {
                 if b.batch_id >= batch_id && !b.reverted {
                     b.finalized = false;
                     b.reverted = true;
+                }
+            }
+            // Return every transaction from the cascade-reverted batches to
+            // the pending pool (original order preserved). Without this, a
+            // sequencer claiming a fake root over valid transactions would
+            // permanently destroy them once challenged: balances roll back
+            // but the txs could never be re-batched. Re-pending makes the
+            // valid txs survive to be re-batched under an honest root; the
+            // sender's restored balance stays encumbered by them.
+            for tx in rollup.transactions.iter_mut() {
+                if tx.batch_id >= batch_id {
+                    tx.batch_id = 0;
+                    tx.reverted_pending = true;
                 }
             }
             // Replay L1 deposits that occurred at or after the reverted batch so
@@ -854,7 +899,7 @@ impl RollupService {
 
         // Validate (guards dropped before the await below).
         // Lock order: rollups -> deposits -> l2_states.
-        let (rollup_name, new_deposit_total, new_l2_balance) = {
+        let (rollup_name, new_deposit_total) = {
             let rollups = self.rollups.lock().unwrap();
             let rollup = rollups.get(&rollup_id).ok_or("Rollup not found")?;
             if !rollup.active {
@@ -876,11 +921,12 @@ impl RollupService {
                 .and_then(|st| st.balances.get(&from))
                 .copied()
                 .unwrap_or(0);
-            let new_l2 = current_l2
-                .checked_add(amount)
-                .ok_or("L2 balance overflow")?;
+            // Overflow pre-check only; the credited balance is recomputed
+            // at mutation time (see below), never inserted from this
+            // snapshot.
+            current_l2.checked_add(amount).ok_or("L2 balance overflow")?;
 
-            (rollup.name.clone(), new_total, new_l2)
+            (rollup.name.clone(), new_total)
         };
 
         // Real balance effect: user -> rollup escrow.
@@ -905,12 +951,16 @@ impl RollupService {
                 .entry(rollup_id.clone())
                 .or_default()
                 .insert(from.clone(), new_deposit_total);
+            // Recompute from the CURRENT L2 balance, not the validation
+            // snapshot: a fraud-proof revert or batch creation may have
+            // landed while the L1 transfer was in flight (Postgres path
+            // yields at the await), and inserting the stale snapshot
+            // would resurrect reverted balances / erase batch effects.
+            // Crediting exactly `amount` onto current state cannot mint.
             let mut l2_states = self.l2_states.lock().unwrap();
-            l2_states
-                .entry(rollup_id.clone())
-                .or_default()
-                .balances
-                .insert(from.clone(), new_l2_balance);
+            let balances = &mut l2_states.entry(rollup_id.clone()).or_default().balances;
+            let cur = balances.get(&from).copied().unwrap_or(0);
+            balances.insert(from.clone(), cur.saturating_add(amount));
             let mut total_tx = self.total_transactions.lock().unwrap();
             let tx_hash = format!("deposit_{}", *total_tx);
             *total_tx += 1;
@@ -947,12 +997,27 @@ impl RollupService {
             let rollups = self.rollups.lock().unwrap();
             let rollup = rollups.get(&rollup_id).ok_or("Rollup not found")?;
 
-            if rollup.transactions.iter().any(|tx| tx.batch_id == 0) {
+            // Fresh pending txs block exits until batched+finalized (as
+            // before). Txs re-pended by a fraud-proof cascade revert do
+            // not block other users' exits — otherwise a fake-root batch
+            // would lock everyone's funds — but they encumber their
+            // sender: the withdrawable amount is capped below by
+            // balance minus reverted-pending outgoing.
+            if rollup
+                .transactions
+                .iter()
+                .any(|tx| tx.batch_id == 0 && !tx.reverted_pending)
+            {
                 return Err(
                     "Cannot withdraw: pending unbatched L2 transactions must be batched and finalized"
                         .to_string(),
                 );
             }
+            let reverted_pending_outgoing: u128 = rollup
+                .transactions
+                .iter()
+                .filter(|tx| tx.batch_id == 0 && tx.reverted_pending && tx.from == to)
+                .fold(0u128, |acc, tx| acc.saturating_add(tx.value));
             if rollup.batches.iter().any(|b| !b.reverted && !b.finalized) {
                 return Err(
                     "Cannot withdraw: unfinalized non-reverted batches must be finalized first"
@@ -986,6 +1051,13 @@ impl RollupService {
                 return Err(format!(
                     "Withdrawal exceeds L2 balance: has {}, needs {}",
                     l2_balance, amount
+                ));
+            }
+            let withdrawable = l2_balance.saturating_sub(reverted_pending_outgoing);
+            if amount > withdrawable {
+                return Err(format!(
+                    "Withdrawal exceeds unencumbered L2 balance: has {} unencumbered ({} encumbered by reverted-pending transactions), needs {}",
+                    withdrawable, reverted_pending_outgoing, amount
                 ));
             }
 
@@ -2010,6 +2082,373 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.get_balance("carol").await, Some(2_000));
+    }
+
+    // ---- Gate 3: adversarial fraud-proof tests ----
+    // The proof payload is untrusted and never parsed; the verdict is
+    // re-execution over node-stored batch data. These tests attack that
+    // boundary: forged/mutated/replayed payloads, wrong ids, colluding
+    // sequencer+challenger, boundary batch sizes, and exit safety.
+
+    async fn gate3_setup() -> (Arc<WorldState>, RollupService, String) {
+        let state = Arc::new(WorldState::new_in_memory());
+        state.set_balance("alice", 100_000).await;
+        state.set_balance("bob", 100_000).await;
+        state.set_balance("carol", 100_000).await;
+        let svc = RollupService::new(state.clone());
+        let rid = svc
+            .deploy_rollup("gate3".into(), RollupType::Optimistic, "seq".into())
+            .unwrap();
+        svc.bridge_deposit(rid.clone(), "alice".into(), 1_000)
+            .await
+            .unwrap();
+        (state, svc, rid)
+    }
+
+    #[tokio::test]
+    async fn gate3_forged_bitflipped_proofs_cannot_revert_valid_batch() {
+        let (_state, svc, rid) = gate3_setup().await;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
+            .unwrap();
+        let batch = svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
+        let honest_root = svc.get_rollup(rid.clone()).unwrap().state_root;
+
+        // Every single-byte mutation of a plausible proof, plus payloads
+        // encoding a wrong pre-state root / wrong tx / wrong batch: all
+        // must fail because the payload is never trusted.
+        let base = b"fraud-proof-v1:batch=1:pre=genesis_root:tx=alice->bob:100".to_vec();
+        let mut variants: Vec<Vec<u8>> = (0..base.len())
+            .map(|i| {
+                let mut v = base.clone();
+                v[i] ^= 0xFF;
+                v
+            })
+            .collect();
+        variants.push(base[..base.len() / 2].to_vec()); // truncated
+        variants.push([base.clone(), vec![0u8; 32]].concat()); // extended
+        variants.push(vec![0u8; 64]);
+        variants.push(b"{\"pre_state_root\":\"attacker_root\",\"batch_id\":1}".to_vec());
+        variants.push(b"{\"tx\":{\"from\":\"alice\",\"to\":\"mallory\",\"value\":1000}}".to_vec());
+        variants.push(honest_root.as_bytes().to_vec());
+        for proof in variants {
+            assert!(
+                svc.submit_fraud_proof(rid.clone(), batch, proof).is_err(),
+                "forged proof reverted a valid batch"
+            );
+        }
+        let rollup = svc.get_rollup(rid.clone()).unwrap();
+        assert_eq!(rollup.state_root, honest_root);
+        assert!(!rollup.batches[0].reverted);
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 900);
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 100);
+
+        // Conversely, when a batch is genuinely fraudulent, any non-empty
+        // payload triggers the (correct) revert: security comes from
+        // re-execution, not from payload authenticity.
+        for proof in [b"x".to_vec(), vec![0xFF; 128], base.clone()] {
+            let (_s, svc2, rid2) = gate3_setup().await;
+            svc2.submit_transaction(rid2.clone(), "alice".into(), "bob".into(), 100, vec![])
+                .unwrap();
+            let bad = svc2
+                .create_batch(rid2.clone(), 1, "fake_root".into(), Some("seq"))
+                .unwrap();
+            assert!(svc2.submit_fraud_proof(rid2.clone(), bad, proof).is_ok());
+            assert_eq!(svc2.get_l2_balance(&rid2, "bob"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn gate3_wrong_batch_rollup_type_and_oversized_proof_rejected() {
+        let (_state, svc, rid) = gate3_setup().await;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
+            .unwrap();
+        let batch = svc
+            .create_batch(rid.clone(), 1, "fake_root".into(), Some("seq"))
+            .unwrap();
+
+        for wrong_id in [0u128, 999, u128::MAX] {
+            assert!(svc
+                .submit_fraud_proof(rid.clone(), wrong_id, b"proof".to_vec())
+                .is_err());
+        }
+        assert!(svc
+            .submit_fraud_proof("rollup_999".into(), batch, b"proof".to_vec())
+            .is_err());
+        assert!(svc.submit_fraud_proof(rid.clone(), batch, vec![]).is_err());
+        // Oversized payload: rejected and the fraud batch is NOT reverted.
+        assert!(svc
+            .submit_fraud_proof(rid.clone(), batch, vec![1u8; MAX_FRAUD_PROOF_BYTES + 1])
+            .is_err());
+        assert!(!svc.get_batch(rid.clone(), batch).unwrap().reverted);
+        // A normal-sized proof then still catches the fraud.
+        assert!(svc
+            .submit_fraud_proof(rid.clone(), batch, vec![1u8; MAX_FRAUD_PROOF_BYTES])
+            .is_ok());
+
+        // Non-optimistic rollups reject fraud proofs outright.
+        let sov = svc
+            .deploy_rollup("sov".into(), RollupType::Sovereign, "seq".into())
+            .unwrap();
+        let sov_batch = svc.create_batch(sov.clone(), 0, String::new(), Some("seq")).unwrap();
+        let err = svc
+            .submit_fraud_proof(sov, sov_batch, b"proof".to_vec())
+            .unwrap_err();
+        assert!(err.contains("Not an optimistic"), "unexpected: {err}");
+    }
+
+    #[tokio::test]
+    async fn gate3_replayed_proof_and_cross_batch_replay() {
+        let (_state, svc, rid) = gate3_setup().await;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
+            .unwrap();
+        let bad = svc
+            .create_batch(rid.clone(), 1, "fake_root".into(), Some("seq"))
+            .unwrap();
+        let proof = b"the-one-true-proof".to_vec();
+        assert!(svc.submit_fraud_proof(rid.clone(), bad, proof.clone()).is_ok());
+        // Exact replay against the same batch: already reverted.
+        let err = svc
+            .submit_fraud_proof(rid.clone(), bad, proof.clone())
+            .unwrap_err();
+        assert!(err.contains("already reverted"), "unexpected: {err}");
+
+        // Replay the same bytes against an honest batch in another rollup:
+        // fails, because the target batch re-executes cleanly.
+        let rid2 = svc
+            .deploy_rollup("other".into(), RollupType::Optimistic, "seq".into())
+            .unwrap();
+        svc.bridge_deposit(rid2.clone(), "alice".into(), 500).await.unwrap();
+        svc.submit_transaction(rid2.clone(), "alice".into(), "bob".into(), 50, vec![])
+            .unwrap();
+        let honest = svc.create_batch(rid2.clone(), 1, String::new(), Some("seq")).unwrap();
+        assert!(svc
+            .submit_fraud_proof(rid2.clone(), honest, proof.clone())
+            .is_err());
+        assert_eq!(svc.get_l2_balance(&rid2, "bob"), 50);
+
+        // Concurrent duplicate challenges on one fraud batch: exactly one wins.
+        let svc = Arc::new(svc);
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 10, vec![])
+            .unwrap();
+        let bad2 = svc
+            .create_batch(rid.clone(), 0, "fake_root_2".into(), Some("seq"))
+            .unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = svc.clone();
+            let r = rid.clone();
+            handles.push(tokio::spawn(async move {
+                s.submit_fraud_proof(r, bad2, b"race".to_vec())
+            }));
+        }
+        let mut wins = 0;
+        for h in handles {
+            if h.await.unwrap().is_ok() {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1);
+    }
+
+    #[tokio::test]
+    async fn gate3_colluding_sequencer_challenger_cannot_destroy_valid_tx() {
+        let (_state, svc, rid) = gate3_setup().await;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 200, vec![])
+            .unwrap();
+
+        // Collusion: the sequencer batches the valid tx under a fake root
+        // and the (same-party) challenger immediately "proves fraud",
+        // three rounds in a row. The batch reverts each time — it IS
+        // invalid as claimed — but the valid tx must survive every round.
+        for _ in 0..3 {
+            let bad = svc
+                .create_batch(rid.clone(), 0, "collusion_fake_root".into(), Some("seq"))
+                .unwrap();
+            assert!(svc
+                .submit_fraud_proof(rid.clone(), bad, b"self-challenge".to_vec())
+                .is_ok());
+            let rollup = svc.get_rollup(rid.clone()).unwrap();
+            assert_eq!(rollup.transactions[0].batch_id, 0, "valid tx was destroyed");
+            assert!(rollup.transactions[0].reverted_pending);
+            assert_eq!(svc.get_l2_balance(&rid, "alice"), 1_000);
+            assert_eq!(svc.get_l2_balance(&rid, "bob"), 0);
+        }
+
+        // Re-batched under an honest root, no challenger can revert it.
+        let good = svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
+        assert!(svc
+            .submit_fraud_proof(rid.clone(), good, b"self-challenge".to_vec())
+            .is_err());
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 800);
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 200);
+    }
+
+    #[tokio::test]
+    async fn gate3_boundary_batch_sizes_zero_one_and_max() {
+        let (_state, svc, rid) = gate3_setup().await;
+
+        // 0-tx honest batch: challenge fails. 0-tx fake-root batch: caught.
+        let empty_honest = svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
+        assert_eq!(svc.get_batch(rid.clone(), empty_honest).unwrap().tx_count, 0);
+        assert!(svc
+            .submit_fraud_proof(rid.clone(), empty_honest, b"proof".to_vec())
+            .is_err());
+        let root_after_empty = svc.get_rollup(rid.clone()).unwrap().state_root;
+        let empty_fake = svc
+            .create_batch(rid.clone(), 0, "fake_empty_root".into(), Some("seq"))
+            .unwrap();
+        assert!(svc
+            .submit_fraud_proof(rid.clone(), empty_fake, b"proof".to_vec())
+            .is_ok());
+        assert_eq!(svc.get_rollup(rid.clone()).unwrap().state_root, root_after_empty);
+
+        // 1-tx honest batch stands; 1-tx fake batch is caught.
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 1, vec![])
+            .unwrap();
+        let one = svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
+        assert!(svc.submit_fraud_proof(rid.clone(), one, b"proof".to_vec()).is_err());
+
+        // MAX boundary: tx_count=0 ("all") is capped, remainder stays pending.
+        for _ in 0..(MAX_BATCH_TXS + 5) {
+            svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 0, vec![])
+                .unwrap();
+        }
+        let max_batch = svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
+        assert_eq!(
+            svc.get_batch(rid.clone(), max_batch).unwrap().tx_count,
+            MAX_BATCH_TXS
+        );
+        let pending = svc
+            .get_rollup(rid.clone())
+            .unwrap()
+            .transactions
+            .iter()
+            .filter(|tx| tx.batch_id == 0)
+            .count();
+        assert_eq!(pending, 5);
+        // Honest max-size batch cannot be reverted.
+        assert!(svc
+            .submit_fraud_proof(rid.clone(), max_batch, b"proof".to_vec())
+            .is_err());
+
+        // Fake-root max-size batch is caught and every tx returns to pending.
+        let (_s2, svc2, rid2) = gate3_setup().await;
+        for _ in 0..MAX_BATCH_TXS {
+            svc2.submit_transaction(rid2.clone(), "alice".into(), "bob".into(), 0, vec![])
+                .unwrap();
+        }
+        let fake_max = svc2
+            .create_batch(rid2.clone(), 0, "fake_max_root".into(), Some("seq"))
+            .unwrap();
+        assert!(svc2
+            .submit_fraud_proof(rid2.clone(), fake_max, b"proof".to_vec())
+            .is_ok());
+        let repended = svc2
+            .get_rollup(rid2.clone())
+            .unwrap()
+            .transactions
+            .iter()
+            .filter(|tx| tx.batch_id == 0 && tx.reverted_pending)
+            .count();
+        assert_eq!(repended, MAX_BATCH_TXS);
+    }
+
+    #[tokio::test]
+    async fn gate3_finalized_batch_cannot_be_reverted_even_if_fraudulent() {
+        // Honest limit of optimistic finality: once the challenge period
+        // ends and the batch finalizes, a late fraud proof is rejected.
+        let (_state, svc, rid) = gate3_setup().await;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
+            .unwrap();
+        let bad = svc
+            .create_batch(rid.clone(), 1, "fake_root".into(), Some("seq"))
+            .unwrap();
+        // Simulate the 7-day challenge period elapsing via snapshot restore.
+        let mut snap = svc.snapshot();
+        snap["rollups"][&rid]["batches"][0]["challenge_period_end"] = serde_json::json!(0);
+        svc.restore(snap).unwrap();
+        svc.finalize_batch(rid.clone(), bad, Some("seq")).unwrap();
+        let err = svc
+            .submit_fraud_proof(rid.clone(), bad, b"too-late".to_vec())
+            .unwrap_err();
+        assert!(err.contains("finalized"), "unexpected: {err}");
+    }
+
+    #[tokio::test]
+    async fn gate3_snapshot_integrity_is_node_trust_boundary() {
+        // Characterization of an honest limit: snapshot/restore has no
+        // MAC, so whoever can write node persistence can rewrite a claimed
+        // root and make an honest batch revertable. Even then, the valid
+        // tx now survives via re-pending. Snapshot integrity must be
+        // protected at the storage layer (or a MAC added) before public
+        // testnet; challengers via the API cannot do this.
+        let (_state, svc, rid) = gate3_setup().await;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
+            .unwrap();
+        let honest = svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
+        let mut snap = svc.snapshot();
+        snap["rollups"][&rid]["batches"][0]["state_root"] = serde_json::json!("tampered_root");
+        svc.restore(snap).unwrap();
+        assert!(svc
+            .submit_fraud_proof(rid.clone(), honest, b"proof".to_vec())
+            .is_ok());
+        let rollup = svc.get_rollup(rid.clone()).unwrap();
+        assert_eq!(rollup.transactions[0].batch_id, 0);
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 1_000);
+    }
+
+    #[tokio::test]
+    async fn gate3_deposit_racing_fraud_revert_preserves_invariant() {
+        // Deposit mutation recomputes from current L2 state, so a deposit
+        // landing around a fraud revert can neither resurrect reverted
+        // balances nor lose the deposit. Final state is deterministic
+        // under either interleaving: alice restored, bob keeps only his
+        // own deposit, sum(L2) == total deposits.
+        let (_state, svc, rid) = gate3_setup().await;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 200, vec![])
+            .unwrap();
+        let bad = svc
+            .create_batch(rid.clone(), 1, "fake_root".into(), Some("seq"))
+            .unwrap();
+        let svc = Arc::new(svc);
+        let s1 = svc.clone();
+        let r1 = rid.clone();
+        let deposit = tokio::spawn(async move {
+            s1.bridge_deposit(r1, "bob".into(), 10).await
+        });
+        let s2 = svc.clone();
+        let r2 = rid.clone();
+        let challenge = tokio::spawn(async move {
+            s2.submit_fraud_proof(r2, bad, b"proof".to_vec())
+        });
+        deposit.await.unwrap().unwrap();
+        challenge.await.unwrap().unwrap();
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 1_000);
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 10);
+        assert_eq!(svc.get_stats()["total_deposits"], 1_010);
+    }
+
+    #[tokio::test]
+    async fn gate3_reverted_pending_encumbers_sender_not_other_exits() {
+        let (_state, svc, rid) = gate3_setup().await;
+        svc.bridge_deposit(rid.clone(), "carol".into(), 300).await.unwrap();
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 200, vec![])
+            .unwrap();
+        let bad = svc
+            .create_batch(rid.clone(), 1, "fake_root".into(), Some("seq"))
+            .unwrap();
+        svc.submit_fraud_proof(rid.clone(), bad, b"proof".to_vec()).unwrap();
+
+        // Carol (uninvolved) exits in full despite the re-pended tx.
+        svc.bridge_withdraw(rid.clone(), "carol".into(), 300).await.unwrap();
+        // Alice cannot withdraw the 200 encumbered by her re-pended tx...
+        assert!(svc.bridge_withdraw(rid.clone(), "alice".into(), 801).await.is_err());
+        // ...but can withdraw the unencumbered remainder.
+        svc.bridge_withdraw(rid.clone(), "alice".into(), 800).await.unwrap();
+        // The re-pended tx still executes on re-batch.
+        svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 0);
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 200);
     }
 
     /// Regression: GET /rollups/stats must reach the stats handler, not
