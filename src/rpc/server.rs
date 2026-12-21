@@ -158,6 +158,13 @@ pub struct RpcServer {
     mining_mode: bool,
     /// Concurrency limiter for CPU-heavy local endpoints (/zkvm/prove, /v1/wasm/execute).
     compute_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Batch 36: concurrency limiter for the light-client
+    /// state-proof endpoint. Proof building is O(state)
+    /// (canonical entries + tree), so it gets its own small
+    /// semaphore with fail-fast 429 instead of queueing
+    /// behind — or starving — compute endpoints. No fee:
+    /// rate/size limits only (anti-spam fee was rejected).
+    proof_semaphore: Arc<tokio::sync::Semaphore>,
     /// Maximum HTTP request body size (bytes) enforced before auth/JSON parsing.
     max_body_bytes: usize,
     /// Maximum concurrent TCP connections accepted by the RPC listener.
@@ -296,6 +303,14 @@ impl RpcServer {
                     .and_then(|v| v.parse::<usize>().ok())
                     .filter(|&n| n > 0)
                     .unwrap_or(4),
+            )),
+            proof_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                std::env::var("RPC_MAX_CONCURRENT_PROOFS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .map(|n| n.min(8))
+                    .unwrap_or(2),
             )),
             max_body_bytes: std::env::var("RPC_MAX_BODY_BYTES")
                 .ok()
@@ -3683,6 +3698,30 @@ impl RpcServer {
                 }
             });
 
+        // Batch 36: light-client Merkle proof (read-only,
+        // fail-closed vs committed tip root; see
+        // state_proof_reply). GET /v1/state/proof?key=account/0x..
+        let proof_self = self.clone();
+        let state_proof = warp::path!("v1" / "state" / "proof")
+            .and(warp::get())
+            .and(warp::query::<std::collections::HashMap<String, String>>())
+            .and_then(move |params: std::collections::HashMap<String, String>| {
+                let server = proof_self.clone();
+                async move {
+                    let key = params.get("key").cloned().unwrap_or_default();
+                    match server.state_proof_reply(&key).await {
+                        Ok(body) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&body),
+                            warp::http::StatusCode::OK,
+                        )),
+                        Err((status, msg)) => Ok(warp::reply::with_status(
+                            warp::reply::json(&json!({"error": msg})),
+                            status,
+                        )),
+                    }
+                }
+            });
+
         // Admin-signed upgrade proposals (batch 9): GET
         // /upgrade/status, POST /upgrade/propose, POST
         // /upgrade/execute. Authorization is the admin Ed25519
@@ -3697,6 +3736,7 @@ impl RpcServer {
             .or(state_snapshot_import)
             .or(module_state_hash)
             .or(module_op_receipt)
+            .or(state_proof)
             .or(root)
             .or(health)
             .or(metrics)
@@ -5199,6 +5239,122 @@ impl RpcServer {
             });
         }
     }
+    /// Batch 36: light-client Merkle inclusion proof for one
+    /// canonical state key (`GET /v1/state/proof?key=...`).
+    /// Read-only. Fail-closed against the COMMITTED root:
+    /// the proof is served only when the current state root
+    /// equals the `module_state_hash` stored in the tip block
+    /// payload — a node whose state has moved past its tip
+    /// (local execution between blocks, divergence) answers
+    /// 409 instead of handing out a proof against an
+    /// uncommitted root a light client cannot anchor to a
+    /// block. The client still verifies the proof against
+    /// the root from a block header it trusts; `height` /
+    /// `tip_hash` here only say which block to anchor to.
+    ///
+    /// Abuse bounds (no fee — anti-spam fee was rejected):
+    /// key length + prefix allowlist, dedicated concurrency
+    /// semaphore with fail-fast 429, and a value-size cap
+    /// (whole-module snapshots can be megabytes; account /
+    /// validators / governance / scheme values are small).
+    pub(crate) async fn state_proof_reply(
+        &self,
+        key: &str,
+    ) -> Result<serde_json::Value, (warp::http::StatusCode, String)> {
+        use warp::http::StatusCode;
+        const MAX_KEY_BYTES: usize = 256;
+        const MAX_VALUE_BYTES: usize = 64 * 1024;
+        let key_ok = !key.is_empty()
+            && key.len() <= MAX_KEY_BYTES
+            && !key.chars().any(|c| c.is_control())
+            && (key == "scheme"
+                || key == "validators"
+                || key.starts_with("account/")
+                || key.starts_with("module/")
+                || key.starts_with("governance/proposal/")
+                || key.starts_with("governance/vote/"));
+        if !key_ok {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "key must be one of scheme, validators, account/<addr>, module/<name>, \
+                 governance/proposal/<id>, governance/vote/<id>/<voter> (max 256 bytes)"
+                    .to_string(),
+            ));
+        }
+        let _permit = self.proof_semaphore.clone().try_acquire_owned().map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many concurrent proof requests; retry shortly".to_string(),
+            )
+        })?;
+        let tip = self.state.latest_block().await.ok_or((
+            StatusCode::CONFLICT,
+            "no committed tip block yet; proof unavailable".to_string(),
+        ))?;
+        let committed = self
+            .state
+            .load_block_payload(tip.height)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .and_then(|v| {
+                v.get("module_state_hash")
+                    .and_then(|h| h.as_str())
+                    .map(|h| h.to_string())
+            })
+            .filter(|h| !h.is_empty())
+            .ok_or((
+                StatusCode::CONFLICT,
+                "tip block payload carries no committed module_state_hash; proof unavailable"
+                    .to_string(),
+            ))?;
+        let (root, found) = self
+            .state
+            .state_merkle_proof_with_value(key)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        if root != committed {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "current state root {} != committed tip root {} at height {}; \
+                     retry after the next block",
+                    root, committed, tip.height
+                ),
+            ));
+        }
+        let (value, proof) = found.ok_or((
+            StatusCode::NOT_FOUND,
+            format!("key not present in committed state at height {}", tip.height),
+        ))?;
+        if value.len() > MAX_VALUE_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "committed value for {} is {} bytes, over the {}-byte proof cap; \
+                     whole-module values this large are not served as proofs",
+                    key,
+                    value.len(),
+                    MAX_VALUE_BYTES
+                ),
+            ));
+        }
+        Ok(json!({
+            "key": key,
+            // Canonical committed bytes, hex: exactly what the
+            // leaf hashes (account: "balance|nonce|sequence",
+            // module/governance/validators: canonical JSON,
+            // scheme: "merkle-v1|chain_id=..|genesis=..").
+            "value_hex": format!("0x{}", hex::encode(&value)),
+            "value_utf8": String::from_utf8(value).ok(),
+            "root": root,
+            "committed_root": committed,
+            "height": tip.height,
+            "tip_hash": tip.hash,
+            "state_hash_scheme": crate::core::state::STATE_HASH_SCHEME,
+            "proof": proof,
+        }))
+    }
+
     /// Export a finalized state-sync snapshot (certified with +2/3 precommits when P2P is active).
     pub(crate) async fn export_state_snapshot_reply(
         &self,
@@ -6271,5 +6427,149 @@ mod wave1_surface_tests {
         assert!(not_impl.iter().any(|v| v == "Dilithium3"));
         assert!(not_impl.iter().any(|v| v == "SPHINCS+-SHA2-256s-simple"));
         assert!(!not_impl.iter().any(|v| v == "Dilithium2"));
+    }
+}
+
+#[cfg(test)]
+mod batch36_proof_tests {
+    use super::*;
+
+    fn test_server() -> (Arc<WorldState>, RpcServer) {
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let producer = Arc::new(BlockProducer::new(
+            mempool.clone(),
+            state.clone(),
+            "0xValidator".to_string(),
+            500,
+            false,
+        ));
+        let server = RpcServer::new_with_state(state.clone(), mempool, producer);
+        (state, server)
+    }
+
+    /// Commit current state as tip height 1, the way producer /
+    /// consensus apply store the payload.
+    async fn commit_tip(state: &WorldState) -> String {
+        let root = state.module_state_hash().await.unwrap();
+        let prev = state
+            .latest_block()
+            .await
+            .map(|t| t.hash)
+            .unwrap_or_else(|| "0xgenesis".to_string());
+        state
+            .insert_block(1, "0xtip1", &prev, 1_700_000_000, 0)
+            .await
+            .unwrap();
+        state
+            .save_block_payload(
+                1,
+                &json!({"height": 1, "hash": "0xtip1", "module_state_hash": root}),
+            )
+            .await
+            .unwrap();
+        root
+    }
+
+    #[tokio::test]
+    async fn state_proof_served_only_against_committed_root() {
+        let (state, server) = test_server();
+        state.create_account("nusa1alice".to_string(), 12_345).await;
+
+        // No committed tip yet: fail-closed 409, no proof.
+        let (status, _) = server
+            .state_proof_reply("account/nusa1alice")
+            .await
+            .unwrap_err();
+        assert_eq!(status, warp::http::StatusCode::CONFLICT);
+
+        let root = commit_tip(&state).await;
+        let body = server
+            .state_proof_reply("account/nusa1alice")
+            .await
+            .unwrap();
+        assert_eq!(body["root"], root);
+        assert_eq!(body["committed_root"], root);
+        assert_eq!(body["height"], 1);
+        assert_eq!(body["value_utf8"], "12345|0|0");
+        // Light-client check: value + proof verify against root.
+        let proof: crate::core::merkle::InclusionProof =
+            serde_json::from_value(body["proof"].clone()).unwrap();
+        let value = hex::decode(
+            body["value_hex"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x"),
+        )
+        .unwrap();
+        let root_bytes: [u8; 32] = hex::decode(root.trim_start_matches("0x"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(crate::core::merkle::verify_proof(
+            &root_bytes,
+            "account/nusa1alice",
+            &value,
+            &proof
+        ));
+
+        // Absent key at the committed root: 404.
+        let (status, _) = server
+            .state_proof_reply("account/nusa1nobody")
+            .await
+            .unwrap_err();
+        assert_eq!(status, warp::http::StatusCode::NOT_FOUND);
+
+        // State moves past the tip (local execution): 409, the
+        // proof is never served against an uncommitted root.
+        state.set_balance("nusa1alice", 999).await;
+        let (status, msg) = server
+            .state_proof_reply("account/nusa1alice")
+            .await
+            .unwrap_err();
+        assert_eq!(status, warp::http::StatusCode::CONFLICT);
+        assert!(msg.contains("committed tip root"), "{}", msg);
+    }
+
+    #[tokio::test]
+    async fn state_proof_key_value_and_concurrency_bounds() {
+        let (state, server) = test_server();
+        state.create_account("nusa1alice".to_string(), 100).await;
+        // Whole-module value over the 64KiB cap.
+        state
+            .save_module_state("token", &json!({"blob": "x".repeat(70_000)}))
+            .await
+            .unwrap();
+        commit_tip(&state).await;
+
+        for bad in ["", "pending_ops/x", "account", "module", "governance/vote"] {
+            let (status, _) = server.state_proof_reply(bad).await.unwrap_err();
+            assert_eq!(status, warp::http::StatusCode::BAD_REQUEST, "key {:?}", bad);
+        }
+        let long = format!("account/{}", "a".repeat(300));
+        let (status, _) = server.state_proof_reply(&long).await.unwrap_err();
+        assert_eq!(status, warp::http::StatusCode::BAD_REQUEST);
+
+        let (status, _) = server.state_proof_reply("module/token").await.unwrap_err();
+        assert_eq!(status, warp::http::StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Concurrency bound: with every proof permit held, the
+        // endpoint fails fast 429 instead of queueing O(state)
+        // tree builds.
+        let mut held = Vec::new();
+        while let Ok(p) = server.proof_semaphore.clone().try_acquire_owned() {
+            held.push(p);
+        }
+        assert!(!held.is_empty());
+        let (status, _) = server
+            .state_proof_reply("account/nusa1alice")
+            .await
+            .unwrap_err();
+        assert_eq!(status, warp::http::StatusCode::TOO_MANY_REQUESTS);
+        drop(held);
+        assert!(server
+            .state_proof_reply("account/nusa1alice")
+            .await
+            .is_ok());
     }
 }

@@ -1903,6 +1903,17 @@ struct TxContext {
     inner: tokio::sync::Mutex<Option<AmbientTx>>,
     active: AtomicBool,
     savepoint_seq: AtomicU64,
+    /// Batch 36: open memory/KV op-savepoint snapshots, shared
+    /// (not owned by the `OpSavepoint` handle) so admission-time
+    /// mirrors (`persist_pending_op`, `delete_pending_ops`,
+    /// `save_consensus_wal`) can record into every snapshot a
+    /// later rollback would restore — the same survival
+    /// guarantee the ambient snapshot already gave, now also
+    /// for a non-ambient op savepoint. Std mutex: held only
+    /// for brief synchronous sections, never across `.await`,
+    /// so mirrors can lock it unconditionally without the
+    /// deadlock risk the ambient tokio mutex has.
+    op_snapshots: std::sync::Mutex<Vec<(u64, Box<MemoryDb>)>>,
 }
 
 enum AmbientTx {
@@ -2244,6 +2255,51 @@ impl WorldState {
         }
     }
 
+    /// Batch 36: apply an admission-time mirror mutation to
+    /// every snapshot a rollback could restore: the ambient
+    /// block snapshot (memory/KV; `try_lock` because a
+    /// `with_db_unit` body may hold the ambient lock across a
+    /// call that mirrors — blocking would deadlock, skipping
+    /// only loses the mirror in that already-documented case)
+    /// and every open op-savepoint snapshot (std mutex, brief
+    /// synchronous sections only, always applied). Pending-op
+    /// admission/deletion and consensus WAL use this so they
+    /// survive ambient AND non-ambient op rollbacks exactly
+    /// like their Postgres pool writes survive both.
+    fn mirror_to_snapshots(&self, mut f: impl FnMut(&mut MemoryDb)) {
+        if let Ok(mut tx_guard) = self.tx_ctx.inner.try_lock() {
+            match tx_guard.as_mut() {
+                Some(AmbientTx::Memory(snapshot)) => f(snapshot),
+                Some(AmbientTx::Kv { snapshot, .. }) => f(snapshot),
+                _ => {}
+            }
+        }
+        let mut stack = self
+            .tx_ctx
+            .op_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, snapshot) in stack.iter_mut() {
+            f(snapshot);
+        }
+    }
+
+    /// Remove one op-savepoint snapshot from the shared stack.
+    /// `None` means it was already taken (double release /
+    /// rollback, or a Drop-restore raced the explicit path) —
+    /// callers fail closed rather than guessing.
+    fn take_op_snapshot(&self, id: u64) -> Option<Box<MemoryDb>> {
+        let mut stack = self
+            .tx_ctx
+            .op_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        stack
+            .iter()
+            .position(|(sid, _)| *sid == id)
+            .map(|pos| stack.remove(pos).1)
+    }
+
     /// Batch 23: per-module-op savepoint. Opened by
     /// `module_log::execute_module_ops` AFTER the op nonce is
     /// claimed and BEFORE the handler runs, so a handler that
@@ -2260,13 +2316,27 @@ impl WorldState {
     /// `SAVEPOINT`. Postgres with no ambient transaction (direct
     /// execution outside a block): the savepoint owns an ambient
     /// transaction, committed on release / rolled back on
-    /// failure. In-memory backend: a `MemoryDb` clone (the same
-    /// mechanism its ambient transaction uses).
+    /// failure. Memory/KV: a `MemoryDb` clone on the shared
+    /// op-snapshot stack (batch 36 — admission mirrors record
+    /// into it, and dropping the handle without release or
+    /// rollback restores it, so a panicking/cancelled handler
+    /// cannot leave partial op effects live).
     pub async fn begin_op_savepoint(&self) -> Result<OpSavepoint, String> {
         match &self.backend {
-            Backend::Memory(db) => Ok(OpSavepoint {
-                kind: OpSavepointKind::Memory(Box::new(db.lock().unwrap().clone())),
-            }),
+            Backend::Memory(db) => {
+                let id = self.tx_ctx.savepoint_seq.fetch_add(1, Ordering::SeqCst);
+                let snapshot = Box::new(db.lock().unwrap().clone());
+                self.tx_ctx
+                    .op_snapshots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((id, snapshot));
+                Ok(OpSavepoint {
+                    state: self.clone(),
+                    kind: OpSavepointKind::Memory(id),
+                    armed: true,
+                })
+            }
             Backend::Kv(kv) => {
                 // Inside an ambient block transaction the ambient
                 // gate is already held and commit persists
@@ -2278,11 +2348,17 @@ impl WorldState {
                 } else {
                     Some(kv.gate.clone().lock_owned().await)
                 };
+                let id = self.tx_ctx.savepoint_seq.fetch_add(1, Ordering::SeqCst);
+                let snapshot = Box::new(kv.db.lock().unwrap().clone());
+                self.tx_ctx
+                    .op_snapshots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((id, snapshot));
                 Ok(OpSavepoint {
-                    kind: OpSavepointKind::Kv {
-                        snapshot: Box::new(kv.db.lock().unwrap().clone()),
-                        gate,
-                    },
+                    state: self.clone(),
+                    kind: OpSavepointKind::Kv { id, gate },
+                    armed: true,
                 })
             }
             Backend::Pg(_) => {
@@ -2301,12 +2377,16 @@ impl WorldState {
                         .await
                         .map_err(|e| format!("op savepoint: {}", e))?;
                     Ok(OpSavepoint {
+                        state: self.clone(),
                         kind: OpSavepointKind::PgSavepoint(sp),
+                        armed: true,
                     })
                 } else {
                     self.begin_ambient_tx().await?;
                     Ok(OpSavepoint {
+                        state: self.clone(),
                         kind: OpSavepointKind::PgOwnedTx,
+                        armed: true,
                     })
                 }
             }
@@ -2315,11 +2395,22 @@ impl WorldState {
 
     /// Handler succeeded: keep its effects (release the
     /// savepoint / commit the owned transaction / drop the
-    /// memory snapshot).
-    pub async fn release_op_savepoint(&self, sp: OpSavepoint) -> Result<(), String> {
-        match sp.kind {
-            OpSavepointKind::Memory(_) => Ok(()),
-            OpSavepointKind::Kv { gate, .. } => {
+    /// memory snapshot). A failed memory/KV release leaves the
+    /// handle armed, so its Drop restores the pre-op snapshot
+    /// instead of leaving unpersisted effects live.
+    pub async fn release_op_savepoint(&self, mut sp: OpSavepoint) -> Result<(), String> {
+        match &sp.kind {
+            OpSavepointKind::Memory(id) => {
+                let id = *id;
+                match self.take_op_snapshot(id) {
+                    Some(_) => {
+                        sp.armed = false;
+                        Ok(())
+                    }
+                    None => Err("op savepoint snapshot already taken".to_string()),
+                }
+            }
+            OpSavepointKind::Kv { id, gate } => {
                 if gate.is_some() {
                     // Non-ambient op: persist its effects as one
                     // atomic batch before releasing the gate.
@@ -2328,10 +2419,21 @@ impl WorldState {
                             .map_err(|e| format!("release op savepoint (kv): {}", e))?;
                     }
                 }
-                Ok(())
+                let id = *id;
+                match self.take_op_snapshot(id) {
+                    Some(_) => {
+                        sp.armed = false;
+                        Ok(())
+                    }
+                    None => Err("op savepoint snapshot already taken".to_string()),
+                }
             }
-            OpSavepointKind::PgOwnedTx => self.commit_ambient_tx().await,
+            OpSavepointKind::PgOwnedTx => {
+                sp.armed = false;
+                self.commit_ambient_tx().await
+            }
             OpSavepointKind::PgSavepoint(name) => {
+                sp.armed = false;
                 let mut guard = self.tx_ctx.inner.lock().await;
                 let tx = match guard.as_mut() {
                     Some(AmbientTx::Pg(tx)) => tx,
@@ -2347,25 +2449,40 @@ impl WorldState {
     }
 
     /// Handler failed: undo every WorldState effect since
-    /// [`Self::begin_op_savepoint`]. In-memory module-handler
+    /// [`Self::begin_op_savepoint`] — except admission mirrors
+    /// (pending ops admitted/deleted, consensus WAL), which
+    /// were recorded into the snapshot and survive, matching
+    /// Postgres pool semantics. In-memory module-handler
     /// state is NOT touched here — the caller reloads it via the
     /// restore hook from the post-rollback snapshots.
-    pub async fn rollback_op_savepoint(&self, sp: OpSavepoint) -> Result<(), String> {
-        let result = match sp.kind {
-            OpSavepointKind::Memory(snapshot) => {
-                if let Backend::Memory(db) = &self.backend {
-                    *db.lock().unwrap() = *snapshot;
+    pub async fn rollback_op_savepoint(&self, mut sp: OpSavepoint) -> Result<(), String> {
+        let result = match &sp.kind {
+            OpSavepointKind::Memory(id) => match self.take_op_snapshot(*id) {
+                Some(snapshot) => {
+                    if let Backend::Memory(db) = &self.backend {
+                        *db.lock().unwrap() = *snapshot;
+                    }
+                    sp.armed = false;
+                    Ok(())
                 }
-                Ok(())
-            }
-            OpSavepointKind::Kv { snapshot, .. } => {
-                if let Backend::Kv(kv) = &self.backend {
-                    *kv.db.lock().unwrap() = *snapshot;
+                None => Err("op savepoint snapshot already taken".to_string()),
+            },
+            OpSavepointKind::Kv { id, .. } => match self.take_op_snapshot(*id) {
+                Some(snapshot) => {
+                    if let Backend::Kv(kv) = &self.backend {
+                        *kv.db.lock().unwrap() = *snapshot;
+                    }
+                    sp.armed = false;
+                    Ok(())
                 }
-                Ok(())
+                None => Err("op savepoint snapshot already taken".to_string()),
+            },
+            OpSavepointKind::PgOwnedTx => {
+                sp.armed = false;
+                self.rollback_ambient_tx().await
             }
-            OpSavepointKind::PgOwnedTx => self.rollback_ambient_tx().await,
             OpSavepointKind::PgSavepoint(name) => {
+                sp.armed = false;
                 let mut guard = self.tx_ctx.inner.lock().await;
                 let tx = match guard.as_mut() {
                     Some(AmbientTx::Pg(tx)) => tx,
@@ -2387,20 +2504,54 @@ impl WorldState {
     }
 }
 
-/// Handle from [`WorldState::begin_op_savepoint`]; must be
-/// released or rolled back exactly once.
+/// Handle from [`WorldState::begin_op_savepoint`]; release or
+/// roll back exactly once. Dropping it armed (panic, future
+/// cancellation, failed release) restores the memory/KV
+/// pre-op snapshot synchronously — partial op effects never
+/// stay live. Postgres handles disarm on the explicit paths;
+/// an armed PG drop leaves recovery to the ambient guard /
+/// transaction drop, as before.
 pub struct OpSavepoint {
+    state: WorldState,
     kind: OpSavepointKind,
+    armed: bool,
 }
 
 enum OpSavepointKind {
-    Memory(Box<MemoryDb>),
+    Memory(u64),
     Kv {
-        snapshot: Box<MemoryDb>,
+        id: u64,
+        // Held until after a Drop-restore so the flusher can
+        // never persist the partial op being undone.
         gate: Option<tokio::sync::OwnedMutexGuard<()>>,
     },
     PgSavepoint(String),
     PgOwnedTx,
+}
+
+impl Drop for OpSavepoint {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let id = match &self.kind {
+            OpSavepointKind::Memory(id) => *id,
+            OpSavepointKind::Kv { id, .. } => *id,
+            OpSavepointKind::PgSavepoint(_) | OpSavepointKind::PgOwnedTx => return,
+        };
+        if let Some(snapshot) = self.state.take_op_snapshot(id) {
+            match &self.state.backend {
+                Backend::Memory(db) => {
+                    *db.lock().unwrap_or_else(|e| e.into_inner()) = *snapshot;
+                }
+                Backend::Kv(kv) => {
+                    *kv.db.lock().unwrap_or_else(|e| e.into_inner()) = *snapshot;
+                }
+                Backend::Pg(_) => {}
+            }
+            self.state.invalidate_account_cache();
+        }
+    }
 }
 
 // Ambient-aware query execution: a query built anywhere in this
@@ -4417,6 +4568,40 @@ impl WorldState {
     ) -> Result<Option<super::merkle::InclusionProof>, String> {
         let entries = self.state_merkle_entries().await?;
         Ok(super::merkle::MerkleTree::build(&entries).proof(key))
+    }
+
+    /// Batch 36: inclusion proof WITH the committed value and
+    /// root, all from one tree build — a light client needs
+    /// the value to verify, and building root and proof in
+    /// separate calls could straddle a state change and hand
+    /// out a proof that does not verify against the root it
+    /// was served with. Self-verifies before returning: a
+    /// proof that fails against its own root is an internal
+    /// error, never served. Returns `(root, Option<(value,
+    /// proof)>)` — root always (`0x`-prefixed like
+    /// `module_state_hash`) so callers can check the current
+    /// root against the committed tip hash before deciding
+    /// absent-key vs diverged-state; the pair is `None` iff
+    /// the key is absent.
+    pub async fn state_merkle_proof_with_value(
+        &self,
+        key: &str,
+    ) -> Result<(String, Option<(Vec<u8>, super::merkle::InclusionProof)>), String> {
+        let entries = self.state_merkle_entries().await?;
+        let tree = super::merkle::MerkleTree::build(&entries);
+        let root = format!("0x{}", tree.root_hex());
+        let Some(proof) = tree.proof(key) else {
+            return Ok((root, None));
+        };
+        let value = entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .ok_or_else(|| "merkle proof key vanished from entries".to_string())?;
+        if !super::merkle::verify_proof(&tree.root(), key, &value, &proof) {
+            return Err("merkle proof self-verification failed".to_string());
+        }
+        Ok((root, Some((value, proof))))
     }
 
     async fn state_merkle_entries(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -7028,31 +7213,18 @@ impl WorldState {
                     inserted = true;
                 }
             }
-            // Mirror Postgres pool behavior: if a memory ambient tx is
-            // active, also record into its pre-tx snapshot so rollback
-            // does not delete newly admitted pending ops.
-            if let Ok(mut tx_guard) = self.tx_ctx.inner.try_lock() {
-                match tx_guard.as_mut() {
-                    Some(AmbientTx::Memory(snapshot)) => {
-                        snapshot
-                            .pending_ops
-                            .entry(op_id)
-                            .or_insert_with(|| op.clone());
-                    }
-                    // Batch 35: same mirror for KV (was missing:
-                    // a KV ambient rollback deleted newly admitted
-                    // pending ops). The snapshot insert marks the
-                    // op dirty, so after rollback the next persist
-                    // writes it to disk.
-                    Some(AmbientTx::Kv { snapshot, .. }) => {
-                        snapshot
-                            .pending_ops
-                            .entry(op_id)
-                            .or_insert_with(|| op.clone());
-                    }
-                    _ => {}
-                }
-            }
+            // Mirror Postgres pool behavior (batch 35 ambient,
+            // batch 36 op-savepoint): record into every snapshot
+            // a rollback would restore, so a newly admitted op
+            // survives ambient and non-ambient op rollbacks. The
+            // snapshot insert marks it dirty, so after a KV
+            // rollback the next persist writes it to disk.
+            self.mirror_to_snapshots(|snapshot| {
+                snapshot
+                    .pending_ops
+                    .entry(op_id.clone())
+                    .or_insert_with(|| op.clone());
+            });
             return Ok(inserted);
         }
         let pool = self
@@ -7092,10 +7264,19 @@ impl WorldState {
         .fetch_all(pool)
         .await
         .map_err(|e| format!("load_pending_ops: {}", e))?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(v,)| serde_json::from_value(v).ok())
-            .collect())
+        // Batch 36 fail-closed: a corrupt pending row is an
+        // acknowledged op that cannot be recovered — surface
+        // it loudly instead of silently dropping it (the
+        // caller logs and recovers nothing, an operator sees
+        // the corruption instead of a mysteriously lost op).
+        let mut ops = Vec::with_capacity(rows.len());
+        for (v,) in rows {
+            ops.push(
+                serde_json::from_value(v)
+                    .map_err(|e| format!("load_pending_ops: corrupt pending op row: {}", e))?,
+            );
+        }
+        Ok(ops)
     }
 
     /// Drop pending rows without receipts (expired ops pruned by the
@@ -7112,13 +7293,16 @@ impl WorldState {
                     db.pending_ops.remove(id);
                 }
             }
-            if let Ok(mut tx_guard) = self.tx_ctx.inner.try_lock() {
-                if let Some(AmbientTx::Memory(snapshot)) = tx_guard.as_mut() {
-                    for id in op_ids {
-                        snapshot.pending_ops.remove(id);
-                    }
+            // Batch 36: mirror the deletion into every rollback
+            // snapshot (ambient memory/KV + op-savepoint). Before
+            // this, only the memory ambient snapshot was updated:
+            // a KV ambient rollback resurrected pruned pending
+            // ops, and any op-savepoint rollback did too.
+            self.mirror_to_snapshots(|snapshot| {
+                for id in op_ids {
+                    snapshot.pending_ops.remove(id);
                 }
-            }
+            });
             return Ok(());
         }
         let pool = self
@@ -7664,26 +7848,15 @@ impl WorldState {
                 db.consensus_wal
                     .insert(node_id.to_string(), wal_json.clone());
             }
-            if let Ok(mut tx_guard) = self.tx_ctx.inner.try_lock() {
-                match tx_guard.as_mut() {
-                    Some(AmbientTx::Memory(snapshot)) => {
-                        snapshot
-                            .consensus_wal
-                            .insert(node_id.to_string(), wal_json.clone());
-                    }
-                    // Batch 35: same mirror for KV (was missing:
-                    // WAL is documented to survive speculative
-                    // rollbacks, but a KV rollback lost it). The
-                    // snapshot insert marks it dirty, so after
-                    // rollback the next persist writes it.
-                    Some(AmbientTx::Kv { snapshot, .. }) => {
-                        snapshot
-                            .consensus_wal
-                            .insert(node_id.to_string(), wal_json.clone());
-                    }
-                    _ => {}
-                }
-            }
+            // WAL is documented to survive speculative
+            // rollbacks (batch 35 ambient memory/KV, batch 36
+            // op-savepoint too): mirror into every rollback
+            // snapshot; the insert marks it dirty for KV.
+            self.mirror_to_snapshots(|snapshot| {
+                snapshot
+                    .consensus_wal
+                    .insert(node_id.to_string(), wal_json.clone());
+            });
             return Ok(());
         }
         let pool = self
@@ -10554,5 +10727,209 @@ mod batch27_kv_tests {
         let hash = dst.import_state_snapshot(&snap).await.unwrap();
         assert_eq!(hash, snap.module_state_hash_post);
         assert_eq!(dst.module_state_hash().await.unwrap(), hash);
+    }
+}
+
+#[cfg(test)]
+mod batch36_tests {
+    use super::*;
+
+    fn op(nonce: u64) -> crate::core::module_log::ModuleOp {
+        crate::core::module_log::ModuleOp {
+            path: "/token/create".to_string(),
+            query: String::new(),
+            body: "{}".to_string(),
+            signer: "nusa1alice".to_string(),
+            pubkey: "0x00".to_string(),
+            nonce,
+            timestamp: 100,
+            signature: "0x00".to_string(),
+            chain_id: crate::core::nusa_tx::active_chain_id(),
+            pq_pubkey: None,
+            pq_signature: None,
+        }
+    }
+
+    fn temp_kv_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "nusa-batch36-{}-{}-{}.redb",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        p
+    }
+
+    #[tokio::test]
+    async fn op_savepoint_mirror_memory_admission_survives_rollback() {
+        // Batch 36: admission during a NON-ambient op savepoint
+        // (memory backend) survives the op rollback, exactly
+        // like a Postgres pool write; handler effects do not.
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1alice".to_string(), 100).await;
+        let pruned = op(1);
+        assert!(state.persist_pending_op(&pruned).await.unwrap());
+
+        let sp = state.begin_op_savepoint().await.unwrap();
+        state.set_balance("nusa1alice", 1).await;
+        let admitted = op(2);
+        assert!(state.persist_pending_op(&admitted).await.unwrap());
+        state
+            .delete_pending_ops(std::slice::from_ref(&pruned.id()))
+            .await
+            .unwrap();
+        state
+            .save_consensus_wal("node1", 7, 0, &serde_json::json!({"locked": "0xabc"}))
+            .await
+            .unwrap();
+        state.rollback_op_savepoint(sp).await.unwrap();
+
+        assert_eq!(state.get_balance("nusa1alice").await, Some(100));
+        let pending = state.load_pending_ops().await.unwrap();
+        assert_eq!(pending.len(), 1, "admitted survives, pruned stays pruned");
+        assert_eq!(pending[0].id(), admitted.id());
+        assert_eq!(
+            state.load_consensus_wal("node1").await.unwrap(),
+            Some(serde_json::json!({"locked": "0xabc"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn op_savepoint_mirror_kv_survives_rollback_and_restart() {
+        let path = temp_kv_path("opmirror");
+        let admitted = op(2);
+        {
+            let state = WorldState::new_kv(&path).await.unwrap();
+            state.create_account("nusa1alice".to_string(), 100).await;
+            let pruned = op(1);
+            assert!(state.persist_pending_op(&pruned).await.unwrap());
+            state.persist_kv().await.unwrap();
+
+            let sp = state.begin_op_savepoint().await.unwrap();
+            state.set_balance("nusa1alice", 1).await;
+            assert!(state.persist_pending_op(&admitted).await.unwrap());
+            state
+                .delete_pending_ops(std::slice::from_ref(&pruned.id()))
+                .await
+                .unwrap();
+            state
+                .save_consensus_wal("node1", 7, 0, &serde_json::json!({"locked": "0xabc"}))
+                .await
+                .unwrap();
+            state.rollback_op_savepoint(sp).await.unwrap();
+            assert_eq!(state.get_balance("nusa1alice").await, Some(100));
+            state.persist_kv().await.unwrap();
+        }
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(100));
+        let pending = state.load_pending_ops().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id(), admitted.id());
+        assert!(state.load_consensus_wal("node1").await.unwrap().is_some());
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn op_savepoint_nested_mirror_and_drop_restore() {
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1alice".to_string(), 100).await;
+
+        // Nested savepoints: admission inside the inner one is
+        // mirrored into BOTH snapshots, so rolling back inner
+        // then outer cannot lose it.
+        let outer = state.begin_op_savepoint().await.unwrap();
+        state.set_balance("nusa1alice", 50).await;
+        let inner = state.begin_op_savepoint().await.unwrap();
+        state.set_balance("nusa1alice", 1).await;
+        let admitted = op(3);
+        assert!(state.persist_pending_op(&admitted).await.unwrap());
+        state.rollback_op_savepoint(inner).await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(50));
+        state.rollback_op_savepoint(outer).await.unwrap();
+        assert_eq!(state.get_balance("nusa1alice").await, Some(100));
+        let pending = state.load_pending_ops().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id(), admitted.id());
+
+        // Dropping an armed savepoint (panic/cancel path)
+        // restores the pre-op snapshot instead of leaving
+        // partial handler effects live.
+        let sp = state.begin_op_savepoint().await.unwrap();
+        state.set_balance("nusa1alice", 7).await;
+        drop(sp);
+        assert_eq!(state.get_balance("nusa1alice").await, Some(100));
+    }
+
+    #[tokio::test]
+    async fn kv_ambient_delete_pending_not_resurrected_by_rollback() {
+        // Batch 36 fix: delete_pending_ops mirrored only into
+        // the memory ambient snapshot; a KV ambient rollback
+        // resurrected pruned ops.
+        let path = temp_kv_path("ambientdelete");
+        {
+            let state = WorldState::new_kv(&path).await.unwrap();
+            let pruned = op(1);
+            assert!(state.persist_pending_op(&pruned).await.unwrap());
+            state.persist_kv().await.unwrap();
+            state.begin_ambient_tx().await.unwrap();
+            state
+                .delete_pending_ops(std::slice::from_ref(&pruned.id()))
+                .await
+                .unwrap();
+            state.rollback_ambient_tx().await.unwrap();
+            assert!(
+                state.load_pending_ops().await.unwrap().is_empty(),
+                "pruned op must not resurrect on KV ambient rollback"
+            );
+            state.persist_kv().await.unwrap();
+        }
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert!(state.load_pending_ops().await.unwrap().is_empty());
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn proof_with_value_verifies_against_committed_root() {
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1alice".to_string(), 12_345).await;
+        state.create_account("nusa1bob".to_string(), 678).await;
+
+        let (root, found) = state
+            .state_merkle_proof_with_value("account/nusa1alice")
+            .await
+            .unwrap();
+        assert_eq!(root, state.module_state_hash().await.unwrap());
+        let (value, proof) = found.expect("account present");
+        assert_eq!(String::from_utf8(value.clone()).unwrap(), "12345|0|0");
+        let root_bytes: [u8; 32] = hex::decode(root.trim_start_matches("0x"))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(super::super::merkle::verify_proof(
+            &root_bytes,
+            "account/nusa1alice",
+            &value,
+            &proof
+        ));
+        // Tampered value fails against the same root/proof.
+        assert!(!super::super::merkle::verify_proof(
+            &root_bytes,
+            "account/nusa1alice",
+            b"99999|0|0",
+            &proof
+        ));
+        // Absent key: root still returned, no pair.
+        let (root2, absent) = state
+            .state_merkle_proof_with_value("account/nusa1nobody")
+            .await
+            .unwrap();
+        assert_eq!(root2, root);
+        assert!(absent.is_none());
     }
 }
