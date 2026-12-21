@@ -85,12 +85,20 @@ impl BlockProducer {
     async fn derive_epoch_snapshot(
         state: &WorldState,
         min_validator_stake: u128,
-    ) -> (
-        Vec<String>,
-        std::collections::HashMap<String, u128>,
-        Vec<String>,
-    ) {
-        let stakes = state.list_validator_stakes().await.unwrap_or_default();
+    ) -> Result<
+        (
+            Vec<String>,
+            std::collections::HashMap<String, u128>,
+            Vec<String>,
+        ),
+        String,
+    > {
+        // Batch 38 fail-closed: a failed stakes read must
+        // abort the boundary block (rollback + retry), never
+        // persist an epoch set derived from an empty stake
+        // list — peers deriving the real set would diverge
+        // on quorum for the whole next epoch.
+        let stakes = state.list_validator_stakes().await?;
         let static_validators: Vec<String> = std::env::var("VALIDATORS")
             .unwrap_or_default()
             .split(',')
@@ -108,7 +116,7 @@ impl BlockProducer {
             min_validator_stake,
             max_active,
         );
-        (set, weights, excluded.into_iter().collect())
+        Ok((set, weights, excluded.into_iter().collect()))
     }
 
     pub async fn start(&self) {
@@ -224,7 +232,23 @@ impl BlockProducer {
         let epoch_blocks = self.epoch_blocks;
         let min_validator_stake = self.min_validator_stake;
         let _exec_guard = crate::core::module_log::execution_guard().await;
-        let module_state_hash_prev = state.module_state_hash().await.unwrap_or_default();
+        // Batch 38 fail-closed: never produce a block whose
+        // payload commits to an empty prev state hash
+        // because the hash computation failed — the local
+        // chain would advance on a payload every peer
+        // rejects at the prev-hash check. Abort and retry
+        // next window; txs/ops stay queued (peeked, not
+        // drained).
+        let module_state_hash_prev = match state.module_state_hash().await {
+            Ok(hash) => hash,
+            Err(e) => {
+                eprintln!(
+                    "⚠️ Block #{} aborted: prev state hash failed: {}",
+                    block_number, e
+                );
+                return false;
+            }
+        };
         // Phase 6 atomic apply: txs + module ops + block row + tx
         // rows + payload + receipts in ONE ambient Postgres
         // transaction. Any failure (including NUSA_FAIL_APPLY_AT
@@ -328,7 +352,7 @@ impl BlockProducer {
                         &apply_state,
                         min_validator_stake,
                     )
-                    .await;
+                    .await?;
                     apply_state
                         .save_validator_epoch(
                             next_epoch,

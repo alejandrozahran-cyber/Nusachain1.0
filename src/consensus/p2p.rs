@@ -966,7 +966,22 @@ impl P2pNode {
     /// excluded. Falls back to the static set if derivation would
     /// empty it (liveness over punishment).
     pub async fn derive_validator_set(&self) -> Vec<String> {
-        self.derive_validator_set_and_weights().await.0
+        match self.derive_validator_set_and_weights().await {
+            Ok((set, _, _)) => set,
+            Err(e) => {
+                // Read-only liveness fallback (static set),
+                // logged loudly — never silent. The epoch
+                // SNAPSHOT paths propagate the error instead
+                // (batch 38): persisting a set derived from
+                // a failed stakes read would diverge quorum.
+                eprintln!(
+                    "⛔ derive_validator_set: stakes read failed ({}); \
+                     falling back to static set",
+                    e
+                );
+                self.config.validators.clone()
+            }
+        }
     }
 
     /// Phase 6: derive set + stake weights + suspended set from
@@ -984,14 +999,18 @@ impl P2pNode {
     /// permissionless stake reaches `min_stake`.
     pub async fn derive_validator_set_and_weights(
         &self,
-    ) -> (Vec<String>, ValidatorWeights, HashSet<String>) {
-        let stakes = self.state.list_validator_stakes().await.unwrap_or_default();
-        select_top_n_validators(
+    ) -> Result<(Vec<String>, ValidatorWeights, HashSet<String>), String> {
+        // Batch 38 fail-closed: propagate a failed stakes
+        // read. Callers persisting the result as the epoch
+        // snapshot abort the block; read-only callers log
+        // and fall back to the static set explicitly.
+        let stakes = self.state.list_validator_stakes().await?;
+        Ok(select_top_n_validators(
             &stakes,
             &self.config.validators,
             self.config.min_validator_stake,
             self.config.max_active_validators,
-        )
+        ))
     }
 
     pub fn is_private_peer_ip(&self, ip: IpAddr) -> bool {
@@ -1277,11 +1296,23 @@ impl P2pNode {
                     record.suspended.into_iter().collect();
                 (record.validators, weights, suspended)
             }
-            _ => {
-                let (set, weights, suspended) =
-                    self.derive_validator_set_and_weights().await;
-                (set, Some(weights), suspended)
-            }
+            _ => match self.derive_validator_set_and_weights().await {
+                Ok((set, weights, suspended)) => {
+                    (set, Some(weights), suspended)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "⛔ active_set_and_weights h{}: stakes read \
+                         failed ({}); static set fallback",
+                        height, e
+                    );
+                    (
+                        self.config.validators.clone(),
+                        None,
+                        HashSet::new(),
+                    )
+                }
+            },
         }
     }
 
@@ -3593,8 +3624,12 @@ impl P2pNode {
                 if (payload.height + 1) % self.config.epoch_blocks.max(1) == 0 {
                     let next_epoch =
                         (payload.height + 1) / self.config.epoch_blocks.max(1);
+                    // Batch 38: epoch snapshot derivation
+                    // failure aborts the apply (rollback +
+                    // retry) instead of persisting a set
+                    // derived from an empty stake list.
                     let (set, weights, suspended) =
-                        self.derive_validator_set_and_weights().await;
+                        self.derive_validator_set_and_weights().await?;
                     let suspended_vec: Vec<String> =
                         suspended.into_iter().collect();
                     self.state

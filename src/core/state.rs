@@ -532,20 +532,66 @@ mod tracked {
         map: HashMap<K, V>,
         dirty: HashSet<K>,
         full: bool,
+        /// Batch 38: dirty set for the incremental Merkle
+        /// root, separate from the persist dirty set (persist
+        /// clears its own on KV commit; the Merkle set is
+        /// cleared only when a root computation consumes it).
+        /// Opt-in per collection (`track_merkle`): only
+        /// collections feeding `state_merkle_entries` pay the
+        /// extra insert. Invariant: a live incremental tree
+        /// in `MemoryDb` implies tracking was enabled on
+        /// every Merkle-relevant collection before the tree
+        /// was installed (the root path enables, then
+        /// builds); clones carry flag + set + tree together,
+        /// so rollback/snapshot restore stay consistent.
+        /// Deserialized collections have tracking off AND no
+        /// tree, so the next root full-builds and enables.
+        merkle_dirty: HashSet<K>,
+        track_merkle: bool,
     }
 
     impl<K, V> Default for TrackedMap<K, V> {
         fn default() -> Self {
-            Self { map: HashMap::new(), dirty: HashSet::new(), full: false }
+            Self {
+                map: HashMap::new(),
+                dirty: HashSet::new(),
+                full: false,
+                merkle_dirty: HashSet::new(),
+                track_merkle: false,
+            }
         }
     }
 
     impl<K: Eq + Hash + Clone, V> TrackedMap<K, V> {
         pub(super) fn clean(map: HashMap<K, V>) -> Self {
-            Self { map, dirty: HashSet::new(), full: false }
+            Self {
+                map,
+                dirty: HashSet::new(),
+                full: false,
+                merkle_dirty: HashSet::new(),
+                track_merkle: false,
+            }
+        }
+        fn mark(&mut self, k: &K) {
+            self.dirty.insert(k.clone());
+            if self.track_merkle {
+                self.merkle_dirty.insert(k.clone());
+            }
+        }
+        pub(super) fn enable_merkle_tracking(&mut self) {
+            self.track_merkle = true;
+        }
+        pub(super) fn merkle_tracking(&self) -> bool {
+            self.track_merkle
+        }
+        pub(super) fn merkle_dirty_keys(&self) -> &HashSet<K> {
+            &self.merkle_dirty
+        }
+        pub(super) fn clear_merkle_dirty(&mut self) {
+            self.merkle_dirty.clear();
         }
         pub(super) fn insert(&mut self, k: K, v: V) -> Option<V> {
-            self.dirty.insert(k.clone());
+            self.mark(&k);
             self.map.insert(k, v)
         }
         pub(super) fn remove<Q>(&mut self, k: &Q) -> Option<V>
@@ -555,11 +601,11 @@ mod tracked {
         {
             // Tombstone even if absent: deleting a record that
             // exists on disk but not in RAM must not be lost.
-            self.dirty.insert(k.to_owned());
+            self.mark(&k.to_owned());
             self.map.remove(k)
         }
         pub(super) fn entry(&mut self, k: K) -> Entry<'_, K, V> {
-            self.dirty.insert(k.clone());
+            self.mark(&k);
             self.map.entry(k)
         }
         pub(super) fn get_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
@@ -568,12 +614,15 @@ mod tracked {
             Q: Eq + Hash + std::borrow::ToOwned<Owned = K> + ?Sized,
         {
             if self.map.contains_key(k) {
-                self.dirty.insert(k.to_owned());
+                self.mark(&k.to_owned());
             }
             self.map.get_mut(k)
         }
         pub(super) fn clear(&mut self) {
-            self.dirty.extend(self.map.keys().cloned());
+            let keys: Vec<K> = self.map.keys().cloned().collect();
+            for k in &keys {
+                self.mark(k);
+            }
             self.map.clear();
         }
         pub(super) fn retain(&mut self, mut f: impl FnMut(&K, &V) -> bool) {
@@ -585,12 +634,19 @@ mod tracked {
                 .collect();
             for k in removed {
                 self.map.remove(&k);
-                self.dirty.insert(k);
+                self.mark(&k);
             }
         }
         pub(super) fn replace_all(&mut self, map: HashMap<K, V>) {
-            self.dirty.extend(self.map.keys().cloned());
-            self.dirty.extend(map.keys().cloned());
+            let keys: Vec<K> = self
+                .map
+                .keys()
+                .chain(map.keys())
+                .cloned()
+                .collect();
+            for k in &keys {
+                self.mark(k);
+            }
             self.map = map;
         }
         pub(super) fn dirty_keys(&self) -> &HashSet<K> {
@@ -631,7 +687,13 @@ mod tracked {
         serde::Deserialize<'de> for TrackedMap<K, V>
     {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            Ok(Self { map: HashMap::deserialize(d)?, dirty: HashSet::new(), full: true })
+            Ok(Self {
+                map: HashMap::deserialize(d)?,
+                dirty: HashSet::new(),
+                full: true,
+                merkle_dirty: HashSet::new(),
+                track_merkle: false,
+            })
         }
     }
 
@@ -640,25 +702,61 @@ mod tracked {
         set: HashSet<T>,
         dirty: HashSet<T>,
         full: bool,
+        /// Batch 38: see `TrackedMap::merkle_dirty`.
+        merkle_dirty: HashSet<T>,
+        track_merkle: bool,
     }
 
     impl<T> Default for TrackedSet<T> {
         fn default() -> Self {
-            Self { set: HashSet::new(), dirty: HashSet::new(), full: false }
+            Self {
+                set: HashSet::new(),
+                dirty: HashSet::new(),
+                full: false,
+                merkle_dirty: HashSet::new(),
+                track_merkle: false,
+            }
         }
     }
 
     impl<T: Eq + Hash + Clone> TrackedSet<T> {
         pub(super) fn clean(set: HashSet<T>) -> Self {
-            Self { set, dirty: HashSet::new(), full: false }
+            Self {
+                set,
+                dirty: HashSet::new(),
+                full: false,
+                merkle_dirty: HashSet::new(),
+                track_merkle: false,
+            }
+        }
+        fn mark(&mut self, v: &T) {
+            self.dirty.insert(v.clone());
+            if self.track_merkle {
+                self.merkle_dirty.insert(v.clone());
+            }
+        }
+        pub(super) fn enable_merkle_tracking(&mut self) {
+            self.track_merkle = true;
+        }
+        pub(super) fn merkle_tracking(&self) -> bool {
+            self.track_merkle
+        }
+        pub(super) fn merkle_dirty_keys(&self) -> &HashSet<T> {
+            &self.merkle_dirty
+        }
+        pub(super) fn clear_merkle_dirty(&mut self) {
+            self.merkle_dirty.clear();
         }
         pub(super) fn insert(&mut self, v: T) -> bool {
-            self.dirty.insert(v.clone());
+            self.mark(&v);
             self.set.insert(v)
         }
         pub(super) fn replace_all(&mut self, set: HashSet<T>) {
-            self.dirty.extend(self.set.iter().cloned());
-            self.dirty.extend(set.iter().cloned());
+            let vals: Vec<T> =
+                self.set.iter().chain(set.iter()).cloned().collect();
+            for v in &vals {
+                self.mark(v);
+            }
             self.set = set;
         }
         pub(super) fn dirty_keys(&self) -> &HashSet<T> {
@@ -697,7 +795,13 @@ mod tracked {
         for TrackedSet<T>
     {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            Ok(Self { set: HashSet::deserialize(d)?, dirty: HashSet::new(), full: true })
+            Ok(Self {
+                set: HashSet::deserialize(d)?,
+                dirty: HashSet::new(),
+                full: true,
+                merkle_dirty: HashSet::new(),
+                track_merkle: false,
+            })
         }
     }
 
@@ -710,23 +814,74 @@ mod tracked {
         vec: Vec<T>,
         dirty_from: Option<usize>,
         full: bool,
+        /// Batch 38: Merkle dirty marker, separate from the
+        /// persist one (see `TrackedMap::merkle_dirty`).
+        /// `merkle_shrunk` records that elements may have
+        /// been REMOVED (retain/drain/replace_all), so the
+        /// root path must diff the whole category against
+        /// the tree and delete stale leaves instead of only
+        /// upserting from `merkle_dirty_from`.
+        merkle_dirty_from: Option<usize>,
+        merkle_shrunk: bool,
+        track_merkle: bool,
     }
 
     impl<T> Default for TrackedVec<T> {
         fn default() -> Self {
-            Self { vec: Vec::new(), dirty_from: None, full: false }
+            Self {
+                vec: Vec::new(),
+                dirty_from: None,
+                full: false,
+                merkle_dirty_from: None,
+                merkle_shrunk: false,
+                track_merkle: false,
+            }
         }
     }
 
     impl<T> TrackedVec<T> {
         pub(super) fn clean(vec: Vec<T>) -> Self {
-            Self { vec, dirty_from: None, full: false }
+            Self {
+                vec,
+                dirty_from: None,
+                full: false,
+                merkle_dirty_from: None,
+                merkle_shrunk: false,
+                track_merkle: false,
+            }
         }
         fn mark(&mut self, i: usize) {
             self.dirty_from = Some(match self.dirty_from {
                 Some(d) => d.min(i),
                 None => i,
             });
+            if self.track_merkle {
+                self.merkle_dirty_from = Some(match self.merkle_dirty_from {
+                    Some(d) => d.min(i),
+                    None => i,
+                });
+            }
+        }
+        fn mark_shrunk(&mut self) {
+            if self.track_merkle {
+                self.merkle_shrunk = true;
+            }
+        }
+        pub(super) fn enable_merkle_tracking(&mut self) {
+            self.track_merkle = true;
+        }
+        pub(super) fn merkle_tracking(&self) -> bool {
+            self.track_merkle
+        }
+        pub(super) fn merkle_dirty_from(&self) -> Option<usize> {
+            self.merkle_dirty_from
+        }
+        pub(super) fn merkle_shrunk(&self) -> bool {
+            self.merkle_shrunk
+        }
+        pub(super) fn clear_merkle_dirty(&mut self) {
+            self.merkle_dirty_from = None;
+            self.merkle_shrunk = false;
         }
         pub(super) fn push(&mut self, v: T) {
             self.mark(self.vec.len());
@@ -741,17 +896,20 @@ mod tracked {
         pub(super) fn retain(&mut self, mut f: impl FnMut(&T) -> bool) {
             if let Some(first) = self.vec.iter().position(|v| !f(v)) {
                 self.mark(first);
+                self.mark_shrunk();
             }
             self.vec.retain(|v| f(v));
         }
         pub(super) fn replace_all(&mut self, vec: Vec<T>) {
             self.mark(0);
+            self.mark_shrunk();
             self.vec = vec;
         }
         /// Take all elements out (caller puts back a filtered
         /// vec via `replace_all` under the same lock).
         pub(super) fn drain_all(&mut self) -> Vec<T> {
             self.mark(0);
+            self.mark_shrunk();
             std::mem::take(&mut self.vec)
         }
         pub(super) fn dirty_from(&self) -> Option<usize> {
@@ -780,7 +938,14 @@ mod tracked {
     }
     impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for TrackedVec<T> {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            Ok(Self { vec: Vec::deserialize(d)?, dirty_from: None, full: true })
+            Ok(Self {
+                vec: Vec::deserialize(d)?,
+                dirty_from: None,
+                full: true,
+                merkle_dirty_from: None,
+                merkle_shrunk: false,
+                track_merkle: false,
+            })
         }
     }
 
@@ -883,9 +1048,64 @@ struct MemoryDb {
     /// `full` flag instead.
     #[serde(skip)]
     full_dirty: bool,
+    /// Batch 38: incremental Merkle tree over the canonical
+    /// entries, kept INSIDE `MemoryDb` so every clone
+    /// (ambient snapshot, op savepoint, state snapshot)
+    /// carries tree + merkle-dirty sets together and every
+    /// rollback/restore brings back the matching pair — no
+    /// invalidation hooks to forget. `Arc` copy-on-write:
+    /// snapshot clones share it for free; a root computation
+    /// that must update it while shared clones it once
+    /// (pointer bumps + hash-level memcpy). Never
+    /// serialized: after load/deserialize it is `None` and
+    /// the first root computation full-builds it.
+    #[serde(skip)]
+    merkle_tree: Option<Arc<super::merkle::IncrementalTree>>,
 }
 
 impl MemoryDb {
+    /// Batch 38: enable Merkle dirty tracking on every
+    /// collection feeding `state_merkle_entries`. Called by
+    /// the root path before it reads dirty sets / installs
+    /// a tree; idempotent.
+    fn enable_merkle_tracking(&mut self) {
+        self.accounts.enable_merkle_tracking();
+        self.module_state.enable_merkle_tracking();
+        self.validator_stakes.enable_merkle_tracking();
+        self.unbonding.enable_merkle_tracking();
+        self.slashed_evidence.enable_merkle_tracking();
+        self.governance_proposals.enable_merkle_tracking();
+        self.governance_votes.enable_merkle_tracking();
+    }
+
+    /// Batch 38 fail-closed check: an incremental tree is
+    /// only trustworthy if tracking was on for every
+    /// Merkle-relevant collection since it was built. The
+    /// root path maintains that invariant; if it is ever
+    /// violated (new construction path), the caller
+    /// full-rebuilds instead of trusting dirty sets.
+    fn merkle_tracking_complete(&self) -> bool {
+        self.accounts.merkle_tracking()
+            && self.module_state.merkle_tracking()
+            && self.validator_stakes.merkle_tracking()
+            && self.unbonding.merkle_tracking()
+            && self.slashed_evidence.merkle_tracking()
+            && self.governance_proposals.merkle_tracking()
+            && self.governance_votes.merkle_tracking()
+    }
+
+    /// Batch 38: consume the Merkle dirty markers after a
+    /// root computation has folded them into the tree.
+    /// Persist dirty sets are untouched.
+    fn clear_merkle_dirty(&mut self) {
+        self.accounts.clear_merkle_dirty();
+        self.module_state.clear_merkle_dirty();
+        self.validator_stakes.clear_merkle_dirty();
+        self.unbonding.clear_merkle_dirty();
+        self.slashed_evidence.clear_merkle_dirty();
+        self.governance_proposals.clear_merkle_dirty();
+        self.governance_votes.clear_merkle_dirty();
+    }
     /// True when persist cannot trust the dirty sets and must
     /// full encode+diff (rare: restore/migration/deserialize).
     fn needs_full_persist(&self) -> bool {
@@ -1870,6 +2090,8 @@ fn kv_load_memory_db(
         // persist is the full encode+diff that also deletes the
         // legacy col/ keys atomically.
         full_dirty: true,
+        // Batch 38: no tree after load; first root builds it.
+        merkle_tree: None,
     };
     // last_persisted empty: first persist writes every record
     // and deletes the legacy col/ keys in one atomic batch.
@@ -1970,11 +2192,13 @@ pub struct WorldState {
     merkle_cache: Arc<std::sync::Mutex<MerkleProofCache>>,
 }
 
-/// Batch 37: one cached proof tree for one root.
+/// Batch 37: one cached proof tree for one root. Batch 38:
+/// the tree is the incremental tree itself (Arc-shared with
+/// `MemoryDb`, copy-on-write on update), values retained
+/// inside it — caching costs no O(state) clone.
 struct CachedProofTree {
     root: String,
-    tree: Arc<super::merkle::MerkleTree>,
-    values: Arc<HashMap<String, Vec<u8>>>,
+    tree: Arc<super::merkle::IncrementalTree>,
     /// Approximate resident bytes (keys + values + tree
     /// hashes) for the cache byte cap.
     bytes: usize,
@@ -1986,6 +2210,13 @@ struct MerkleProofCache {
     entries: Vec<CachedProofTree>,
     hits: u64,
     misses: u64,
+    /// Batch 38 root-computation counters (measured):
+    /// full builds vs incremental updates, dirty leaves
+    /// folded in, internal nodes recomputed.
+    full_builds: u64,
+    incremental_updates: u64,
+    leaves_changed: u64,
+    nodes_recomputed: u64,
 }
 
 /// Batch 37 proof-cache bounds: a handful of recent roots
@@ -2002,10 +2233,136 @@ const MERKLE_CACHE_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// asked-for root and no cached tree exists for it — never
 /// serve a proof against a different root than asked);
 /// `Internal` is a storage/self-verification failure.
+/// Batch 38: how one root computation was served, for the
+/// measured counters in `MerkleProofCache`.
+enum MerkleRootDelta {
+    FullBuild,
+    Incremental(super::merkle::IncrementalStats),
+}
+
 #[derive(Debug)]
 pub enum ProofForRootError {
     Diverged { current: String },
     Internal(String),
+}
+
+/// Batch 38: canonical Merkle entry constructors, shared by
+/// the full entry scan (Postgres + first build) and the
+/// incremental dirty-leaf path so both literally build the
+/// same leaf bytes — equivalence is structural, and the
+/// tests additionally prove root equality after mixed
+/// mutations, rollbacks and snapshot import.
+fn merkle_scheme_entry() -> (String, Vec<u8>) {
+    // Scheme + chain/genesis binding leaf: a root from a
+    // different scheme, chain or genesis can never collide
+    // with this chain's committed hash, even over identical
+    // account/module contents.
+    (
+        "scheme".to_string(),
+        format!(
+            "{}|chain_id={}|genesis={}",
+            STATE_HASH_SCHEME,
+            crate::core::nusa_tx::active_chain_id(),
+            genesis_block_hash()
+        )
+        .into_bytes(),
+    )
+}
+
+fn merkle_account_entry(
+    addr: &str,
+    balance: &str,
+    nonce: &str,
+    sequence: i64,
+) -> (String, Vec<u8>) {
+    (
+        format!("account/{}", addr),
+        format!("{}|{}|{}", balance, nonce, sequence).into_bytes(),
+    )
+}
+
+fn merkle_module_entry(key: &str, value: &serde_json::Value) -> (String, Vec<u8>) {
+    (
+        format!("module/{}", key),
+        crate::core::module_log::canonical_json(value).into_bytes(),
+    )
+}
+
+fn merkle_validators_entry(validators: &serde_json::Value) -> (String, Vec<u8>) {
+    (
+        "validators".to_string(),
+        crate::core::module_log::canonical_json(validators).into_bytes(),
+    )
+}
+
+fn merkle_proposal_json(p: &GovernanceProposalRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": p.id, "title": p.title, "description": p.description,
+        "proposer": p.proposer, "amount": p.amount.to_string(),
+        "recipient": p.recipient, "votes_for": p.votes_for,
+        "votes_against": p.votes_against, "status": p.status,
+        "created_at": p.created_epoch,
+        "voting_ends_at": p.voting_ends_epoch,
+        "executed_at": p.executed_epoch,
+    })
+}
+
+fn merkle_proposal_entry(p: &serde_json::Value) -> (String, Vec<u8>) {
+    let id = p.get("id").and_then(|v| v.as_i64()).unwrap_or_default();
+    (
+        format!("governance/proposal/{}", id),
+        crate::core::module_log::canonical_json(p).into_bytes(),
+    )
+}
+
+fn merkle_vote_entry(
+    proposal_id: i64,
+    voter: &str,
+    vote_for: bool,
+) -> (String, Vec<u8>) {
+    (
+        format!(
+            "governance/vote/{}/{}",
+            proposal_id,
+            kv_escape_key(voter)
+        ),
+        vote_for.to_string().into_bytes(),
+    )
+}
+
+/// Batch 38: full canonical entry set from a `MemoryDb`
+/// (first incremental build / fail-closed rebuild). Same
+/// entries the pre-38 `state_merkle_entries` mem branch
+/// produced, via the shared constructors above.
+fn merkle_entries_from_db(db: &MemoryDb) -> Vec<(String, Vec<u8>)> {
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    entries.push(merkle_scheme_entry());
+    for (addr, a) in db.accounts.iter() {
+        entries.push(merkle_account_entry(
+            addr,
+            &a.balance.to_string(),
+            &a.nonce.to_string(),
+            a.sequence as i64,
+        ));
+    }
+    for (k, v) in db.module_state.iter() {
+        if LOCAL_ONLY_MODULE_STATE_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        entries.push(merkle_module_entry(k, v));
+    }
+    entries.push(merkle_validators_entry(&validators_hash_json(
+        &db.validator_stakes.values().cloned().collect::<Vec<_>>(),
+        &db.unbonding,
+        &db.slashed_evidence.iter().cloned().collect::<Vec<_>>(),
+    )));
+    for p in db.governance_proposals.iter() {
+        entries.push(merkle_proposal_entry(&merkle_proposal_json(p)));
+    }
+    for v in db.governance_votes.iter() {
+        entries.push(merkle_vote_entry(v.proposal_id, &v.voter, v.vote_for));
+    }
+    entries
 }
 
 
@@ -4677,35 +5034,303 @@ impl WorldState {
     /// rows are excluded: local claims must not look like
     /// replicated-state divergence.
     pub async fn state_merkle_root(&self) -> Result<String, String> {
+        // Batch 38: memory/KV root is incremental — only
+        // dirty leaves are re-canonicalized/re-hashed, only
+        // their parent chains recomputed (key-set changes
+        // suffix-rebuild levels from cached leaf hashes).
+        // The root is byte-identical to the full build: same
+        // scheme, same entry constructors, proven by tests.
+        if let Some((root, _tree)) = self.merkle_tree_current() {
+            return Ok(root);
+        }
+        // Postgres: no dirty tracking over SQL tables, so
+        // the full entry scan remains (honest limit; the
+        // default KV backend is incremental). The built
+        // tree is still cached for O(log n) proofs.
         let entries = self.state_merkle_entries().await?;
-        let tree = super::merkle::MerkleTree::build(&entries);
+        let tree = super::merkle::IncrementalTree::build(&entries);
         let root = format!("0x{}", tree.root_hex());
-        // Batch 37: the tree is already built — cache it under
-        // its root so the first light-client proof for the
-        // block this hash commits to is O(log n), not another
-        // O(state) rebuild. Keyed by root and only served for
-        // that exact root, so caching a speculative root is
-        // harmless: it is served only if that root becomes
-        // the committed tip root.
-        self.cache_proof_tree(&root, tree, entries);
+        self.record_merkle_full_build();
+        self.cache_proof_tree(&root, Arc::new(tree));
         Ok(root)
     }
 
+    /// Batch 38: bring the in-`MemoryDb` incremental tree
+    /// up to date and return `(root, tree)`. `None` on
+    /// Postgres. Synchronous: the whole update runs under
+    /// the live db lock, so it is atomic against mutations
+    /// (every mutation takes that lock) and the tree always
+    /// corresponds to a consistent state — the same
+    /// guarantee the old entry snapshot under the lock gave,
+    /// with lock hold time now O(dirty) instead of
+    /// O(state) cloning. Lock order: db lock is released
+    /// before the proof-cache lock is taken (stats/cache in
+    /// the caller), so no inversion with admission mirrors
+    /// (ambient -> op-snapshots -> live; this takes live
+    /// only).
+    fn merkle_tree_current(
+        &self,
+    ) -> Option<(String, Arc<super::merkle::IncrementalTree>)> {
+        let db_arc = self.mem()?;
+        let (root, tree, delta) = {
+            let mut db = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let tracking_was_complete = db.merkle_tracking_complete();
+            db.enable_merkle_tracking();
+            if db.merkle_tree.is_none() || !tracking_was_complete {
+                // First root after boot/load/deserialize, or
+                // fail-closed rebuild if the tracking
+                // invariant was ever violated.
+                let entries = merkle_entries_from_db(&db);
+                let tree = Arc::new(super::merkle::IncrementalTree::build(
+                    &entries,
+                ));
+                let root = format!("0x{}", tree.root_hex());
+                db.merkle_tree = Some(tree.clone());
+                db.clear_merkle_dirty();
+                (root, tree, MerkleRootDelta::FullBuild)
+            } else {
+                let tree_arc = db.merkle_tree.clone().unwrap();
+                let mut updates: std::collections::BTreeMap<
+                    String,
+                    Option<Vec<u8>>,
+                > = std::collections::BTreeMap::new();
+                // Accounts: dirty key present = upsert,
+                // absent = tombstone delete.
+                for addr in db.accounts.merkle_dirty_keys() {
+                    let (key, value) = match db.accounts.get(addr) {
+                        Some(a) => {
+                            let (k, v) = merkle_account_entry(
+                                addr,
+                                &a.balance.to_string(),
+                                &a.nonce.to_string(),
+                                a.sequence as i64,
+                            );
+                            (k, Some(v))
+                        }
+                        None => (format!("account/{}", addr), None),
+                    };
+                    updates.insert(key, value);
+                }
+                // Module snapshots (local-only keys never
+                // enter the tree).
+                for key in db.module_state.merkle_dirty_keys() {
+                    if LOCAL_ONLY_MODULE_STATE_KEYS.contains(&key.as_str()) {
+                        continue;
+                    }
+                    let (k, value) = match db.module_state.get(key) {
+                        Some(v) => {
+                            let (k, v) = merkle_module_entry(key, v);
+                            (k, Some(v))
+                        }
+                        None => (format!("module/{}", key), None),
+                    };
+                    updates.insert(k, value);
+                }
+                // Validator set is one leaf.
+                if !db.validator_stakes.merkle_dirty_keys().is_empty()
+                    || db.unbonding.merkle_dirty_from().is_some()
+                    || !db.slashed_evidence.merkle_dirty_keys().is_empty()
+                {
+                    let (k, v) = merkle_validators_entry(
+                        &validators_hash_json(
+                            &db.validator_stakes
+                                .values()
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                            &db.unbonding,
+                            &db.slashed_evidence
+                                .iter()
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        ),
+                    );
+                    updates.insert(k, Some(v));
+                }
+                // Governance proposals: append-only dirty
+                // upserts the tail; shrink/replace (or an
+                // iter_mut tally update marking from 0)
+                // diffs the whole category so stale leaves
+                // are deleted, never resurrected. Proposal
+                // count is small; unchanged leaves are
+                // skipped by value comparison in
+                // apply_updates.
+                if db.governance_proposals.merkle_shrunk()
+                    || db.governance_proposals.merkle_dirty_from()
+                        == Some(0)
+                {
+                    let current: Vec<(String, Vec<u8>)> = db
+                        .governance_proposals
+                        .iter()
+                        .map(|p| {
+                            merkle_proposal_entry(&merkle_proposal_json(p))
+                        })
+                        .collect();
+                    let current_keys: HashSet<&str> =
+                        current.iter().map(|(k, _)| k.as_str()).collect();
+                    for key in
+                        tree_arc.keys_with_prefix("governance/proposal/")
+                    {
+                        if !current_keys.contains(key.as_str()) {
+                            updates.insert(key, None);
+                        }
+                    }
+                    for (k, v) in current {
+                        updates.insert(k, Some(v));
+                    }
+                } else if let Some(from) =
+                    db.governance_proposals.merkle_dirty_from()
+                {
+                    for p in db
+                        .governance_proposals
+                        .iter()
+                        .skip(from.min(db.governance_proposals.len()))
+                    {
+                        let (k, v) =
+                            merkle_proposal_entry(&merkle_proposal_json(p));
+                        updates.insert(k, Some(v));
+                    }
+                }
+                // Governance votes: same category logic.
+                if db.governance_votes.merkle_shrunk()
+                    || db.governance_votes.merkle_dirty_from() == Some(0)
+                {
+                    let current: Vec<(String, Vec<u8>)> = db
+                        .governance_votes
+                        .iter()
+                        .map(|v| {
+                            merkle_vote_entry(
+                                v.proposal_id,
+                                &v.voter,
+                                v.vote_for,
+                            )
+                        })
+                        .collect();
+                    let current_keys: HashSet<&str> =
+                        current.iter().map(|(k, _)| k.as_str()).collect();
+                    for key in tree_arc.keys_with_prefix("governance/vote/")
+                    {
+                        if !current_keys.contains(key.as_str()) {
+                            updates.insert(key, None);
+                        }
+                    }
+                    for (k, v) in current {
+                        updates.insert(k, Some(v));
+                    }
+                } else if let Some(from) =
+                    db.governance_votes.merkle_dirty_from()
+                {
+                    for v in db
+                        .governance_votes
+                        .iter()
+                        .skip(from.min(db.governance_votes.len()))
+                    {
+                        let (k, val) = merkle_vote_entry(
+                            v.proposal_id,
+                            &v.voter,
+                            v.vote_for,
+                        );
+                        updates.insert(k, Some(val));
+                    }
+                }
+                // Scheme leaf: env-bound (chain/genesis);
+                // checked every root, upserted only on change
+                // (apply_updates hash-compares when values
+                // were dropped for size).
+                let (scheme_key, scheme_value) = merkle_scheme_entry();
+                if tree_arc.value(&scheme_key) != Some(scheme_value.as_slice())
+                {
+                    updates.insert(scheme_key, Some(scheme_value));
+                }
+
+                if updates.is_empty() {
+                    let root = format!("0x{}", tree_arc.root_hex());
+                    db.clear_merkle_dirty();
+                    (
+                        root,
+                        tree_arc,
+                        MerkleRootDelta::Incremental(
+                            super::merkle::IncrementalStats::default(),
+                        ),
+                    )
+                } else {
+                    // Copy-on-write: if an ambient/op snapshot
+                    // or the proof cache shares this tree,
+                    // clone it (pointer bumps + hash memcpy)
+                    // so the shared copy keeps serving its
+                    // own root / rollback state.
+                    let arc = db.merkle_tree.as_mut().unwrap();
+                    let stats = Arc::make_mut(arc)
+                        .apply_updates(updates.into_iter().collect());
+                    let tree = arc.clone();
+                    let root = format!("0x{}", tree.root_hex());
+                    db.clear_merkle_dirty();
+                    (root, tree, MerkleRootDelta::Incremental(stats))
+                }
+            }
+        };
+        // Stats + proof cache after releasing the db lock.
+        {
+            let mut cache = self
+                .merkle_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match delta {
+                MerkleRootDelta::FullBuild => cache.full_builds += 1,
+                MerkleRootDelta::Incremental(stats) => {
+                    cache.incremental_updates += 1;
+                    cache.leaves_changed += stats.leaves_changed as u64;
+                    cache.nodes_recomputed +=
+                        stats.nodes_recomputed as u64;
+                }
+            }
+        }
+        // Batch 37 semantics kept: cache under its root so
+        // the first proof for the committed tip is O(log n);
+        // keyed by exact root, speculative trees are never
+        // served for a different root.
+        self.cache_proof_tree(&root, tree.clone());
+        Some((root, tree))
+    }
+
+    fn record_merkle_full_build(&self) {
+        self.merkle_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .full_builds += 1;
+    }
+
+    /// Batch 38 measured root counters:
+    /// `(full_builds, incremental_updates, leaves_changed,
+    /// nodes_recomputed)`. A healthy block path shows one
+    /// full build at boot then incremental updates with
+    /// leaves/nodes proportional to the block's dirty set,
+    /// not to state size.
+    pub fn merkle_root_stats(&self) -> (u64, u64, u64, u64) {
+        let cache = self
+            .merkle_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            cache.full_builds,
+            cache.incremental_updates,
+            cache.leaves_changed,
+            cache.nodes_recomputed,
+        )
+    }
+
     /// Batch 37: insert (or refresh) one proof tree in the
-    /// per-root cache, enforcing entry/byte caps. Oversized
-    /// states are not cached; proofs for them rebuild.
+    /// per-root cache, enforcing entry/byte caps. Trees
+    /// whose values were dropped for size are not cached;
+    /// proofs for them rebuild (batch-37 oversized rule).
     fn cache_proof_tree(
         &self,
         root: &str,
-        tree: super::merkle::MerkleTree,
-        entries: Vec<(String, Vec<u8>)>,
+        tree: Arc<super::merkle::IncrementalTree>,
     ) {
-        // Consume the entries (no extra O(state) clone on the
-        // hash path); last wins, matching MerkleTree::build.
-        let values: HashMap<String, Vec<u8>> = entries.into_iter().collect();
-        let mut bytes: usize = values.iter().map(|(k, v)| k.len() + v.len()).sum();
-        // Tree hashes: ~2 hashes per leaf.
-        bytes += values.len().saturating_mul(64);
+        if !tree.has_values() {
+            return;
+        }
+        let bytes = tree.approx_bytes();
         if bytes > MERKLE_CACHE_MAX_ENTRY_BYTES {
             return;
         }
@@ -4718,8 +5343,7 @@ impl WorldState {
             0,
             CachedProofTree {
                 root: root.to_string(),
-                tree: Arc::new(tree),
-                values: Arc::new(values),
+                tree,
                 bytes,
             },
         );
@@ -4733,12 +5357,12 @@ impl WorldState {
         }
     }
 
-    /// Batch 37: cached tree+values for exactly this root, if
+    /// Batch 37: cached tree for exactly this root, if
     /// present (refreshes LRU order, counts the hit/miss).
     fn cached_proof_tree(
         &self,
         root: &str,
-    ) -> Option<(Arc<super::merkle::MerkleTree>, Arc<HashMap<String, Vec<u8>>>)> {
+    ) -> Option<Arc<super::merkle::IncrementalTree>> {
         let mut cache = self
             .merkle_cache
             .lock()
@@ -4747,7 +5371,7 @@ impl WorldState {
             Some(pos) => {
                 cache.hits += 1;
                 let entry = cache.entries.remove(pos);
-                let out = (entry.tree.clone(), entry.values.clone());
+                let out = entry.tree.clone();
                 cache.entries.insert(0, entry);
                 Some(out)
             }
@@ -4775,49 +5399,81 @@ impl WorldState {
     /// state scan — and still correct after local state has
     /// moved past that root, because the proof verifies
     /// against the root it was built for, which is the root
-    /// the caller asked to anchor to. Cache miss: build from
-    /// current state once; if the current root is not the
-    /// asked-for root, `Err(Diverged)` (fail-closed, the
-    /// batch-36 409 semantics) and nothing is served or
-    /// cached under the asked-for root. `Ok(None)` = key
-    /// absent at that root. Self-verifies before returning,
-    /// cache hit or not.
+    /// the caller asked to anchor to. Cache miss: bring the
+    /// current tree up to date (batch 38: incrementally on
+    /// memory/KV); if the current root is not the asked-for
+    /// root, `Err(Diverged)` (fail-closed, the batch-36 409
+    /// semantics) and nothing is served or cached under the
+    /// asked-for root. `Ok(None)` = key absent at that
+    /// root. Self-verifies before returning, cache hit or
+    /// not.
     pub async fn state_merkle_proof_for_root(
         &self,
         root: &str,
         key: &str,
     ) -> Result<Option<(Vec<u8>, super::merkle::InclusionProof)>, ProofForRootError> {
-        if let Some((tree, values)) = self.cached_proof_tree(root) {
-            return Self::proof_from_tree(&tree, &values, key)
+        if let Some(tree) = self.cached_proof_tree(root) {
+            return Self::proof_from_tree(&tree, key)
                 .map_err(ProofForRootError::Internal);
+        }
+        if let Some((current, tree)) = self.merkle_tree_current() {
+            if current != root {
+                return Err(ProofForRootError::Diverged { current });
+            }
+            if tree.has_values() {
+                return Self::proof_from_tree(&tree, key)
+                    .map_err(ProofForRootError::Internal);
+            }
+            // Oversized state (values dropped): fall through
+            // to the full-entry rebuild below.
         }
         let entries = self
             .state_merkle_entries()
             .await
             .map_err(ProofForRootError::Internal)?;
-        let tree = super::merkle::MerkleTree::build(&entries);
+        let tree = super::merkle::IncrementalTree::build(&entries);
         let current = format!("0x{}", tree.root_hex());
         if current != root {
             return Err(ProofForRootError::Diverged { current });
         }
-        let values: HashMap<String, Vec<u8>> = entries.iter().cloned().collect();
-        let out = Self::proof_from_tree(&tree, &values, key)
+        let out = Self::proof_from_entries(&entries, &tree, key)
             .map_err(ProofForRootError::Internal)?;
-        self.cache_proof_tree(root, tree, entries);
+        self.cache_proof_tree(root, Arc::new(tree));
         Ok(out)
     }
 
     fn proof_from_tree(
-        tree: &super::merkle::MerkleTree,
-        values: &HashMap<String, Vec<u8>>,
+        tree: &super::merkle::IncrementalTree,
         key: &str,
     ) -> Result<Option<(Vec<u8>, super::merkle::InclusionProof)>, String> {
         let Some(proof) = tree.proof(key) else {
             return Ok(None);
         };
-        let value = values
-            .get(key)
-            .cloned()
+        let value = tree
+            .value(key)
+            .map(|v| v.to_vec())
+            .ok_or_else(|| "merkle proof value not retained".to_string())?;
+        if !super::merkle::verify_proof(&tree.root(), key, &value, &proof) {
+            return Err("merkle proof self-verification failed".to_string());
+        }
+        Ok(Some((value, proof)))
+    }
+
+    /// Proof + value from a full entry scan (oversized
+    /// states whose tree dropped values, Postgres path).
+    fn proof_from_entries(
+        entries: &[(String, Vec<u8>)],
+        tree: &super::merkle::IncrementalTree,
+        key: &str,
+    ) -> Result<Option<(Vec<u8>, super::merkle::InclusionProof)>, String> {
+        let Some(proof) = tree.proof(key) else {
+            return Ok(None);
+        };
+        let value = entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
             .ok_or_else(|| "merkle proof key vanished from entries".to_string())?;
         if !super::merkle::verify_proof(&tree.root(), key, &value, &proof) {
             return Err("merkle proof self-verification failed".to_string());
@@ -4835,8 +5491,11 @@ impl WorldState {
         &self,
         key: &str,
     ) -> Result<Option<super::merkle::InclusionProof>, String> {
+        if let Some((_root, tree)) = self.merkle_tree_current() {
+            return Ok(tree.proof(key));
+        }
         let entries = self.state_merkle_entries().await?;
-        Ok(super::merkle::MerkleTree::build(&entries).proof(key))
+        Ok(super::merkle::IncrementalTree::build(&entries).proof(key))
     }
 
     /// Batch 36: inclusion proof WITH the committed value and
@@ -4851,70 +5510,45 @@ impl WorldState {
     /// `module_state_hash`) so callers can check the current
     /// root against the committed tip hash before deciding
     /// absent-key vs diverged-state; the pair is `None` iff
-    /// the key is absent.
+    /// the key is absent. Batch 38: on memory/KV the tree
+    /// is the incremental one, updated atomically under the
+    /// db lock, so root+value+proof are one snapshot.
     pub async fn state_merkle_proof_with_value(
         &self,
         key: &str,
     ) -> Result<(String, Option<(Vec<u8>, super::merkle::InclusionProof)>), String> {
+        if let Some((root, tree)) = self.merkle_tree_current() {
+            if tree.has_values() {
+                let found = Self::proof_from_tree(&tree, key)?;
+                return Ok((root, found));
+            }
+            // Oversized: full-entry fallback below.
+        }
         let entries = self.state_merkle_entries().await?;
-        let tree = super::merkle::MerkleTree::build(&entries);
+        let tree = super::merkle::IncrementalTree::build(&entries);
         let root = format!("0x{}", tree.root_hex());
-        let values: HashMap<String, Vec<u8>> = entries.iter().cloned().collect();
-        let found = Self::proof_from_tree(&tree, &values, key)?;
-        self.cache_proof_tree(&root, tree, entries);
+        let found = Self::proof_from_entries(&entries, &tree, key)?;
+        self.cache_proof_tree(&root, Arc::new(tree));
         Ok((root, found))
     }
 
     async fn state_merkle_entries(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
-        // Component tuples shared by both backends so the entry
-        // construction below is literally one code path.
-        let (snapshots, proposals, votes, accounts, validators);
+        // Batch 38: memory/KV full scan shares the entry
+        // constructors with the incremental path
+        // (`merkle_entries_from_db`); Postgres keeps its SQL
+        // scan below and the same constructors for assembly,
+        // so both backends commit to the identical root.
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
-            snapshots = db
-                .module_state
-                .iter()
-                .filter(|(k, _)| !LOCAL_ONLY_MODULE_STATE_KEYS.contains(&k.as_str()))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<Vec<_>>();
-            accounts = db
-                .accounts
-                .iter()
-                .map(|(addr, a)| {
-                    (
-                        addr.clone(),
-                        a.balance.to_string(),
-                        a.nonce.to_string(),
-                        a.sequence as i64,
-                    )
-                })
-                .collect::<Vec<_>>();
-            validators = validators_hash_json(
-                &db.validator_stakes.values().cloned().collect::<Vec<_>>(),
-                &db.unbonding,
-                &db.slashed_evidence.iter().cloned().collect::<Vec<_>>(),
-            );
-            proposals = db
-                .governance_proposals
-                .iter()
-                .map(|p| {
-                    serde_json::json!({
-                        "id": p.id, "title": p.title, "description": p.description,
-                        "proposer": p.proposer, "amount": p.amount.to_string(),
-                        "recipient": p.recipient, "votes_for": p.votes_for,
-                        "votes_against": p.votes_against, "status": p.status,
-                        "created_at": p.created_epoch,
-                        "voting_ends_at": p.voting_ends_epoch,
-                        "executed_at": p.executed_epoch,
-                    })
-                })
-                .collect::<Vec<_>>();
-            votes = db
-                .governance_votes
-                .iter()
-                .map(|v| (v.proposal_id, v.voter.clone(), v.vote_for))
-                .collect::<Vec<_>>();
-        } else {
+            return Ok(merkle_entries_from_db(&db));
+        }
+        let snapshots: Vec<(String, serde_json::Value)>;
+        let proposals: Vec<serde_json::Value>;
+        let votes: Vec<(i64, String, bool)>;
+        let accounts: Vec<(String, String, String, i64)>;
+        let validators: serde_json::Value;
+        {
+
             let mut snaps: Vec<(String, serde_json::Value)> = sqlx::query_as(
                 "SELECT module, state FROM module_state ORDER BY module COLLATE \"C\" ASC",
             )
@@ -4999,52 +5633,19 @@ impl WorldState {
             validators = validators_hash_json(&stakes, &unbonding, &evidence);
         }
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-        // Scheme + chain/genesis binding leaf: a root from a
-        // different scheme, chain or genesis can never collide
-        // with this chain's committed hash, even over identical
-        // account/module contents.
-        entries.push((
-            "scheme".to_string(),
-            format!(
-                "{}|chain_id={}|genesis={}",
-                STATE_HASH_SCHEME,
-                crate::core::nusa_tx::active_chain_id(),
-                genesis_block_hash()
-            )
-            .into_bytes(),
-        ));
+        entries.push(merkle_scheme_entry());
         for (addr, balance, nonce, sequence) in &accounts {
-            entries.push((
-                format!("account/{}", addr),
-                format!("{}|{}|{}", balance, nonce, sequence).into_bytes(),
-            ));
+            entries.push(merkle_account_entry(addr, balance, nonce, *sequence));
         }
         for (k, v) in &snapshots {
-            entries.push((
-                format!("module/{}", k),
-                crate::core::module_log::canonical_json(v).into_bytes(),
-            ));
+            entries.push(merkle_module_entry(k, v));
         }
-        entries.push((
-            "validators".to_string(),
-            crate::core::module_log::canonical_json(&validators).into_bytes(),
-        ));
+        entries.push(merkle_validators_entry(&validators));
         for p in &proposals {
-            let id = p.get("id").and_then(|v| v.as_i64()).unwrap_or_default();
-            entries.push((
-                format!("governance/proposal/{}", id),
-                crate::core::module_log::canonical_json(p).into_bytes(),
-            ));
+            entries.push(merkle_proposal_entry(p));
         }
         for (proposal_id, voter, vote_for) in &votes {
-            entries.push((
-                format!(
-                    "governance/vote/{}/{}",
-                    proposal_id,
-                    kv_escape_key(voter)
-                ),
-                vote_for.to_string().into_bytes(),
-            ));
+            entries.push(merkle_vote_entry(*proposal_id, voter, *vote_for));
         }
         Ok(entries)
     }
@@ -7668,8 +8269,12 @@ impl WorldState {
             .fetch_all_on(self)
             .await
             .map_err(|e| format!("list_validator_stakes: {}", e))?;
-        Ok(rows
-            .into_iter()
+        // Batch 38 fail-closed: an unparseable stake is
+        // corrupt state, not a zero stake — silently
+        // zeroing it would derive a wrong epoch set and a
+        // wrong committed validators leaf vs memory/KV
+        // nodes. Surface the error; callers abort/retry.
+        rows.into_iter()
             .map(
                 |(
                     validator,
@@ -7682,9 +8287,15 @@ impl WorldState {
                     signed_blocks_window,
                     missed_blocks_window,
                 )| {
-                    ValidatorStake {
-                        validator,
-                        stake: stake.parse().unwrap_or(0),
+                    Ok(ValidatorStake {
+                        validator: validator.clone(),
+                        stake: stake.parse().map_err(|_| {
+                            format!(
+                                "list_validator_stakes: unparseable stake \
+                                 for {}: {:?}",
+                                validator, stake
+                            )
+                        })?,
                         status,
                         updated_height: updated_height.max(0) as u64,
                         suspended_at_height: suspended_at_height
@@ -7693,10 +8304,10 @@ impl WorldState {
                         jailed_at_height: jailed_at_height.map(|h| h.max(0) as u64),
                         signed_blocks_window: signed_blocks_window.max(0) as u64,
                         missed_blocks_window: missed_blocks_window.max(0) as u64,
-                    }
+                    })
                 },
             )
-            .collect())
+            .collect()
     }
 
     pub async fn get_validator_stake(
@@ -7722,15 +8333,22 @@ impl WorldState {
         .fetch_all_on(self)
         .await
         .map_err(|e| format!("list_unbonding: {}", e))?;
-        Ok(rows
-            .into_iter()
-            .map(|(validator, amount, release_height, slashed)| UnbondingEntry {
-                validator,
-                amount: amount.parse().unwrap_or(0),
-                release_height: release_height.max(0) as u64,
-                slashed,
+        // Batch 38 fail-closed: see list_validator_stakes.
+        rows.into_iter()
+            .map(|(validator, amount, release_height, slashed)| {
+                Ok(UnbondingEntry {
+                    amount: amount.parse().map_err(|_| {
+                        format!(
+                            "list_unbonding: unparseable amount for {}: {:?}",
+                            validator, amount
+                        )
+                    })?,
+                    validator,
+                    release_height: release_height.max(0) as u64,
+                    slashed,
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// Debit `amount` from the validator's account into locked stake.
@@ -11391,5 +12009,351 @@ mod batch37_tests {
             }
             tokio::task::yield_now().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod batch38_tests {
+    use super::*;
+
+    /// Full-build root over the canonical entry scan — the
+    /// pre-batch-38 computation, kept as the equivalence
+    /// oracle for the incremental path.
+    async fn full_root(state: &WorldState) -> String {
+        let entries = state.state_merkle_entries().await.unwrap();
+        format!(
+            "0x{}",
+            super::super::merkle::MerkleTree::build(&entries).root_hex()
+        )
+    }
+
+    async fn assert_root_equivalent(state: &WorldState) -> String {
+        let incremental = state.state_merkle_root().await.unwrap();
+        assert_eq!(incremental, full_root(state).await);
+        incremental
+    }
+
+    #[tokio::test]
+    async fn incremental_root_equivalent_over_mixed_mutations() {
+        let state = WorldState::new_in_memory();
+        for i in 0..200 {
+            state
+                .create_account(format!("nusa1acct{:04}", i), 1_000 + i as u128)
+                .await;
+        }
+        state
+            .save_module_state("token", &serde_json::json!({"supply": "200"}))
+            .await
+            .unwrap();
+        let root0 = assert_root_equivalent(&state).await;
+        let (full, incr, _, _) = state.merkle_root_stats();
+        assert_eq!((full, incr), (1, 0), "first root full-builds once");
+
+        // Value-only changes: balances + module snapshot.
+        state.set_balance("nusa1acct0001", 42).await;
+        state.set_balance("nusa1acct0199", 43).await;
+        state
+            .save_module_state("token", &serde_json::json!({"supply": "201"}))
+            .await
+            .unwrap();
+        let root1 = assert_root_equivalent(&state).await;
+        assert_ne!(root1, root0);
+        let (full, incr, leaves, nodes) = state.merkle_root_stats();
+        assert_eq!(full, 1, "no second full build");
+        assert_eq!(incr, 1);
+        assert_eq!(leaves, 3, "exactly the dirty leaves");
+        assert!(nodes <= 3 * 9, "O(dirty log n) nodes, got {nodes}");
+
+        // Local-only module row must not move the root.
+        state
+            .save_module_state(
+                WASM_STORAGE_STATE_KEY,
+                &serde_json::json!({"local": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(assert_root_equivalent(&state).await, root1);
+
+        // Key-set changes: new account + new module.
+        state.create_account("nusa1newcomer".to_string(), 7).await;
+        state
+            .save_module_state("dex", &serde_json::json!({"pairs": []}))
+            .await
+            .unwrap();
+        assert_root_equivalent(&state).await;
+
+        // Validator stake + unstake (validators leaf +
+        // account leaf + unbonding).
+        state
+            .validator_stake_apply("nusa1acct0002", 500, 10)
+            .await
+            .unwrap();
+        assert_root_equivalent(&state).await;
+        state
+            .validator_unstake_apply("nusa1acct0002", 200, 11, 100)
+            .await
+            .unwrap();
+        assert_root_equivalent(&state).await;
+
+        // Governance: proposal insert, vote (tally iter_mut
+        // marks proposals from 0 -> category diff), status
+        // transition, second proposal + vote.
+        let p = state
+            .governance_insert_proposal(
+                "t", "d", "nusa1acct0003", 100, None, 1_000, 2_000,
+            )
+            .await
+            .unwrap();
+        assert_root_equivalent(&state).await;
+        state
+            .governance_record_vote(p.id, "nusa1acct0004", true, 1_500)
+            .await
+            .unwrap();
+        assert_root_equivalent(&state).await;
+        assert!(state
+            .governance_transition_status(p.id, "active", "passed")
+            .await
+            .unwrap());
+        assert_root_equivalent(&state).await;
+        let p2 = state
+            .governance_insert_proposal(
+                "t2", "d2", "nusa1acct0005", 50, None, 1_000, 2_000,
+            )
+            .await
+            .unwrap();
+        state
+            .governance_record_vote(p2.id, "nusa1acct0004", false, 1_500)
+            .await
+            .unwrap();
+        assert_root_equivalent(&state).await;
+
+        // No-change root: incremental, zero leaves/nodes.
+        let (_, _, leaves_before, nodes_before) = state.merkle_root_stats();
+        assert_root_equivalent(&state).await;
+        let (full, _, leaves, nodes) = state.merkle_root_stats();
+        assert_eq!(full, 1);
+        assert_eq!(leaves, leaves_before);
+        assert_eq!(nodes, nodes_before);
+    }
+
+    #[tokio::test]
+    async fn incremental_root_survives_ambient_and_op_rollback() {
+        let state = WorldState::new_in_memory();
+        for i in 0..50 {
+            state
+                .create_account(format!("nusa1acct{:04}", i), 500)
+                .await;
+        }
+        let committed = assert_root_equivalent(&state).await;
+
+        // Speculative ambient tx: mutate + compute root
+        // inside, then roll back. The restored db carries
+        // the pre-tx tree + dirty sets, so the next root is
+        // the committed root again — incrementally.
+        state.begin_ambient_tx().await.unwrap();
+        state.set_balance("nusa1acct0001", 1).await;
+        state.create_account("nusa1speculative".to_string(), 9).await;
+        let speculative = state.state_merkle_root().await.unwrap();
+        assert_ne!(speculative, committed);
+        assert_eq!(speculative, full_root(&state).await);
+        state.rollback_ambient_tx().await.unwrap();
+        assert_eq!(assert_root_equivalent(&state).await, committed);
+
+        // Commit path: same mutations, committed.
+        state.begin_ambient_tx().await.unwrap();
+        state.set_balance("nusa1acct0001", 1).await;
+        state.create_account("nusa1speculative".to_string(), 9).await;
+        assert_eq!(state.state_merkle_root().await.unwrap(), speculative);
+        state.commit_ambient_tx().await.unwrap();
+        assert_eq!(assert_root_equivalent(&state).await, speculative);
+
+        // Op savepoint rollback restores tree+dirty pair too.
+        let sp = state.begin_op_savepoint().await.unwrap();
+        state.set_balance("nusa1acct0002", 2).await;
+        assert_ne!(state.state_merkle_root().await.unwrap(), speculative);
+        state.rollback_op_savepoint(sp).await.unwrap();
+        assert_eq!(assert_root_equivalent(&state).await, speculative);
+        let (full, _, _, _) = state.merkle_root_stats();
+        assert_eq!(full, 1, "rollbacks never force a full rebuild");
+    }
+
+    #[tokio::test]
+    async fn incremental_root_after_snapshot_import_and_kv_restart() {
+        // Source with governance + validators + modules.
+        let src = WorldState::new_in_memory();
+        for i in 0..30 {
+            src.create_account(format!("nusa1acct{:04}", i), 900)
+                .await;
+        }
+        src.save_module_state("token", &serde_json::json!({"s": 1}))
+            .await
+            .unwrap();
+        src.validator_stake_apply("nusa1acct0001", 300, 5)
+            .await
+            .unwrap();
+        let p = src
+            .governance_insert_proposal("t", "d", "nusa1acct0002", 10, None, 100, 200)
+            .await
+            .unwrap();
+        src.governance_record_vote(p.id, "nusa1acct0003", true, 150)
+            .await
+            .unwrap();
+        src.insert_block(1, "0xblock1", &genesis_block_hash(), 1_700_000_000, 0)
+            .await
+            .unwrap();
+        let src_root = assert_root_equivalent(&src).await;
+        let snap = src.export_state_snapshot(Vec::new()).await.unwrap();
+
+        // Import into a state that already has a DIFFERENT
+        // incremental tree built: replace_all tombstones +
+        // category diffs must delete every stale leaf.
+        let dst = WorldState::new_in_memory();
+        dst.create_account("nusa1stale".to_string(), 1).await;
+        dst.save_module_state("stalemod", &serde_json::json!({"x": 1}))
+            .await
+            .unwrap();
+        let stale_p = dst
+            .governance_insert_proposal("stale", "d", "nusa1stale", 1, None, 100, 200)
+            .await
+            .unwrap();
+        dst.governance_record_vote(stale_p.id, "nusa1stale", true, 150)
+            .await
+            .unwrap();
+        assert_root_equivalent(&dst).await;
+        let imported = dst.import_state_snapshot(&snap).await.unwrap();
+        assert_eq!(imported, src_root);
+        assert_eq!(assert_root_equivalent(&dst).await, src_root);
+        // Stale leaves are gone from proofs too.
+        assert!(dst
+            .state_merkle_proof("account/nusa1stale")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(dst
+            .state_merkle_proof("module/stalemod")
+            .await
+            .unwrap()
+            .is_none());
+
+        // KV restart: tree is not persisted; first root
+        // after reopen full-builds to the identical root,
+        // then incremental resumes.
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "nusa-batch38-{}-{}.redb",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let kv = WorldState::new_kv(&path).await.unwrap();
+            kv.create_account("nusa1alice".to_string(), 100).await;
+            kv.create_account("nusa1bob".to_string(), 200).await;
+            assert_root_equivalent(&kv).await;
+            kv.persist_kv().await.unwrap();
+        }
+        let kv = WorldState::new_kv(&path).await.unwrap();
+        let reopened = assert_root_equivalent(&kv).await;
+        let (full, _, _, _) = kv.merkle_root_stats();
+        assert_eq!(full, 1, "one full build after restart");
+        kv.set_balance("nusa1alice", 101).await;
+        assert_ne!(assert_root_equivalent(&kv).await, reopened);
+        let (full, incr, leaves, _) = kv.merkle_root_stats();
+        assert_eq!((full, incr, leaves), (1, 1, 1));
+        drop(kv);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn incremental_proof_paths_match_full_build() {
+        let state = WorldState::new_in_memory();
+        for i in 0..64 {
+            state
+                .create_account(format!("nusa1acct{:04}", i), 100 + i as u128)
+                .await;
+        }
+        let committed = assert_root_equivalent(&state).await;
+        // Proof with value from the incremental tree.
+        let (root, found) = state
+            .state_merkle_proof_with_value("account/nusa1acct0007")
+            .await
+            .unwrap();
+        assert_eq!(root, committed);
+        let (value, proof) = found.unwrap();
+        let root_bytes: [u8; 32] =
+            hex::decode(committed.strip_prefix("0x").unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+        assert!(super::super::merkle::verify_proof(
+            &root_bytes,
+            "account/nusa1acct0007",
+            &value,
+            &proof
+        ));
+        // Move state past the committed root; proof for the
+        // committed root still serves the committed value
+        // from the cached tree (batch-37 semantics).
+        state.set_balance("nusa1acct0007", 999).await;
+        let (value2, proof2) = state
+            .state_merkle_proof_for_root(&committed, "account/nusa1acct0007")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(value2, value);
+        assert!(super::super::merkle::verify_proof(
+            &root_bytes,
+            "account/nusa1acct0007",
+            &value2,
+            &proof2
+        ));
+        // New root reflects the change and equals full build.
+        assert_ne!(assert_root_equivalent(&state).await, committed);
+    }
+
+    /// Batch 38 honest measurement (ignored; run with
+    /// `--release -- --ignored --nocapture`): full root
+    /// build vs incremental dirty-leaf update at 50k
+    /// accounts. Prints timings; asserts only equivalence.
+    #[tokio::test]
+    #[ignore]
+    async fn bench_incremental_root_50k_accounts() {
+        let state = WorldState::new_in_memory();
+        for i in 0..50_000 {
+            state
+                .create_account(format!("nusa1acct{:06}", i), 1_000_000)
+                .await;
+        }
+        state
+            .save_module_state(
+                "token",
+                &serde_json::json!({"supply": "50000000000", "holders": 50000}),
+            )
+            .await
+            .unwrap();
+        let t = std::time::Instant::now();
+        let root = state.state_merkle_root().await.unwrap();
+        println!("full build 50k accounts: {:?}", t.elapsed());
+        assert_eq!(root, full_root(&state).await);
+        // 10 dirty accounts (value-only).
+        for i in 0..10 {
+            state
+                .set_balance(&format!("nusa1acct{:06}", i * 4999), 42)
+                .await;
+        }
+        let t = std::time::Instant::now();
+        let root2 = state.state_merkle_root().await.unwrap();
+        println!("incremental 10 dirty / 50k: {:?}", t.elapsed());
+        assert_eq!(root2, full_root(&state).await);
+        println!("stats: {:?}", state.merkle_root_stats());
+        // 1 new account (key-set change, suffix rebuild).
+        state.create_account("nusa1zzzznew".to_string(), 1).await;
+        let t = std::time::Instant::now();
+        let root3 = state.state_merkle_root().await.unwrap();
+        println!("incremental 1 insert / 50k: {:?}", t.elapsed());
+        assert_eq!(root3, full_root(&state).await);
+        println!("stats: {:?}", state.merkle_root_stats());
     }
 }
