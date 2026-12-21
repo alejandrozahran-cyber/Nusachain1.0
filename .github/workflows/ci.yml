@@ -2,11 +2,12 @@ name: Nusa Chain CI
 
 # Batch 26 hardening: least-privilege token for every job (CI only
 # reads the repo; nothing here pushes, releases, or comments).
-# Action pinning: actions are still referenced by major-version
-# tag, NOT commit SHA — pinning requires verified SHAs for each
-# action/version, which were not available when this was written;
-# inventing SHAs would be worse. Pinning is queued as follow-up
-# (verify each SHA against the action's official repo first).
+# Batch 32: every action is pinned by full commit SHA (version
+# in trailing comment). SHAs were verified 21 Dec 2026 against
+# each action's official repo via `git ls-remote` (tag -> SHA);
+# dtolnay/rust-toolchain is pinned to its `stable` branch
+# commit with an explicit `toolchain: stable` input, since the
+# branch name normally selects the toolchain.
 permissions:
   contents: read
 
@@ -24,11 +25,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Whole workspace: root package (nusa-chain) + l2-vm + pq-ffi.
       # Previously this ran `cargo test --locked` only, which silently
       # skipped the l2-vm and pq-ffi member test suites.
@@ -49,10 +52,10 @@ jobs:
       run:
         working-directory: ${{ matrix.module }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           # Matches the `go 1.21` directive in every go.mod.
           go-version: "1.21"
@@ -67,10 +70,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           # Matches l3-ai/Dockerfile (python:3.11-slim); the pinned
           # requirements (numpy 1.26.2 etc.) predate 3.12 wheels for
@@ -90,10 +93,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
       - name: Syntax check all JS/MJS modules
@@ -139,7 +142,7 @@ jobs:
             file: l3-ai/Dockerfile
             context: l3-ai
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Build image (no push)
@@ -164,11 +167,13 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build node binary
         run: cargo build --locked --bin nusa-node
       # Boots the node against the service Postgres, waits for blocks,
@@ -197,13 +202,14 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo fmt --check (non-blocking)
         continue-on-error: true
         run: cargo fmt --all -- --check
@@ -215,7 +221,7 @@ jobs:
         run: |
           cargo install cargo-audit --locked
           cargo audit
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
       - name: pip-audit l3-ai requirements (non-blocking)
