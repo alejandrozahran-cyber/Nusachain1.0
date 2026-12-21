@@ -50,6 +50,31 @@ pub fn base_amount_for_usd(usd: f64, decimals: u8, price_usd: f64) -> u128 {
     if !raw.is_finite() || raw >= u128::MAX as f64 { u128::MAX } else { raw as u128 }
 }
 
+/// ERC-20-like approve (batch 14, roadmap 2.20 partial). The signed
+/// request actor for `POST /token/approve` is `owner` (see
+/// `core::auth::actor_for_path`), so only the owner can set/replace
+/// their own allowance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproveTokenRequest {
+    pub token_address: String,
+    pub owner: String,
+    pub spender: String,
+    pub amount: u128,
+}
+
+/// ERC-20-like transferFrom (batch 14). The signed request actor for
+/// `POST /token/transfer-from` is `spender`: the spender signs, and
+/// the registry additionally requires a sufficient owner->spender
+/// allowance, decremented exactly by `amount`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferFromTokenRequest {
+    pub token_address: String,
+    pub spender: String,
+    pub from: String,
+    pub to: String,
+    pub amount: u128,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MintNFTRequest {
     pub token_address: String,
@@ -72,7 +97,8 @@ pub struct MintNFTRequest {
 /// else in the codebase holds references to the core token objects.
 ///
 /// Lock ordering (never acquire in a different order):
-/// `erc20_tokens` -> `erc721_tokens` -> `erc20_balances` -> `erc721_owners`.
+/// `erc20_tokens` -> `erc721_tokens` -> `erc20_balances` -> `erc721_owners`
+/// -> `erc20_allowances`.
 pub struct TokenRegistry {
     /// World state handle, stored for parity with the other phase-2
     /// modules and future native-balance effects. Token/NFT ledgers
@@ -86,6 +112,11 @@ pub struct TokenRegistry {
     erc20_balances: Arc<RwLock<HashMap<String, HashMap<String, u128>>>>,
     /// token_address -> token_id -> owner (mirror of core ERC721 owners)
     erc721_owners: Arc<RwLock<HashMap<String, HashMap<u128, String>>>>,
+    /// token_address -> owner -> spender -> allowance (batch 14).
+    /// Allowances live only in this registry (the core token has no
+    /// allowance concept), persisted via the same snapshot/restore
+    /// shadow pattern as balances. Zero allowances are pruned.
+    erc20_allowances: Arc<RwLock<HashMap<String, HashMap<String, HashMap<String, u128>>>>>,
 }
 
 impl Clone for TokenRegistry {
@@ -96,6 +127,7 @@ impl Clone for TokenRegistry {
             erc721_tokens: self.erc721_tokens.clone(),
             erc20_balances: self.erc20_balances.clone(),
             erc721_owners: self.erc721_owners.clone(),
+            erc20_allowances: self.erc20_allowances.clone(),
         }
     }
 }
@@ -143,6 +175,12 @@ struct Erc20SnapshotV1 {
     total_supply: String,
     #[serde(default)]
     balances: HashMap<String, String>,
+    /// owner -> spender -> allowance (decimal string). Added batch 14;
+    /// `default` keeps pre-batch-14 snapshots restorable and
+    /// `skip_serializing_if` keeps snapshot bytes identical to the old
+    /// format while no allowances exist.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    allowances: HashMap<String, HashMap<String, String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -168,6 +206,7 @@ impl TokenRegistry {
             erc721_tokens: Arc::new(RwLock::new(HashMap::new())),
             erc20_balances: Arc::new(RwLock::new(HashMap::new())),
             erc721_owners: Arc::new(RwLock::new(HashMap::new())),
+            erc20_allowances: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -180,6 +219,7 @@ impl TokenRegistry {
         let erc721_tokens = self.erc721_tokens.read().await;
         let erc20_balances = self.erc20_balances.read().await;
         let erc721_owners = self.erc721_owners.read().await;
+        let erc20_allowances = self.erc20_allowances.read().await;
 
         let erc20 = erc20_tokens
             .iter()
@@ -193,6 +233,25 @@ impl TokenRegistry {
                             .collect()
                     })
                     .unwrap_or_default();
+                let allowances = erc20_allowances
+                    .get(address)
+                    .map(|owners| {
+                        owners
+                            .iter()
+                            .map(|(owner, spenders)| {
+                                (
+                                    owner.clone(),
+                                    spenders
+                                        .iter()
+                                        .map(|(spender, amount)| {
+                                            (spender.clone(), amount.to_string())
+                                        })
+                                        .collect(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 (
                     address.clone(),
                     Erc20SnapshotV1 {
@@ -201,6 +260,7 @@ impl TokenRegistry {
                         decimals: token.decimals(),
                         total_supply: token.total_supply().to_string(),
                         balances,
+                        allowances,
                     },
                 )
             })
@@ -255,6 +315,8 @@ impl TokenRegistry {
         // maps, so a malformed snapshot leaves current state untouched.
         let mut new_erc20_tokens: HashMap<String, Arc<ERC20Token>> = HashMap::new();
         let mut new_erc20_balances: HashMap<String, HashMap<String, u128>> = HashMap::new();
+        let mut new_erc20_allowances: HashMap<String, HashMap<String, HashMap<String, u128>>> =
+            HashMap::new();
         for (address, entry) in snap.erc20 {
             if entry.decimals > MAX_DECIMALS {
                 return Err(format!(
@@ -299,7 +361,36 @@ impl TokenRegistry {
                         })?;
                 }
             }
+            // Allowances (batch 14): parse strictly; a malformed entry
+            // rejects the whole restore like a malformed balance does.
+            // Zero entries are pruned to match live-state invariants.
+            let mut allowances: HashMap<String, HashMap<String, u128>> = HashMap::new();
+            for (owner, spenders) in &entry.allowances {
+                if owner.trim().is_empty() {
+                    return Err(format!(
+                        "ERC20 snapshot for {}: empty allowance owner",
+                        address
+                    ));
+                }
+                let mut parsed_spenders: HashMap<String, u128> = HashMap::new();
+                for (spender, amount) in spenders {
+                    if spender.trim().is_empty() {
+                        return Err(format!(
+                            "ERC20 snapshot for {}: empty allowance spender",
+                            address
+                        ));
+                    }
+                    let amount = parse_u128(amount, "erc20 allowance")?;
+                    if amount > 0 {
+                        parsed_spenders.insert(spender.clone(), amount);
+                    }
+                }
+                if !parsed_spenders.is_empty() {
+                    allowances.insert(owner.clone(), parsed_spenders);
+                }
+            }
             new_erc20_tokens.insert(address.clone(), Arc::new(token));
+            new_erc20_allowances.insert(address.clone(), allowances);
             new_erc20_balances.insert(address, balances);
         }
 
@@ -325,10 +416,12 @@ impl TokenRegistry {
         let mut erc721_tokens = self.erc721_tokens.write().await;
         let mut erc20_balances = self.erc20_balances.write().await;
         let mut erc721_owners = self.erc721_owners.write().await;
+        let mut erc20_allowances = self.erc20_allowances.write().await;
         *erc20_tokens = new_erc20_tokens;
         *erc721_tokens = new_erc721_tokens;
         *erc20_balances = new_erc20_balances;
         *erc721_owners = new_erc721_owners;
+        *erc20_allowances = new_erc20_allowances;
         Ok(())
     }
 
@@ -505,6 +598,211 @@ impl TokenRegistry {
             "amount": amount.to_string(),
             "decimals": token.decimals(),
             "message": "ERC20 transfer successful"
+        }))
+    }
+
+    /// Protocol-reserved symbols (same set `create_token` rejects for
+    /// users: NUSD/NUSA/WNUSA + canonical bridged USDC/USDT/WETH).
+    fn is_reserved_symbol(symbol: &str) -> bool {
+        let sym_upper = symbol.trim().to_ascii_uppercase();
+        matches!(sym_upper.as_str(), "NUSD" | "NUSA" | "WNUSA")
+            || crate::rpc::bridge::is_canonical_bridge_symbol(&sym_upper)
+    }
+
+    /// Guard for the batch-14 allowance path. Plain `transfer_erc20`
+    /// deliberately has no reserved-symbol guard (stablecoin/bridge
+    /// move NUSD/WNUSA/USDC internally), but approve/transferFrom is a
+    /// new user-facing delegation path: reserved system tokens are
+    /// excluded from it entirely, and system escrow / zero supply-holder
+    /// accounts can never be the delegating owner. Stricter than the
+    /// plain transfer path, never weaker.
+    fn check_allowance_path_allowed(
+        token: &ERC20Token,
+        token_address: &str,
+        owner: &str,
+    ) -> Result<(), String> {
+        if Self::is_reserved_symbol(token.symbol()) {
+            return Err(format!(
+                "403: token {} ({}) is protocol-reserved and cannot be approved or spent via allowance",
+                token_address,
+                token.symbol()
+            ));
+        }
+        if owner.trim().is_empty() {
+            return Err("owner must not be empty".to_string());
+        }
+        if owner.starts_with("system:") || owner == ERC20_SUPPLY_HOLDER {
+            return Err(format!(
+                "403: account {} cannot delegate via allowance",
+                owner
+            ));
+        }
+        Ok(())
+    }
+
+    /// ERC-20-like approve: set (replace, never add to) the allowance
+    /// `spender` may spend from `owner`. Amount may exceed the owner's
+    /// balance (standard ERC-20 semantics; transferFrom still checks
+    /// balance). Approving 0 revokes. Caller authentication is the
+    /// signed-request layer: `POST /token/approve` binds signer ==
+    /// `owner` (see `core::auth::actor_for_path`).
+    pub async fn approve_erc20(
+        &self,
+        token_address: &str,
+        owner: &str,
+        spender: &str,
+        amount: u128,
+    ) -> Result<serde_json::Value, String> {
+        if spender.trim().is_empty() {
+            return Err("spender must not be empty".to_string());
+        }
+        let tokens = self.erc20_tokens.read().await;
+        let token = tokens
+            .get(token_address)
+            .ok_or_else(|| format!("ERC20 token not found: {}", token_address))?
+            .clone();
+        Self::check_allowance_path_allowed(&token, token_address, owner)?;
+
+        let mut allowances = self.erc20_allowances.write().await;
+        let owners = allowances.entry(token_address.to_string()).or_default();
+        if amount == 0 {
+            if let Some(spenders) = owners.get_mut(owner) {
+                spenders.remove(spender);
+                if spenders.is_empty() {
+                    owners.remove(owner);
+                }
+            }
+        } else {
+            owners
+                .entry(owner.to_string())
+                .or_default()
+                .insert(spender.to_string(), amount);
+        }
+
+        Ok(json!({
+            "success": true,
+            "token_address": token_address,
+            "owner": owner,
+            "spender": spender,
+            "allowance": amount.to_string(),
+            "decimals": token.decimals(),
+            "message": "ERC20 approve successful"
+        }))
+    }
+
+    /// Current allowance `spender` may still spend from `owner`
+    /// (0 if none). Read-only.
+    pub async fn get_erc20_allowance(
+        &self,
+        token_address: &str,
+        owner: &str,
+        spender: &str,
+    ) -> Result<serde_json::Value, String> {
+        let tokens = self.erc20_tokens.read().await;
+        let token = tokens
+            .get(token_address)
+            .ok_or_else(|| format!("ERC20 token not found: {}", token_address))?;
+        let allowances = self.erc20_allowances.read().await;
+        let allowance = allowances
+            .get(token_address)
+            .and_then(|owners| owners.get(owner))
+            .and_then(|spenders| spenders.get(spender))
+            .copied()
+            .unwrap_or(0);
+        Ok(json!({
+            "token_address": token_address,
+            "owner": owner,
+            "spender": spender,
+            "allowance": allowance.to_string(),
+            "symbol": token.symbol(),
+            "decimals": token.decimals()
+        }))
+    }
+
+    /// ERC-20-like transferFrom: `spender` moves `amount` from `from`
+    /// to `to`, requiring allowance(from, spender) >= amount and
+    /// balance(from) >= amount. The allowance is decremented by
+    /// exactly `amount` (including self-transfers and spender == from;
+    /// no infinite-allowance or self exemption). Any failure changes
+    /// nothing: allowance is checked under its write lock (serializing
+    /// concurrent spends of the same allowance) before the core
+    /// transfer, and shadow balance + allowance update only after the
+    /// core transfer succeeds. Zero amount is a no-op success that
+    /// leaves the allowance untouched. Caller authentication is the
+    /// signed-request layer: `POST /token/transfer-from` binds
+    /// signer == `spender`.
+    pub async fn transfer_from_erc20(
+        &self,
+        token_address: &str,
+        spender: &str,
+        from: &str,
+        to: &str,
+        amount: u128,
+    ) -> Result<serde_json::Value, String> {
+        if spender.trim().is_empty() {
+            return Err("spender must not be empty".to_string());
+        }
+        if to.trim().is_empty() {
+            return Err("to must not be empty".to_string());
+        }
+        let tokens = self.erc20_tokens.read().await;
+        let token = tokens
+            .get(token_address)
+            .ok_or_else(|| format!("ERC20 token not found: {}", token_address))?
+            .clone();
+        Self::check_allowance_path_allowed(&token, token_address, from)?;
+
+        let mut balances = self.erc20_balances.write().await;
+        let mut allowances = self.erc20_allowances.write().await;
+
+        let current_allowance = allowances
+            .get(token_address)
+            .and_then(|owners| owners.get(from))
+            .and_then(|spenders| spenders.get(spender))
+            .copied()
+            .unwrap_or(0);
+        if current_allowance < amount {
+            return Err(format!(
+                "Insufficient allowance: {} approved, {} requested",
+                current_allowance, amount
+            ));
+        }
+
+        if amount > 0 {
+            // Core checks balance and rejects overdrafts; on error
+            // neither shadow balances nor the allowance have changed.
+            token.transfer(from, to, amount).await?;
+
+            let holders = balances.entry(token_address.to_string()).or_default();
+            let from_balance = holders.get(from).copied().unwrap_or(0);
+            holders.insert(from.to_string(), from_balance.saturating_sub(amount));
+            let to_balance = holders.get(to).copied().unwrap_or(0);
+            holders.insert(to.to_string(), to_balance.saturating_add(amount));
+
+            let remaining = current_allowance - amount;
+            let owners = allowances.entry(token_address.to_string()).or_default();
+            if remaining == 0 {
+                if let Some(spenders) = owners.get_mut(from) {
+                    spenders.remove(spender);
+                    if spenders.is_empty() {
+                        owners.remove(from);
+                    }
+                }
+            } else if let Some(spenders) = owners.get_mut(from) {
+                spenders.insert(spender.to_string(), remaining);
+            }
+        }
+
+        Ok(json!({
+            "success": true,
+            "token_address": token_address,
+            "spender": spender,
+            "from": from,
+            "to": to,
+            "amount": amount.to_string(),
+            "remaining_allowance": (current_allowance - amount).to_string(),
+            "decimals": token.decimals(),
+            "message": "ERC20 transferFrom successful"
         }))
     }
 
@@ -1140,6 +1438,261 @@ mod tests {
         .await
         .unwrap();
         assert!(reg.resolve_erc20("NUSD").await.is_ok());
+    }
+
+    // ---- Batch 14: ERC-20-like approve/allowance/transferFrom ----
+
+    async fn allowance(reg: &TokenRegistry, token: &str, owner: &str, spender: &str) -> String {
+        reg.get_erc20_allowance(token, owner, spender).await.unwrap()["allowance"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn allowance_fixture() -> TokenRegistry {
+        let reg = registry();
+        reg.create_token(CreateTokenRequest {
+            creator: Some("alice".into()),
+            name: "Allowance Token".into(),
+            symbol: "ALW".into(),
+            total_supply: 1_000,
+            token_type: "ERC20".into(),
+            decimals: None,
+        })
+        .await
+        .unwrap();
+        reg
+    }
+
+    #[tokio::test]
+    async fn batch14_approve_replace_revoke_and_query() {
+        let reg = allowance_fixture().await;
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "0");
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 300).await.unwrap();
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "300");
+        // Approve replaces, never adds.
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 50).await.unwrap();
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "50");
+        // Independent spender does not inherit bob's allowance.
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "mallory").await, "0");
+        // Approve above balance is allowed (ERC-20 semantics)...
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 5_000).await.unwrap();
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "5000");
+        // ...and approving 0 revokes.
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 0).await.unwrap();
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "0");
+        // Unknown token / empty spender rejected.
+        assert!(reg.approve_erc20("0xTOKEN_NOPE", "alice", "bob", 1).await.is_err());
+        assert!(reg.approve_erc20("0xTOKEN_ALW", "alice", "", 1).await.is_err());
+        assert!(reg.get_erc20_allowance("0xTOKEN_NOPE", "alice", "bob").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn batch14_transfer_from_exact_decrement_no_partial() {
+        let reg = allowance_fixture().await;
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 300).await.unwrap();
+
+        // Insufficient allowance: reject, nothing moves, allowance intact.
+        let err = reg
+            .transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "carol", 301)
+            .await
+            .unwrap_err();
+        assert!(err.contains("allowance"), "unexpected: {}", err);
+        assert_eq!(balance(&reg, "0xTOKEN_ALW", "alice").await, "1000");
+        assert_eq!(balance(&reg, "0xTOKEN_ALW", "carol").await, "0");
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "300");
+
+        // Unauthorized spender (no allowance at all) cannot spend.
+        assert!(reg
+            .transfer_from_erc20("0xTOKEN_ALW", "mallory", "alice", "mallory", 1)
+            .await
+            .is_err());
+        assert_eq!(balance(&reg, "0xTOKEN_ALW", "mallory").await, "0");
+
+        // Exact decrement across two spends; second drains to zero.
+        let r = reg
+            .transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "carol", 120)
+            .await
+            .unwrap();
+        assert_eq!(r["remaining_allowance"], json!("180"));
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "180");
+        reg.transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "carol", 180)
+            .await
+            .unwrap();
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "0");
+        assert_eq!(balance(&reg, "0xTOKEN_ALW", "alice").await, "700");
+        assert_eq!(balance(&reg, "0xTOKEN_ALW", "carol").await, "300");
+        // Allowance exhausted: further spend rejected.
+        assert!(reg
+            .transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "carol", 1)
+            .await
+            .is_err());
+
+        // Insufficient balance despite sufficient allowance: reject,
+        // allowance NOT decremented (no partial consumption).
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 5_000).await.unwrap();
+        assert!(reg
+            .transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "carol", 701)
+            .await
+            .is_err());
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "5000");
+        assert_eq!(balance(&reg, "0xTOKEN_ALW", "alice").await, "700");
+    }
+
+    #[tokio::test]
+    async fn batch14_self_and_zero_amount_semantics() {
+        let reg = allowance_fixture().await;
+        // Zero transferFrom succeeds with no allowance, changes nothing.
+        reg.transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "carol", 0)
+            .await
+            .unwrap();
+        assert_eq!(balance(&reg, "0xTOKEN_ALW", "alice").await, "1000");
+
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 100).await.unwrap();
+        // Zero spend leaves allowance untouched.
+        reg.transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "carol", 0)
+            .await
+            .unwrap();
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "100");
+        // Self-transfer (from == to) moves nothing net but still
+        // decrements the allowance exactly.
+        reg.transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "alice", 40)
+            .await
+            .unwrap();
+        assert_eq!(balance(&reg, "0xTOKEN_ALW", "alice").await, "1000");
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "60");
+        // Spender == owner gets no exemption: allowance still required.
+        assert!(reg
+            .transfer_from_erc20("0xTOKEN_ALW", "alice", "alice", "carol", 1)
+            .await
+            .is_err());
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "alice", 10).await.unwrap();
+        reg.transfer_from_erc20("0xTOKEN_ALW", "alice", "alice", "carol", 10)
+            .await
+            .unwrap();
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "alice").await, "0");
+        assert_eq!(balance(&reg, "0xTOKEN_ALW", "carol").await, "10");
+    }
+
+    #[tokio::test]
+    async fn batch14_reserved_and_system_accounts_blocked() {
+        let reg = registry();
+        // System tokens exist (created via create_system_token, as at
+        // boot) but the allowance path must refuse them all.
+        for sym in ["NUSD", "WNUSA", "USDC", "USDT", "WETH"] {
+            reg.create_system_token(CreateTokenRequest {
+                creator: Some("alice".into()),
+                name: sym.into(),
+                symbol: sym.into(),
+                total_supply: 1_000,
+                token_type: "ERC20".into(),
+                decimals: None,
+            })
+            .await
+            .unwrap();
+            let addr = format!("0xTOKEN_{}", sym);
+            let err = reg.approve_erc20(&addr, "alice", "bob", 10).await.unwrap_err();
+            assert!(err.contains("reserved"), "{}: {}", sym, err);
+            assert!(reg
+                .transfer_from_erc20(&addr, "bob", "alice", "carol", 10)
+                .await
+                .is_err());
+            // Plain transfer still works for system tokens (stablecoin/
+            // bridge internal flows rely on it) — guard is allowance-only.
+            reg.transfer_erc20(&addr, "alice", "carol", 1).await.unwrap();
+        }
+        // System escrow / zero supply-holder can never delegate, even
+        // on a normal user token.
+        let reg = allowance_fixture().await;
+        for owner in ["system:dex:pool1", ERC20_SUPPLY_HOLDER, ""] {
+            assert!(
+                reg.approve_erc20("0xTOKEN_ALW", owner, "bob", 10).await.is_err(),
+                "owner {:?} must be blocked",
+                owner
+            );
+            assert!(reg
+                .transfer_from_erc20("0xTOKEN_ALW", "bob", owner, "carol", 10)
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn batch14_allowance_snapshot_restore_and_legacy_compat() {
+        let reg = allowance_fixture().await;
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 250).await.unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "carol", 7).await.unwrap();
+        reg.transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "dave", 50)
+            .await
+            .unwrap();
+
+        let snap = reg.snapshot().await;
+        let reg2 = registry();
+        reg2.restore(snap.clone()).await.unwrap();
+        assert_eq!(allowance(&reg2, "0xTOKEN_ALW", "alice", "bob").await, "200");
+        assert_eq!(allowance(&reg2, "0xTOKEN_ALW", "alice", "carol").await, "7");
+        assert_eq!(balance(&reg2, "0xTOKEN_ALW", "dave").await, "50");
+        assert_eq!(reg2.snapshot().await, snap);
+        // Restored allowance is spendable exactly once up to its value.
+        reg2.transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "dave", 200)
+            .await
+            .unwrap();
+        assert!(reg2
+            .transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "dave", 1)
+            .await
+            .is_err());
+
+        // Legacy snapshot without "allowances" restores with none, and
+        // re-snapshots byte-identically (no allowances key emitted).
+        let legacy = json!({
+            "v": 1,
+            "erc20": {
+                "0xTOKEN_OLD": {
+                    "name": "Old", "symbol": "OLD", "total_supply": "500",
+                    "balances": {"alice": "500"}
+                }
+            },
+            "erc721": {}
+        });
+        let reg3 = registry();
+        reg3.restore(legacy.clone()).await.unwrap();
+        assert_eq!(allowance(&reg3, "0xTOKEN_OLD", "alice", "bob").await, "0");
+        // No allowances key is emitted while none exist (snapshot
+        // bytes unchanged from pre-batch-14 for allowance-free state;
+        // "decimals" addition on re-snapshot is pre-existing).
+        let resnap = reg3.snapshot().await;
+        assert!(resnap["erc20"]["0xTOKEN_OLD"].get("allowances").is_none());
+
+        // Malformed allowance in snapshot rejects the whole restore.
+        let bad = json!({
+            "v": 1,
+            "erc20": {
+                "0xTOKEN_ALW": {
+                    "name": "A", "symbol": "ALW", "total_supply": "10",
+                    "balances": {"alice": "10"},
+                    "allowances": {"alice": {"bob": "not-a-number"}}
+                }
+            },
+            "erc721": {}
+        });
+        assert!(reg3.restore(bad).await.is_err());
+        assert_eq!(balance(&reg3, "0xTOKEN_OLD", "alice").await, "500");
+    }
+
+    #[tokio::test]
+    async fn batch14_concurrent_transfer_from_cannot_double_spend_allowance() {
+        let reg = allowance_fixture().await;
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 100).await.unwrap();
+        let reg_a = reg.clone();
+        let reg_b = reg.clone();
+        let (r1, r2) = tokio::join!(
+            reg_a.transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "carol", 100),
+            reg_b.transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "dave", 100),
+        );
+        // Exactly one of the two full-allowance spends may succeed.
+        assert_ne!(r1.is_ok(), r2.is_ok(), "r1={:?} r2={:?}", r1, r2);
+        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "0");
+        assert_eq!(balance(&reg, "0xTOKEN_ALW", "alice").await, "900");
     }
 
     #[tokio::test]

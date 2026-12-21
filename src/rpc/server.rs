@@ -21,7 +21,7 @@ use crate::rpc::eth::{
 use crate::core::contract::ContractEngine;
 use crate::vm::WasmVM;
 use crate::rpc::governance::{GovernanceRpc, CreateProposalRequest, VoteRequest};
-use crate::rpc::token::{TokenRegistry, CreateTokenRequest, TransferTokenRequest, MintNFTRequest};
+use crate::rpc::token::{TokenRegistry, CreateTokenRequest, TransferTokenRequest, MintNFTRequest, ApproveTokenRequest, TransferFromTokenRequest};
 use crate::rpc::marketplace::{NFTMarketplace, MintNFTRequest as MarketplaceMintRequest, ListNFTRequest, BuyNFTRequest, CreateAuctionRequest, PlaceBidRequest};
 use crate::rpc::dex::{DEX, CreatePoolRequest, AddLiquidityRequest, RemoveLiquidityRequest, SwapRequest};
 use crate::rpc::lending::{LendingProtocol, CreatePoolRequest as LendingCreatePoolRequest, SupplyRequest, WithdrawRequest, BorrowRequest, DepositCollateralRequest, WithdrawCollateralRequest, RepayRequest, FlashLoanRequest, LiquidateRequest};
@@ -2595,6 +2595,53 @@ impl RpcServer {
                 }
             });
 
+        // Batch 14: ERC-20-like approve/allowance/transferFrom.
+        // POST routes are signed-request protected via the "token/"
+        // prefix (core::auth::is_protected_path) with actor binding
+        // owner (approve) / spender (transfer-from); replicated via
+        // the module log and persisted via the token snapshot, same
+        // as /token/transfer.
+        let token_reg_approve = self.token_registry.clone();
+        let token_approve = warp::path!("token" / "approve")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |body: ApproveTokenRequest| {
+                let reg = token_reg_approve.clone();
+                async move {
+                    match reg.approve_erc20(&body.token_address, &body.owner, &body.spender, body.amount).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
+        let token_reg_allowance = self.token_registry.clone();
+        let token_allowance = warp::path!("token" / "allowance" / String / String / String)
+            .and(warp::get())
+            .and_then(move |token_address: String, owner: String, spender: String| {
+                let reg = token_reg_allowance.clone();
+                async move {
+                    match reg.get_erc20_allowance(&token_address, &owner, &spender).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
+        let token_reg_transfer_from = self.token_registry.clone();
+        let token_transfer_from = warp::path!("token" / "transfer-from")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |body: TransferFromTokenRequest| {
+                let reg = token_reg_transfer_from.clone();
+                async move {
+                    match reg.transfer_from_erc20(&body.token_address, &body.spender, &body.from, &body.to, body.amount).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
         let token_reg_list = self.token_registry.clone();
         let token_list = warp::path!("token" / "list")
             .and(warp::get())
@@ -3278,6 +3325,9 @@ impl RpcServer {
         let token_routes = token_create
             .or(token_balance)
             .or(token_transfer)
+            .or(token_approve)
+            .or(token_allowance)
+            .or(token_transfer_from)
             .or(token_list);
         
         // Group NFT routes

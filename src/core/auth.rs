@@ -495,6 +495,11 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
 
     let field = match p {
         "token/transfer" | "nft/transfer" | "rollups/transaction/submit" => "from",
+        // Batch 14 ERC-20-like allowance: only the owner may approve;
+        // only the named spender may transferFrom (registry then
+        // enforces the allowance itself).
+        "token/approve" => "owner",
+        "token/transfer-from" => "spender",
         "gamefi/nft/mint" => "owner",
         "marketplace/mint" | "token/create" => "creator",
         "marketplace/list" | "marketplace/auction/create" | "gamefi/marketplace/list" => "seller",
@@ -1119,6 +1124,16 @@ mod tests {
     fn actor_mapping_spot_checks() {
         let cases: &[(&str, serde_json::Value, Option<&str>)] = &[
             ("/token/transfer", json!({"from": "nusa1a"}), Some("nusa1a")),
+            (
+                "/token/approve",
+                json!({"owner": "nusa1own", "spender": "nusa1sp"}),
+                Some("nusa1own"),
+            ),
+            (
+                "/token/transfer-from",
+                json!({"spender": "nusa1sp", "from": "nusa1own"}),
+                Some("nusa1sp"),
+            ),
             ("/nft/mint", json!({"owner": "nusa1b"}), Some("nusa1b")),
             (
                 "/marketplace/mint",
@@ -1273,6 +1288,8 @@ mod tests {
     fn protected_path_spot_checks() {
         for path in [
             "/token/transfer",
+            "/token/approve",
+            "/token/transfer-from",
             "/token/create",
             "/nft/mint",
             "/marketplace/buy",
