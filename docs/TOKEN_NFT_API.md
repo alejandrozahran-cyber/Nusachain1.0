@@ -1,7 +1,7 @@
 # NUSA Chain - Token & NFT API Documentation
 
 ## Overview
-NUSA Chain now supports **ERC-20 tokens** and **ERC-721 NFTs** with full REST API integration!
+NUSA Chain supports **ERC-20-like tokens** and **ERC-721-like NFTs** via REST module routes. Mutating routes require signed `v2` `x-nusa-*` requests (actor-bound, replay-protected nonces) and are replicated through the module log; the unsigned `curl`/`fetch` examples below are illustrative payloads only. Pre-mainnet: no live network, public testnet OFF, no external audit yet (see `../README.md`).
 
 ## Base URL
 ```
@@ -109,16 +109,28 @@ Get list of all ERC-20 tokens on the chain.
       "symbol": "MTK",
       "total_supply": "1000000"
     },
-    {
-      "address": "0xTOKEN_NUSA",
-      "name": "NUSA Token",
-      "symbol": "NUSA",
-      "total_supply": "1000000000"
-    }
   ],
-  "count": 2
+  "count": 1
 }
 ```
+
+### 5. Approve / Allowance / TransferFrom (ERC-20-like, batch 14)
+
+`POST /token/approve` — signer must be `owner`; sets/replaces the allowance (approve `0` revokes; amount may exceed balance, `transferFrom` still checks balance). Reserved protocol symbols (`NUSA`/`NUSD`/`WNUSA`/`USDC`/`USDT`/`WETH`) and `system:*`/zero delegators are rejected on the allowance path.
+
+```json
+{ "token_address": "0xTOKEN_MTK", "owner": "nusa1alice", "spender": "nusa1bob", "amount": 100 }
+```
+
+`GET /token/allowance/{token}/{owner}/{spender}` — read-only allowance query.
+
+`POST /token/transfer-from` — signer must be `spender`; requires allowance >= amount and balance >= amount, decrements the allowance by exactly `amount` (no infinite-allowance or self exemption). Failure changes nothing.
+
+```json
+{ "token_address": "0xTOKEN_MTK", "spender": "nusa1bob", "from": "nusa1alice", "to": "nusa1carol", "amount": 40 }
+```
+
+Fungible mint/burn after creation is **not** implemented: creator authority is not persisted for ERC-20-like tokens, so mint/burn policy is pending decision (fixed supply until then).
 
 ---
 
@@ -229,7 +241,31 @@ Send NFT from one address to another.
 
 ---
 
-### 5. List NFT Collections
+### 5. Approve / SetApprovalForAll / TransferFrom (ERC-721-like, batch 15)
+
+`POST /nft/approve` — signer is `caller`, who must be the current owner or an operator approved-for-all by the owner. `spender: null` revokes the per-token approval. Approving the current owner is rejected.
+
+```json
+{ "token_address": "0xNFT_COOL", "caller": "nusa1alice", "token_id": 1, "spender": "nusa1bob" }
+```
+
+`GET /nft/approved/{token}/{token_id}` — read-only per-token approved spender.
+
+`POST /nft/set-approval-for-all` — signer must be `owner`; grants/revokes an operator over all of the owner's tokens in the collection. Self-approval is rejected.
+
+```json
+{ "token_address": "0xNFT_COOL", "owner": "nusa1alice", "operator": "nusa1bob", "approved": true }
+```
+
+`GET /nft/is-approved-for-all/{token}/{owner}/{operator}` — read-only operator query.
+
+`POST /nft/transfer-from` — signer is `spender`, who must be the owner, the per-token approved spender, or an operator of `from`. Per-token approval is cleared on any successful transfer. Reserved collections and `system:*`/zero delegators are rejected on the approval path.
+
+```json
+{ "token_address": "0xNFT_COOL", "spender": "nusa1bob", "from": "nusa1alice", "to": "nusa1carol", "token_id": 1 }
+```
+
+### 6. List NFT Collections
 Get all NFT collections on the chain.
 
 **Endpoint:** `GET /nft/collections`
@@ -340,16 +376,14 @@ print(response.json())
 
 ## Next Steps
 
-✅ **Completed:**
-- ERC-20 Token Creation & Transfer
-- ERC-721 NFT Minting & Transfer
-- Full REST API Integration
+✅ **Implemented (pre-mainnet, unit-tested):**
+- ERC-20-like creation, transfer, approve/allowance/transferFrom
+- ERC-721-like minting, transfer, approve/setApprovalForAll/transferFrom
+- NFT marketplace, DEX, lending, GameFi modules (see their API docs)
 
-🚀 **Coming Next:**
-- NFT Marketplace (buy/sell/auction)
-- DEX for token swaps
-- Lending/Borrowing protocol
-- GameFi integration
+⏳ **Pending decision / not implemented:**
+- Fungible mint/burn authority (creator not persisted for ERC-20-like tokens)
+- Public testnet (OFF), external audit, live network
 
 ---
 
@@ -369,7 +403,9 @@ print(response.json())
 │                  │                             │
 │         ┌────────▼────────┐                    │
 │         │ Token Registry  │                    │
-│         │  (In-Memory)    │                    │
+│         │ (replicated     │                    │
+│         │  module state + │                    │
+│         │  snapshots)     │                    │
 │         └────────┬────────┘                    │
 │                  │                             │
 │         ┌────────▼────────┐                    │
@@ -385,4 +421,4 @@ print(response.json())
 └─────────────────────────────────────────────────┘
 ```
 
-**Status:** ⚠️ Pre-mainnet — implemented and unit-tested, but no live network or external audit yet (see `../README.md`).
+**Status:** ⚠️ Pre-mainnet — implemented and unit-tested, but no live network (public testnet OFF) and no external audit yet (see `../README.md`).

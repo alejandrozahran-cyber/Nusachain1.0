@@ -167,7 +167,7 @@ curl http://localhost:8545/balance/0xDEV_FUND_000000000000000000000000000000
 - **Daily Reward:** ~350 NUSA/day
 - **Monthly Reward:** ~10,500 NUSA/month
 
-**At Different Prices:**
+**At Different Prices (purely hypothetical arithmetic — NUSA has no market, no price, and no listing; do not quote as earnings):**
 | NUSA Price | Daily Earnings | Monthly Earnings | Annual Earnings |
 |------------|----------------|------------------|-----------------|
 | $0.10 | $35 | $1,050 | $12,600 |
@@ -191,15 +191,15 @@ After 50% of supply is mined (~10M NUSA):
 
 ## 💱 Liquidity & Market Making
 
-### Initial Liquidity
-- **Source:** Development fund allocation
-- **Pairs:** NUSA/USDT, NUSA/ETH
-- **DEX:** Uniswap, PancakeSwap (cross-chain)
+### Initial Liquidity (planned only — none exists)
+- **Source:** Development fund allocation (design figure, pending decision)
+- **Pairs:** NUSA/USDT, NUSA/ETH (aspirational; no pool exists on any DEX)
+- **DEX:** Uniswap, PancakeSwap (cross-chain) — not deployed, no listing
 
-### Market Making
-- **Reserved:** 100K NUSA from dev fund
-- **Purpose:** Maintain healthy order books
-- **Duration:** First 12 months
+### Market Making (planned only — none exists)
+- **Reserved:** 100K NUSA from dev fund (design figure)
+- **Purpose:** Maintain healthy order books, if/when a market exists
+- **Duration:** First 12 months after any future launch
 
 ---
 
@@ -211,7 +211,7 @@ When all 19M NUSA are mined:
 - **Validator Rewards:** Transaction fees only
 - **Fee Structure:** Dynamic based on network usage
 - **Minimum Fee:** 0.001 NUSA per transaction
-- **Expected Revenue:** Sustainable with high TPS
+- **Expected Revenue:** Unknown. Measured finalized throughput is ~149 TPS (3-validator native transfers, concurrency 200, Dec 2026); the ~50,000 TPS figure is an in-memory pipeline micro-benchmark, not chain throughput (see `README.md`)
 
 ### Economic Security
 - **High Value:** Scarcity drives price appreciation
@@ -228,7 +228,7 @@ When all 19M NUSA are mined:
 | **Initial Distribution** | Mining (95%) | Mining (100%) | Presale | Presale |
 | **Max Supply** | 19M fixed hard cap (decided 21 Dec 2026, enforced on all native mint paths) | 21M fixed | Unlimited | Inflationary |
 | **Halving** | Every 190K blocks | Every 210K blocks | None | None |
-| **Fair Launch** | ✅ 95% mineable | ✅ 100% mineable | ❌ Presale | ❌ Presale |
+| **Fair Launch (design intent, not live)** | 95% mineable by design; no launch has happened | ✅ 100% mineable | ❌ Presale | ❌ Presale |
 
 **NUSA Chain = More fair than ETH/SOL, more reasonable than BTC (0% pre-mine is hard for solo dev)**
 
@@ -258,39 +258,23 @@ curl http://localhost:8545/circulating-supply
 
 ## 🚀 Roadmap Impact on Tokenomics
 
-### Q1 2026 - Fair Launch (aspirational dates; none of this is live)
-- ⏳ Mining goes live
-- ⏳ Dev fund allocated
-- ⏳ Community building begins
-
-### Q2 2026 - First Halving (Block 190K)
-- 📉 Reward drops to 25 NUSA
-- 📈 Scarcity increases
-- 💰 Price appreciation expected
-
-### Q3 2026 - CEX Listings
-- 🏦 Major exchange listings (using dev fund)
-- 💱 Liquidity increases
-- 🌍 Global accessibility
-
-### Q4 2026 - DeFi Ecosystem
-- 🔥 Token burn mechanism activated
-- 🏦 Staking launch
-- 💎 Yield farming
+No launch dates are set. As of 21 Dec 2026: pre-mainnet, public
+testnet OFF, no external audit, no independent validators, no
+market or listing. Any fair launch, halving schedule, listing, burn
+mechanism, or yield program is gated on a public testnet, external
+audit, and explicit decisions (allocation/vesting, miner PoW) — see
+`ROADMAP-IMPLEMENTASI-20DES.md`. The dated quarterly plan previously
+shown here did not happen and has been removed.
 
 ---
 
 ## 📞 Contact & Questions
 
-**Questions about tokenomics?**
-- **Discord:** [discord.gg/nusachain](https://discord.gg/nusachain)
-- **Telegram:** [@nusachain](https://t.me/nusachain)
-- **Email:** tokenomics@nusachain.network
-
-**Developer Fund Inquiries:**
-- **Governance:** [governance.nusachain.network](https://governance.nusachain.network)
-- **Transparency Reports:** [github.com/nusachain/transparency](https://github.com/nusachain/transparency)
+No official Discord/Telegram/email/governance site is established in
+this repository — earlier links listed here were placeholders and
+have been removed. Use the GitHub repository issues until real
+channels exist.
 
 ---
 
-**⚡ NUSA Chain - Fair, Transparent, Sustainable ⚡**
+**NUSA Chain tokenomics: design constants, pre-mainnet, not live.**

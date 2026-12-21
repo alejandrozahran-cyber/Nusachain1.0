@@ -4,10 +4,14 @@ All notable changes to NUSA Chain.
 
 ## [Unreleased]
 
+### Batches 10–21 (21 Dec 2026) — see CHANGES-BATCH*.md
+- Gates: fraud-proof adversarial tests (batch 10), supply invariant + snapshot MAC + contract registry persistence (11), gates 1–2 in-process harness (12), hard cap decided 19,000,000 NUSA and enforced on all native mint paths, ERC-20-like approve/allowance/transferFrom (14), ERC-721-like NFT approvals (15), WASM host storage (16), collateral-backed stablecoin rebalance (17), WAT contract auditor NUSA101-113 (18), WASM deploy/execute as replicated module ops (19), stake-weighted epoch execution + governance determinism in-process (20), honest-claims + dead-code sweep (21)
+- Explorer real indexer + web wallet Add Network (batch 10); public testnet remains OFF, no external audit yet, multi-machine gates unproven
+
 ### Phase 6 (12 Dec 2026) — see CHANGES-PHASE6.md
 - Single-Postgres-transaction atomic block apply (crash-mid-apply proven), zkVM v2 branch/loop/memory (winterfell STARK) + local proving CLI
 - Fixed-denomination shielded pool (commitments/nullifiers, unlinkability only, demo-grade hash), stake-weighted BFT quorum + unsuspend
-- Oracle v2 multi-asset + deviation slashing, bridge light client (test external chain, not Ethereum), NUSD real TokenRegistry token, lootbox price charged
+- Oracle v2 multi-asset + deviation slashing, committee-attested bridge (not a trustless light client; one-way EVM→Nusa, seeds on one relayer host), NUSD real TokenRegistry token, lootbox price charged
 - BIP39 mnemonic wallet (private derivation path); PQ wallet not done (FIPS 204 vs pre-standard Dilithium2 incompatibility documented)
 
 ### Phase 5 (12 Dec 2026) — see CHANGES-PHASE5.md

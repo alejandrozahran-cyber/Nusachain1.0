@@ -793,7 +793,7 @@ try {
 
 1. **Handle Errors:** Always catch dan handle API errors gracefully
 2. **Cache Pool Data:** Reduce API calls dengan cache pool info
-3. **Use WebSocket:** Implement real-time price updates (coming soon)
+3. **WebSocket:** not implemented — poll the REST endpoints
 4. **Batch Operations:** Combine multiple reads dalam satu batch request
 
 ---
@@ -836,24 +836,13 @@ try {
 
 ---
 
-## Roadmap
+## Roadmap (undated — pre-mainnet)
 
-**Q2 2025:**
-- ✅ Basic AMM (DONE)
-- ✅ LP tokens (DONE)
-- ✅ Multi-pool support (DONE)
-
-**Q3 2025:**
-- [ ] Concentrated liquidity (Uniswap V3 style)
-- [ ] Flash swaps
-- [ ] Limit orders
-- [ ] WebSocket real-time updates
-
-**Q4 2025:**
-- [ ] Cross-chain swaps
-- [ ] Farming rewards
-- [ ] Governance voting
-- [ ] Advanced price oracles (TWAP)
+Implemented: basic AMM, LP tokens, multi-pool support.
+Not implemented: concentrated liquidity, flash swaps, limit orders,
+WebSocket updates, cross-chain swaps, farming rewards, TWAP oracles.
+No dates are set; the project is pre-mainnet with the public testnet
+OFF and no external audit yet (see `../README.md`).
 
 ---
 
@@ -864,16 +853,9 @@ try {
 - [Token API](TOKEN_NFT_API.md)
 - [Marketplace API](MARKETPLACE_API.md)
 
-**Contact:**
-- GitHub Issues: Report bugs atau feature requests
-- Discord: Join komunitas developer
-- Email: dev@nusachain.com
-
-**Examples:**
-- [Python Examples](../examples/python/)
-- [Test Scripts](../test-dex.sh)
+**Contact:** GitHub issues for this repository. No official
+Discord/email is established yet (earlier placeholders removed).
 
 ---
 
-*Last Updated: January 2025*  
-*API Version: 1.0.0*
+*Last Updated: 21 December 2026*

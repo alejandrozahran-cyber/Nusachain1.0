@@ -2,19 +2,23 @@
 
 ## 🔒 Supported Versions
 
-Currently supported versions:
+Nusa Chain is **pre-mainnet**: no live mainnet, public testnet OFF,
+and **no external security audit yet** (internal audits only). Do not
+deploy with real value. Only the current `main` branch receives
+fixes; there is no supported release line yet.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.1.x   | ✅ Yes             |
+| `main` (pre-release) | ✅ Yes |
+| anything else | ❌ No |
 
 ## 🚨 Reporting a Vulnerability
 
 **Please DO NOT report security vulnerabilities through public GitHub issues.**
 
-Instead, report them via:
-- Email: security@nusa.chain (coming soon)
-- Private vulnerability report on GitHub
+Instead, report them via a private vulnerability report on GitHub
+for this repository. No monitored security email is established yet
+(an earlier placeholder address has been removed).
 
 ### What to Include
 - Type of vulnerability
@@ -23,9 +27,9 @@ Instead, report them via:
 - Potential impact
 - Suggested fix (if any)
 
-### Response Timeline
-- **Initial Response**: Within 48 hours
-- **Status Update**: Within 7 days
+### Response Timeline (targets, not guarantees — small pre-mainnet project)
+- **Initial Response**: target within 48 hours
+- **Status Update**: target within 7 days
 - **Fix Timeline**: Depends on severity
 
 ### Severity Levels
@@ -35,7 +39,7 @@ Instead, report them via:
 - **Low**: Next release
 
 ## 🏆 Bug Bounty
-Coming soon! 
+No bug bounty program exists yet. Reports are welcome via GitHub private vulnerability reporting; no rewards are promised.
 
 ## 🙏 Recognition
 Security researchers will be acknowledged (with permission).

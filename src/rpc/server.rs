@@ -10,9 +10,11 @@ use crate::core::module_log::{
     is_replicated_path, local_mutation_guard, AdmitOutcome, ModuleDispatch,
     ModuleMempool, ModuleOp,
 };
-use crate::core::nusa_tx::{active_chain_id, NUSA_CHAIN_ID};
+use crate::core::nusa_tx::active_chain_id;
 use reqwest::Client;
-use crate::core::nusa_tx::{MAINNET_CHAIN_ID, TESTNET_CHAIN_ID, WALLET_GAS_PRICE_WEI, ETH_TRANSFER_GAS};
+use crate::core::nusa_tx::{WALLET_GAS_PRICE_WEI, ETH_TRANSFER_GAS};
+#[cfg(test)]
+use crate::core::nusa_tx::MAINNET_CHAIN_ID;
 use crate::core::{decode_eth_transfer, WorldState, Mempool, NusaTxV1};
 use crate::rpc::eth::{
     format_block, format_pending_tx, format_receipt, format_tx, hex_quantity, native_to_wei,
@@ -4594,7 +4596,7 @@ impl RpcServer {
                                     &cors_origins,
                                 ));
                             }
-                            let mut res: Result<
+                            let res: Result<
                                 warp::http::Response<Full<bytes::Bytes>>,
                                 std::convert::Infallible,
                             > = (async move {
@@ -4869,10 +4871,13 @@ impl RpcServer {
                             }
                             Ok(response)
                             }).await;
-                            if let Ok(ref mut resp) = res {
-                                attach_cors_headers(resp, req_origin.as_deref(), &cors_origins);
+                            match res {
+                                Ok(mut resp) => {
+                                    attach_cors_headers(&mut resp, req_origin.as_deref(), &cors_origins);
+                                    Ok(resp)
+                                }
+                                Err(e) => match e {},
                             }
-                            res
                         }
                     },
                 );

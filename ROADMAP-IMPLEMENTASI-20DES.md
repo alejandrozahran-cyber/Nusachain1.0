@@ -25,8 +25,7 @@ palsu di `archive/scripts/` ditulis ulang sebagai optimizer jujur
 hanya di atas ambang margin) dan L3 trading bot mendapat loop polling
 dry-run-default dengan kill switch + batas posisi/rugi harian, ter-deploy
 via compose profile `trading`. Archive kini kosong dari item kode di
-tree lokal kanonis; salinan lama di remote menunggu penghapusan fisik
-via git push biasa (snapshot push tidak bisa menghapus path).
+tree lokal kanonis (batch 5 menghapus `archive/` 73 file dari tree).
 Batch 5 (selesai, lihat `CHANGES-BATCH5-20DES.md`): item S audit v2 —
 `archive/` (73 file) + tombstone Wave-1 dihapus dari tree, CLI
 `kms/cmd/kms` yang hilang di remote dipulihkan, default PQ disamakan
@@ -43,7 +42,7 @@ tidak boleh diputuskan sepihak.
 
 | # | Item | Sudah ada | Yang kurang | Ukuran | Butuh Zahran |
 |---|---|---|---|---|---|
-| 2.1 | Miner PoW: perbaiki atau matikan | Miner dasar wired (B17) | Tokenomics cacat: bypass hard cap, UBI ke alamat hardcoded, module op tidak dieksekusi | M | Keputusan: PoW dipertahankan atau dimatikan dari jalur produksi |
+| 2.1 | Miner PoW: perbaiki atau matikan | Miner dasar wired (B17); cap 19M ditegakkan di jalur miner (gate 4); pajak UBI 2% kini ke `system:ubi-pool` kanonis (batch 12, sebelumnya placeholder terdampar) | Module op tidak dieksekusi di jalur miner; keputusan PoW dipertahankan/dimatikan belum diambil | M | Keputusan: PoW dipertahankan atau dimatikan dari jalur produksi |
 | 2.2 | Hard cap suplai global | **Selesai (21 Des 2026): cap diputuskan 19.000.000 NUSA** (5.000.000 + bakar 1jt ke wallet Satoshi tidak diadopsi); ditegakkan di semua jalur mint native (genesis, BFT reward, miner PoW, faucet) via invariant gate 4 `total_minted <= MAX_SUPPLY` | — | M | — |
 | 2.3 | Dev fund vesting lock | Accounting di supply summary, 950.000 NUSA di `system:dev-fund` | Lock jadwal unlock ditegakkan di transfer; alamat dev fund masih placeholder; tidak ada multisig 3-of-5 | M | Alamat dev fund nyata + jadwal vesting + pemegang kunci multisig |
 | 2.4 | UBI verifikasi nyata | Mekanis: pool, claim 5 NUSA/24 jam, cooldown (A10); proof palsu web wallet sudah dicabut Wave 1 | Verifikasi eksternal (WorldID/Gitcoin) atau default `UBI_REQUIRE_OPERATOR_VERIFY=true`; core hanya menyimpan `proof_id` | M | Pilihan provider verifikasi + kredensial API (World ID app id dsb.) atau kebijakan operator |
@@ -60,8 +59,8 @@ tidak boleh diputuskan sepihak.
 | 2.15 | ~~CI lengkap~~ SELESAI batch 9 (21 Des) | 6 job: cargo --workspace, Go explorer/l1-core/kms vet+test, Python L3, Node + web3-client + monitoring, docker build 4 Dockerfile, boot-test Postgres service | Bukti hijau di GitHub Actions setelah push (docker build belum terverifikasi lokal, tidak ada Docker di VM) | S | Izin workflows bila push workflow ditolak |
 | 2.16 | ~~Grafana/Prometheus~~ SELESAI de-karantina batch 1 | Prometheus scrape `/metrics` node, Grafana datasource+dashboard seri nyata, tes wiring statis | Verifikasi stack hidup saat Docker tersedia | S | — |
 | 2.17 | GameFi achievement | Struct `Achievement` + `Player.achievements` (C12) | Tidak ada route buat, kriteria unlock, sumber dana reward | S (setelah keputusan) | (a) siapa buat achievement + set reward, (b) apa yang meng-unlock, (c) sumber payout + cap |
-| 2.18 | Stub D lain | SELESAI batch 6+8 (21 Des): contract call WASM nyata, aes AES-256-GCM, upgrade versioned+otorisasi+rollback DAN ter-wire ke startup fail-closed (batch 8), flashloan callback in-process + eksternal via WASM host imports (batch 8), privacy legacy dihapus, zkvm compress STARK agregat, private contracts dibangun di atas primitif shielded OFF default (batch 8), ABI params kontrak bertipe + registrasi deploy-time + RPC typed call (batch 9), proposal RPC upgrade bertanda tangan admin fail-closed (batch 9) | Sisa: persistensi registry contract+ABI, batas privasi private contracts (hash ~64-bit, viewing key simetris, bukti kontinuitas bukan kebenaran eksekusi WASM) | M | — |
-| 2.19 | Governance diperkuat | Escrow + cancel wired (Wave 1), 1 akun 1 suara, quorum default 1 | Bobot stake/snapshot, quorum nyata untuk nilai riil | M | Parameter governance (quorum, bobot) |
+| 2.18 | Stub D lain | SELESAI batch 6+8 (21 Des): contract call WASM nyata, aes AES-256-GCM, upgrade versioned+otorisasi+rollback DAN ter-wire ke startup fail-closed (batch 8), flashloan callback in-process + eksternal via WASM host imports (batch 8), privacy legacy dihapus, zkvm compress STARK agregat, private contracts dibangun di atas primitif shielded OFF default (batch 8), ABI params kontrak bertipe + registrasi deploy-time + RPC typed call (batch 9), proposal RPC upgrade bertanda tangan admin fail-closed (batch 9) | Sisa (diperbarui batch 21): registry kontrak persisten (batch 11) + registry WASM tereplikasi & terikat state hash (batch 19) + host storage persisten (batch 16); sisa nyata: batas privasi private contracts (hash ~64-bit, viewing key simetris, bukti kontinuitas bukan kebenaran eksekusi WASM) | M | — |
+| 2.19 | Governance diperkuat | Escrow + cancel wired (Wave 1), 1 akun 1 suara, quorum default 1; determinisme op governance terbukti in-process (batch 20, store in-memory semantik identik Postgres) | Bobot stake/snapshot, quorum nyata untuk nilai riil | M | Parameter governance (quorum, bobot) |
 | 2.20 | Token/NFT approve/allowance/mint-burn; WASM route host storage; stablecoin rebalance | Registry + marketplace + lending inti (B1–B4), route WASM stateless (B9); **batch 14 (21 Des): ERC-20-like approve/allowance/transferFrom wired+tested** (actor-bound owner/spender, persist snapshot, reserved/system diblokir di jalur allowance); **batch 15 (21 Des): ERC-721-like NFT approve/setApprovalForAll/transferFrom wired+tested** (actor-bound caller/owner/spender, approval bersih saat transfer, persist snapshot + legacy compat, reserved/system diblokir di jalur approval); **batch 16 (21 Des): WASM host storage wired+tested** (`nusa.storage_len/get/set/delete` per kontrak, cap key/value/entri/total, commit hanya sukses/trap rollback, persist module_state `wasm-storage`+`wasm-rpc-registry` + snapshot ContractEngine v2, row lokal dikecualikan dari state hash, `/wasm/call` read-only nyata); **batch 17 (21 Des): stablecoin rebalance nyata ber-backing** (ekspansi dibatasi excess collateral di CR dasar 150%, invariant accounting exact cap−reserve==ledger fail-closed, step integer supply/100, feed collateral basi fail-closed di semua cabang) | mint/burn fungible (otoritas creator tidak persisten di model ERC20 — butuh keputusan) | M | Keputusan otoritas mint/burn fungible |
 | 2.21 | ~~Verifikasi boot HTTP + Postgres~~ SELESAI batch 9 (21 Des) | `scripts/boot_test_postgres.py` lulus nyata lokal (pgserver user-space): boot, faucet, transfer, produce_block height 0→1, restart tip+saldo persisten, lanjut height 2, test escrow governance PG lulus; job CI boot-test dengan service postgres:16 | Bukti hijau di GitHub Actions setelah push | S | — |
 
@@ -83,9 +82,10 @@ tidak boleh diputuskan sepihak.
 - **TurboBFT** — nama klaim, bukan fitur hilang. Yang ada Tendermint-style
   BFT (prevote/precommit, locking, weighted quorum) dan itu nyata+teruji.
   Solusinya penamaan jujur (sudah di Wave 1), bukan membangun "TurboBFT".
-- **kms/** — mnemonic deterministik berbahaya; tetap dikarantina di
-  `archive/`. Wallet yang sehat: `wallet-app/` (BIP39 + AES-256-GCM).
-  Jangan dihidupkan lagi tanpa penulisan ulang total + audit.
+- **kms/** — versi lama (mnemonic deterministik berbahaya) sudah
+  dihapus; `kms/` saat ini adalah penulisan ulang aman de-karantina
+  batch 3 (BIP39 acak, Ed25519, keyfile scrypt+AES-256-GCM kompatibel
+  wallet-app). Jangan hidupkan lagi kode lama dari riwayat git.
 - **Benchmark TPS teoretis / 50K** — angka in-memory, bukan throughput
   chain. Ukuran resmi: finalized TPS `scripts/benchmark_tps.py`.
 - **Executor variants** — SELESAI de-karantina batch 2: receipt dari
@@ -106,6 +106,12 @@ tidak boleh diputuskan sepihak.
 8. Server/domain/operator untuk testnet publik (3.5) dan budget audit
    eksternal (3.8).
 
+Batch 21 (selesai, lihat `CHANGES-BATCH21-21DES.md`): sapuan klaim
+jujur README/docs/whitepaper/tokenomics/roadmap vs state batch
+13–20 + pembersihan warning dead-code yang aman (import tak terpakai,
+dependensi tak terpakai, helper mati); kode fitur decision-gated
+tidak dihapus. Testnet tetap OFF, audit eksternal belum ada.
+
 ## Gerbang publikasi (Zahran, 21 Des 2026)
 
 1. 10 validator independen state root identik — terbukti in-process
@@ -118,7 +124,7 @@ tidak boleh diputuskan sepihak.
    multi-mesin belum.
 3. Fraud proof tidak bisa me-revert transaksi valid — **LULUS batch 10**
    (9 tes adversarial; batas: re-eksekusi node bukan proof trustless,
-   snapshot tanpa MAC, liveness sequencer tunggal — lihat
-   CHANGES-BATCH10-21DES.md).
+   liveness sequencer tunggal — lihat CHANGES-BATCH10-21DES.md;
+   snapshot MAC HMAC-SHA256 ditambahkan batch 11).
 4. Satu invariant suplai semua jalur mint/genesis/faucet/reward/burn —
    cap 19.000.000 NUSA diputuskan 21 Des 2026 dan ditegakkan di semua jalur mint native (gate 4); sisa: pembuktian multi-mesin.

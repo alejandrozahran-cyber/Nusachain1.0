@@ -2,11 +2,11 @@
 // 2-3x faster than original implementation
 
 use crate::core::{NusaTxReceipt, NusaTxV1, WorldState};
-use crate::core::block_stm::{BlockSTM, ExecCandidate, AccountWrite, VersionedStateCache, CachedAccount};
+use crate::core::block_stm::{BlockSTM, ExecCandidate, VersionedStateCache, CachedAccount};
 use chrono::Utc;
 use rayon::prelude::*;
 use futures::future::join_all;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub struct BlockSTMOptimized {
@@ -123,7 +123,7 @@ impl BlockSTMOptimized {
 
     /// 🚀 OPTIMIZED: Parallel state prefetching using join_all
     async fn prefetch_state_parallel(&self, transactions: &[NusaTxV1]) -> VersionedStateCache {
-        let mut addrs: Vec<String> = HashSet::<String>::from_iter(
+        let addrs: Vec<String> = HashSet::<String>::from_iter(
             transactions.iter()
                 .flat_map(|tx| vec![tx.from.clone(), tx.to.clone()])
         ).into_iter().collect();

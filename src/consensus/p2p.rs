@@ -63,15 +63,17 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::consensus::bft::{
-    check_equivocation, has_round_skip_quorum, has_weighted_quorum, proposer_for_weighted, sign_proposal_v3,
-    sign_proposal_with_commit_and_weights, weights_hash, sign_vote, sign_vote_with_state_hash, verify_polka_votes,
+    check_equivocation, has_round_skip_quorum, proposer_for_weighted,
+    sign_proposal_with_commit_and_weights, weights_hash, sign_vote_with_state_hash, verify_polka_votes,
     vote_tally, vote_tally_certified, weights_from_stakes, BftLockState, EvidenceMessage,
     Proposal, ValidatorWeights, Vote, VotePhase, VoteRecordOutcome, VoteTracker,
 };
+#[cfg(test)]
+use crate::consensus::bft::{sign_proposal_v3, sign_vote};
 use crate::core::auth;
 use crate::core::module_log::{
     crash_point, execute_block_effects_with_context, execution_guard, fail_point,
-    is_validator_path, post_state_hash_matches, speculative_execute,
+    is_validator_path, post_state_hash_matches,
     speculative_execute_with_context, verify_module_ops_parallel, with_block_tx, AdmitOutcome,
     ModuleDispatch, ModuleMempool, ModuleOp, ModuleRestoreHook, TxKind,
 };

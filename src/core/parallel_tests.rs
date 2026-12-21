@@ -3,7 +3,6 @@
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::core::{NusaTxV1, WorldState, TransactionExecutor};
     use std::sync::Arc;
     use std::time::Instant;

@@ -40,16 +40,6 @@ pub struct TransferTokenRequest {
     pub token_id: Option<u128>, // For ERC721
 }
 
-pub fn base_units_per_whole(decimals: u8) -> f64 { 10f64.powi(decimals as i32) }
-pub fn usd_value(amount: u128, decimals: u8, price_usd: f64) -> f64 {
-    amount as f64 / base_units_per_whole(decimals) * price_usd
-}
-pub fn base_amount_for_usd(usd: f64, decimals: u8, price_usd: f64) -> u128 {
-    if !(usd > 0.0) || !(price_usd > 0.0) { return 0; }
-    let raw = usd / price_usd * base_units_per_whole(decimals);
-    if !raw.is_finite() || raw >= u128::MAX as f64 { u128::MAX } else { raw as u128 }
-}
-
 /// ERC-20-like approve (batch 14, roadmap 2.20 partial). The signed
 /// request actor for `POST /token/approve` is `owner` (see
 /// `core::auth::actor_for_path`), so only the owner can set/replace
