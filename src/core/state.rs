@@ -314,15 +314,31 @@ impl TokenomicsState {
                 genesis_allocations.insert(addr.clone(), amt);
             }
         }
+        // Batch 39: present-but-invalid is corrupt, not 0 —
+        // last_reward_height silently resetting to 0 would
+        // re-mint block rewards for past heights. Absent
+        // keeps the legacy default.
+        let genesis_timestamp = match v.get("genesis_timestamp") {
+            None => 0,
+            Some(x) => x.as_i64().ok_or_else(|| {
+                "invalid tokenomics field genesis_timestamp".to_string()
+            })?,
+        };
+        let last_reward_height = match v.get("last_reward_height") {
+            None => 0,
+            Some(x) => x.as_u64().ok_or_else(|| {
+                "invalid tokenomics field last_reward_height".to_string()
+            })?,
+        };
         let state = Self {
-            genesis_timestamp: v.get("genesis_timestamp").and_then(|x| x.as_i64()).unwrap_or(0),
+            genesis_timestamp,
             total_minted: parse_u128("total_minted", DEV_FUND_GENESIS_ALLOCATION)?,
             genesis_allocations,
             total_burned: parse_u128("total_burned", 0)?,
             total_block_rewards: parse_u128("total_block_rewards", 0)?,
             total_ubi_funded: parse_u128("total_ubi_funded", 0)?,
             total_validator_fees: parse_u128("total_validator_fees", 0)?,
-            last_reward_height: v.get("last_reward_height").and_then(|x| x.as_u64()).unwrap_or(0),
+            last_reward_height,
         };
         // Fail closed on persisted supply state that already breaks
         // the invariant (tampered snapshot / manual DB edit): no
@@ -419,62 +435,104 @@ impl UbiState {
     }
 
     pub fn from_json(v: &serde_json::Value) -> Result<Self, String> {
+        // Batch 39 fail-closed: present-but-invalid fields
+        // used to default to 0/empty — a corrupt
+        // last_claim_ts reset the UBI cooldown (double
+        // claim), a dropped used_proof_ids entry made a
+        // proof reusable (Sybil), a wiped verified registry
+        // diverged from peer nodes. Absent fields keep
+        // legacy defaults; present fields must parse.
+        fn opt_i64(
+            rec: &serde_json::Value,
+            key: &str,
+        ) -> Result<Option<i64>, String> {
+            match rec.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(x) => x
+                    .as_i64()
+                    .map(Some)
+                    .ok_or_else(|| format!("invalid ubi field {}", key)),
+            }
+        }
+        fn opt_u64(
+            rec: &serde_json::Value,
+            key: &str,
+        ) -> Result<Option<u64>, String> {
+            match rec.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(x) => x
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| format!("invalid ubi field {}", key)),
+            }
+        }
         let mut verified_identities = BTreeMap::new();
-        if let Some(obj) = v.get("verified_identities").and_then(|x| x.as_object()) {
+        if let Some(obj) = v.get("verified_identities") {
+            let obj = obj.as_object().ok_or_else(|| {
+                "invalid ubi field verified_identities".to_string()
+            })?;
             for (addr, rec_val) in obj {
-                let provider = rec_val
-                    .get("provider")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("registry")
-                    .to_string();
-                let proof_id = rec_val
-                    .get("proof_id")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let verified_at = rec_val
-                    .get("verified_at")
-                    .and_then(|x| x.as_i64())
-                    .unwrap_or(0);
-                let last_claim_ts = rec_val.get("last_claim_ts").and_then(|x| x.as_i64());
-                let last_claim_height = rec_val.get("last_claim_height").and_then(|x| x.as_u64());
-                let total_claimed = rec_val
-                    .get("total_claimed")
-                    .and_then(|x| x.as_str())
-                    .and_then(|s| s.parse::<u128>().ok())
-                    .unwrap_or(0);
-                let claim_count = rec_val
-                    .get("claim_count")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0);
+                let provider = match rec_val.get("provider") {
+                    None => "registry".to_string(),
+                    Some(x) => x
+                        .as_str()
+                        .ok_or_else(|| {
+                            format!("invalid ubi provider for {}", addr)
+                        })?
+                        .to_string(),
+                };
+                let proof_id = match rec_val.get("proof_id") {
+                    None => String::new(),
+                    Some(x) => x
+                        .as_str()
+                        .ok_or_else(|| {
+                            format!("invalid ubi proof_id for {}", addr)
+                        })?
+                        .to_string(),
+                };
+                let total_claimed = match rec_val.get("total_claimed") {
+                    None => 0,
+                    Some(x) => x
+                        .as_str()
+                        .and_then(|t| t.parse::<u128>().ok())
+                        .ok_or_else(|| {
+                            format!("invalid ubi total_claimed for {}", addr)
+                        })?,
+                };
                 verified_identities.insert(
                     addr.clone(),
                     UbiIdentityRecord {
                         provider,
                         proof_id,
-                        verified_at,
-                        last_claim_ts,
-                        last_claim_height,
+                        verified_at: opt_i64(rec_val, "verified_at")?.unwrap_or(0),
+                        last_claim_ts: opt_i64(rec_val, "last_claim_ts")?,
+                        last_claim_height: opt_u64(rec_val, "last_claim_height")?,
                         total_claimed,
-                        claim_count,
+                        claim_count: opt_u64(rec_val, "claim_count")?.unwrap_or(0),
                     },
                 );
             }
         }
         let mut used_proof_ids = BTreeMap::new();
-        if let Some(obj) = v.get("used_proof_ids").and_then(|x| x.as_object()) {
+        if let Some(obj) = v.get("used_proof_ids") {
+            let obj = obj
+                .as_object()
+                .ok_or_else(|| "invalid ubi field used_proof_ids".to_string())?;
             for (k, val) in obj {
-                if let Some(s) = val.as_str() {
-                    used_proof_ids.insert(k.clone(), s.to_string());
-                }
+                let s = val.as_str().ok_or_else(|| {
+                    format!("invalid ubi used_proof_ids entry {}", k)
+                })?;
+                used_proof_ids.insert(k.clone(), s.to_string());
             }
         }
-        let total_distributed = v
-            .get("total_distributed")
-            .and_then(|x| x.as_str())
-            .and_then(|s| s.parse::<u128>().ok())
-            .unwrap_or(0);
-        let total_claims = v.get("total_claims").and_then(|x| x.as_u64()).unwrap_or(0);
+        let total_distributed = match v.get("total_distributed") {
+            None => 0,
+            Some(x) => x
+                .as_str()
+                .and_then(|t| t.parse::<u128>().ok())
+                .ok_or_else(|| "invalid ubi field total_distributed".to_string())?,
+        };
+        let total_claims = opt_u64(v, "total_claims")?.unwrap_or(0);
         Ok(Self {
             verified_identities,
             used_proof_ids,
@@ -495,9 +553,10 @@ impl UbiState {
 ///
 /// - The inner collection is private to this module; code in
 ///   `state.rs` cannot touch it directly.
-/// - `Deref` exposes only shared reads (`get`, `iter`,
-///   `values`, `len`, indexing). There is no `DerefMut`, no
-///   `IndexMut`, no `iter_mut` on maps/sets: every mutation
+/// - Reads go through shared methods (`get`, `iter`,
+///   `values`, `len`, vec indexing). There is no `DerefMut`
+///   to the payload, no `IndexMut`, no `iter_mut` on
+///   maps/sets: every mutation
 ///   goes through a method here that marks the key dirty
 ///   (over-approximating: `get_mut`/`entry` mark even if the
 ///   caller ends up not changing the value; persist compares
@@ -522,15 +581,103 @@ impl UbiState {
 ///   collection has no trustworthy dirty set, so persist
 ///   must full-scan rather than silently skip records.
 mod tracked {
-    use std::collections::hash_map::Entry;
     use std::collections::{HashMap, HashSet};
-    use std::hash::Hash;
-    use std::ops::{Deref, DerefMut};
+    use std::hash::{Hash, Hasher};
+    use std::ops::{Deref, DerefMut, Index};
+    use std::sync::Arc;
+
+    /// Batch 39: copy-on-write sharding. Before this, cloning
+    /// `MemoryDb` for every ambient block transaction and
+    /// every per-op savepoint deep-cloned EVERY collection —
+    /// O(state) string/JSON clones per block and per module
+    /// op, the dominant execution cost once accounts/txs/
+    /// blocks grow. Now the payload of each collection lives
+    /// in `Arc` shards (maps/sets) or `Arc` chunks (vecs):
+    ///
+    /// - Clone (ambient snapshot, op savepoint, state
+    ///   snapshot) = Arc pointer bumps only: payload shards
+    ///   AND dirty sets are Arc-shared (dirty set clones
+    ///   once on first mark after a snapshot, O(changed),
+    ///   never O(state); per-op savepoints inside a block
+    ///   with many dirty keys stay O(1) to open). Snapshot isolation is EXACTLY the old
+    ///   deep-clone semantics: a snapshot never observes a
+    ///   later live mutation, and admission mirrors into
+    ///   snapshots behave identically.
+    /// - First mutation of a shared shard/chunk clones only
+    ///   that shard/chunk (`Arc::make_mut`); unshared shards
+    ///   mutate in place. A block touching T accounts clones
+    ///   at most min(T, shards) account shards, once, no
+    ///   matter how many ops savepoints it opens.
+    /// - Shard count adapts to size (1 / 16 / 64 / 256) at
+    ///   bulk-build time and splits amortized on growth, so
+    ///   small collections pay no sharding overhead and a
+    ///   50k-account shard clone is ~200 entries.
+    /// - Shard assignment uses a fixed-seed FNV-1a hasher:
+    ///   `DefaultHasher` is randomly keyed per instance and
+    ///   would route insert/lookup to different shards. The
+    ///   assignment is process-local only (never persisted,
+    ///   never hashed into state); iteration order was
+    ///   already unspecified HashMap order and every
+    ///   order-sensitive consumer sorts.
+    const MAX_SHARDS: usize = 256;
+    const SHARD_TARGET: usize = 256;
+    const VEC_CHUNK: usize = 512;
+
+    fn shard_count_for(len: usize) -> usize {
+        let mut n = 1;
+        while n < MAX_SHARDS && len > n * SHARD_TARGET {
+            n *= 4;
+        }
+        n
+    }
+
+    struct FnvHasher(u64);
+    impl Hasher for FnvHasher {
+        fn finish(&self) -> u64 {
+            // SplitMix64 finalizer: FNV low bits are weak for
+            // sequential keys (epochs, heights); mix before
+            // taking shard bits.
+            let mut z = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            let mut h = self.0;
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            self.0 = h;
+        }
+        fn write_u64(&mut self, n: u64) {
+            self.write(&n.to_le_bytes());
+        }
+        fn write_usize(&mut self, n: usize) {
+            self.write(&n.to_le_bytes());
+        }
+        fn write_i64(&mut self, n: i64) {
+            self.write(&n.to_le_bytes());
+        }
+        fn write_u128(&mut self, n: u128) {
+            self.write(&n.to_le_bytes());
+        }
+    }
+
+    fn shard_of<K: Hash + ?Sized>(k: &K, shards: usize) -> usize {
+        if shards <= 1 {
+            return 0;
+        }
+        let mut h = FnvHasher(0xcbf2_9ce4_8422_2325);
+        k.hash(&mut h);
+        (h.finish() as usize) & (shards - 1)
+    }
 
     #[derive(Clone)]
     pub(super) struct TrackedMap<K, V> {
-        map: HashMap<K, V>,
-        dirty: HashSet<K>,
+        shards: Vec<Arc<HashMap<K, V>>>,
+        len: usize,
+        dirty: Arc<HashSet<K>>,
         full: bool,
         /// Batch 38: dirty set for the incremental Merkle
         /// root, separate from the persist dirty set (persist
@@ -546,36 +693,85 @@ mod tracked {
         /// so rollback/snapshot restore stay consistent.
         /// Deserialized collections have tracking off AND no
         /// tree, so the next root full-builds and enables.
-        merkle_dirty: HashSet<K>,
+        merkle_dirty: Arc<HashSet<K>>,
         track_merkle: bool,
     }
 
     impl<K, V> Default for TrackedMap<K, V> {
         fn default() -> Self {
             Self {
-                map: HashMap::new(),
-                dirty: HashSet::new(),
+                shards: vec![Arc::new(HashMap::new())],
+                len: 0,
+                dirty: Arc::new(HashSet::new()),
                 full: false,
-                merkle_dirty: HashSet::new(),
+                merkle_dirty: Arc::new(HashSet::new()),
                 track_merkle: false,
             }
         }
     }
 
-    impl<K: Eq + Hash + Clone, V> TrackedMap<K, V> {
+    /// Entry handle (only `or_insert` / `or_default` /
+    /// `or_insert_with` are used at call sites). The shard
+    /// has already been made unique by `entry()`, so a
+    /// vacant insert never disturbs a snapshot.
+    pub(super) enum TrackedEntry<'a, K, V> {
+        Occupied(&'a mut V),
+        Vacant {
+            shard: &'a mut HashMap<K, V>,
+            key: K,
+            len: &'a mut usize,
+        },
+    }
+
+    impl<'a, K: Eq + Hash, V> TrackedEntry<'a, K, V> {
+        pub(super) fn or_insert(self, default: V) -> &'a mut V {
+            match self {
+                TrackedEntry::Occupied(v) => v,
+                TrackedEntry::Vacant { shard, key, len } => {
+                    *len += 1;
+                    shard.entry(key).or_insert(default)
+                }
+            }
+        }
+        pub(super) fn or_insert_with(self, f: impl FnOnce() -> V) -> &'a mut V {
+            match self {
+                TrackedEntry::Occupied(v) => v,
+                TrackedEntry::Vacant { shard, key, len } => {
+                    *len += 1;
+                    shard.entry(key).or_insert_with(f)
+                }
+            }
+        }
+    }
+    impl<'a, K: Eq + Hash, V: Default> TrackedEntry<'a, K, V> {
+        pub(super) fn or_default(self) -> &'a mut V {
+            self.or_insert_with(V::default)
+        }
+    }
+
+    impl<K: Eq + Hash + Clone, V: Clone> TrackedMap<K, V> {
         pub(super) fn clean(map: HashMap<K, V>) -> Self {
+            let len = map.len();
+            let n = shard_count_for(len);
+            let mut shards: Vec<HashMap<K, V>> =
+                (0..n).map(|_| HashMap::new()).collect();
+            for (k, v) in map {
+                let s = shard_of(&k, n);
+                shards[s].insert(k, v);
+            }
             Self {
-                map,
-                dirty: HashSet::new(),
+                shards: shards.into_iter().map(Arc::new).collect(),
+                len,
+                dirty: Arc::new(HashSet::new()),
                 full: false,
-                merkle_dirty: HashSet::new(),
+                merkle_dirty: Arc::new(HashSet::new()),
                 track_merkle: false,
             }
         }
         fn mark(&mut self, k: &K) {
-            self.dirty.insert(k.clone());
+            Arc::make_mut(&mut self.dirty).insert(k.clone());
             if self.track_merkle {
-                self.merkle_dirty.insert(k.clone());
+                Arc::make_mut(&mut self.merkle_dirty).insert(k.clone());
             }
         }
         pub(super) fn enable_merkle_tracking(&mut self) {
@@ -588,11 +784,67 @@ mod tracked {
             &self.merkle_dirty
         }
         pub(super) fn clear_merkle_dirty(&mut self) {
-            self.merkle_dirty.clear();
+            self.merkle_dirty = Arc::new(HashSet::new());
+        }
+        pub(super) fn len(&self) -> usize {
+            self.len
+        }
+        pub(super) fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+        pub(super) fn get<Q>(&self, k: &Q) -> Option<&V>
+        where
+            K: std::borrow::Borrow<Q>,
+            Q: Eq + Hash + ?Sized,
+        {
+            self.shards[shard_of(k, self.shards.len())].get(k)
+        }
+        pub(super) fn contains_key<Q>(&self, k: &Q) -> bool
+        where
+            K: std::borrow::Borrow<Q>,
+            Q: Eq + Hash + ?Sized,
+        {
+            self.shards[shard_of(k, self.shards.len())].contains_key(k)
+        }
+        pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+            self.shards.iter().flat_map(|s| s.iter())
+        }
+        pub(super) fn keys(&self) -> impl Iterator<Item = &K> {
+            self.shards.iter().flat_map(|s| s.keys())
+        }
+        pub(super) fn values(&self) -> impl Iterator<Item = &V> {
+            self.shards.iter().flat_map(|s| s.values())
+        }
+        /// Amortized split: when growth outruns the shard
+        /// target, redistribute into 4x shards. Entries move
+        /// by clone (snapshots keep the old shards); total
+        /// work over a collection's growth is O(n log n)
+        /// worst-case, O(1) amortized per insert in
+        /// practice because splits are 4x apart.
+        fn maybe_split(&mut self) {
+            let want = shard_count_for(self.len);
+            if want <= self.shards.len() {
+                return;
+            }
+            let mut next: Vec<HashMap<K, V>> =
+                (0..want).map(|_| HashMap::new()).collect();
+            for shard in &self.shards {
+                for (k, v) in shard.iter() {
+                    let s = shard_of(k, want);
+                    next[s].insert(k.clone(), v.clone());
+                }
+            }
+            self.shards = next.into_iter().map(Arc::new).collect();
         }
         pub(super) fn insert(&mut self, k: K, v: V) -> Option<V> {
             self.mark(&k);
-            self.map.insert(k, v)
+            let s = shard_of(&k, self.shards.len());
+            let prev = Arc::make_mut(&mut self.shards[s]).insert(k, v);
+            if prev.is_none() {
+                self.len += 1;
+                self.maybe_split();
+            }
+            prev
         }
         pub(super) fn remove<Q>(&mut self, k: &Q) -> Option<V>
         where
@@ -602,52 +854,74 @@ mod tracked {
             // Tombstone even if absent: deleting a record that
             // exists on disk but not in RAM must not be lost.
             self.mark(&k.to_owned());
-            self.map.remove(k)
+            let s = shard_of(k, self.shards.len());
+            if !self.shards[s].contains_key(k) {
+                return None;
+            }
+            let prev = Arc::make_mut(&mut self.shards[s]).remove(k);
+            if prev.is_some() {
+                self.len -= 1;
+            }
+            prev
         }
-        pub(super) fn entry(&mut self, k: K) -> Entry<'_, K, V> {
+        pub(super) fn entry(&mut self, k: K) -> TrackedEntry<'_, K, V> {
+            // Split BEFORE handing out the entry reference:
+            // growth via entry (create_account) must shard
+            // too, or a 50k map built entry-by-entry stays
+            // one shard and first COW write clones it all.
+            self.maybe_split();
             self.mark(&k);
-            self.map.entry(k)
+            let s = shard_of(&k, self.shards.len());
+            let shard = Arc::make_mut(&mut self.shards[s]);
+            if shard.contains_key(&k) {
+                TrackedEntry::Occupied(shard.get_mut(&k).expect("checked"))
+            } else {
+                TrackedEntry::Vacant {
+                    shard,
+                    key: k,
+                    len: &mut self.len,
+                }
+            }
         }
         pub(super) fn get_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
         where
             K: std::borrow::Borrow<Q>,
             Q: Eq + Hash + std::borrow::ToOwned<Owned = K> + ?Sized,
         {
-            if self.map.contains_key(k) {
-                self.mark(&k.to_owned());
+            let s = shard_of(k, self.shards.len());
+            if !self.shards[s].contains_key(k) {
+                return None;
             }
-            self.map.get_mut(k)
+            self.mark(&k.to_owned());
+            Arc::make_mut(&mut self.shards[s]).get_mut(k)
         }
         pub(super) fn clear(&mut self) {
-            let keys: Vec<K> = self.map.keys().cloned().collect();
+            let keys: Vec<K> = self.keys().cloned().collect();
             for k in &keys {
                 self.mark(k);
             }
-            self.map.clear();
+            self.shards = vec![Arc::new(HashMap::new())];
+            self.len = 0;
         }
         pub(super) fn retain(&mut self, mut f: impl FnMut(&K, &V) -> bool) {
             let removed: Vec<K> = self
-                .map
                 .iter()
                 .filter(|(k, v)| !f(k, v))
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in removed {
-                self.map.remove(&k);
-                self.mark(&k);
+                self.remove(&k);
             }
         }
         pub(super) fn replace_all(&mut self, map: HashMap<K, V>) {
-            let keys: Vec<K> = self
-                .map
-                .keys()
-                .chain(map.keys())
-                .cloned()
-                .collect();
+            let keys: Vec<K> =
+                self.keys().chain(map.keys()).cloned().collect();
             for k in &keys {
                 self.mark(k);
             }
-            self.map = map;
+            let fresh = Self::clean(map);
+            self.shards = fresh.shards;
+            self.len = fresh.len;
         }
         pub(super) fn dirty_keys(&self) -> &HashSet<K> {
             &self.dirty
@@ -656,64 +930,74 @@ mod tracked {
             self.full
         }
         pub(super) fn clear_dirty(&mut self) {
-            self.dirty.clear();
+            self.dirty = Arc::new(HashSet::new());
             self.full = false;
         }
-    }
-
-    impl<K, V> Deref for TrackedMap<K, V> {
-        type Target = HashMap<K, V>;
-        fn deref(&self) -> &HashMap<K, V> {
-            &self.map
+        /// Test hook: how many shards are still shared with
+        /// another clone (proves clone = Arc bumps and a
+        /// mutation unshares only its own shard).
+        #[cfg(test)]
+        pub(super) fn shared_shards(&self) -> usize {
+            self.shards
+                .iter()
+                .filter(|s| Arc::strong_count(s) > 1)
+                .count()
+        }
+        #[cfg(test)]
+        pub(super) fn shard_count(&self) -> usize {
+            self.shards.len()
         }
     }
 
     impl<'a, K, V> IntoIterator for &'a TrackedMap<K, V> {
         type Item = (&'a K, &'a V);
-        type IntoIter = std::collections::hash_map::Iter<'a, K, V>;
+        type IntoIter = Box<dyn Iterator<Item = Self::Item> + 'a>;
         fn into_iter(self) -> Self::IntoIter {
-            self.map.iter()
+            Box::new(self.shards.iter().flat_map(|s| s.iter()))
         }
     }
 
-    impl<K: serde::Serialize + Eq + Hash, V: serde::Serialize> serde::Serialize
-        for TrackedMap<K, V>
+    impl<K: serde::Serialize + Eq + Hash + Clone, V: serde::Serialize + Clone>
+        serde::Serialize for TrackedMap<K, V>
     {
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            self.map.serialize(s)
+            use serde::ser::SerializeMap;
+            let mut m = s.serialize_map(Some(self.len))?;
+            for (k, v) in self.iter() {
+                m.serialize_entry(k, v)?;
+            }
+            m.end()
         }
     }
-    impl<'de, K: serde::Deserialize<'de> + Eq + Hash, V: serde::Deserialize<'de>>
+    impl<'de, K: serde::Deserialize<'de> + Eq + Hash + Clone, V: serde::Deserialize<'de> + Clone>
         serde::Deserialize<'de> for TrackedMap<K, V>
     {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            Ok(Self {
-                map: HashMap::deserialize(d)?,
-                dirty: HashSet::new(),
-                full: true,
-                merkle_dirty: HashSet::new(),
-                track_merkle: false,
-            })
+            let mut out = Self::clean(HashMap::deserialize(d)?);
+            out.full = true;
+            Ok(out)
         }
     }
 
     #[derive(Clone)]
     pub(super) struct TrackedSet<T> {
-        set: HashSet<T>,
-        dirty: HashSet<T>,
+        shards: Vec<Arc<HashSet<T>>>,
+        len: usize,
+        dirty: Arc<HashSet<T>>,
         full: bool,
         /// Batch 38: see `TrackedMap::merkle_dirty`.
-        merkle_dirty: HashSet<T>,
+        merkle_dirty: Arc<HashSet<T>>,
         track_merkle: bool,
     }
 
     impl<T> Default for TrackedSet<T> {
         fn default() -> Self {
             Self {
-                set: HashSet::new(),
-                dirty: HashSet::new(),
+                shards: vec![Arc::new(HashSet::new())],
+                len: 0,
+                dirty: Arc::new(HashSet::new()),
                 full: false,
-                merkle_dirty: HashSet::new(),
+                merkle_dirty: Arc::new(HashSet::new()),
                 track_merkle: false,
             }
         }
@@ -721,18 +1005,27 @@ mod tracked {
 
     impl<T: Eq + Hash + Clone> TrackedSet<T> {
         pub(super) fn clean(set: HashSet<T>) -> Self {
+            let len = set.len();
+            let n = shard_count_for(len);
+            let mut shards: Vec<HashSet<T>> =
+                (0..n).map(|_| HashSet::new()).collect();
+            for v in set {
+                let s = shard_of(&v, n);
+                shards[s].insert(v);
+            }
             Self {
-                set,
-                dirty: HashSet::new(),
+                shards: shards.into_iter().map(Arc::new).collect(),
+                len,
+                dirty: Arc::new(HashSet::new()),
                 full: false,
-                merkle_dirty: HashSet::new(),
+                merkle_dirty: Arc::new(HashSet::new()),
                 track_merkle: false,
             }
         }
         fn mark(&mut self, v: &T) {
-            self.dirty.insert(v.clone());
+            Arc::make_mut(&mut self.dirty).insert(v.clone());
             if self.track_merkle {
-                self.merkle_dirty.insert(v.clone());
+                Arc::make_mut(&mut self.merkle_dirty).insert(v.clone());
             }
         }
         pub(super) fn enable_merkle_tracking(&mut self) {
@@ -745,19 +1038,55 @@ mod tracked {
             &self.merkle_dirty
         }
         pub(super) fn clear_merkle_dirty(&mut self) {
-            self.merkle_dirty.clear();
+            self.merkle_dirty = Arc::new(HashSet::new());
+        }
+        pub(super) fn len(&self) -> usize {
+            self.len
+        }
+        pub(super) fn contains<Q>(&self, v: &Q) -> bool
+        where
+            T: std::borrow::Borrow<Q>,
+            Q: Eq + Hash + ?Sized,
+        {
+            self.shards[shard_of(v, self.shards.len())].contains(v)
+        }
+        pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
+            self.shards.iter().flat_map(|s| s.iter())
+        }
+        fn maybe_split(&mut self) {
+            let want = shard_count_for(self.len);
+            if want <= self.shards.len() {
+                return;
+            }
+            let mut next: Vec<HashSet<T>> =
+                (0..want).map(|_| HashSet::new()).collect();
+            for shard in &self.shards {
+                for v in shard.iter() {
+                    let s = shard_of(v, want);
+                    next[s].insert(v.clone());
+                }
+            }
+            self.shards = next.into_iter().map(Arc::new).collect();
         }
         pub(super) fn insert(&mut self, v: T) -> bool {
             self.mark(&v);
-            self.set.insert(v)
+            let s = shard_of(&v, self.shards.len());
+            let inserted = Arc::make_mut(&mut self.shards[s]).insert(v);
+            if inserted {
+                self.len += 1;
+                self.maybe_split();
+            }
+            inserted
         }
         pub(super) fn replace_all(&mut self, set: HashSet<T>) {
             let vals: Vec<T> =
-                self.set.iter().chain(set.iter()).cloned().collect();
+                self.iter().chain(set.iter()).cloned().collect();
             for v in &vals {
                 self.mark(v);
             }
-            self.set = set;
+            let fresh = Self::clean(set);
+            self.shards = fresh.shards;
+            self.len = fresh.len;
         }
         pub(super) fn dirty_keys(&self) -> &HashSet<T> {
             &self.dirty
@@ -766,42 +1095,38 @@ mod tracked {
             self.full
         }
         pub(super) fn clear_dirty(&mut self) {
-            self.dirty.clear();
+            self.dirty = Arc::new(HashSet::new());
             self.full = false;
-        }
-    }
-
-    impl<T> Deref for TrackedSet<T> {
-        type Target = HashSet<T>;
-        fn deref(&self) -> &HashSet<T> {
-            &self.set
         }
     }
 
     impl<'a, T> IntoIterator for &'a TrackedSet<T> {
         type Item = &'a T;
-        type IntoIter = std::collections::hash_set::Iter<'a, T>;
+        type IntoIter = Box<dyn Iterator<Item = Self::Item> + 'a>;
         fn into_iter(self) -> Self::IntoIter {
-            self.set.iter()
+            Box::new(self.shards.iter().flat_map(|s| s.iter()))
         }
     }
 
-    impl<T: serde::Serialize + Eq + Hash> serde::Serialize for TrackedSet<T> {
-        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            self.set.serialize(s)
-        }
-    }
-    impl<'de, T: serde::Deserialize<'de> + Eq + Hash> serde::Deserialize<'de>
+    impl<T: serde::Serialize + Eq + Hash + Clone> serde::Serialize
         for TrackedSet<T>
     {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            let mut seq = s.serialize_seq(Some(self.len))?;
+            for v in self.iter() {
+                seq.serialize_element(v)?;
+            }
+            seq.end()
+        }
+    }
+    impl<'de, T: serde::Deserialize<'de> + Eq + Hash + Clone>
+        serde::Deserialize<'de> for TrackedSet<T>
+    {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            Ok(Self {
-                set: HashSet::deserialize(d)?,
-                dirty: HashSet::new(),
-                full: true,
-                merkle_dirty: HashSet::new(),
-                track_merkle: false,
-            })
+            let mut out = Self::clean(HashSet::deserialize(d)?);
+            out.full = true;
+            Ok(out)
         }
     }
 
@@ -809,9 +1134,14 @@ mod tracked {
     /// index `i` marks `dirty_from = min(dirty_from, i)`;
     /// persist re-encodes `dirty_from..len` and deletes the
     /// persisted tail beyond `len`.
+    /// Batch 39: payload in `Arc` chunks of `VEC_CHUNK`, so
+    /// cloning (ambient/op snapshot) is pointer bumps and a
+    /// push against a shared tail clones at most one chunk
+    /// instead of the whole block history.
     #[derive(Clone)]
     pub(super) struct TrackedVec<T> {
-        vec: Vec<T>,
+        chunks: Vec<Arc<Vec<T>>>,
+        len: usize,
         dirty_from: Option<usize>,
         full: bool,
         /// Batch 38: Merkle dirty marker, separate from the
@@ -829,7 +1159,8 @@ mod tracked {
     impl<T> Default for TrackedVec<T> {
         fn default() -> Self {
             Self {
-                vec: Vec::new(),
+                chunks: Vec::new(),
+                len: 0,
                 dirty_from: None,
                 full: false,
                 merkle_dirty_from: None,
@@ -839,10 +1170,16 @@ mod tracked {
         }
     }
 
-    impl<T> TrackedVec<T> {
+    impl<T: Clone> TrackedVec<T> {
         pub(super) fn clean(vec: Vec<T>) -> Self {
+            let len = vec.len();
+            let chunks = vec
+                .chunks(VEC_CHUNK)
+                .map(|c| Arc::new(c.to_vec()))
+                .collect();
             Self {
-                vec,
+                chunks,
+                len,
                 dirty_from: None,
                 full: false,
                 merkle_dirty_from: None,
@@ -883,34 +1220,76 @@ mod tracked {
             self.merkle_dirty_from = None;
             self.merkle_shrunk = false;
         }
-        pub(super) fn push(&mut self, v: T) {
-            self.mark(self.vec.len());
-            self.vec.push(v);
+        pub(super) fn len(&self) -> usize {
+            self.len
         }
-        pub(super) fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
-            if !self.vec.is_empty() {
+        pub(super) fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+        pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
+            self.chunks.iter().flat_map(|c| c.iter())
+        }
+        pub(super) fn to_vec(&self) -> Vec<T> {
+            let mut out = Vec::with_capacity(self.len);
+            for c in &self.chunks {
+                out.extend(c.iter().cloned());
+            }
+            out
+        }
+        pub(super) fn push(&mut self, v: T) {
+            self.mark(self.len);
+            match self.chunks.last_mut() {
+                Some(last) if last.len() < VEC_CHUNK => {
+                    Arc::make_mut(last).push(v);
+                }
+                _ => self.chunks.push(Arc::new(vec![v])),
+            }
+            self.len += 1;
+        }
+        /// Mutable iteration clones every SHARED chunk once
+        /// (governance tally / unbonding slash: rare, and
+        /// still bounded by the vec, not the whole state).
+        pub(super) fn iter_mut(&mut self) -> std::vec::IntoIter<&mut T> {
+            if self.len > 0 {
                 self.mark(0);
             }
-            self.vec.iter_mut()
+            // Collected refs: a concrete iterator type, so
+            // `iter_mut().find(..)` call sites can hold the
+            // found element past the iterator temporary.
+            let mut out: Vec<&mut T> = Vec::with_capacity(self.len);
+            for c in self.chunks.iter_mut() {
+                out.extend(Arc::make_mut(c).iter_mut());
+            }
+            out.into_iter()
         }
         pub(super) fn retain(&mut self, mut f: impl FnMut(&T) -> bool) {
-            if let Some(first) = self.vec.iter().position(|v| !f(v)) {
+            let first = self.iter().position(|v| !f(v));
+            if let Some(first) = first {
                 self.mark(first);
                 self.mark_shrunk();
+                let kept: Vec<T> =
+                    self.iter().filter(|v| f(v)).cloned().collect();
+                let fresh = Self::clean(kept);
+                self.chunks = fresh.chunks;
+                self.len = fresh.len;
             }
-            self.vec.retain(|v| f(v));
         }
         pub(super) fn replace_all(&mut self, vec: Vec<T>) {
             self.mark(0);
             self.mark_shrunk();
-            self.vec = vec;
+            let fresh = Self::clean(vec);
+            self.chunks = fresh.chunks;
+            self.len = fresh.len;
         }
         /// Take all elements out (caller puts back a filtered
         /// vec via `replace_all` under the same lock).
         pub(super) fn drain_all(&mut self) -> Vec<T> {
             self.mark(0);
             self.mark_shrunk();
-            std::mem::take(&mut self.vec)
+            let out = self.to_vec();
+            self.chunks = Vec::new();
+            self.len = 0;
+            out
         }
         pub(super) fn dirty_from(&self) -> Option<usize> {
             self.dirty_from
@@ -922,30 +1301,44 @@ mod tracked {
             self.dirty_from = None;
             self.full = false;
         }
-    }
-
-    impl<T> Deref for TrackedVec<T> {
-        type Target = Vec<T>;
-        fn deref(&self) -> &Vec<T> {
-            &self.vec
+        #[cfg(test)]
+        pub(super) fn shared_chunks(&self) -> usize {
+            self.chunks
+                .iter()
+                .filter(|c| Arc::strong_count(c) > 1)
+                .count()
+        }
+        #[cfg(test)]
+        pub(super) fn chunk_count(&self) -> usize {
+            self.chunks.len()
         }
     }
 
-    impl<T: serde::Serialize> serde::Serialize for TrackedVec<T> {
+    impl<T> Index<usize> for TrackedVec<T> {
+        type Output = T;
+        fn index(&self, i: usize) -> &T {
+            assert!(i < self.len, "TrackedVec index out of bounds");
+            &self.chunks[i / VEC_CHUNK][i % VEC_CHUNK]
+        }
+    }
+
+    impl<T: serde::Serialize + Clone> serde::Serialize for TrackedVec<T> {
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            self.vec.serialize(s)
+            use serde::ser::SerializeSeq;
+            let mut seq = s.serialize_seq(Some(self.len))?;
+            for v in self.iter() {
+                seq.serialize_element(v)?;
+            }
+            seq.end()
         }
     }
-    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for TrackedVec<T> {
+    impl<'de, T: serde::Deserialize<'de> + Clone> serde::Deserialize<'de>
+        for TrackedVec<T>
+    {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            Ok(Self {
-                vec: Vec::deserialize(d)?,
-                dirty_from: None,
-                full: true,
-                merkle_dirty_from: None,
-                merkle_shrunk: false,
-                track_merkle: false,
-            })
+            let mut out = Self::clean(Vec::deserialize(d)?);
+            out.full = true;
+            Ok(out)
         }
     }
 
@@ -997,7 +1390,9 @@ mod tracked {
             self.value.serialize(s)
         }
     }
-    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for TrackedCell<T> {
+    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de>
+        for TrackedCell<T>
+    {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
             Ok(Self { value: T::deserialize(d)?, dirty: false, full: true })
         }
@@ -1503,6 +1898,7 @@ fn kv_encode_dirty(
     ) -> Result<(), String>
     where
         K: Eq + std::hash::Hash + Clone,
+        V: Clone,
     {
         for k in m.dirty_keys() {
             let reckey = kv_escape_key(&key(k));
@@ -1548,7 +1944,10 @@ fn kv_encode_dirty(
         col: &str,
         v: &TrackedVec<T>,
         blob: impl Fn(&T) -> Result<Vec<u8>, String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), String>
+    where
+        T: Clone,
+    {
         if let Some(from) = v.dirty_from() {
             for i in from.min(v.len())..v.len() {
                 *encodes += 1;
@@ -2353,7 +2752,7 @@ fn merkle_entries_from_db(db: &MemoryDb) -> Vec<(String, Vec<u8>)> {
     }
     entries.push(merkle_validators_entry(&validators_hash_json(
         &db.validator_stakes.values().cloned().collect::<Vec<_>>(),
-        &db.unbonding,
+        db.unbonding.iter().collect(),
         &db.slashed_evidence.iter().cloned().collect::<Vec<_>>(),
     )));
     for p in db.governance_proposals.iter() {
@@ -3127,6 +3526,41 @@ impl<'q> FetchAllOn<'q, PgRow> for sqlx::query::Query<'q, Postgres, PgArguments>
 // (savepoint inside the ambient block transaction, own transaction
 // outside it). Bodies take the connection explicitly and must not
 // call other WorldState methods.
+/// Batch 39 fail-closed PG numeric parsing. A corrupt /
+/// negative / fractional / overflowing numeric column is
+/// corrupt state, NOT zero: silently zeroing it on an
+/// execution path diverges from memory/KV nodes (which
+/// cannot represent such a value) and in the worst case
+/// destroys funds (slash treated a parse-failed unbonding
+/// amount as 0 and DELETED the row). Every execution-path
+/// parse below propagates an explicit error; the ambient
+/// transaction / op savepoint rolls back and the block
+/// retries instead of committing a divergent state.
+fn pg_u128_str(field: &str, v: &str) -> Result<u128, String> {
+    v.trim().parse::<u128>().map_err(|_| {
+        format!("corrupt postgres numeric {}: {:?}", field, v)
+    })
+}
+fn pg_u128_dec(field: &str, v: &BigDecimal) -> Result<u128, String> {
+    if !v.is_integer() {
+        return Err(format!(
+            "corrupt postgres numeric {}: {} is not an integer",
+            field, v
+        ));
+    }
+    v.to_u128().ok_or_else(|| {
+        format!("corrupt postgres numeric {}: {} out of u128 range", field, v)
+    })
+}
+fn pg_u64_nonneg(field: &str, v: i64) -> Result<u64, String> {
+    u64::try_from(v).map_err(|_| {
+        format!("corrupt postgres height/counter {}: {}", field, v)
+    })
+}
+fn pg_opt_u64_nonneg(field: &str, v: Option<i64>) -> Result<Option<u64>, String> {
+    v.map(|h| pg_u64_nonneg(field, h)).transpose()
+}
+
 async fn transfer_balance_pg(conn: &mut PgConnection, from: String, to: String, amount: u128) -> Result<(), String> {
 
     let from_row: Option<AccountRow> = sqlx::query_as::<_, AccountRow>(
@@ -3138,7 +3572,10 @@ async fn transfer_balance_pg(conn: &mut PgConnection, from: String, to: String, 
     .map_err(|e| e.to_string())?;
 
     let (from_balance, _from_nonce) = match from_row {
-        Some(r) => (r.balance.to_u128().unwrap_or(0), r.nonce.to_u128().unwrap_or(0)),
+        Some(r) => (
+            pg_u128_dec("accounts.balance", &r.balance)?,
+            pg_u128_dec("accounts.nonce", &r.nonce)?,
+        ),
         None => (0, 0),
     };
 
@@ -3179,8 +3616,8 @@ async fn apply_transaction_with_fee_pg(conn: &mut PgConnection, from: String, to
     .map_err(|e| e.to_string())?;
 
     let sender = sender.ok_or_else(|| "Sender not found".to_string())?;
-    let sender_balance = sender.balance.to_u128().unwrap_or(0);
-    let sender_nonce = sender.nonce.to_u128().unwrap_or(0);
+    let sender_balance = pg_u128_dec("accounts.balance", &sender.balance)?;
+    let sender_nonce = pg_u128_dec("accounts.nonce", &sender.nonce)?;
 
     if sender_nonce != nonce {
         return Err(format!("Invalid nonce: expected {}, got {}", sender_nonce, nonce));
@@ -3233,8 +3670,8 @@ async fn apply_nusa_tx_pg(conn: &mut PgConnection, from: String, to: String, seq
     .map_err(|e| e.to_string())?;
 
     let sender = sender.ok_or_else(|| "Sender not found".to_string())?;
-    let sender_balance = sender.balance.to_u128().unwrap_or(0);
-    let sender_seq = sender.sequence.max(0) as u64;
+    let sender_balance = pg_u128_dec("accounts.balance", &sender.balance)?;
+    let sender_seq = pg_u64_nonneg("accounts.sequence", sender.sequence)?;
 
     if sender_seq != sequence {
         return Err(format!("Invalid sequence: expected {}, got {}", sender_seq, sequence));
@@ -3364,7 +3801,10 @@ async fn validator_stake_pg(conn: &mut PgConnection, validator: String, amount: 
     .fetch_optional(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
-    let balance: u128 = balance.and_then(|b| b.parse().ok()).unwrap_or(0);
+    let balance: u128 = match balance {
+        Some(b) => pg_u128_str("accounts.balance", &b)?,
+        None => 0,
+    };
     if balance < amount {
         return Err(format!(
             "insufficient balance to stake: has {}, needs {}",
@@ -3391,7 +3831,7 @@ async fn validator_stake_pg(conn: &mut PgConnection, validator: String, amount: 
     .fetch_one(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
-    Ok(total.parse().unwrap_or(0))
+    pg_u128_str("validator_stakes.stake", &total)
 }
 
 async fn validator_unstake_pg(conn: &mut PgConnection, validator: String, amount: u128, height: u64, release_height: u64) -> Result<(u128, u64), String> {
@@ -3403,7 +3843,7 @@ async fn validator_unstake_pg(conn: &mut PgConnection, validator: String, amount
     .await
     .map_err(|e| e.to_string())?;
     let (stake, status) = match row {
-        Some((s, status)) => (s.parse::<u128>().unwrap_or(0), status),
+        Some((s, status)) => (pg_u128_str("validator_stakes.stake", &s)?, status),
         None => return Err(format!("no stake for validator {}", validator)),
     };
     // Phase 6: suspended stake stays locked (it is the slash
@@ -3475,7 +3915,7 @@ async fn validator_slash_pg(conn: &mut PgConnection, validator: String, percent:
     .fetch_one(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
-    let stake: u128 = stake.parse().unwrap_or(0);
+    let stake: u128 = pg_u128_str("validator_stakes.stake", &stake)?;
     let pct = percent.min(100) as u128;
     let stake_slashed = (stake / 100)
         .saturating_mul(pct)
@@ -3505,7 +3945,9 @@ async fn validator_slash_pg(conn: &mut PgConnection, validator: String, percent:
     .map_err(|e| e.to_string())?;
     let mut unbonding_slashed: u128 = 0;
     for (uid, amt_str) in unbonding_rows {
-        let amt: u128 = amt_str.parse().unwrap_or(0);
+        // Batch 39: parse-failed amount used to become 0,
+        // cut 0, remainder 0 -> row DELETED, funds destroyed.
+        let amt: u128 = pg_u128_str("validator_unbonding.amount", &amt_str)?;
         let cut = (amt / 100)
             .saturating_mul(pct)
             .saturating_add((amt % 100) * pct / 100);
@@ -3603,10 +4045,10 @@ async fn validator_unsuspend_pg(
     .map_err(|e| e.to_string())?;
     let (stake, status, updated_height, suspended_at) = match row {
         Some((s, status, updated, suspended)) => (
-            s.parse::<u128>().unwrap_or(0),
+            pg_u128_str("validator_stakes.stake", &s)?,
             status,
-            updated.max(0) as u64,
-            suspended.map(|h| h.max(0) as u64),
+            pg_u64_nonneg("validator_stakes.updated_height", updated)?,
+            pg_opt_u64_nonneg("validator_stakes.suspended_at_height", suspended)?,
         ),
         None => return Err(format!("no stake record for validator {}", validator)),
     };
@@ -3687,11 +4129,11 @@ async fn validator_unjail_pg(
     .map_err(|e| e.to_string())?;
     let (stake, status, jailed, updated_height, jailed_at) = match row {
         Some((s, status, jailed, updated, jailed_at)) => (
-            s.parse::<u128>().unwrap_or(0),
+            pg_u128_str("validator_stakes.stake", &s)?,
             status,
             jailed,
-            updated.max(0) as u64,
-            jailed_at.map(|h| h.max(0) as u64),
+            pg_u64_nonneg("validator_stakes.updated_height", updated)?,
+            pg_opt_u64_nonneg("validator_stakes.jailed_at_height", jailed_at)?,
         ),
         None => return Err(format!("no stake record for validator {}", validator)),
     };
@@ -3745,8 +4187,10 @@ async fn record_block_liveness_pg(
         if status != "active" || jailed {
             continue;
         }
-        let mut signed = signed_raw.max(0) as u64;
-        let mut missed = missed_raw.max(0) as u64;
+        let mut signed =
+            pg_u64_nonneg("validator_stakes.signed_blocks_window", signed_raw)?;
+        let mut missed =
+            pg_u64_nonneg("validator_stakes.missed_blocks_window", missed_raw)?;
         if signers.contains(&validator) {
             signed = signed.saturating_add(1);
         } else {
@@ -3803,8 +4247,16 @@ async fn process_unbonding_pg(conn: &mut PgConnection, height: u64) -> Result<Ve
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
+    // Validate every amount BEFORE crediting/deleting any
+    // row: a corrupt amount must not release as 0 in the
+    // receipt while SQL credits the raw numeric.
+    let mut parsed: Vec<(i64, String, String, u128)> = Vec::with_capacity(rows.len());
+    for (id, validator, amount) in rows {
+        let amt = pg_u128_str("validator_unbonding.amount", &amount)?;
+        parsed.push((id, validator, amount, amt));
+    }
     let mut released = Vec::new();
-    for (id, validator, amount) in &rows {
+    for (id, validator, amount, amt) in &parsed {
         sqlx::query(
             "INSERT INTO accounts (address, balance, nonce, sequence) \
              VALUES ($1, $2::numeric, 0, 0) \
@@ -3821,7 +4273,7 @@ async fn process_unbonding_pg(conn: &mut PgConnection, height: u64) -> Result<Ve
             .execute(&mut *conn)
             .await
             .map_err(|e| e.to_string())?;
-        released.push((validator.clone(), amount.parse().unwrap_or(0)));
+        released.push((validator.clone(), *amt));
     }
     Ok(released)
 }
@@ -5137,7 +5589,7 @@ impl WorldState {
                                 .values()
                                 .cloned()
                                 .collect::<Vec<_>>(),
-                            &db.unbonding,
+                            db.unbonding.iter().collect(),
                             &db.slashed_evidence
                                 .iter()
                                 .cloned()
@@ -5630,7 +6082,7 @@ impl WorldState {
             .await
             .map_err(|e| format!("state_merkle_entries evidence: {}", e))?;
             evidence.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-            validators = validators_hash_json(&stakes, &unbonding, &evidence);
+            validators = validators_hash_json(&stakes, unbonding.iter().collect(), &evidence);
         }
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
         entries.push(merkle_scheme_entry());
@@ -6659,12 +7111,12 @@ struct PgSnapshot {
 /// encoding is identical on every node.
 fn validators_hash_json(
     stakes: &[ValidatorStake],
-    unbonding: &[UnbondingEntry],
+    unbonding: Vec<&UnbondingEntry>,
     evidence: &[String],
 ) -> serde_json::Value {
     let mut stakes: Vec<&ValidatorStake> = stakes.iter().collect();
     stakes.sort_by(|a, b| a.validator.cmp(&b.validator));
-    let mut unbonding: Vec<&UnbondingEntry> = unbonding.iter().collect();
+    let mut unbonding = unbonding;
     unbonding.sort_by(|a, b| {
         (&a.validator, a.release_height, a.amount, a.slashed).cmp(&(
             &b.validator,
@@ -6714,35 +7166,64 @@ fn epoch_weights_json(
 }
 
 /// Decode the `weights` JSONB column. Tolerates the phase 5
-/// default `'{}'` and a bare `{addr: "weight"}` map, returning
-/// empty weights/suspended for anything unrecognized (quorum then
-/// uses the equal-weight fallback rather than failing).
+/// default `'{}'` and a bare `{addr: "weight"}` map (empty
+/// weights/suspended = equal-weight quorum fallback), but
+/// Batch 39: a PRESENT entry that does not parse is corrupt
+/// state, not a dropped validator — silently filtering it
+/// changed quorum weights vs memory/KV nodes, and a corrupt
+/// `suspended` list silently re-included a slashed
+/// validator. Those now error; callers abort/retry.
 fn parse_epoch_weights_json(
     value: &serde_json::Value,
-) -> (HashMap<String, u128>, Vec<String>) {
-    let parse_map = |obj: &serde_json::Map<String, serde_json::Value>| {
-        obj.iter()
-            .filter_map(|(addr, w)| {
-                let weight = w
-                    .as_str()
-                    .and_then(|s| s.trim().parse::<u128>().ok())
-                    .or_else(|| w.as_u64().map(|n| n as u128))?;
-                Some((addr.clone(), weight))
-            })
-            .collect::<HashMap<String, u128>>()
-    };
-    match value.get("weights").and_then(|w| w.as_object()) {
-        Some(obj) => {
-            let suspended = value
-                .get("suspended")
-                .and_then(|s| serde_json::from_value::<Vec<String>>(s.clone()).ok())
-                .unwrap_or_default();
-            (parse_map(obj), suspended)
+) -> Result<(HashMap<String, u128>, Vec<String>), String> {
+    fn parse_map(
+        obj: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<HashMap<String, u128>, String> {
+        let mut out = HashMap::with_capacity(obj.len());
+        for (addr, w) in obj {
+            let weight = match w {
+                serde_json::Value::String(s) => {
+                    pg_u128_str("validator_epochs.weights", s)?
+                }
+                serde_json::Value::Number(n) => n.as_u64().map(|x| x as u128).ok_or_else(|| {
+                    format!(
+                        "corrupt validator_epochs.weights for {}: {}",
+                        addr, n
+                    )
+                })?,
+                other => {
+                    return Err(format!(
+                        "corrupt validator_epochs.weights for {}: {}",
+                        addr, other
+                    ))
+                }
+            };
+            out.insert(addr.clone(), weight);
         }
-        None => match value.as_object() {
-            Some(obj) if !obj.is_empty() => (parse_map(obj), Vec::new()),
-            _ => (HashMap::new(), Vec::new()),
-        },
+        Ok(out)
+    }
+    let obj = value.as_object().ok_or_else(|| {
+        format!("corrupt validator_epochs.weights: not an object: {}", value)
+    })?;
+    if obj.is_empty() {
+        return Ok((HashMap::new(), Vec::new()));
+    }
+    match obj.get("weights") {
+        Some(w) => {
+            let weights_obj = w.as_object().ok_or_else(|| {
+                format!("corrupt validator_epochs.weights: {}", w)
+            })?;
+            let suspended = match obj.get("suspended") {
+                Some(sv) => serde_json::from_value::<Vec<String>>(sv.clone())
+                    .map_err(|e| {
+                        format!("corrupt validator_epochs.suspended: {}", e)
+                    })?,
+                None => Vec::new(),
+            };
+            Ok((parse_map(weights_obj)?, suspended))
+        }
+        // Legacy bare {addr: "weight"} map.
+        None => Ok((parse_map(obj)?, Vec::new())),
     }
 }
 
@@ -7638,26 +8119,34 @@ impl WorldState {
             snap.evidence.into_iter().map(|e| e.0).collect();
         slashed_evidence.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 
+        // Batch 39: corrupt epoch row must fail the export,
+        // not export an empty validator set under a valid MAC.
         let mut validator_epochs: Vec<ExportedValidatorEpoch> = snap
             .epochs
             .into_iter()
             .map(|(epoch, vals_json, eff_h, weights_json)| {
-                let validators: Vec<String> =
-                    serde_json::from_value(vals_json).unwrap_or_default();
-                let (weights_map, suspended) = parse_epoch_weights_json(&weights_json);
+                let validators: Vec<String> = serde_json::from_value(vals_json)
+                    .map_err(|e| {
+                        format!("corrupt validator_epochs.validators: {}", e)
+                    })?;
+                let (weights_map, suspended) =
+                    parse_epoch_weights_json(&weights_json)?;
                 let weights = weights_map
                     .into_iter()
                     .map(|(k, v)| (k, v.to_string()))
                     .collect();
-                ExportedValidatorEpoch {
-                    epoch: epoch.max(0) as u64,
+                Ok(ExportedValidatorEpoch {
+                    epoch: pg_u64_nonneg("validator_epochs.epoch", epoch)?,
                     validators,
                     weights,
                     suspended,
-                    effective_height: eff_h.max(0) as u64,
-                }
+                    effective_height: pg_u64_nonneg(
+                        "validator_epochs.effective_height",
+                        eff_h,
+                    )?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         validator_epochs.sort_by_key(|e| e.epoch);
 
         let governance_proposals = snap
@@ -7922,6 +8411,32 @@ impl WorldState {
             return Ok(recomputed);
         }
 
+        // Batch 39: epoch weights were re-parsed with
+        // filter_map here, silently dropping a corrupt
+        // weight (already validated above for the memory
+        // path, so this is unreachable — fail closed anyway).
+        let pg_epochs = snap
+            .validator_epochs
+            .iter()
+            .map(|e| {
+                let mut w_map: HashMap<String, u128> =
+                    HashMap::with_capacity(e.weights.len());
+                for (k, v) in &e.weights {
+                    w_map.insert(
+                        k.clone(),
+                        v.parse::<u128>().map_err(|_| {
+                            format!("invalid snapshot epoch weight for {}", k)
+                        })?,
+                    );
+                }
+                Ok((
+                    e.epoch as i64,
+                    serde_json::json!(e.validators),
+                    e.effective_height as i64,
+                    epoch_weights_json(&w_map, &e.suspended),
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let pg_snap = PgSnapshot {
             accounts: snap
                 .accounts
@@ -8021,23 +8536,7 @@ impl WorldState {
                 .iter()
                 .map(|h| (h.clone(), String::new(), snap.height as i64))
                 .collect(),
-            epochs: snap
-                .validator_epochs
-                .iter()
-                .map(|e| {
-                    let w_map: HashMap<String, u128> = e
-                        .weights
-                        .iter()
-                        .filter_map(|(k, v)| v.parse::<u128>().ok().map(|n| (k.clone(), n)))
-                        .collect();
-                    (
-                        e.epoch as i64,
-                        serde_json::json!(e.validators),
-                        e.effective_height as i64,
-                        epoch_weights_json(&w_map, &e.suspended),
-                    )
-                })
-                .collect(),
+            epochs: pg_epochs,
         };
         let state_snap = StateSnapshot {
             inner: SnapshotInner::Pg(Box::new(pg_snap)),
@@ -8297,13 +8796,30 @@ impl WorldState {
                             )
                         })?,
                         status,
-                        updated_height: updated_height.max(0) as u64,
-                        suspended_at_height: suspended_at_height
-                            .map(|h| h.max(0) as u64),
+                        // Batch 39: negative height/counter is
+                        // corrupt, not 0 (0 would pass every
+                        // cooldown and reset liveness windows).
+                        updated_height: pg_u64_nonneg(
+                            "validator_stakes.updated_height",
+                            updated_height,
+                        )?,
+                        suspended_at_height: pg_opt_u64_nonneg(
+                            "validator_stakes.suspended_at_height",
+                            suspended_at_height,
+                        )?,
                         jailed,
-                        jailed_at_height: jailed_at_height.map(|h| h.max(0) as u64),
-                        signed_blocks_window: signed_blocks_window.max(0) as u64,
-                        missed_blocks_window: missed_blocks_window.max(0) as u64,
+                        jailed_at_height: pg_opt_u64_nonneg(
+                            "validator_stakes.jailed_at_height",
+                            jailed_at_height,
+                        )?,
+                        signed_blocks_window: pg_u64_nonneg(
+                            "validator_stakes.signed_blocks_window",
+                            signed_blocks_window,
+                        )?,
+                        missed_blocks_window: pg_u64_nonneg(
+                            "validator_stakes.missed_blocks_window",
+                            missed_blocks_window,
+                        )?,
                     })
                 },
             )
@@ -8324,7 +8840,7 @@ impl WorldState {
     pub async fn list_unbonding(&self) -> Result<Vec<UnbondingEntry>, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
-            return Ok((*db.unbonding).clone());
+            return Ok(db.unbonding.to_vec());
         }
         let rows: Vec<(String, String, i64, bool)> = sqlx::query_as(
             "SELECT validator, amount::text, release_height, slashed FROM validator_unbonding \
@@ -8344,7 +8860,10 @@ impl WorldState {
                         )
                     })?,
                     validator,
-                    release_height: release_height.max(0) as u64,
+                    release_height: pg_u64_nonneg(
+                        "validator_unbonding.release_height",
+                        release_height,
+                    )?,
                     slashed,
                 })
             })
@@ -8838,11 +9357,12 @@ impl WorldState {
     ) -> Result<Option<GovernanceProposalRecord>, String> {
         let db = self.governance_mem()?;
         let db = db.lock().unwrap();
-        Ok(db
+        let found = db
             .governance_proposals
             .iter()
             .find(|p| p.id == proposal_id)
-            .cloned())
+            .cloned();
+        Ok(found)
     }
 
     pub async fn governance_proposals(
@@ -9031,16 +9551,28 @@ impl WorldState {
         .fetch_optional_on(self)
         .await
         .map_err(|e| format!("load_validator_epoch: {}", e))?;
-        Ok(row.map(|(validators, effective_height, weights)| {
-            let (weights, suspended) = parse_epoch_weights_json(&weights);
-            ValidatorEpochRecord {
-                epoch,
-                validators: serde_json::from_value(validators).unwrap_or_default(),
-                weights,
-                suspended,
-                effective_height: effective_height.max(0) as u64,
+        // Batch 39 fail-closed: corrupt validators JSON used
+        // to load as an EMPTY set (quorum fallback / wrong
+        // active set vs memory/KV); corrupt weights/suspended
+        // likewise. Error instead — caller aborts/retries.
+        match row {
+            None => Ok(None),
+            Some((validators, effective_height, weights)) => {
+                let (weights, suspended) = parse_epoch_weights_json(&weights)?;
+                Ok(Some(ValidatorEpochRecord {
+                    epoch,
+                    validators: serde_json::from_value(validators).map_err(|e| {
+                        format!("corrupt validator_epochs.validators: {}", e)
+                    })?,
+                    weights,
+                    suspended,
+                    effective_height: pg_u64_nonneg(
+                        "validator_epochs.effective_height",
+                        effective_height,
+                    )?,
+                }))
             }
-        }))
+        }
     }
 
     // ---- Phase 5: explorer read helpers (rpc wires the routes) ----
@@ -10054,10 +10586,10 @@ mod phase6_state_tests {
         // Weights JSON codec: decimal strings, legacy '{}' empty.
         let encoded = epoch_weights_json(&weights, &record.suspended);
         assert_eq!(encoded["weights"]["nusa1a"], "60");
-        let (decoded, suspended) = parse_epoch_weights_json(&encoded);
+        let (decoded, suspended) = parse_epoch_weights_json(&encoded).unwrap();
         assert_eq!(decoded, weights);
         assert_eq!(suspended, record.suspended);
-        let (empty, none) = parse_epoch_weights_json(&serde_json::json!({}));
+        let (empty, none) = parse_epoch_weights_json(&serde_json::json!({})).unwrap();
         assert!(empty.is_empty() && none.is_empty());
     }
 
@@ -12311,6 +12843,295 @@ mod batch38_tests {
         ));
         // New root reflects the change and equals full build.
         assert_ne!(assert_root_equivalent(&state).await, committed);
+    }
+
+    /// Batch 39: MemoryDb clone (ambient snapshot / op
+    /// savepoint) is Arc bumps, not O(state) deep clone;
+    /// mutating the live copy unshares only the touched
+    /// shard/chunk and the snapshot is untouched (exact
+    /// old deep-clone isolation semantics).
+    #[test]
+    fn cow_clone_shares_shards_mutation_unshares_one() {
+        let mut db = MemoryDb::default();
+        for i in 0..20_000 {
+            db.accounts.insert(
+                format!("nusa1acct{:06}", i),
+                MemAccount { balance: i as u128, nonce: 0, sequence: 0 },
+            );
+        }
+        for h in 0..2_000u128 {
+            db.blocks.push(BlockInfo {
+                height: h,
+                hash: format!("0x{:064x}", h),
+                prev_hash: String::new(),
+                ts: 0,
+                tx_count: 0,
+            });
+        }
+        db.clear_dirty();
+        let shards = db.accounts.shard_count();
+        assert!(shards >= 16, "20k accounts should shard, got {}", shards);
+        let chunks = db.blocks.chunk_count();
+        assert_eq!(chunks, 4);
+
+        let mut snapshot = db.clone();
+        assert_eq!(db.accounts.shared_shards(), shards);
+        assert_eq!(db.blocks.shared_chunks(), chunks);
+
+        // Mutate one account in the snapshot copy: exactly
+        // one shard unshares, live value unchanged.
+        snapshot
+            .accounts
+            .get_mut("nusa1acct001234")
+            .unwrap()
+            .balance = 999_999;
+        assert_eq!(snapshot.accounts.shared_shards(), shards - 1);
+        assert_eq!(
+            db.accounts.get("nusa1acct001234").unwrap().balance,
+            1234
+        );
+        // Insert a new account: at most one more shard.
+        snapshot.accounts.insert(
+            "nusa1newacct".to_string(),
+            MemAccount { balance: 1, nonce: 0, sequence: 0 },
+        );
+        assert!(snapshot.accounts.shared_shards() >= shards - 2);
+        assert!(!db.accounts.contains_key("nusa1newacct"));
+        assert_eq!(db.accounts.len(), 20_000);
+        assert_eq!(snapshot.accounts.len(), 20_001);
+        // Removing an absent key tombstones dirty but must
+        // not clone a shard.
+        let shared_before = snapshot.accounts.shared_shards();
+        assert!(snapshot.accounts.remove("nusa1absent").is_none());
+        assert_eq!(snapshot.accounts.shared_shards(), shared_before);
+        assert!(snapshot
+            .accounts
+            .dirty_keys()
+            .contains("nusa1absent"));
+        // Entry on existing + vacant.
+        snapshot
+            .accounts
+            .entry("nusa1acct000001".to_string())
+            .or_default()
+            .balance += 5;
+        assert_eq!(db.accounts.get("nusa1acct000001").unwrap().balance, 1);
+        snapshot
+            .accounts
+            .entry("nusa1vacant".to_string())
+            .or_default()
+            .balance = 7;
+        assert_eq!(snapshot.accounts.len(), 20_002);
+        assert!(!db.accounts.contains_key("nusa1vacant"));
+
+        // Push a block: only the tail chunk unshares.
+        snapshot.blocks.push(BlockInfo {
+            height: 2_000,
+            hash: "0xnew".to_string(),
+            prev_hash: String::new(),
+            ts: 0,
+            tx_count: 0,
+        });
+        assert_eq!(snapshot.blocks.shared_chunks(), chunks - 1);
+        assert_eq!(db.blocks.len(), 2_000);
+        assert_eq!(snapshot.blocks.len(), 2_001);
+        assert_eq!(snapshot.blocks[2_000].hash, "0xnew");
+        assert_eq!(db.blocks[1_999].height, 1_999);
+    }
+
+    /// Batch 39: growth splits shards amortized and every
+    /// key stays findable (deterministic shard routing).
+    #[test]
+    fn cow_map_growth_split_keeps_all_keys() {
+        let mut db = MemoryDb::default();
+        for i in 0..30_000u64 {
+            db.validator_epochs.insert(
+                i,
+                ValidatorEpochRecord {
+                    epoch: i,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(db.validator_epochs.len(), 30_000);
+        assert!(db.validator_epochs.shard_count() >= 64);
+        for i in [0u64, 1, 255, 256, 4_096, 29_999] {
+            assert_eq!(db.validator_epochs.get(&i).unwrap().epoch, i);
+        }
+        assert!(db.validator_epochs.get(&30_000).is_none());
+        // Growth via entry() shards too (create_account path).
+        let mut db2 = MemoryDb::default();
+        for i in 0..5_000 {
+            db2.accounts
+                .entry(format!("nusa1entry{:06}", i))
+                .or_default()
+                .balance = i as u128;
+        }
+        assert_eq!(db2.accounts.len(), 5_000);
+        assert!(db2.accounts.shard_count() >= 16);
+        assert_eq!(
+            db2.accounts.get("nusa1entry004999").unwrap().balance,
+            4_999
+        );
+        // Serialize/deserialize round-trip preserves content
+        // and marks full (fail-closed persist).
+        let json = serde_json::to_string(&db.validator_epochs).unwrap();
+        let back: TrackedMap<u64, ValidatorEpochRecord> =
+            serde_json::from_str(&json).unwrap();
+        assert_eq!(back.len(), 30_000);
+        assert!(back.is_full());
+        assert_eq!(back.get(&29_999).unwrap().epoch, 29_999);
+    }
+
+    /// Batch 39: PG numeric parsers reject corrupt values
+    /// instead of zeroing them.
+    #[test]
+    fn pg_numeric_parsers_fail_closed() {
+        assert_eq!(pg_u128_str("x", "42").unwrap(), 42);
+        assert_eq!(pg_u128_str("x", " 42 ").unwrap(), 42);
+        for bad in ["-1", "1.5", "", "abc", "1e6"] {
+            assert!(pg_u128_str("x", bad).is_err(), "{:?}", bad);
+        }
+        assert!(pg_u128_str("x", &format!("{}", u128::MAX)).is_ok());
+        assert!(pg_u128_str("x", &format!("{}0", u128::MAX)).is_err());
+        let dec = |s: &str| s.parse::<BigDecimal>().unwrap();
+        assert_eq!(pg_u128_dec("x", &dec("42")).unwrap(), 42);
+        assert_eq!(pg_u128_dec("x", &dec("42.0")).unwrap(), 42);
+        for bad in ["-1", "1.5", "0.1"] {
+            assert!(pg_u128_dec("x", &dec(bad)).is_err(), "{}", bad);
+        }
+        assert_eq!(pg_u64_nonneg("x", 7).unwrap(), 7);
+        assert!(pg_u64_nonneg("x", -1).is_err());
+        assert_eq!(pg_opt_u64_nonneg("x", None).unwrap(), None);
+        assert!(pg_opt_u64_nonneg("x", Some(-5)).is_err());
+    }
+
+    /// Batch 39: corrupt epoch weights/suspended error;
+    /// legacy empty/bare forms still load.
+    #[test]
+    fn epoch_weights_corrupt_entries_fail_closed() {
+        let (w, s) = parse_epoch_weights_json(&serde_json::json!({})).unwrap();
+        assert!(w.is_empty() && s.is_empty());
+        let (w, _) =
+            parse_epoch_weights_json(&serde_json::json!({"nusa1a": "60"}))
+                .unwrap();
+        assert_eq!(w["nusa1a"], 60);
+        // Corrupt weight in v1 form: was silently dropped.
+        assert!(parse_epoch_weights_json(&serde_json::json!({
+            "v": 1, "weights": {"nusa1a": "60", "nusa1b": "abc"},
+            "suspended": []
+        }))
+        .is_err());
+        // Corrupt suspended: was silently emptied, which
+        // re-included a slashed validator.
+        assert!(parse_epoch_weights_json(&serde_json::json!({
+            "v": 1, "weights": {"nusa1a": "60"}, "suspended": [42]
+        }))
+        .is_err());
+        // Corrupt bare-map weight + non-object top level.
+        assert!(parse_epoch_weights_json(
+            &serde_json::json!({"nusa1a": "-5"})
+        )
+        .is_err());
+        assert!(parse_epoch_weights_json(&serde_json::json!("junk")).is_err());
+        assert!(parse_epoch_weights_json(&serde_json::json!({
+            "v": 1, "weights": "junk"
+        }))
+        .is_err());
+    }
+
+    /// Batch 39: tokenomics/UBI present-but-corrupt fields
+    /// error instead of resetting to 0 (re-mint / cooldown
+    /// bypass / proof reuse); absent fields keep defaults.
+    #[test]
+    fn tokenomics_ubi_corrupt_fields_fail_closed() {
+        let ok = TokenomicsState::from_json(&serde_json::json!({})).unwrap();
+        assert_eq!(ok.last_reward_height, 0);
+        assert!(TokenomicsState::from_json(&serde_json::json!({
+            "last_reward_height": "12"
+        }))
+        .is_err());
+        assert!(TokenomicsState::from_json(&serde_json::json!({
+            "genesis_timestamp": "now"
+        }))
+        .is_err());
+        let ok = UbiState::from_json(&serde_json::json!({})).unwrap();
+        assert!(ok.verified_identities.is_empty());
+        // Corrupt last_claim_ts: was None -> cooldown bypass.
+        assert!(UbiState::from_json(&serde_json::json!({
+            "verified_identities": {"nusa1a": {"last_claim_ts": "yesterday"}}
+        }))
+        .is_err());
+        assert!(UbiState::from_json(&serde_json::json!({
+            "verified_identities": {"nusa1a": {"total_claimed": "lots"}}
+        }))
+        .is_err());
+        // Non-string proof entry: was dropped -> proof reuse.
+        assert!(UbiState::from_json(&serde_json::json!({
+            "used_proof_ids": {"proof-1": 42}
+        }))
+        .is_err());
+        assert!(UbiState::from_json(&serde_json::json!({
+            "total_distributed": "-5"
+        }))
+        .is_err());
+        // Valid round-trip still loads.
+        let mut ubi = UbiState::default();
+        ubi.used_proof_ids
+            .insert("proof-1".to_string(), "nusa1a".to_string());
+        let back = UbiState::from_json(&ubi.to_json()).unwrap();
+        assert_eq!(back.used_proof_ids.len(), 1);
+    }
+
+    /// Batch 39 honest measurement (ignored; run with
+    /// `--release -- --ignored --nocapture`): ambient/op
+    /// snapshot clone + first-write cost at 50k accounts
+    /// with COW shards vs the old O(state) deep clone.
+    /// Prints timings; asserts only isolation.
+    #[tokio::test]
+    #[ignore]
+    async fn bench_cow_snapshot_clone_50k_accounts() {
+        let state = WorldState::new_in_memory();
+        for i in 0..50_000 {
+            state
+                .create_account(format!("nusa1acct{:06}", i), 1_000_000)
+                .await;
+        }
+        let db_arc = state.mem().unwrap().clone();
+        // Committed state: persist/boot leaves dirty sets
+        // empty; without this the bench would measure
+        // cloning a 50k-entry dirty set on first mark.
+        db_arc.lock().unwrap().clear_dirty();
+        let t = std::time::Instant::now();
+        let mut clones = Vec::new();
+        for _ in 0..100 {
+            clones.push(db_arc.lock().unwrap().clone());
+        }
+        println!("100 snapshot clones / 50k accounts: {:?}", t.elapsed());
+        drop(clones);
+        // Ambient begin (snapshot) + 10 transfers + rollback.
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            state.begin_ambient_tx().await.unwrap();
+            for i in 0..10 {
+                state
+                    .transfer_balance(
+                        &format!("nusa1acct{:06}", i * 4999),
+                        "nusa1acct000001",
+                        1,
+                    )
+                    .await
+                    .unwrap();
+            }
+            state.rollback_ambient_tx().await.unwrap();
+        }
+        println!(
+            "100 ambient begin+10 transfers+rollback / 50k: {:?}",
+            t.elapsed()
+        );
+        assert_eq!(
+            state.get_balance("nusa1acct000001").await,
+            Some(1_000_000)
+        );
     }
 
     /// Batch 38 honest measurement (ignored; run with

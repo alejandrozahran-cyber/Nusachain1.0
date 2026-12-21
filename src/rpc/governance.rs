@@ -175,17 +175,32 @@ struct ProposalRow {
 }
 
 impl ProposalRow {
-    fn amount_u128(&self) -> u128 {
-        self.amount.to_u128().unwrap_or(0)
+    /// Batch 39 fail-closed: a corrupt (negative /
+    /// fractional / overflowing) proposal amount is not 0 —
+    /// executing/cancelling at 0 would mark the proposal
+    /// terminal and strand the escrowed funds forever.
+    fn amount_u128(&self) -> Result<u128, String> {
+        if !self.amount.is_integer() {
+            return Err(format!(
+                "corrupt governance_proposals.amount for proposal {}: {}",
+                self.id, self.amount
+            ));
+        }
+        self.amount.to_u128().ok_or_else(|| {
+            format!(
+                "corrupt governance_proposals.amount for proposal {}: {}",
+                self.id, self.amount
+            )
+        })
     }
 
-    fn to_json(&self) -> serde_json::Value {
-        json!({
+    fn to_json(&self) -> Result<serde_json::Value, String> {
+        Ok(json!({
             "id": self.id,
             "title": self.title,
             "description": self.description,
             "proposer": self.proposer,
-            "amount": amount_json(self.amount_u128()),
+            "amount": amount_json(self.amount_u128()?),
             "recipient": self.recipient,
             "votes_for": self.votes_for,
             "votes_against": self.votes_against,
@@ -193,7 +208,7 @@ impl ProposalRow {
             "created_at": self.created_at,
             "voting_ends_at": self.voting_ends_at,
             "executed_at": self.executed_at,
-        })
+        }))
     }
 }
 
@@ -790,7 +805,7 @@ impl GovernanceRpc {
             .fetch_proposal(proposal_id)
             .await?
             .ok_or_else(|| "Proposal not found".to_string())?;
-        Ok(row.to_json())
+        row.to_json()
     }
 
     /// Get all proposals (with optional status filter), newest first.
@@ -801,7 +816,7 @@ impl GovernanceRpc {
             let proposals: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|rec| Self::row_from_record(rec, now).to_json())
-                .collect();
+                .collect::<Result<Vec<_>, String>>()?;
             return Ok(json!({
                 "proposals": proposals,
                 "count": proposals.len()
@@ -832,7 +847,10 @@ impl GovernanceRpc {
             })
             .await?;
 
-        let proposals: Vec<serde_json::Value> = rows.iter().map(|row| row.to_json()).collect();
+        let proposals: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|row| row.to_json())
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(json!({
             "proposals": proposals,
             "count": proposals.len()
@@ -867,7 +885,7 @@ impl GovernanceRpc {
             ));
         }
 
-        let amount = proposal.amount_u128();
+        let amount = proposal.amount_u128()?;
         let required_quorum = quorum()?;
         // Batch 7: the single tally rule lives in core::governance.
         let outcome = crate::core::governance::tally(
@@ -1043,7 +1061,7 @@ impl GovernanceRpc {
             return Err("Only the proposer can cancel this proposal".to_string());
         }
 
-        let amount = proposal.amount_u128();
+        let amount = proposal.amount_u128()?;
         if !self
             .transition_status(proposal_id, "active", "cancelled")
             .await?
@@ -1076,6 +1094,33 @@ mod tests {
     /// the same semantics as Postgres (escrow, proposer-only
     /// cancel, refund, no double-cancel). Full two-replica
     /// determinism proof lives in consensus::gate_tests.
+
+    /// Batch 39: corrupt proposal amount errors instead of
+    /// executing/cancelling at 0 and stranding escrow.
+    #[test]
+    fn proposal_amount_corrupt_fails_closed() {
+        let row = |amount: &str| ProposalRow {
+            id: 1,
+            title: String::new(),
+            description: String::new(),
+            proposer: String::new(),
+            amount: amount.parse::<BigDecimal>().unwrap(),
+            recipient: None,
+            votes_for: 0,
+            votes_against: 0,
+            status: "active".to_string(),
+            created_at: String::new(),
+            voting_ends_at: String::new(),
+            executed_at: None,
+            voting_ended: false,
+            zero_period: false,
+        };
+        assert_eq!(row("42").amount_u128().unwrap(), 42);
+        assert!(row("-5").amount_u128().is_err());
+        assert!(row("1.5").amount_u128().is_err());
+        assert!(row("-5").to_json().is_err());
+    }
+
     #[tokio::test]
     async fn cancel_proposal_in_memory_refunds_escrow() {
         let state = Arc::new(WorldState::new_in_memory());
