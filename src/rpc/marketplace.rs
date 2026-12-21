@@ -255,12 +255,21 @@ impl NFTMarketplace {
     }
 
     fn fee_amount(&self, amount: u128) -> u128 {
-        if (self.marketplace_fee() - 0.025).abs() < f64::EPSILON {
-            // amount * 25 / 1000, split to avoid overflow.
-            (amount / 1000) * 25 + (amount % 1000) * 25 / 1000
-        } else {
-            (amount as f64 * self.marketplace_fee()) as u128
+        // Batch 42: integer bps for every rate, not only the
+        // standard 2.5% (250 bps, identical result). The old
+        // f64 fallback for a restored nonstandard fee lost
+        // precision above 2^53 base units; bps conversion
+        // (rounded, like royalty) is exact at any magnitude.
+        // Restore already validates 0 <= fee < 1 finite; a
+        // somehow-invalid rate fails closed to the full amount
+        // being treated as fee, which the royalty+fee>price
+        // guard then rejects instead of undercharging.
+        let rate = self.marketplace_fee();
+        if !rate.is_finite() || rate < 0.0 || rate >= 1.0 {
+            return amount;
         }
+        let bps = (rate * 10_000.0).round() as u128;
+        (amount / 10_000) * bps + (amount % 10_000) * bps / 10_000
     }
 
     /// Batch 31: creator royalty in base units. Docs promise
@@ -1454,5 +1463,28 @@ mod tests {
         assert!(market.end_auction(nft_id.clone(), None).await.is_err());
         market.end_auction(nft_id.clone(), Some("alice")).await.unwrap();
         assert_eq!(market.get_nft(nft_id).await.unwrap()["owner"], json!("alice"));
+    }
+
+    #[tokio::test]
+    async fn batch42_fee_integer_bps_exact_at_any_magnitude() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let market = NFTMarketplace::new(state);
+        // Standard 2.5% unchanged, exact above 2^53.
+        let amount: u128 = (1u128 << 100) + 12_345;
+        assert_eq!(market.fee_amount(amount), amount / 40);
+        // Restored nonstandard 3.33% -> 333 bps integer math,
+        // not lossy f64 multiplication.
+        market
+            .marketplace_fee_bits
+            .store(0.0333f64.to_bits(), Ordering::SeqCst);
+        assert_eq!(
+            market.fee_amount(amount),
+            (amount / 10_000) * 333 + (amount % 10_000) * 333 / 10_000
+        );
+        // Invalid rate fails closed (guard rejects the sale).
+        market
+            .marketplace_fee_bits
+            .store(f64::NAN.to_bits(), Ordering::SeqCst);
+        assert_eq!(market.fee_amount(amount), amount);
     }
 }

@@ -244,7 +244,12 @@ impl Miner {
             .try_latest_block()
             .await?
             .ok_or_else(|| "No genesis block in DB; cannot mine".to_string())?;
-        let block_number = tip.height + 1;
+        let block_number = tip
+            .height
+            .checked_add(1)
+            .ok_or_else(|| "tip height overflow; cannot mine".to_string())?;
+        let block_number_u64 = crate::core::state::height_u64(block_number)
+            .ok_or_else(|| format!("block height {} exceeds u64; cannot mine", block_number))?;
         let parent_hash = tip.hash.clone();
         let difficulty = *self.current_difficulty.read().await;
 
@@ -258,7 +263,7 @@ impl Miner {
         // it and leaves matured stake stuck with no trace.
         // Returning Err rolls the whole round back.
         self.state
-            .process_unbonding(block_number as u64)
+            .process_unbonding(block_number_u64)
             .await
             .map_err(|e| format!("process_unbonding at {}: {}", block_number, e))?;
         // Execute mempool transactions for real, in order.
@@ -266,7 +271,7 @@ impl Miner {
         // Batch 7: same configured executor mode as BFT/producer apply.
         let receipts = self
             .executor
-            .execute_batch(transactions.clone(), block_number as u64)
+            .execute_batch(transactions.clone(), block_number_u64)
             .await;
 
         let mut block = Block::new(block_number, parent_hash, self.miner_address.clone());
@@ -437,7 +442,7 @@ impl Miner {
         tok.total_minted = tok.total_minted.saturating_add(credited);
         tok.total_block_rewards = tok.total_block_rewards.saturating_add(credited);
         tok.total_ubi_funded = tok.total_ubi_funded.saturating_add(ubi_amount);
-        tok.last_reward_height = tok.last_reward_height.max(ops.block_number as u64);
+        tok.last_reward_height = tok.last_reward_height.max(crate::core::state::height_u64(ops.block_number).unwrap_or(u64::MAX));
         self.state.save_tokenomics_state(&tok).await?;
         Ok(())
     }

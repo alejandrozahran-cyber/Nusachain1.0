@@ -3589,6 +3589,14 @@ fn pg_height_i64(field: &str, height: u128) -> Result<i64, String> {
 /// `try_latest_block`) fail closed. Callers that must
 /// distinguish "absent" from "corrupt" use the `try_*`
 /// variants, which are the primary implementation.
+/// Batch 42: checked u128 height -> u64. Heights are u128
+/// internally but u64 on the wire/snapshot; a corrupt or
+/// crafted tip above u64::MAX must fail closed, never wrap
+/// to a small height peers/importers would trust.
+pub(crate) fn height_u64(height: u128) -> Option<u64> {
+    u64::try_from(height).ok()
+}
+
 fn read_fail_closed<T>(what: &str, r: Result<Option<T>, String>) -> Option<T> {
     match r {
         Ok(v) => v,
@@ -5167,7 +5175,11 @@ impl WorldState {
     pub async fn supply_summary(&self, now_ts: i64) -> Result<serde_json::Value, String> {
         let tok = self.load_tokenomics_state().await?;
         let tip = self.try_latest_block().await?;
-        let tip_height = tip.as_ref().map(|b| b.height as u64).unwrap_or(0);
+        let tip_height = match tip.as_ref() {
+            Some(b) => height_u64(b.height)
+                .ok_or_else(|| format!("tip height {} exceeds u64", b.height))?,
+            None => 0,
+        };
         let genesis_ts = if tok.genesis_timestamp > 0 {
             tok.genesis_timestamp
         } else {
@@ -8111,6 +8123,8 @@ impl WorldState {
             .try_latest_block()
             .await?
             .ok_or_else(|| "no tip block available to export snapshot".to_string())?;
+        let tip_height_u64 = height_u64(tip.height)
+            .ok_or_else(|| format!("tip height {} exceeds u64; snapshot refused", tip.height))?;
         let state_hash = self.module_state_hash().await?;
         let chain_id = crate::core::nusa_tx::active_chain_id();
 
@@ -8195,7 +8209,7 @@ impl WorldState {
             let mut snap = ExportedStateSnapshot {
                 version: 2,
                 chain_id,
-                height: tip.height as u64,
+                height: tip_height_u64,
                 block_hash: tip.hash,
                 prev_hash: tip.prev_hash,
                 timestamp: tip.ts,
@@ -8432,7 +8446,7 @@ impl WorldState {
         let mut snap = ExportedStateSnapshot {
             version: 2,
             chain_id,
-            height: tip.height as u64,
+            height: tip_height_u64,
             block_hash: tip.hash,
             prev_hash: tip.prev_hash,
             timestamp: tip.ts,

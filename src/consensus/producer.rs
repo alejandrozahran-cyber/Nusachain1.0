@@ -206,7 +206,14 @@ impl BlockProducer {
                 return false;
             }
         };
-        let block_number = tip.height + 1;
+        let Some(block_number) = tip.height.checked_add(1) else {
+            eprintln!("⛔ Tip height overflow; refusing to produce");
+            return false;
+        };
+        let Some(block_number_u64) = crate::core::state::height_u64(block_number) else {
+            eprintln!("⛔ Block height {} exceeds u64; refusing to produce", block_number);
+            return false;
+        };
         let parent_hash = tip.hash.clone();
 
         let module_mempool = self.module_mempool.lock().unwrap().clone();
@@ -282,7 +289,7 @@ impl BlockProducer {
                     hook_for_ops.as_ref(),
                     &transactions,
                     &module_ops,
-                    block_number as u64,
+                    block_number_u64,
                     block.timestamp,
                     Some(&validator_address),
                     None,
@@ -323,7 +330,7 @@ impl BlockProducer {
                     .insert_transactions(block.number, &transactions, &outcome.tx_receipts)
                     .await?;
                 let payload = crate::consensus::BlockPayload {
-                    height: block.number as u64,
+                    height: crate::core::state::height_u64(block.number).unwrap_or(u64::MAX),
                     hash: block.hash.clone(),
                     prev_hash: block.parent_hash.clone(),
                     timestamp: block.timestamp,
@@ -353,8 +360,10 @@ impl BlockProducer {
                 // set + weights + suspended inside this block's
                 // transaction, mirroring consensus apply.
                 if (block_number + 1) % epoch_blocks.max(1) as u128 == 0 {
-                    let next_epoch =
-                        ((block_number + 1) / epoch_blocks.max(1) as u128) as u64;
+                    let next_epoch = crate::core::state::height_u64(
+                        (block_number + 1) / epoch_blocks.max(1) as u128,
+                    )
+                    .unwrap_or(u64::MAX);
                     let (set, weights, suspended) = Self::derive_epoch_snapshot(
                         &apply_state,
                         min_validator_stake,
@@ -366,7 +375,7 @@ impl BlockProducer {
                             &set,
                             &weights,
                             &suspended,
-                            (block_number + 1) as u64,
+                            block_number_u64.saturating_add(1),
                         )
                         .await?;
                     println!(
@@ -452,7 +461,7 @@ impl BlockProducer {
             return;
         }
         let block_event = BlockProducedEvent {
-            height: block.number as u64,
+            height: crate::core::state::height_u64(block.number).unwrap_or(u64::MAX),
             hash: block.hash.clone(),
             prev_hash: block.parent_hash.clone(),
             ts: block.timestamp,
@@ -468,7 +477,7 @@ impl BlockProducer {
             let status = if receipt.status { "success" } else { "failed" };
             let tx_event = TxAppliedEvent {
                 hash: tx.hash.clone(),
-                height: receipt.height as u64,
+                height: crate::core::state::height_u64(receipt.height).unwrap_or(u64::MAX),
                 from: tx.from.clone(),
                 to: tx.to.clone(),
                 amount: tx.amount.to_string(),

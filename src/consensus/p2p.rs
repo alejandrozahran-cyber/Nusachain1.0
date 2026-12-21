@@ -183,6 +183,15 @@ pub fn resolve_min_validator_stake(raw: Option<&str>, production: bool) -> u128 
     }
 }
 
+/// Batch 42: env usize clamped to [1, cap]; absent/invalid/0
+/// falls back to cap (the previous default for peer limits).
+pub fn resolve_capped_usize(raw: Option<&str>, cap: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.min(cap))
+        .unwrap_or(cap)
+}
+
 pub fn max_txs_per_block() -> usize {
     std::env::var("MAX_TXS_PER_BLOCK")
         .ok()
@@ -482,16 +491,17 @@ impl ConsensusConfig {
             tamper_post_state_hash: std::env::var("NUSA_TAMPER_POST_STATE_HASH")
                 .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
-            max_peers: std::env::var("P2P_MAX_PEERS")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(MAX_P2P_PEERS),
-            max_peers_per_ip: std::env::var("P2P_MAX_PEERS_PER_IP")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(MAX_P2P_PEERS_PER_IP),
+            // Batch 42: clamp to the named MAX caps like block
+            // limits already are; an env typo must not silently
+            // disable the peer DoS bound.
+            max_peers: resolve_capped_usize(
+                std::env::var("P2P_MAX_PEERS").ok().as_deref(),
+                MAX_P2P_PEERS,
+            ),
+            max_peers_per_ip: resolve_capped_usize(
+                std::env::var("P2P_MAX_PEERS_PER_IP").ok().as_deref(),
+                MAX_P2P_PEERS_PER_IP,
+            ),
         }
     }
 
@@ -1448,7 +1458,11 @@ impl P2pNode {
             Ok(tip) => (tip, None),
             Err(e) => (None, Some(e)),
         };
-        let next_height = tip.as_ref().map(|t| t.height as u64 + 1).unwrap_or(1);
+        let next_height = tip
+            .as_ref()
+            .and_then(|t| crate::core::state::height_u64(t.height))
+            .map(|h| h.saturating_add(1))
+            .unwrap_or(if tip.is_some() { u64::MAX } else { 1 });
         let (active, weights, suspended) =
             self.active_set_and_weights(next_height).await;
         // Phase 6: expose the epoch weight snapshot + quorum math
@@ -1691,12 +1705,17 @@ impl P2pNode {
                 loop {
                     tick.tick().await;
                     if let Some(tip) = node.state.latest_block().await {
-                        node.broadcast(&P2pMessage::Status {
-                            node_id: node.config.node_id.clone(),
-                            height: tip.height as u64,
-                            tip_hash: tip.hash,
-                        })
-                        .await;
+                        // Batch 42: never advertise a wrapped height.
+                        if let Some(height) = crate::core::state::height_u64(tip.height) {
+                            node.broadcast(&P2pMessage::Status {
+                                node_id: node.config.node_id.clone(),
+                                height,
+                                tip_hash: tip.hash,
+                            })
+                            .await;
+                        } else {
+                            eprintln!("⛔ tip height {} exceeds u64; status gossip skipped", tip.height);
+                        }
                     }
                     // Phase 5: re-gossip pending module ops so ops
                     // recovered after a restart (or admitted while
@@ -1745,7 +1764,7 @@ impl P2pNode {
         P2pMessage::Hello {
             node_id: self.config.node_id.clone(),
             genesis_hash: genesis_block_hash(),
-            height: tip.as_ref().map(|t| t.height as u64).unwrap_or(0),
+            height: tip.as_ref().map(|t| crate::core::state::height_u64(t.height).unwrap_or(u64::MAX)).unwrap_or(0),
             tip_hash: tip.map(|t| t.hash).unwrap_or_default(),
             validator: self.config.my_address(),
             pubkey: format!("0x{}", hex::encode(self.identity_key.verifying_key().to_bytes())),
@@ -2156,13 +2175,12 @@ impl P2pNode {
                     )
                     .await;
                 }
-                self.send_to(
-                    conn,
-                    &P2pMessage::GetBlocks {
-                        from_height: (tip.height + 1) as u64,
-                    },
-                )
-                .await;
+                if let Some(from_height) =
+                    tip.height.checked_add(1).and_then(crate::core::state::height_u64)
+                {
+                    self.send_to(conn, &P2pMessage::GetBlocks { from_height })
+                        .await;
+                }
             }
         }
     }
@@ -2820,7 +2838,14 @@ impl P2pNode {
             Some(t) => t,
             None => return,
         };
-        let next_height = (tip.height + 1) as u64;
+        let Some(next_height) = tip
+            .height
+            .checked_add(1)
+            .and_then(crate::core::state::height_u64)
+        else {
+            eprintln!("⛔ tip height {} exceeds u64; consensus tick skipped", tip.height);
+            return;
+        };
         // Phase 5/6: proposer from the epoch active set; quorum by
         // epoch-snapshotted stake weights (equal-weight fallback in
         // epoch 0 / equal stakes, see bft::vote_tally).
@@ -3117,12 +3142,16 @@ impl P2pNode {
                         })
                         .await;
                         if let Some(tip) = self.state.latest_block().await {
-                            self.broadcast(&P2pMessage::Status {
-                                node_id: self.config.node_id.clone(),
-                                height: tip.height as u64,
-                                tip_hash: tip.hash,
-                            })
-                            .await;
+                            if let Some(height) = crate::core::state::height_u64(tip.height) {
+                                self.broadcast(&P2pMessage::Status {
+                                    node_id: self.config.node_id.clone(),
+                                    height,
+                                    tip_hash: tip.hash,
+                                })
+                                .await;
+                            } else {
+                                eprintln!("⛔ tip height {} exceeds u64; status gossip skipped", tip.height);
+                            }
                         }
                     }
                     Err(e) => {
@@ -4492,6 +4521,14 @@ mod wave2_p0_regression_tests {
     #[test]
     fn batch22_min_block_time_bounds_emission() {
         // Default 12s, production floor 6s, dev override allowed.
+        assert_eq!(resolve_capped_usize(None, MAX_P2P_PEERS), MAX_P2P_PEERS);
+        assert_eq!(resolve_capped_usize(Some("999999"), MAX_P2P_PEERS), MAX_P2P_PEERS);
+        assert_eq!(resolve_capped_usize(Some("7"), MAX_P2P_PEERS), 7);
+        assert_eq!(resolve_capped_usize(Some("0"), MAX_P2P_PEERS), MAX_P2P_PEERS);
+        assert_eq!(resolve_capped_usize(Some("junk"), 4), 4);
+        assert_eq!(crate::core::state::height_u64(0), Some(0));
+        assert_eq!(crate::core::state::height_u64(u64::MAX as u128), Some(u64::MAX));
+        assert_eq!(crate::core::state::height_u64(u64::MAX as u128 + 1), None);
         assert_eq!(resolve_min_block_time_secs(None, false), 12);
         assert_eq!(resolve_min_block_time_secs(None, true), 12);
         assert_eq!(resolve_min_block_time_secs(Some("1"), true), 6);
