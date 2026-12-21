@@ -94,7 +94,10 @@ pub fn effective_weights(
         for v in &active {
             ws.push(*w.get(v)?);
         }
-        let total: u128 = ws.iter().sum();
+        // Checked: a corrupt/huge epoch snapshot must fall back to
+        // equal-weight exactly like vote_tally, never panic (debug)
+        // or wrap (release) into a different mode than the tally.
+        let total: u128 = ws.iter().try_fold(0u128, |acc, &x| acc.checked_add(x))?;
         let all_equal = ws.iter().all(|x| Some(x) == ws.first());
         if total == 0 || all_equal {
             None
@@ -173,9 +176,21 @@ pub fn proposer_for_weighted(
             if *w == 0 {
                 0
             } else {
-                // round(1000*w/total), at least 1. u128 headroom:
-                // stake base units are far below u128::MAX/1000.
-                (((w * 1000) + total / 2) / total).max(1) as i64
+                // round(1000*w/total), at least 1, overflow-safe for
+                // any u128 weights: split w = q*total + r, then
+                // 1000*w/total = 1000*q + 1000*r/total with r < total.
+                // r*1000 can still overflow when total is near
+                // u128::MAX; there r/total is computed by shifting
+                // both down (relative error < 2^-64, proposer
+                // frequency only — quorum math never uses this).
+                let q = w / total;
+                let r = w % total;
+                let frac = if r <= u128::MAX / 1000 {
+                    (r * 1000 + total / 2) / total
+                } else {
+                    ((r >> 64) * 1000 + (total >> 65)) / (total >> 64)
+                };
+                (q * 1000 + frac).max(1).min(i64::MAX as u128) as i64
             }
         })
         .collect();
@@ -476,6 +491,16 @@ pub struct Proposal {
     /// Deterministic sorted unique precommit signers for `height - 1`.
     #[serde(default)]
     pub last_commit_signers: Vec<String>,
+    /// Batch 20: the signed prev-block precommits backing
+    /// `last_commit_signers`, carried with the proposal so every
+    /// verifier can check the signer list itself instead of
+    /// trusting the proposer (invented/shielded signers) or its
+    /// own local precommit subset (which legitimately differs
+    /// between nodes). Not in the proposal signature payload: the
+    /// signer list is bound there and in the block hash, and each
+    /// vote is self-authenticating against it.
+    #[serde(default)]
+    pub last_commit_votes: Vec<Vote>,
     /// Phase 7: hash of epoch validator set+weights+suspended (payload v5).
     #[serde(default)]
     pub weights_hash: String,
@@ -868,6 +893,7 @@ pub fn sign_proposal_with_commit(
         polka_votes,
         block_proposer,
         last_commit_signers,
+        last_commit_votes: Vec::new(),
         weights_hash: String::new(),
     }
 }
@@ -1461,6 +1487,7 @@ pub fn has_round_skip_quorum(
 /// - Every vote is a unique-signer, valid-signature `Prevote` for `(height, valid_round, block_hash)`
 /// - Valid prevotes reach +2/3 active stake quorum.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn verify_polka_votes(
     polka_votes: &[Vote],
     validators: &[String],
@@ -1470,6 +1497,7 @@ pub fn verify_polka_votes(
     proposal_round: u64,
     valid_round: u64,
     block_hash: &str,
+    expected_state_hash: Option<&str>,
 ) -> Result<(), String> {
     if block_hash.is_empty() {
         return Err("polka block_hash cannot be empty".to_string());
@@ -1499,12 +1527,20 @@ pub fn verify_polka_votes(
         {
             return Err("polka vote does not match (height, valid_round, block_hash, Prevote)".to_string());
         }
+        // Batch 20: polka prevotes must be state-bound like every
+        // other quorum tally; a prevote for the same block hash but
+        // a different post-state hash must not unlock anyone.
+        if let Some(exp) = expected_state_hash {
+            if !exp.is_empty() && vote.state_hash != exp {
+                return Err("polka vote state_hash does not match proposal post-state hash".to_string());
+            }
+        }
         if !seen.insert(vote.validator.as_str()) {
             return Err(format!("duplicate validator {} in polka_votes", vote.validator));
         }
         vote.verify_vote(validators)?;
     }
-    if !has_weighted_quorum(
+    if !vote_tally_certified(
         polka_votes,
         validators,
         weights,
@@ -1513,7 +1549,10 @@ pub fn verify_polka_votes(
         height,
         valid_round,
         block_hash,
-    ) {
+        expected_state_hash,
+    )
+    .quorum_reached
+    {
         return Err("polka_votes do not reach +2/3 prevote quorum".to_string());
     }
     Ok(())
@@ -1590,6 +1629,7 @@ impl BftLockState {
         proposal_round: u64,
         polka_round: u64,
         block_hash: &str,
+        expected_state_hash: Option<&str>,
     ) -> bool {
         if let Some(lr) = self.locked_round {
             if polka_round <= lr {
@@ -1605,6 +1645,7 @@ impl BftLockState {
             proposal_round,
             polka_round,
             block_hash,
+            expected_state_hash,
         )
         .is_err()
         {
@@ -2193,7 +2234,8 @@ mod tests {
             &none_suspended,
             2,
             1,
-            "block_B"
+            "block_B",
+            None
         ));
         assert!(!lock.can_prevote("block_B"));
 
@@ -2210,7 +2252,8 @@ mod tests {
             &none_suspended,
             2,
             0,
-            "block_B"
+            "block_B",
+            None
         ));
         assert!(!lock.can_prevote("block_B"));
 
@@ -2220,16 +2263,16 @@ mod tests {
             sign_vote(&key(3), VotePhase::Prevote, 10, 1, "block_B"),
             sign_vote(&key(4), VotePhase::Prevote, 10, 1, "block_B"),
         ];
-        assert!(!lock.try_unlock(&valid_polka, &v, None, &none_suspended, 1, 1, "block_B"));
+        assert!(!lock.try_unlock(&valid_polka, &v, None, &none_suspended, 1, 1, "block_B", None));
 
         // Oversized polka (> active_validators.len()) must be rejected.
         let mut oversized_polka = valid_polka.clone();
         oversized_polka.push(sign_vote(&key(1), VotePhase::Prevote, 10, 1, "block_B"));
         oversized_polka.push(sign_vote(&key(1), VotePhase::Prevote, 10, 1, "block_B"));
-        assert!(!lock.try_unlock(&oversized_polka, &v, None, &none_suspended, 2, 1, "block_B"));
+        assert!(!lock.try_unlock(&oversized_polka, &v, None, &none_suspended, 2, 1, "block_B", None));
 
         // Valid +2/3 polka (3/4 prevotes) for block_B at valid_round = 1 < proposal_round = 2 unlocks.
-        assert!(lock.try_unlock(&valid_polka, &v, None, &none_suspended, 2, 1, "block_B"));
+        assert!(lock.try_unlock(&valid_polka, &v, None, &none_suspended, 2, 1, "block_B", None));
         assert_eq!(lock.valid_round, Some(1));
         assert_eq!(lock.valid_value.as_deref(), Some("block_B"));
         assert!(lock.can_prevote("block_B"));

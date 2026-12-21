@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 
-//! Governance RPC (Postgres only).
+//! Governance RPC (Postgres + in-memory backends; batch 20 added
+//! the in-memory store so governance-op determinism is provable
+//! in-process — validation/escrow/tally logic is shared, only the
+//! persistence seams branch, with identical error strings).
 //!
 //! All SQL in this module is parameterized (`$1`, `$2`, ...) and runs
 //! through `WorldState::with_db_unit` (phase 6): inside block apply /
@@ -10,8 +13,9 @@
 //! rollbacks). Balance transfers (escrow/refund/payout) stay outside
 //! the units — they join the ambient transaction through their own
 //! savepoint via `WorldState::transfer_balance`. No user input is ever
-//! interpolated into a query string. On the in-memory backend every
-//! method fails with a clear "requires Postgres" error.
+//! interpolated into a query string. On the in-memory backend the
+//! same records live in `WorldState`'s memory store (batch 20),
+//! bound into `module_state_hash` identically to the PG rows.
 //!
 //! ## Escrow funding model
 //!
@@ -261,15 +265,31 @@ impl GovernanceRpc {
         Self { state }
     }
 
-    fn ensure_postgres(&self) -> Result<(), String> {
-        if self.state.is_postgres() {
-            Ok(())
-        } else {
-            Err(
-                "Governance requires Postgres (DATABASE_URL); \
-                 it is not available on the in-memory backend"
-                    .to_string(),
-            )
+    /// Batch 20: in-memory record -> the same row shape the PG
+    /// SELECTs return (timestamps rendered PG-text UTC,
+    /// voting_ended/zero_period computed from the deterministic
+    /// clock exactly as the SQL expressions do).
+    fn row_from_record(
+        rec: crate::core::state::GovernanceProposalRecord,
+        now_epoch: i64,
+    ) -> ProposalRow {
+        ProposalRow {
+            id: rec.id,
+            title: rec.title,
+            description: rec.description,
+            proposer: rec.proposer,
+            amount: BigDecimal::from(rec.amount),
+            recipient: rec.recipient,
+            votes_for: rec.votes_for,
+            votes_against: rec.votes_against,
+            status: rec.status,
+            created_at: crate::core::state::format_epoch_pg_text(rec.created_epoch),
+            voting_ends_at: crate::core::state::format_epoch_pg_text(rec.voting_ends_epoch),
+            executed_at: rec
+                .executed_epoch
+                .map(crate::core::state::format_epoch_pg_text),
+            voting_ended: now_epoch >= rec.voting_ends_epoch,
+            zero_period: rec.voting_ends_epoch <= rec.created_epoch + 1,
         }
     }
 
@@ -277,7 +297,14 @@ impl GovernanceRpc {
         &self,
         proposal_id: i64,
     ) -> Result<Option<ProposalRow>, String> {
-        self.ensure_postgres()?;
+        if !self.state.is_postgres() {
+            let now = det_now();
+            return Ok(self
+                .state
+                .governance_proposal(proposal_id)
+                .await?
+                .map(|rec| Self::row_from_record(rec, now)));
+        }
         let now = det_now() as f64;
         // Static query text; the id is bound as $1. Owned captures
         // only: with_db_unit bodies must not borrow the handler.
@@ -314,7 +341,12 @@ impl GovernanceRpc {
         from_status: &str,
         to_status: &str,
     ) -> Result<bool, String> {
-        self.ensure_postgres()?;
+        if !self.state.is_postgres() {
+            return self
+                .state
+                .governance_transition_status(proposal_id, from_status, to_status)
+                .await;
+        }
         let from_status = from_status.to_string();
         let to_status = to_status.to_string();
         self.state
@@ -364,7 +396,6 @@ impl GovernanceRpc {
         &self,
         req: CreateProposalRequest,
     ) -> Result<serde_json::Value, String> {
-        self.ensure_postgres()?;
 
         let title = req.title.trim().to_string();
         let description = req.description.trim().to_string();
@@ -428,10 +459,27 @@ impl GovernanceRpc {
 
         // Insert as one db unit (savepoint inside the ambient
         // block transaction); the escrow transfer above and any
-        // refund below stay outside the unit.
+        // refund below stay outside the unit. In-memory backend
+        // (batch 20): same record in the memory store; the ambient
+        // clone/rollback covers it like the PG transaction does.
         let proposer = req.proposer.clone();
         let now = det_now() as f64;
-        let insert = self
+        let insert = if !self.state.is_postgres() {
+            let now_epoch = det_now();
+            self.state
+                .governance_insert_proposal(
+                    &title,
+                    &description,
+                    &proposer,
+                    amount,
+                    recipient.as_deref(),
+                    now_epoch,
+                    now_epoch + voting_period_days * 86_400,
+                )
+                .await
+                .map(|rec| Self::row_from_record(rec, now_epoch))
+        } else {
+            self
             .state
             .with_db_unit(move |conn| {
                 Box::pin(async move {
@@ -459,7 +507,8 @@ impl GovernanceRpc {
                     .map_err(|e| e.to_string())
                 })
             })
-            .await;
+            .await
+        };
 
         let row = match insert {
             Ok(row) => row,
@@ -493,11 +542,26 @@ impl GovernanceRpc {
     /// Vote on a proposal. One account, one vote (weight 1), enforced
     /// by `UNIQUE(proposal_id, voter)`; see module docs.
     pub async fn vote(&self, req: VoteRequest) -> Result<serde_json::Value, String> {
-        self.ensure_postgres()?;
         validate_nusa_address("voter", &req.voter)?;
         let proposal_id = req.proposal_id;
         let voter = req.voter.clone();
         let vote_for = req.vote_for;
+        if !self.state.is_postgres() {
+            let tally = self
+                .state
+                .governance_record_vote(proposal_id, &voter, vote_for, det_now())
+                .await?;
+            return Ok(json!({
+                "success": true,
+                "proposal_id": req.proposal_id,
+                "voter": req.voter,
+                "vote": if req.vote_for { "FOR" } else { "AGAINST" },
+                "voting_power": 1,
+                "votes_for": tally.0,
+                "votes_against": tally.1,
+                "message": "Vote recorded successfully"
+            }));
+        }
         let now = det_now() as f64;
         // Whole vote (lock proposal, insert vote, bump tally) as
         // one db unit: a savepoint inside the ambient block
@@ -612,7 +676,6 @@ impl GovernanceRpc {
 
     /// Get proposal details.
     pub async fn get_proposal(&self, proposal_id: i64) -> Result<serde_json::Value, String> {
-        self.ensure_postgres()?;
         let row = self
             .fetch_proposal(proposal_id)
             .await?
@@ -622,7 +685,18 @@ impl GovernanceRpc {
 
     /// Get all proposals (with optional status filter), newest first.
     pub async fn get_proposals(&self, status: Option<String>) -> Result<serde_json::Value, String> {
-        self.ensure_postgres()?;
+        if !self.state.is_postgres() {
+            let now = det_now();
+            let rows = self.state.governance_proposals(status.as_deref()).await?;
+            let proposals: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|rec| Self::row_from_record(rec, now).to_json())
+                .collect();
+            return Ok(json!({
+                "proposals": proposals,
+                "count": proposals.len()
+            }));
+        }
         let now = det_now() as f64;
         let rows: Vec<ProposalRow> = self
             .state
@@ -665,7 +739,6 @@ impl GovernanceRpc {
         proposal_id: i64,
         executor: String,
     ) -> Result<serde_json::Value, String> {
-        self.ensure_postgres()?;
         let proposal = self
             .fetch_proposal(proposal_id)
             .await?
@@ -761,25 +834,33 @@ impl GovernanceRpc {
         }
 
         let now = det_now() as f64;
-        let marked = self
-            .state
-            .with_db_unit(move |conn| {
-                Box::pin(async move {
-                    sqlx::query(
-                        "UPDATE governance_proposals \
-                         SET status = 'executed', executed_at = to_timestamp($2::double precision) \
-                         WHERE id = $1 AND status = 'executing'",
-                    )
-                    .bind(proposal_id)
-                    .bind(now)
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(|e| e.to_string())
+        // Batch 20: normalize both backends to Result<bool, String>
+        // (true = the executing row was marked executed).
+        let marked: Result<bool, String> = if !self.state.is_postgres() {
+            self.state
+                .governance_mark_executed(proposal_id, det_now())
+                .await
+        } else {
+            self.state
+                .with_db_unit(move |conn| {
+                    Box::pin(async move {
+                        sqlx::query(
+                            "UPDATE governance_proposals \
+                             SET status = 'executed', executed_at = to_timestamp($2::double precision) \
+                             WHERE id = $1 AND status = 'executing'",
+                        )
+                        .bind(proposal_id)
+                        .bind(now)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| e.to_string())
+                    })
                 })
-            })
-            .await;
+                .await
+                .map(|result| result.rows_affected() == 1)
+        };
         match marked {
-            Ok(result) if result.rows_affected() == 1 => {}
+            Ok(true) => {}
             Ok(_) => {
                 return Err(format!(
                     "Proposal {} payment was sent but marking it executed matched no row; \
@@ -824,7 +905,6 @@ impl GovernanceRpc {
         proposal_id: i64,
         caller: String,
     ) -> Result<serde_json::Value, String> {
-        self.ensure_postgres()?;
         let proposal = self
             .fetch_proposal(proposal_id)
             .await?
@@ -869,17 +949,61 @@ impl GovernanceRpc {
 mod tests {
     use super::*;
 
-    /// Cancel on the in-memory backend fails closed with the same
-    /// "requires Postgres" error as every other governance method
-    /// (no silent no-op refund path).
+    /// Batch 20: governance works on the in-memory backend with
+    /// the same semantics as Postgres (escrow, proposer-only
+    /// cancel, refund, no double-cancel). Full two-replica
+    /// determinism proof lives in consensus::gate_tests.
     #[tokio::test]
-    async fn cancel_proposal_requires_postgres() {
-        let gov = GovernanceRpc::new(Arc::new(WorldState::new_in_memory()));
+    async fn cancel_proposal_in_memory_refunds_escrow() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let gov = GovernanceRpc::new(state.clone());
+        let proposer = "nusa1cancelproposer";
+        let amount: u128 = 5 * UNITS_PER_NUSA;
+        state
+            .create_account(proposer.to_string(), 100 * UNITS_PER_NUSA)
+            .await;
+        let created = gov
+            .create_proposal(CreateProposalRequest {
+                title: "cancel test".to_string(),
+                description: "escrow refund on cancel".to_string(),
+                proposer: proposer.to_string(),
+                amount: Some(amount),
+                recipient: Some("nusa1cancelrecipient".to_string()),
+                voting_period_days: Some(7),
+            })
+            .await
+            .unwrap();
+        let id = created["proposal_id"].as_i64().unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(
+            state.get_balance(proposer).await,
+            Some(100 * UNITS_PER_NUSA - amount)
+        );
         let err = gov
-            .cancel_proposal(1, "nusa1proposer".to_string())
+            .cancel_proposal(id, "nusa1mallory".to_string())
             .await
             .unwrap_err();
-        assert!(err.contains("requires Postgres"), "{err}");
+        assert!(err.contains("Only the proposer"), "{err}");
+        let cancelled = gov
+            .cancel_proposal(id, proposer.to_string())
+            .await
+            .unwrap();
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(
+            state.get_balance(proposer).await,
+            Some(100 * UNITS_PER_NUSA)
+        );
+        let err = gov
+            .cancel_proposal(id, proposer.to_string())
+            .await
+            .unwrap_err();
+        assert!(err.contains("cannot be cancelled"), "{err}");
+        // Unknown proposal: same error as PG.
+        let err = gov
+            .cancel_proposal(999, proposer.to_string())
+            .await
+            .unwrap_err();
+        assert!(err.contains("Proposal not found"), "{err}");
     }
 
     /// Escrow refund / ownership / finalization integration test.

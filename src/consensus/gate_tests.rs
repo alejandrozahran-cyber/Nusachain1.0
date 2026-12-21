@@ -41,13 +41,12 @@
 //!   heights — the protocol requires sequential heights — so the
 //!   catch-up test asserts out-of-order blocks are rejected and then
 //!   applied in order.
-//! - The in-memory backend's `module_state_hash` hardcodes an empty
-//!   governance component (the Postgres backend queries real governance
-//!   rows). No governance ops are used here, so this does not affect
-//!   these tests, but a governance-op determinism proof needs Postgres.
-//! - Epoch is kept at epoch 0 (equal-weight quorum `ceil(2n/3) = 7` of
-//!   10) for the execution tests; stake-weighted safety is proven at
-//!   the tally level in `gate2_weighted_*`, not through epoch rotation.
+//! - Batch 20 closed both limits above the line: stake-weighted
+//!   execution through real epoch rotation
+//!   (`gate_weighted_epoch_execution_end_to_end`) and governance-op
+//!   determinism in-process (`governance_op_sequence_*`, in-memory
+//!   governance store with PG-identical hash binding). The batch-12
+//!   tests below still run epoch 0 / no governance ops.
 //! - Safety boundary is exact, not padded: with n = 10, f = 3 Byzantine
 //!   is safe and f = 4 can finalize conflicting blocks. The f = 4 case
 //!   is asserted as a known boundary, not hidden. Likewise 3 offline
@@ -61,10 +60,11 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 
 use crate::consensus::bft::{
-    check_equivocation, has_quorum, proposer_for, quorum, sign_proposal_v3,
-    sign_proposal_with_commit, sign_vote_v3_with_chain_id, sign_vote_with_state_hash, vote_tally,
-    vote_tally_certified, weighted_quorum_threshold, BftLockState, EvidenceMessage, Proposal,
-    ValidatorWeights, Vote, VotePhase, VoteRecordOutcome, VoteTracker,
+    check_equivocation, has_quorum, proposer_for, proposer_for_weighted, quorum, sign_proposal_v3,
+    sign_proposal_with_commit, sign_proposal_with_commit_and_weights, sign_vote_v3_with_chain_id,
+    sign_vote_with_state_hash, vote_tally, vote_tally_certified, weighted_quorum_threshold,
+    weights_hash, BftLockState, EvidenceMessage, Proposal, ValidatorWeights, Vote, VotePhase,
+    VoteRecordOutcome, VoteTracker,
 };
 use crate::consensus::p2p::{
     BlockPayload, ConsensusConfig, P2pNode, DEFAULT_MAX_ACTIVE_VALIDATORS, MAX_P2P_PEERS,
@@ -330,7 +330,7 @@ async fn build_proposal(
         .iter()
         .map(|tx| format!("0x{}", hex::encode(tx.encode_signed())))
         .collect();
-    sign_proposal_with_commit(
+    let mut proposal = sign_proposal_with_commit(
         &proposer.signing_key,
         active_chain_id(),
         height,
@@ -346,7 +346,26 @@ async fn build_proposal(
         Vec::new(),
         None,
         prev_signers.to_vec(),
-    )
+    );
+    proposal.last_commit_votes = carried_prev_votes(proposer, height, prev_signers).await;
+    proposal
+}
+
+/// Batch 20: prev-block precommits backing `prev_signers`, from
+/// the proposer's stored prev payload (production derivation).
+async fn carried_prev_votes(
+    proposer: &Replica,
+    height: u64,
+    prev_signers: &[String],
+) -> Vec<Vote> {
+    proposer
+        .node
+        .prev_commit_votes(height)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| prev_signers.contains(&v.validator))
+        .collect()
 }
 
 /// Run one full BFT height over the replicas:
@@ -531,6 +550,7 @@ async fn run_height(
         module_state_hash: String::new(),
         module_state_hash_post: proposal.module_state_hash_post.clone(),
         last_commit_signers: prev_signers.to_vec(),
+        last_commit_votes: proposal.last_commit_votes.clone(),
     };
     for &ai in appliers {
         replicas[ai]
@@ -1036,6 +1056,7 @@ fn gate2_equivocation_evidence_detected_and_locking_holds() {
                 2, // proposal round
                 1, // polka round
                 block_b,
+                Some(state_b),
             ),
             "3 Byzantine prevotes must not unlock honest {}",
             hi
@@ -1465,6 +1486,7 @@ async fn gate1_diverged_replica_and_tampered_payload_rejected() {
         module_state_hash: String::new(),
         module_state_hash_post: wrong_post.to_string(),
         last_commit_signers: Vec::new(),
+        last_commit_votes: Vec::new(),
     };
     let before_hash = state_hash(&replicas[0]).await;
     let before_balance = replicas[0].state.get_balance(&addr(USER_SEEDS[0])).await;
@@ -1506,6 +1528,7 @@ async fn gate1_diverged_replica_and_tampered_payload_rejected() {
         module_state_hash: String::new(),
         module_state_hash_post: proposal.module_state_hash_post.clone(),
         last_commit_signers: Vec::new(),
+        last_commit_votes: Vec::new(),
     };
     replicas[0]
         .node
@@ -1532,6 +1555,7 @@ async fn gate1_diverged_replica_and_tampered_payload_rejected() {
         module_state_hash: String::new(),
         module_state_hash_post: proposal.module_state_hash_post.clone(),
         last_commit_signers: Vec::new(),
+        last_commit_votes: Vec::new(),
     };
     replicas[0]
         .node
@@ -1554,6 +1578,7 @@ async fn gate1_diverged_replica_and_tampered_payload_rejected() {
         module_state_hash: String::new(),
         module_state_hash_post: String::new(),
         last_commit_signers: Vec::new(),
+        last_commit_votes: Vec::new(),
     };
     let err = replicas[0]
         .node
@@ -1565,4 +1590,1150 @@ async fn gate1_diverged_replica_and_tampered_payload_rejected() {
         state_hash(&replicas[0]).await,
         proposal.module_state_hash_post
     );
+}
+
+// ---------------------------------------------------------------------
+// Batch 20: stake-weighted execution end-to-end (closes the batch-12
+// limit "epoch-0 equal-weight execution; weighted proven only at
+// tally level")
+//
+// 10 replicas, epoch_blocks = 3. Heights 1-2 run epoch 0
+// (equal-weight) while all 10 validators stake unequal amounts
+// (40/10/10/10/5/5/5/5/5/5, total 100 units, weighted threshold
+// floor(2*100/3)+1 = 67). The h2 boundary snapshots epoch 1;
+// heights 3-5 execute under stake-weighted proposer selection +
+// prevote/precommit quorum; h5 boundary snapshots epoch 2 after a
+// mid-epoch stake change that must NOT affect epoch 1.
+//
+// Proven through the real paths (verify_proposal_weighted with
+// weights_hash commitment, certified weighted tallies,
+// apply_block_payload weighted quorum):
+// - identical epoch snapshot (set order, weights, suspended) and
+//   identical state root on all 10 replicas at every height;
+// - weight-majority/count-minority finalizes (4 validators, weight
+//   70; later 2 validators, weight 145/200);
+// - count-majority/weight-minority cannot finalize (9 of 10 online
+//   but whale offline = weight 60 < 67: offline heavy validator
+//   halts safely, state untouched);
+// - precommits bound to a wrong post-state hash do not count
+//   toward the weighted quorum at apply (batch-20 fix);
+// - framed/invented last_commit_signers are rejected at apply:
+//   the signer list must be backed by carried prev precommits
+//   forming a prev-height quorum (batch-20 fix);
+// - minority-weight equivocation (weight 30 < 1/3) cannot finalize
+//   a conflicting block, evidence is detected, and the worst
+//   honest split still leaves the conflict below threshold;
+// - mid-epoch stake changes only take effect at the next epoch.
+// ---------------------------------------------------------------------
+
+const STAKE_UNIT: u128 = 1_000_000_000;
+/// Static-index stakes: whale 40, three 10s, six 5s. Total 100.
+const STAKES: [u128; N] = [40, 10, 10, 10, 5, 5, 5, 5, 5, 5];
+
+fn make_replica_epoch(idx: usize, validators: &[String], epoch_blocks: u64) -> Replica {
+    let mut replica = make_replica(idx, validators);
+    replica.node = P2pNode::new(
+        ConsensusConfig {
+            validators: validators.to_vec(),
+            signing_key: Some(key(idx as u8 + 1)),
+            listen: None,
+            peers: Vec::new(),
+            seed_peers: Vec::new(),
+            private_peers: Vec::new(),
+            sentry_mode: false,
+            private_peers_only: false,
+            advertise_addr: None,
+            max_active_validators: DEFAULT_MAX_ACTIVE_VALIDATORS,
+            node_id: format!("gate-wval-{}", idx),
+            round_timeout: Duration::from_secs(60),
+            auth_window_secs: 300,
+            epoch_blocks,
+            min_validator_stake: 1_000,
+            tamper_post_state_hash: false,
+            max_peers: MAX_P2P_PEERS,
+            max_peers_per_ip: MAX_P2P_PEERS_PER_IP,
+        },
+        replica.state.clone(),
+        Arc::new(Mempool::new(100)),
+    );
+    replica
+}
+
+/// (active, weights, suspended) for `height`, asserted identical on
+/// every replica — the epoch snapshot is consensus state, so any
+/// divergence here is a fork in quorum arithmetic.
+async fn agreed_epoch(
+    replicas: &[Replica],
+    height: u64,
+) -> (Vec<String>, Option<ValidatorWeights>, HashSet<String>) {
+    let first = replicas[0].node.active_set_and_weights(height).await;
+    for replica in &replicas[1..] {
+        let got = replica.node.active_set_and_weights(height).await;
+        assert_eq!(got.0, first.0, "active set divergence at h{}", height);
+        assert_eq!(got.1, first.1, "weights divergence at h{}", height);
+        assert_eq!(got.2, first.2, "suspended divergence at h{}", height);
+    }
+    first
+}
+
+fn weight_of_static(
+    validators: &[String],
+    weights: &Option<ValidatorWeights>,
+    static_idx: usize,
+) -> u128 {
+    weights
+        .as_ref()
+        .and_then(|w| w.get(&validators[static_idx]).copied())
+        .unwrap_or(1)
+}
+
+/// Static index of the weighted proposer for `height`.
+async fn weighted_proposer_idx(replicas: &[Replica], validators: &[String], height: u64) -> usize {
+    let (active, weights, suspended) = agreed_epoch(replicas, height).await;
+    let proposer = proposer_for_weighted(&active, weights.as_ref(), &suspended, height, 0)
+        .expect("proposer");
+    // Every replica independently derives the same proposer.
+    for replica in replicas {
+        let (a, w, s) = replica.node.active_set_and_weights(height).await;
+        assert_eq!(
+            proposer_for_weighted(&a, w.as_ref(), &s, height, 0).as_deref(),
+            Some(proposer.as_str()),
+            "proposer divergence at h{}",
+            height
+        );
+    }
+    validators.iter().position(|v| v == &proposer).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_proposal_weighted(
+    replicas: &[Replica],
+    validators: &[String],
+    height: u64,
+    ts: i64,
+    txs: &[NusaTxV1],
+    ops: &[ModuleOp],
+    prev_signers: &[String],
+    prev_active: &[String],
+) -> Proposal {
+    let (active, weights, suspended) = agreed_epoch(replicas, height).await;
+    let proposer_addr =
+        proposer_for_weighted(&active, weights.as_ref(), &suspended, height, 0).unwrap();
+    let proposer_idx = validators.iter().position(|v| v == &proposer_addr).unwrap();
+    let proposer = &replicas[proposer_idx];
+    let tip = proposer.state.latest_block().await.unwrap();
+    assert_eq!(tip.height, (height - 1) as u128);
+    let prev_state_hash = state_hash(proposer).await;
+    let prev_signer_set: HashSet<String> = prev_signers.iter().cloned().collect();
+    let post_state_hash = {
+        let _guard = execution_guard().await;
+        let ctx: Option<(&[String], &HashSet<String>)> =
+            if prev_signers.is_empty() || prev_active.is_empty() {
+                None
+            } else {
+                Some((prev_active, &prev_signer_set))
+            };
+        let outcome = speculative_execute_with_context(
+            &proposer.state,
+            None,
+            None,
+            txs,
+            ops,
+            height,
+            ts,
+            Some(&proposer_addr),
+            ctx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            outcome.tx_receipts.iter().all(|r| r.status),
+            "proposer tx receipts h{}: {:?}",
+            height,
+            outcome.tx_receipts
+        );
+        assert!(
+            outcome.module_receipts.iter().all(|r| r.success),
+            "proposer module receipts h{}: {:?}",
+            height,
+            outcome.module_receipts
+        );
+        outcome.post_state_hash
+    };
+    let mut block = Block::new(height as u128, tip.hash.clone(), proposer_addr.clone());
+    block.timestamp = ts;
+    block.hash = block.calculate_hash();
+    for tx in txs {
+        block.add_transaction(tx.clone());
+    }
+    for op in ops {
+        block.add_module_op(op.id());
+    }
+    block.set_module_state_hashes(prev_state_hash.clone(), post_state_hash.clone());
+    if !prev_signers.is_empty() {
+        block.set_last_commit_signers(prev_signers.to_vec());
+    }
+    let raw_txs: Vec<String> = txs
+        .iter()
+        .map(|tx| format!("0x{}", hex::encode(tx.encode_signed())))
+        .collect();
+    let mut proposal = sign_proposal_with_commit_and_weights(
+        &proposer.signing_key,
+        active_chain_id(),
+        height,
+        0,
+        &tip.hash,
+        &block.hash,
+        ts,
+        raw_txs,
+        ops.to_vec(),
+        prev_state_hash,
+        post_state_hash,
+        None,
+        Vec::new(),
+        None,
+        prev_signers.to_vec(),
+        weights_hash(&active, weights.as_ref(), &suspended),
+    );
+    proposal.last_commit_votes = carried_prev_votes(proposer, height, prev_signers).await;
+    proposal
+}
+
+/// One weighted BFT height: weighted proposer + weights-hash-bound
+/// proposal, independent speculative verification per voter,
+/// certified weighted prevote/precommit tallies, finalize via the
+/// real apply path on every replica. Returns (proposal, payload,
+/// sorted signer addrs, active set for this height).
+#[allow(clippy::too_many_arguments)]
+async fn run_weighted_height(
+    replicas: &mut [Replica],
+    validators: &[String],
+    height: u64,
+    ts: i64,
+    txs: &[NusaTxV1],
+    ops: &[ModuleOp],
+    voters: &[usize],
+    prev_signers: &[String],
+    prev_active: &[String],
+    expect_weighted: bool,
+) -> (Proposal, BlockPayload, Vec<String>, Vec<String>) {
+    let (active, weights, suspended) = agreed_epoch(replicas, height).await;
+    let proposer_idx = weighted_proposer_idx(replicas, validators, height).await;
+    assert!(voters.contains(&proposer_idx), "proposer must vote h{}", height);
+    let proposal = build_proposal_weighted(
+        replicas,
+        validators,
+        height,
+        ts,
+        txs,
+        ops,
+        prev_signers,
+        prev_active,
+    )
+    .await;
+    proposal
+        .verify_proposal_weighted(&active, weights.as_ref(), &suspended)
+        .unwrap();
+
+    // Prevotes: verify + speculative-execute independently.
+    let mut prevotes: Vec<Vote> = Vec::new();
+    for &vi in voters {
+        let replica = &mut replicas[vi];
+        replica.lock.reset_for_height(height);
+        assert!(replica.lock.can_prevote(&proposal.block_hash));
+        assert_eq!(state_hash(replica).await, proposal.module_state_hash_prev);
+        let prev_signer_set: HashSet<String> = prev_signers.iter().cloned().collect();
+        let post = {
+            let _guard = execution_guard().await;
+            let ctx: Option<(&[String], &HashSet<String>)> =
+                if prev_signers.is_empty() || prev_active.is_empty() {
+                    None
+                } else {
+                    Some((prev_active, &prev_signer_set))
+                };
+            speculative_execute_with_context(
+                &replica.state,
+                None,
+                None,
+                txs,
+                ops,
+                height,
+                ts,
+                Some(&proposal.proposer),
+                ctx,
+            )
+            .await
+            .unwrap()
+            .post_state_hash
+        };
+        assert_eq!(post, proposal.module_state_hash_post, "voter {} h{}", vi, height);
+        prevotes.push(sign_vote_with_state_hash(
+            &replica.signing_key,
+            VotePhase::Prevote,
+            height,
+            0,
+            &proposal.block_hash,
+            &proposal.module_state_hash_post,
+        ));
+    }
+    let expected_weight: u128 = voters
+        .iter()
+        .map(|&vi| weight_of_static(validators, &weights, vi))
+        .sum();
+    for phase in [VotePhase::Prevote, VotePhase::Precommit] {
+        let votes: Vec<Vote> = if phase == VotePhase::Prevote {
+            prevotes.clone()
+        } else {
+            voters
+                .iter()
+                .map(|&vi| {
+                    sign_vote_with_state_hash(
+                        &replicas[vi].signing_key,
+                        VotePhase::Precommit,
+                        height,
+                        0,
+                        &proposal.block_hash,
+                        &proposal.module_state_hash_post,
+                    )
+                })
+                .collect()
+        };
+        let tally = vote_tally_certified(
+            &shuffled(&votes, 0xB20 + height),
+            &active,
+            weights.as_ref(),
+            &suspended,
+            phase,
+            height,
+            0,
+            &proposal.block_hash,
+            Some(&proposal.module_state_hash_post),
+        );
+        assert_eq!(tally.weighted, expect_weighted, "{:?} mode h{}", phase, height);
+        assert_eq!(tally.count, voters.len(), "{:?} count h{}", phase, height);
+        if expect_weighted {
+            assert_eq!(
+                tally.weight, expected_weight,
+                "{:?} weight h{}",
+                phase, height
+            );
+        }
+        assert!(tally.quorum_reached, "{:?} quorum h{}", phase, height);
+        if phase == VotePhase::Precommit {
+            let payload = BlockPayload {
+                height,
+                hash: proposal.block_hash.clone(),
+                prev_hash: proposal.prev_hash.clone(),
+                timestamp: ts,
+                proposer: proposal.proposer.clone(),
+                block_proposer: None,
+                round: 0,
+                txs: proposal.txs.clone(),
+                precommits: shuffled(&votes, 0xB21 + height),
+                module_ops: ops.to_vec(),
+                module_state_hash_prev: proposal.module_state_hash_prev.clone(),
+                module_state_hash: String::new(),
+                module_state_hash_post: proposal.module_state_hash_post.clone(),
+                last_commit_signers: prev_signers.to_vec(),
+                last_commit_votes: proposal.last_commit_votes.clone(),
+            };
+            for replica in replicas.iter() {
+                replica
+                    .node
+                    .apply_block_payload(payload.clone(), true)
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!("replica {} apply h{} failed: {}", replica.idx, height, e)
+                    });
+            }
+            let post = assert_all_same_state(replicas, height).await;
+            assert_eq!(post, proposal.module_state_hash_post);
+            let mut signers: Vec<String> =
+                voters.iter().map(|&vi| validators[vi].clone()).collect();
+            signers.sort();
+            return (proposal, payload, signers, active);
+        }
+        for &vi in voters {
+            replicas[vi].lock.on_prevote_quorum(0, &proposal.block_hash);
+        }
+    }
+    unreachable!()
+}
+
+#[tokio::test]
+async fn gate_weighted_epoch_execution_end_to_end() {
+    let validators = validator_addrs();
+    let mut replicas: Vec<Replica> = (0..N)
+        .map(|i| make_replica_epoch(i, &validators, 3))
+        .collect();
+    fund_genesis(&replicas, &validators).await;
+    assert_all_same_state(&replicas, 0).await;
+    let ts0 = base_ts();
+    let mut sequences: HashMap<u8, u64> = HashMap::new();
+
+    // h1 (epoch 0, equal-weight): all 10 stake unequal amounts.
+    let stake_ops: Vec<ModuleOp> = (0..N)
+        .map(|i| stake_op(i as u8 + 1, STAKES[i] * STAKE_UNIT, 1, ts0 + 1))
+        .collect();
+    let txs = height_txs(1, &mut sequences);
+    let (_p, _payload, signers1, active1) = run_weighted_height(
+        &mut replicas,
+        &validators,
+        1,
+        ts0 + 1,
+        &txs,
+        &stake_ops,
+        &all_indices(),
+        &[],
+        &[],
+        false,
+    )
+    .await;
+    assert_eq!(active1, validators, "epoch 0 = static set");
+
+    // h2 (epoch 0): boundary block; applying it snapshots epoch 1.
+    let txs = height_txs(2, &mut sequences);
+    let (_p, _payload, signers2, _active2) = run_weighted_height(
+        &mut replicas,
+        &validators,
+        2,
+        ts0 + 2,
+        &txs,
+        &[],
+        &all_indices(),
+        &signers1,
+        &active1,
+        false,
+    )
+    .await;
+
+    // Epoch-1 snapshot identical everywhere: whale first (stake
+    // desc), weights exactly the staked amounts, none suspended.
+    let (active_e1, weights_e1, suspended_e1) = agreed_epoch(&replicas, 3).await;
+    assert_eq!(active_e1[0], validators[0], "whale heads epoch-1 set");
+    assert_eq!(active_e1.len(), N);
+    assert!(suspended_e1.is_empty());
+    let weights_e1 = weights_e1.expect("epoch 1 must be weighted");
+    for i in 0..N {
+        assert_eq!(weights_e1[&validators[i]], STAKES[i] * STAKE_UNIT);
+    }
+    // Threshold is in base units: floor(2*100e9/3)+1, so weight
+    // 70 units clears it and 60 units does not.
+    assert_eq!(weighted_quorum_threshold(100 * STAKE_UNIT), 66_666_666_667);
+    for replica in &replicas {
+        let record = replica
+            .state
+            .load_validator_epoch(1)
+            .await
+            .unwrap()
+            .expect("epoch 1 snapshot stored");
+        assert_eq!(record.validators, active_e1);
+        assert_eq!(record.weights, weights_e1);
+        assert_eq!(record.effective_height, 3);
+    }
+
+    // Proposal-binding negatives at h3: wrong weights hash and
+    // non-proposer signatures are rejected by weighted verification.
+    let txs3 = height_txs(3, &mut sequences);
+    let extra_stake = vec![stake_op(10, 100 * STAKE_UNIT, 2, ts0 + 3)];
+    {
+        let probe = build_proposal_weighted(
+            &replicas,
+            &validators,
+            3,
+            ts0 + 3,
+            &txs3,
+            &extra_stake,
+            &signers2,
+            &active_e1,
+        )
+        .await;
+        probe
+            .verify_proposal_weighted(&active_e1, Some(&weights_e1), &suspended_e1)
+            .unwrap();
+        // A proposer claiming a different weight distribution
+        // (itself as whale) cannot pass the weights-hash check.
+        let mut rigged_weights = weights_e1.clone();
+        rigged_weights.insert(validators[9].clone(), 1_000 * STAKE_UNIT);
+        let mut rigged = probe.clone();
+        rigged.weights_hash = weights_hash(&active_e1, Some(&rigged_weights), &suspended_e1);
+        assert!(rigged
+            .verify_proposal_weighted(&active_e1, Some(&weights_e1), &suspended_e1)
+            .is_err());
+    }
+
+    // h3 (epoch 1, weighted): only weight-majority validators vote
+    // (whale + three 10s = 70 >= 67, count 4-5 of 10) and v9 stakes
+    // +100 mid-epoch. Finalizes on weight, not count.
+    let proposer3 = weighted_proposer_idx(&replicas, &validators, 3).await;
+    let mut voters3 = vec![0usize, 1, 2, 3];
+    if !voters3.contains(&proposer3) {
+        voters3.push(proposer3);
+    }
+    assert!(voters3.len() < QUORUM, "count minority must finalize by weight");
+    let (_p, _payload, signers3, active3) = run_weighted_height(
+        &mut replicas,
+        &validators,
+        3,
+        ts0 + 3,
+        &txs3,
+        &extra_stake,
+        &voters3,
+        &signers2,
+        &active1,
+        true,
+    )
+    .await;
+    assert_eq!(active3, active_e1);
+
+    // h4 negatives before the genuine block:
+    // (a) framed last_commit_signers (one honest h3 signer omitted)
+    //     rejected at apply even with a full weighted quorum;
+    // (b) 9-of-10 precommits without the whale (weight 60 < 67)
+    //     cannot finalize — offline heavy validator halts safely;
+    // (c) full-weight precommits bound to a wrong post-state hash
+    //     do not count (certified tally at apply).
+    let txs4 = height_txs(4, &mut sequences);
+    let genuine4 = build_proposal_weighted(
+        &replicas,
+        &validators,
+        4,
+        ts0 + 4,
+        &txs4,
+        &[],
+        &signers3,
+        &active3,
+    )
+    .await;
+    let precommits4 = votes_for(
+        &all_indices(),
+        VotePhase::Precommit,
+        4,
+        0,
+        &genuine4.block_hash,
+        &genuine4.module_state_hash_post,
+    );
+    let payload4 = |precommits: Vec<Vote>| BlockPayload {
+        height: 4,
+        hash: genuine4.block_hash.clone(),
+        prev_hash: genuine4.prev_hash.clone(),
+        timestamp: ts0 + 4,
+        proposer: genuine4.proposer.clone(),
+        block_proposer: None,
+        round: 0,
+        txs: genuine4.txs.clone(),
+        precommits,
+        module_ops: Vec::new(),
+        module_state_hash_prev: genuine4.module_state_hash_prev.clone(),
+        module_state_hash: String::new(),
+        module_state_hash_post: genuine4.module_state_hash_post.clone(),
+        last_commit_signers: signers3.clone(),
+        last_commit_votes: genuine4.last_commit_votes.clone(),
+    };
+    let hash_before4 = state_hash(&replicas[0]).await;
+    // (b) whale offline: 9 votes, weight 60.
+    let no_whale: Vec<Vote> = precommits4
+        .iter()
+        .filter(|v| v.validator != validators[0])
+        .cloned()
+        .collect();
+    assert_eq!(no_whale.len(), 9);
+    let err = replicas[0]
+        .node
+        .apply_block_payload(payload4(no_whale), true)
+        .await
+        .unwrap_err();
+    assert!(err.contains("insufficient precommit quorum"), "{}", err);
+    assert!(err.contains("weighted=true"), "{}", err);
+    // (c) wrong-state-bound precommits, full weight.
+    let wrong_state = votes_for(
+        &all_indices(),
+        VotePhase::Precommit,
+        4,
+        0,
+        &genuine4.block_hash,
+        "0xwrongpoststate",
+    );
+    let err = replicas[0]
+        .node
+        .apply_block_payload(payload4(wrong_state), true)
+        .await
+        .unwrap_err();
+    assert!(err.contains("insufficient precommit quorum"), "{}", err);
+    // (a) framed signers: claim only the whale signed h3 (weight
+    // 40 < threshold) — carried votes cannot reach prev quorum.
+    let framed_signers: Vec<String> = vec![validators[0].clone()];
+    let framed = build_proposal_weighted(
+        &replicas,
+        &validators,
+        4,
+        ts0 + 4,
+        &txs4,
+        &[],
+        &framed_signers,
+        &active3,
+    )
+    .await;
+    let framed_payload = BlockPayload {
+        height: 4,
+        hash: framed.block_hash.clone(),
+        prev_hash: framed.prev_hash.clone(),
+        timestamp: ts0 + 4,
+        proposer: framed.proposer.clone(),
+        block_proposer: None,
+        round: 0,
+        txs: framed.txs.clone(),
+        precommits: votes_for(
+            &all_indices(),
+            VotePhase::Precommit,
+            4,
+            0,
+            &framed.block_hash,
+            &framed.module_state_hash_post,
+        ),
+        module_ops: Vec::new(),
+        module_state_hash_prev: framed.module_state_hash_prev.clone(),
+        module_state_hash: String::new(),
+        module_state_hash_post: framed.module_state_hash_post.clone(),
+        last_commit_signers: framed_signers,
+        last_commit_votes: framed.last_commit_votes.clone(),
+    };
+    let err = replicas[0]
+        .node
+        .apply_block_payload(framed_payload, true)
+        .await
+        .unwrap_err();
+    assert!(err.contains("last_commit_signers"), "{}", err);
+    // (a2) invented signers: claim all 10 signed h3 (only the
+    // weight-majority subset did) — carried votes cannot back
+    // the invented names.
+    let mut invented_signers = validators.clone();
+    invented_signers.sort();
+    let invented = build_proposal_weighted(
+        &replicas,
+        &validators,
+        4,
+        ts0 + 4,
+        &txs4,
+        &[],
+        &invented_signers,
+        &active3,
+    )
+    .await;
+    let invented_payload = BlockPayload {
+        height: 4,
+        hash: invented.block_hash.clone(),
+        prev_hash: invented.prev_hash.clone(),
+        timestamp: ts0 + 4,
+        proposer: invented.proposer.clone(),
+        block_proposer: None,
+        round: 0,
+        txs: invented.txs.clone(),
+        precommits: votes_for(
+            &all_indices(),
+            VotePhase::Precommit,
+            4,
+            0,
+            &invented.block_hash,
+            &invented.module_state_hash_post,
+        ),
+        module_ops: Vec::new(),
+        module_state_hash_prev: invented.module_state_hash_prev.clone(),
+        module_state_hash: String::new(),
+        module_state_hash_post: invented.module_state_hash_post.clone(),
+        last_commit_signers: invented_signers,
+        last_commit_votes: invented.last_commit_votes.clone(),
+    };
+    let err = replicas[0]
+        .node
+        .apply_block_payload(invented_payload, true)
+        .await
+        .unwrap_err();
+    assert!(err.contains("last_commit_signers"), "{}", err);
+    // All failures left the replica untouched at h3.
+    assert_eq!(replicas[0].state.latest_block().await.unwrap().height, 3);
+    assert_eq!(state_hash(&replicas[0]).await, hash_before4);
+
+    // Genuine h4: snapshot isolation — v9's live stake is 105 but
+    // epoch-1 weights/threshold are still 100/67.
+    let (_active4, weights4, _susp4) = agreed_epoch(&replicas, 4).await;
+    assert_eq!(weights4.as_ref().unwrap()[&validators[9]], 5 * STAKE_UNIT);
+    let (_p, _payload, signers4, active4) = run_weighted_height(
+        &mut replicas,
+        &validators,
+        4,
+        ts0 + 4,
+        &txs4,
+        &[],
+        &all_indices(),
+        &signers3,
+        &active3,
+        true,
+    )
+    .await;
+
+    // h5 equivocation: Byzantine static {3,4,5,6,7} = weight 30
+    // (< 1/3) double-precommit a conflicting block B. Honest weight
+    // 70 finalizes A; B reaches only 30 and cannot apply. Worst
+    // honest split (whale alone for A, rest for B) is 70 vs 60.
+    let txs5 = height_txs(5, &mut sequences);
+    let proposal_a = build_proposal_weighted(
+        &replicas,
+        &validators,
+        5,
+        ts0 + 5,
+        &txs5,
+        &[],
+        &signers4,
+        &active4,
+    )
+    .await;
+    // Conflicting B: same height/proposer, different tx amounts
+    // (fresh sequences would collide; reuse txs with one amount
+    // changed via a new signed tx at the next sequence is wrong —
+    // instead B carries no txs, a different block hash/post hash).
+    let proposal_b = build_proposal_weighted(
+        &replicas,
+        &validators,
+        5,
+        ts0 + 5,
+        &[],
+        &[],
+        &signers4,
+        &active4,
+    )
+    .await;
+    assert_ne!(proposal_a.block_hash, proposal_b.block_hash);
+    let honest = [0usize, 1, 2, 8, 9];
+    let byz = [3usize, 4, 5, 6, 7];
+    let byz_weight: u128 = byz.iter().map(|&i| STAKES[i]).sum();
+    assert_eq!(byz_weight, 30);
+    assert!(byz_weight * 3 < 100, "Byzantine weight below 1/3");
+    let mut pre_a = votes_for(
+        &honest,
+        VotePhase::Precommit,
+        5,
+        0,
+        &proposal_a.block_hash,
+        &proposal_a.module_state_hash_post,
+    );
+    pre_a.extend(votes_for(
+        &byz,
+        VotePhase::Precommit,
+        5,
+        0,
+        &proposal_a.block_hash,
+        &proposal_a.module_state_hash_post,
+    ));
+    let pre_b = votes_for(
+        &byz,
+        VotePhase::Precommit,
+        5,
+        0,
+        &proposal_b.block_hash,
+        &proposal_b.module_state_hash_post,
+    );
+    let (active5, weights5, suspended5) = agreed_epoch(&replicas, 5).await;
+    let tally_b = vote_tally_certified(
+        &pre_b,
+        &active5,
+        weights5.as_ref(),
+        &suspended5,
+        VotePhase::Precommit,
+        5,
+        0,
+        &proposal_b.block_hash,
+        Some(&proposal_b.module_state_hash_post),
+    );
+    assert!(tally_b.weighted && !tally_b.quorum_reached);
+    assert_eq!(tally_b.weight, 30 * STAKE_UNIT);
+    assert_eq!(tally_b.threshold_weight, 66_666_666_667);
+    // Worst honest split cannot put both over threshold:
+    // A = whale(40)+byz(30) = 70, B = rest(30)+byz(30) = 60.
+    let mut split_a = votes_for(
+        &[0],
+        VotePhase::Precommit,
+        5,
+        0,
+        &proposal_a.block_hash,
+        &proposal_a.module_state_hash_post,
+    );
+    split_a.extend(pre_a.iter().filter(|v| byz.iter().any(|&i| validators[i] == v.validator)).cloned());
+    let mut split_b = votes_for(
+        &[1, 2, 8, 9],
+        VotePhase::Precommit,
+        5,
+        0,
+        &proposal_b.block_hash,
+        &proposal_b.module_state_hash_post,
+    );
+    split_b.extend(pre_b.iter().cloned());
+    let ta = vote_tally_certified(&split_a, &active5, weights5.as_ref(), &suspended5, VotePhase::Precommit, 5, 0, &proposal_a.block_hash, Some(&proposal_a.module_state_hash_post));
+    let tb = vote_tally_certified(&split_b, &active5, weights5.as_ref(), &suspended5, VotePhase::Precommit, 5, 0, &proposal_b.block_hash, Some(&proposal_b.module_state_hash_post));
+    assert!(ta.quorum_reached && !tb.quorum_reached);
+    assert_eq!(ta.weight, 70 * STAKE_UNIT);
+    assert_eq!(tb.weight, 60 * STAKE_UNIT);
+    // Evidence: tracker flags every Byzantine double-precommit.
+    let mut tracker = VoteTracker::new();
+    for vote in &pre_a {
+        tracker.record_vote(vote, &active5).unwrap();
+    }
+    for vote in &pre_b {
+        assert!(matches!(
+            tracker.record_vote(vote, &active5).unwrap(),
+            VoteRecordOutcome::Equivocation(_)
+        ));
+    }
+    assert_eq!(tracker.equivocation_count(), byz.len());
+    // B cannot finalize at apply; A finalizes everywhere.
+    let payload_b = BlockPayload {
+        height: 5,
+        hash: proposal_b.block_hash.clone(),
+        prev_hash: proposal_b.prev_hash.clone(),
+        timestamp: ts0 + 5,
+        proposer: proposal_b.proposer.clone(),
+        block_proposer: None,
+        round: 0,
+        txs: proposal_b.txs.clone(),
+        precommits: pre_b.clone(),
+        module_ops: Vec::new(),
+        module_state_hash_prev: proposal_b.module_state_hash_prev.clone(),
+        module_state_hash: String::new(),
+        module_state_hash_post: proposal_b.module_state_hash_post.clone(),
+        last_commit_signers: signers4.clone(),
+        last_commit_votes: proposal_b.last_commit_votes.clone(),
+    };
+    let err = replicas[1]
+        .node
+        .apply_block_payload(payload_b, true)
+        .await
+        .unwrap_err();
+    assert!(err.contains("insufficient precommit quorum"), "{}", err);
+    let payload_a = BlockPayload {
+        height: 5,
+        hash: proposal_a.block_hash.clone(),
+        prev_hash: proposal_a.prev_hash.clone(),
+        timestamp: ts0 + 5,
+        proposer: proposal_a.proposer.clone(),
+        block_proposer: None,
+        round: 0,
+        txs: proposal_a.txs.clone(),
+        precommits: shuffled(&pre_a, 0xB25),
+        module_ops: Vec::new(),
+        module_state_hash_prev: proposal_a.module_state_hash_prev.clone(),
+        module_state_hash: String::new(),
+        module_state_hash_post: proposal_a.module_state_hash_post.clone(),
+        last_commit_signers: signers4.clone(),
+        last_commit_votes: proposal_a.last_commit_votes.clone(),
+    };
+    for replica in &replicas {
+        replica
+            .node
+            .apply_block_payload(payload_a.clone(), true)
+            .await
+            .unwrap();
+    }
+    let post5 = assert_all_same_state(&replicas, 5).await;
+    assert_eq!(post5, proposal_a.module_state_hash_post);
+    let mut signers5 = validators.clone();
+    signers5.sort();
+
+    // Epoch 2 snapshot now reflects v9's mid-epoch stake: total
+    // 200, threshold 134, v9 (105) heads the set.
+    let (active_e2, weights_e2, _susp_e2) = agreed_epoch(&replicas, 6).await;
+    assert_eq!(active_e2[0], validators[9]);
+    let weights_e2 = weights_e2.expect("epoch 2 weighted");
+    assert_eq!(weights_e2[&validators[9]], 105 * STAKE_UNIT);
+    let total_e2: u128 = weights_e2.values().sum();
+    assert_eq!(total_e2, 200 * STAKE_UNIT);
+    assert_eq!(weighted_quorum_threshold(total_e2), 133_333_333_334);
+
+    // h6 (epoch 2): v9 + whale = 145 >= 134 finalizes with 2-3
+    // voters; identical state root everywhere.
+    let proposer6 = weighted_proposer_idx(&replicas, &validators, 6).await;
+    let mut voters6 = vec![9usize, 0];
+    if !voters6.contains(&proposer6) {
+        voters6.push(proposer6);
+    }
+    let txs6 = height_txs(6, &mut sequences);
+    let (_p, _payload, _signers6, _active6) = run_weighted_height(
+        &mut replicas,
+        &validators,
+        6,
+        ts0 + 6,
+        &txs6,
+        &[],
+        &voters6,
+        &signers5,
+        &active5,
+        true,
+    )
+    .await;
+    for seed in USER_SEEDS {
+        assert_eq!(balances_of(&replicas, &addr(seed)).await.len(), 1);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Batch 20: governance-op determinism in-process (closes the
+// batch-12 limit "governance-op determinism needs Postgres")
+//
+// The in-memory backend now stores governance proposals/votes with
+// PG-identical semantics and binds them into module_state_hash
+// with the identical JSON structure. Same signed op sequence
+// (create -> votes incl. duplicate -> execute/payout -> create ->
+// cancel/refund -> execute-after-cancel) through the real
+// execute_module_ops path (nonce claim, deterministic execution
+// clock, actor binding) with a loopback-equivalent dispatch to
+// GovernanceRpc on two independent replicas: identical receipts,
+// identical state hash after every batch, identical balances.
+// Speculative execution of a governance op leaves no writes.
+// PG-specific behavior (SQL, savepoints) stays CI-covered by the
+// ignored pg_governance_* tests.
+// ---------------------------------------------------------------------
+
+fn signed_op(seed: u8, path: &str, body: String, nonce: u64, ts: i64) -> ModuleOp {
+    let headers: HashMap<String, String> =
+        auth::sign_request(&key(seed), "POST", path, body.as_bytes(), nonce, ts)
+            .into_iter()
+            .collect();
+    ModuleOp {
+        path: path.to_string(),
+        query: String::new(),
+        body,
+        signer: headers[auth::HEADER_SIGNER].clone(),
+        pubkey: headers[auth::HEADER_PUBKEY].clone(),
+        nonce,
+        timestamp: ts,
+        signature: headers[auth::HEADER_SIGNATURE].clone(),
+        chain_id: active_chain_id(),
+        pq_pubkey: None,
+        pq_signature: None,
+    }
+}
+
+/// Loopback-equivalent dispatch: same handler calls and same
+/// 200-with-{"error": ...} shape as the warp governance routes.
+fn governance_dispatch(
+    state: Arc<WorldState>,
+) -> crate::core::module_log::ModuleDispatch {
+    use crate::rpc::governance::{CreateProposalRequest, GovernanceRpc, VoteRequest};
+    Arc::new(move |op: ModuleOp, _ts: i64| {
+        let gov = GovernanceRpc::new(state.clone());
+        Box::pin(async move {
+            let result: Result<serde_json::Value, String> = async {
+                let body: serde_json::Value =
+                    serde_json::from_str(&op.body).map_err(|e| e.to_string())?;
+                match op.path.as_str() {
+                    "/governance/create_proposal" => {
+                        let req: CreateProposalRequest =
+                            serde_json::from_value(body).map_err(|e| e.to_string())?;
+                        gov.create_proposal(req).await
+                    }
+                    "/governance/vote" => {
+                        let req: VoteRequest =
+                            serde_json::from_value(body).map_err(|e| e.to_string())?;
+                        gov.vote(req).await
+                    }
+                    p if p.starts_with("/governance/cancel/") => {
+                        let id: i64 = p
+                            .trim_start_matches("/governance/cancel/")
+                            .parse()
+                            .map_err(|_| "bad proposal id".to_string())?;
+                        let proposer = body["proposer"]
+                            .as_str()
+                            .ok_or("proposer field required (signer must be the proposer)")?
+                            .to_string();
+                        gov.cancel_proposal(id, proposer).await
+                    }
+                    p if p.starts_with("/governance/execute/") => {
+                        let id: i64 = p
+                            .trim_start_matches("/governance/execute/")
+                            .parse()
+                            .map_err(|_| "bad proposal id".to_string())?;
+                        let executor = body["executor"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                            .to_string();
+                        gov.execute_proposal(id, executor).await
+                    }
+                    other => Err(format!("unknown governance path {}", other)),
+                }
+            }
+            .await;
+            Ok(match result {
+                Ok(v) => (200, v),
+                Err(e) => (200, serde_json::json!({ "error": e })),
+            })
+        })
+    })
+}
+
+#[tokio::test]
+async fn governance_op_sequence_deterministic_across_replicas() {
+    use crate::core::module_log::execute_module_ops;
+    let ts = base_ts() + 100;
+    let (proposer, recipient, voter) = (addr(101), addr(102), addr(103));
+    let amount: u128 = 5_000_000_000_000;
+    let ops = vec![
+        signed_op(
+            101,
+            "/governance/create_proposal",
+            format!(
+                "{{\"title\":\"fund recipient\",\"description\":\"determinism\",\"proposer\":\"{}\",\"amount\":{},\"recipient\":\"{}\",\"voting_period_days\":0}}",
+                proposer, amount, recipient
+            ),
+            1,
+            ts,
+        ),
+        signed_op(
+            102,
+            "/governance/vote",
+            format!(
+                "{{\"proposal_id\":1,\"voter\":\"{}\",\"vote_for\":true}}",
+                recipient
+            ),
+            1,
+            ts,
+        ),
+        signed_op(
+            103,
+            "/governance/vote",
+            format!(
+                "{{\"proposal_id\":1,\"voter\":\"{}\",\"vote_for\":true}}",
+                voter
+            ),
+            1,
+            ts,
+        ),
+        // Duplicate vote: deterministic error receipt on both.
+        signed_op(
+            102,
+            "/governance/vote",
+            format!(
+                "{{\"proposal_id\":1,\"voter\":\"{}\",\"vote_for\":false}}",
+                recipient
+            ),
+            2,
+            ts,
+        ),
+        signed_op(
+            101,
+            "/governance/execute/1",
+            format!("{{\"executor\":\"{}\"}}", proposer),
+            2,
+            ts,
+        ),
+        signed_op(
+            101,
+            "/governance/create_proposal",
+            format!(
+                "{{\"title\":\"second\",\"description\":\"cancel me\",\"proposer\":\"{}\",\"amount\":{},\"recipient\":\"{}\",\"voting_period_days\":7}}",
+                proposer,
+                amount / 2,
+                voter
+            ),
+            3,
+            ts,
+        ),
+        signed_op(
+            101,
+            "/governance/cancel/2",
+            format!("{{\"proposer\":\"{}\"}}", proposer),
+            4,
+            ts,
+        ),
+        // Execute after cancel: deterministic error receipt.
+        signed_op(
+            101,
+            "/governance/execute/2",
+            format!("{{\"executor\":\"{}\"}}", proposer),
+            5,
+            ts,
+        ),
+    ];
+
+    let mut replica_hashes: Vec<Vec<String>> = Vec::new();
+    let mut replica_receipts: Vec<Vec<String>> = Vec::new();
+    for _ in 0..2 {
+        let state = Arc::new(WorldState::new_in_memory());
+        for seed in USER_SEEDS {
+            state.create_account(addr(seed), 1_000_000_000_000_000).await;
+        }
+        let dispatch = governance_dispatch(state.clone());
+        let mut hashes = vec![state.module_state_hash().await.unwrap()];
+        let mut receipts = Vec::new();
+        // Execute in two batches (two block heights) so the hash is
+        // compared mid-sequence too, not only at the end.
+        for (batch, chunk) in ops.chunks(4).enumerate() {
+            let _guard = execution_guard().await;
+            let batch_receipts =
+                execute_module_ops(&state, &dispatch, chunk, batch as u64 + 1, ts)
+                    .await
+                    .unwrap();
+            for receipt in &batch_receipts {
+                receipts.push(serde_json::to_string(receipt).unwrap());
+            }
+            hashes.push(state.module_state_hash().await.unwrap());
+        }
+        // Escrow paid out to recipient; second escrow refunded.
+        assert_eq!(
+            state.get_balance(&recipient).await,
+            Some(1_000_000_000_000_000 + amount)
+        );
+        assert_eq!(
+            state.get_balance(&proposer).await,
+            Some(1_000_000_000_000_000 - amount)
+        );
+        assert_eq!(
+            state.get_balance(crate::rpc::governance::GOVERNANCE_TREASURY).await,
+            Some(0)
+        );
+        // Proposal records identical shape/status.
+        let proposals = state.governance_proposals(None).await.unwrap();
+        assert_eq!(proposals.len(), 2);
+        assert_eq!(proposals[0].status, "cancelled");
+        assert_eq!(proposals[1].status, "executed");
+        assert_eq!(proposals[1].votes_for, 2);
+        // Speculative governance execution leaves no writes behind.
+        let before = state.module_state_hash().await.unwrap();
+        let spec_op = signed_op(
+            101,
+            "/governance/create_proposal",
+            format!(
+                "{{\"title\":\"spec\",\"description\":\"rollback\",\"proposer\":\"{}\",\"amount\":{},\"recipient\":\"{}\",\"voting_period_days\":0}}",
+                proposer, amount, recipient
+            ),
+            99,
+            ts,
+        );
+        {
+            let _guard = execution_guard().await;
+            let outcome = speculative_execute_with_context(
+                &state,
+                Some(&dispatch),
+                None,
+                &[],
+                &[spec_op],
+                3,
+                ts,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(outcome.module_receipts[0].success);
+            assert_ne!(outcome.post_state_hash, before);
+        }
+        assert_eq!(state.module_state_hash().await.unwrap(), before);
+        assert_eq!(state.governance_proposals(None).await.unwrap().len(), 2);
+
+        replica_hashes.push(hashes);
+        replica_receipts.push(receipts);
+    }
+    assert_eq!(replica_receipts[0], replica_receipts[1], "receipt divergence");
+    assert_eq!(replica_hashes[0], replica_hashes[1], "state hash divergence");
+    // Hash actually moved at each batch (governance bound into it).
+    assert_ne!(replica_hashes[0][0], replica_hashes[0][1]);
+    assert_ne!(replica_hashes[0][1], replica_hashes[0][2]);
 }

@@ -108,8 +108,14 @@ tidak boleh diputuskan sepihak.
 
 ## Gerbang publikasi (Zahran, 21 Des 2026)
 
-1. 10 validator independen state root identik — belum (baru replikasi in-process).
-2. Aman saat sebagian validator offline/equivocation — belum terbukti end-to-end.
+1. 10 validator independen state root identik — terbukti in-process
+   termasuk stake-weighted lewat rotasi epoch nyata (batch 20);
+   multi-mesin belum (butuh testnet, decision-gated).
+2. Aman saat sebagian validator offline/equivocation — terbukti
+   in-process end-to-end, equal-weight (batch 12) dan
+   stake-weighted: whale offline halt aman, equivocation
+   minoritas weight tidak bisa finalisasi konflik (batch 20);
+   multi-mesin belum.
 3. Fraud proof tidak bisa me-revert transaksi valid — **LULUS batch 10**
    (9 tes adversarial; batas: re-eksekusi node bukan proof trustless,
    snapshot tanpa MAC, liveness sequencer tunggal — lihat

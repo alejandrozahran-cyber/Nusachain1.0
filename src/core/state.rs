@@ -454,6 +454,74 @@ struct MemoryDb {
     slashed_evidence: HashSet<String>,
     validator_epochs: HashMap<u64, ValidatorEpochRecord>,
     consensus_wal: HashMap<String, serde_json::Value>,
+    // Batch 20: governance on the in-memory backend (was Postgres-
+    // only, which made governance-op determinism unprovable
+    // in-process). Same records/semantics as the PG tables; the
+    // ambient-tx clone/rollback and snapshot clone cover these
+    // fields like every other MemoryDb field.
+    governance_proposals: Vec<GovernanceProposalRecord>,
+    governance_votes: Vec<GovernanceVoteRecord>,
+    next_governance_proposal_id: i64,
+    next_governance_vote_id: i64,
+}
+
+/// Batch 20: one governance proposal (mirrors the
+/// `governance_proposals` PG row; timestamps as epoch seconds,
+/// pinned to the deterministic execution clock at creation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GovernanceProposalRecord {
+    pub id: i64,
+    pub title: String,
+    pub description: String,
+    pub proposer: String,
+    pub amount: u128,
+    pub recipient: Option<String>,
+    pub votes_for: i64,
+    pub votes_against: i64,
+    pub status: String,
+    pub created_epoch: i64,
+    pub voting_ends_epoch: i64,
+    pub executed_epoch: Option<i64>,
+}
+
+/// Batch 20: one governance vote (mirrors `governance_votes`;
+/// UNIQUE(proposal_id, voter) enforced by the insert path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GovernanceVoteRecord {
+    pub id: i64,
+    pub proposal_id: i64,
+    pub voter: String,
+    pub vote_for: bool,
+    pub created_epoch: i64,
+}
+
+/// Format epoch seconds the way PG `timestamptz::text` renders UTC
+/// (`2026-12-21 10:00:00+00`), for snapshot export / API parity.
+pub fn format_epoch_pg_text(epoch: i64) -> String {
+    chrono::DateTime::from_timestamp(epoch, 0)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S+00").to_string())
+        .unwrap_or_default()
+}
+
+/// Parse a PG `timestamptz::text` / RFC3339 timestamp back to epoch
+/// seconds (snapshot import into the in-memory backend).
+pub fn parse_pg_text_epoch(text: &str) -> Result<i64, String> {
+    let t = text.trim();
+    // Normalize "2026-12-21 10:00:00+00" -> RFC3339.
+    let mut norm = t.replacen(' ', "T", 1);
+    if norm.ends_with("+00") || norm.ends_with("-00") {
+        norm.push_str(":00");
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&norm) {
+        return Ok(dt.timestamp());
+    }
+    // Fractional seconds without colon offset, e.g. +0000.
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%z"] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(t, fmt) {
+            return Ok(dt.timestamp());
+        }
+    }
+    Err(format!("unparseable governance timestamp: {text}"))
 }
 
 /// Phase 5: locked validator stake. `status` is "active" or
@@ -2648,9 +2716,34 @@ impl WorldState {
                 &db.unbonding,
                 &db.slashed_evidence.iter().cloned().collect::<Vec<_>>(),
             );
+            // Batch 20: real governance component, byte-identical
+            // structure to the Postgres branch below (proposals by
+            // id, votes by (proposal_id, voter), amount as decimal
+            // text, timestamps as epoch seconds).
+            let mut proposals = db.governance_proposals.clone();
+            proposals.sort_by_key(|p| p.id);
+            let mut votes = db.governance_votes.clone();
+            votes.sort_by(|a, b| {
+                a.proposal_id
+                    .cmp(&b.proposal_id)
+                    .then_with(|| a.voter.as_bytes().cmp(b.voter.as_bytes()))
+            });
+            let governance = serde_json::json!({
+                "proposals": proposals.iter().map(|p| serde_json::json!({
+                    "id": p.id, "title": p.title, "description": p.description,
+                    "proposer": p.proposer, "amount": p.amount.to_string(),
+                    "recipient": p.recipient, "votes_for": p.votes_for,
+                    "votes_against": p.votes_against, "status": p.status,
+                    "created_at": p.created_epoch, "voting_ends_at": p.voting_ends_epoch,
+                    "executed_at": p.executed_epoch,
+                })).collect::<Vec<_>>(),
+                "votes": votes.iter().map(|v| serde_json::json!({
+                    "proposal_id": v.proposal_id, "voter": v.voter, "vote_for": v.vote_for,
+                })).collect::<Vec<_>>(),
+            });
             return Ok(crate::core::module_log::compute_module_state_hash(
                 &snapshots,
-                &serde_json::json!({"proposals": [], "votes": []}),
+                &governance,
                 &accounts,
                 &validators,
             ));
@@ -4575,8 +4668,43 @@ impl WorldState {
                 unbonding,
                 slashed_evidence,
                 validator_epochs,
-                governance_proposals: Vec::new(),
-                governance_votes: Vec::new(),
+                governance_proposals: {
+                    let mut rows: Vec<ExportedGovernanceProposal> = db
+                        .governance_proposals
+                        .iter()
+                        .map(|p| ExportedGovernanceProposal {
+                            id: p.id,
+                            title: p.title.clone(),
+                            description: p.description.clone(),
+                            proposer: p.proposer.clone(),
+                            amount: p.amount.to_string(),
+                            recipient: p.recipient.clone(),
+                            votes_for: p.votes_for,
+                            votes_against: p.votes_against,
+                            status: p.status.clone(),
+                            created_at: format_epoch_pg_text(p.created_epoch),
+                            voting_ends_at: format_epoch_pg_text(p.voting_ends_epoch),
+                            executed_at: p.executed_epoch.map(format_epoch_pg_text),
+                        })
+                        .collect();
+                    rows.sort_by_key(|p| p.id);
+                    rows
+                },
+                governance_votes: {
+                    let mut rows: Vec<ExportedGovernanceVote> = db
+                        .governance_votes
+                        .iter()
+                        .map(|v| ExportedGovernanceVote {
+                            id: v.id,
+                            proposal_id: v.proposal_id,
+                            voter: v.voter.clone(),
+                            vote_for: v.vote_for,
+                            created_at: format_epoch_pg_text(v.created_epoch),
+                        })
+                        .collect();
+                    rows.sort_by_key(|v| v.id);
+                    rows
+                },
                 precommits,
                 proposer: String::new(),
                 module_state_hash_prev: String::new(),
@@ -4839,6 +4967,43 @@ impl WorldState {
             );
         }
 
+        // Batch 20: governance rows for the in-memory import
+        // (PG import below uses the exported text form directly).
+        let mut parsed_gov_proposals = Vec::with_capacity(snap.governance_proposals.len());
+        for p in &snap.governance_proposals {
+            parsed_gov_proposals.push(GovernanceProposalRecord {
+                id: p.id,
+                title: p.title.clone(),
+                description: p.description.clone(),
+                proposer: p.proposer.clone(),
+                amount: p
+                    .amount
+                    .parse::<u128>()
+                    .map_err(|_| format!("invalid snapshot governance amount for {}", p.id))?,
+                recipient: p.recipient.clone(),
+                votes_for: p.votes_for,
+                votes_against: p.votes_against,
+                status: p.status.clone(),
+                created_epoch: parse_pg_text_epoch(&p.created_at)?,
+                voting_ends_epoch: parse_pg_text_epoch(&p.voting_ends_at)?,
+                executed_epoch: p
+                    .executed_at
+                    .as_deref()
+                    .map(parse_pg_text_epoch)
+                    .transpose()?,
+            });
+        }
+        let mut parsed_gov_votes = Vec::with_capacity(snap.governance_votes.len());
+        for v in &snap.governance_votes {
+            parsed_gov_votes.push(GovernanceVoteRecord {
+                id: v.id,
+                proposal_id: v.proposal_id,
+                voter: v.voter.clone(),
+                vote_for: v.vote_for,
+                created_epoch: parse_pg_text_epoch(&v.created_at)?,
+            });
+        }
+
         let backup = self.snapshot_state().await?;
 
         if let Some(db) = self.mem() {
@@ -4851,6 +5016,12 @@ impl WorldState {
                 guard.unbonding = parsed_unbonding;
                 guard.slashed_evidence = snap.slashed_evidence.iter().cloned().collect();
                 guard.validator_epochs = parsed_epochs;
+                guard.next_governance_proposal_id =
+                    parsed_gov_proposals.iter().map(|p| p.id).max().unwrap_or(0);
+                guard.next_governance_vote_id =
+                    parsed_gov_votes.iter().map(|v| v.id).max().unwrap_or(0);
+                guard.governance_proposals = parsed_gov_proposals;
+                guard.governance_votes = parsed_gov_votes;
                 guard.blocks = vec![BlockInfo {
                     height: snap.height as u128,
                     hash: snap.block_hash.clone(),
@@ -5709,6 +5880,185 @@ impl WorldState {
     /// boundaries. Weights JSON column shape:
     /// `{"v":1,"weights":{"<addr>":"<base units>"},"suspended":["<addr>"]}`
     /// (decimal strings: weights can exceed u64).
+    // ---- Batch 20: governance store (in-memory backend) ----
+    // The rpc::governance handler keeps all validation/escrow/
+    // tally logic shared; only these persistence seams branch.
+    // Postgres keeps using its tables via with_db_unit. Error
+    // strings match the PG path exactly so receipts are identical
+    // across backends for the same op sequence.
+
+    fn governance_mem(&self) -> Result<&Arc<Mutex<MemoryDb>>, String> {
+        self.mem().ok_or_else(|| {
+            "governance store called on Postgres backend".to_string()
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn governance_insert_proposal(
+        &self,
+        title: &str,
+        description: &str,
+        proposer: &str,
+        amount: u128,
+        recipient: Option<&str>,
+        created_epoch: i64,
+        voting_ends_epoch: i64,
+    ) -> Result<GovernanceProposalRecord, String> {
+        let db = self.governance_mem()?;
+        let mut db = db.lock().unwrap();
+        db.next_governance_proposal_id += 1;
+        let record = GovernanceProposalRecord {
+            id: db.next_governance_proposal_id,
+            title: title.to_string(),
+            description: description.to_string(),
+            proposer: proposer.to_string(),
+            amount,
+            recipient: recipient.map(|r| r.to_string()),
+            votes_for: 0,
+            votes_against: 0,
+            status: "active".to_string(),
+            created_epoch,
+            voting_ends_epoch,
+            executed_epoch: None,
+        };
+        db.governance_proposals.push(record.clone());
+        Ok(record)
+    }
+
+    pub async fn governance_proposal(
+        &self,
+        proposal_id: i64,
+    ) -> Result<Option<GovernanceProposalRecord>, String> {
+        let db = self.governance_mem()?;
+        let db = db.lock().unwrap();
+        Ok(db
+            .governance_proposals
+            .iter()
+            .find(|p| p.id == proposal_id)
+            .cloned())
+    }
+
+    pub async fn governance_proposals(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Vec<GovernanceProposalRecord>, String> {
+        let db = self.governance_mem()?;
+        let db = db.lock().unwrap();
+        let mut rows: Vec<GovernanceProposalRecord> = db
+            .governance_proposals
+            .iter()
+            .filter(|p| status.map_or(true, |st| p.status == st))
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| b.id.cmp(&a.id));
+        rows.truncate(100);
+        Ok(rows)
+    }
+
+    /// Atomic status claim, mirroring the PG conditional UPDATE.
+    pub async fn governance_transition_status(
+        &self,
+        proposal_id: i64,
+        from_status: &str,
+        to_status: &str,
+    ) -> Result<bool, String> {
+        let db = self.governance_mem()?;
+        let mut db = db.lock().unwrap();
+        match db
+            .governance_proposals
+            .iter_mut()
+            .find(|p| p.id == proposal_id && p.status == from_status)
+        {
+            Some(p) => {
+                p.status = to_status.to_string();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Record a vote + bump tally as one unit, mirroring the PG
+    /// vote transaction (same checks, same error strings).
+    pub async fn governance_record_vote(
+        &self,
+        proposal_id: i64,
+        voter: &str,
+        vote_for: bool,
+        now_epoch: i64,
+    ) -> Result<(i64, i64), String> {
+        let db = self.governance_mem()?;
+        let mut db = db.lock().unwrap();
+        let proposal = db
+            .governance_proposals
+            .iter()
+            .find(|p| p.id == proposal_id)
+            .cloned()
+            .ok_or_else(|| "Proposal not found".to_string())?;
+        if proposal.status != "active" {
+            return Err(format!(
+                "Proposal is not active (status: {})",
+                proposal.status
+            ));
+        }
+        let voting_ended = now_epoch >= proposal.voting_ends_epoch;
+        let zero_period = proposal.voting_ends_epoch <= proposal.created_epoch + 1;
+        if voting_ended && !zero_period {
+            return Err(format!(
+                "Voting period has ended (voting_ends_at: {})",
+                format_epoch_pg_text(proposal.voting_ends_epoch)
+            ));
+        }
+        if db
+            .governance_votes
+            .iter()
+            .any(|v| v.proposal_id == proposal_id && v.voter == voter)
+        {
+            return Err("Voter has already voted on this proposal".to_string());
+        }
+        db.next_governance_vote_id += 1;
+        let vote_id = db.next_governance_vote_id;
+        db.governance_votes.push(GovernanceVoteRecord {
+            id: vote_id,
+            proposal_id,
+            voter: voter.to_string(),
+            vote_for,
+            created_epoch: now_epoch,
+        });
+        let proposal = db
+            .governance_proposals
+            .iter_mut()
+            .find(|p| p.id == proposal_id)
+            .expect("proposal checked above");
+        if vote_for {
+            proposal.votes_for += 1;
+        } else {
+            proposal.votes_against += 1;
+        }
+        Ok((proposal.votes_for, proposal.votes_against))
+    }
+
+    /// Mark executing -> executed with executed_at, mirroring PG.
+    pub async fn governance_mark_executed(
+        &self,
+        proposal_id: i64,
+        now_epoch: i64,
+    ) -> Result<bool, String> {
+        let db = self.governance_mem()?;
+        let mut db = db.lock().unwrap();
+        match db
+            .governance_proposals
+            .iter_mut()
+            .find(|p| p.id == proposal_id && p.status == "executing")
+        {
+            Some(p) => {
+                p.status = "executed".to_string();
+                p.executed_epoch = Some(now_epoch);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     pub async fn save_validator_epoch(
         &self,
         epoch: u64,

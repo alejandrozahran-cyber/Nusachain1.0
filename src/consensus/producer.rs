@@ -304,6 +304,7 @@ impl BlockProducer {
                     module_state_hash: outcome.post_state_hash.clone(),
                     module_state_hash_post: outcome.post_state_hash.clone(),
                     last_commit_signers: Vec::new(),
+                    last_commit_votes: Vec::new(),
                 };
                 let payload_json =
                     serde_json::to_value(&payload).map_err(|e| e.to_string())?;

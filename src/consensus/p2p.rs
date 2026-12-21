@@ -163,6 +163,10 @@ pub struct BlockPayload {
     /// Deterministic sorted unique precommit signers from `height - 1`.
     #[serde(default)]
     pub last_commit_signers: Vec<String>,
+    /// Batch 20: signed prev-block precommits backing
+    /// `last_commit_signers` (see Proposal::last_commit_votes).
+    #[serde(default)]
+    pub last_commit_votes: Vec<Vote>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1009,6 +1013,115 @@ impl P2pNode {
         }
     }
 
+    /// Batch 20: valid state-bound precommits for height-1 from
+    /// the locally stored payload, deduped by validator. An honest
+    /// proposer derives `last_commit_signers` from these and
+    /// carries the votes in the proposal/payload so verifiers
+    /// check the signer list against signatures, not against
+    /// their own local precommit subset (subsets legitimately
+    /// differ between nodes that finalized locally vs via sync).
+    pub async fn prev_commit_votes(&self, height: u64) -> Option<Vec<Vote>> {
+        if height <= 1 {
+            return None;
+        }
+        let prev_payload_val = self
+            .state
+            .load_block_payload((height - 1) as u128)
+            .await
+            .ok()??;
+        let prev_bp = serde_json::from_value::<BlockPayload>(prev_payload_val).ok()?;
+        if prev_bp.height != height - 1 {
+            return None;
+        }
+        let (act, _, _) = self.active_set_and_weights(height - 1).await;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut votes: Vec<Vote> = Vec::new();
+        for v in &prev_bp.precommits {
+            if v.phase == VotePhase::Precommit
+                && v.height == height - 1
+                && v.round == prev_bp.round
+                && v.block_hash == prev_bp.hash
+                && v.state_hash == prev_bp.module_state_hash_post
+                && v.verify_vote(&act).is_ok()
+                && seen.insert(v.validator.clone())
+            {
+                votes.push(v.clone());
+            }
+        }
+        Some(votes)
+    }
+
+    /// Batch 20: verify a claimed `last_commit_signers` list
+    /// against the carried prev-block precommits. Before this,
+    /// verifiers only checked ordering + membership: a proposer
+    /// could invent signers (shield offline allies from liveness
+    /// jailing) or frame honest signers by omission down to any
+    /// subset. Now a non-empty signer list must be backed by
+    /// exactly those validators' valid state-bound precommits for
+    /// the prev block, forming a quorum at height-1 weights.
+    /// Empty signers+votes remains allowed (liveness tracking
+    /// skipped for that height, the pre-existing behaviour when
+    /// no prev payload is known).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn verify_last_commit(
+        &self,
+        height: u64,
+        prev_hash: &str,
+        prev_state_hash: &str,
+        signers: &[String],
+        votes: &[Vote],
+    ) -> Result<(), String> {
+        if signers.is_empty() && votes.is_empty() {
+            return Ok(());
+        }
+        if height <= 1 {
+            return Err("last_commit_signers must be empty at height <= 1".to_string());
+        }
+        let vote_signers: HashSet<&str> =
+            votes.iter().map(|v| v.validator.as_str()).collect();
+        let claimed: HashSet<&str> = signers.iter().map(|s| s.as_str()).collect();
+        if vote_signers.len() != votes.len() || vote_signers != claimed {
+            return Err(format!(
+                "last_commit_signers {:?} not backed by carried prev precommits {:?}",
+                signers,
+                votes.iter().map(|v| &v.validator).collect::<Vec<_>>()
+            ));
+        }
+        let round = votes[0].round;
+        for v in votes {
+            if v.phase != VotePhase::Precommit
+                || v.height != height - 1
+                || v.round != round
+                || v.block_hash != prev_hash
+                || v.state_hash != prev_state_hash
+            {
+                return Err(format!(
+                    "last_commit vote from {} does not match prev block",
+                    v.validator
+                ));
+            }
+        }
+        let (active, weights, suspended) = self.active_set_and_weights(height - 1).await;
+        let tally = vote_tally_certified(
+            votes,
+            &active,
+            weights.as_ref(),
+            &suspended,
+            VotePhase::Precommit,
+            height - 1,
+            round,
+            prev_hash,
+            Some(prev_state_hash),
+        );
+        if !tally.quorum_reached {
+            return Err(format!(
+                "last_commit_signers weight {}/{} below prev-height quorum threshold {}",
+                tally.weight, tally.total_weight, tally.threshold_weight
+            ));
+        }
+        Ok(())
+    }
+
     pub fn module_mempool(&self) -> Arc<ModuleMempool> {
         self.module_mempool.lock().unwrap().clone()
     }
@@ -1822,6 +1935,7 @@ impl P2pNode {
                 proposal.round,
                 vr,
                 &proposal.block_hash,
+                Some(&proposal.module_state_hash_post),
             ) {
                 eprintln!(
                     "⚠️ Rejecting proposal h{} r{}: invalid polka proof: {}",
@@ -1886,6 +2000,24 @@ impl P2pNode {
             eprintln!(
                 "⚠️ Rejecting proposal h{} r{}: last_commit_signers must be strictly sorted and unique",
                 proposal.height, proposal.round
+            );
+            return;
+        }
+        // Batch 20: signer list must be backed by carried prev
+        // precommits forming a prev-height quorum.
+        if let Err(e) = self
+            .verify_last_commit(
+                proposal.height,
+                &proposal.prev_hash,
+                &proposal.module_state_hash_prev,
+                &proposal.last_commit_signers,
+                &proposal.last_commit_votes,
+            )
+            .await
+        {
+            eprintln!(
+                "⚠️ Rejecting proposal h{} r{}: {}",
+                proposal.height, proposal.round, e
             );
             return;
         }
@@ -2431,7 +2563,7 @@ impl P2pNode {
                 cs.proposed_in = Some((next_height, cs.round));
                 Action::Propose
             } else if let Some(proposal) = cs.proposal.clone() {
-                if has_weighted_quorum(
+                if vote_tally_certified(
                     &cs.precommits,
                     &active,
                     weights.as_ref(),
@@ -2440,13 +2572,16 @@ impl P2pNode {
                     next_height,
                     cs.round,
                     &proposal.block_hash,
-                ) && !cs.finalized.contains(&next_height)
+                    Some(&proposal.module_state_hash_post),
+                )
+                .quorum_reached
+                    && !cs.finalized.contains(&next_height)
                 {
                     cs.finalized.insert(next_height);
                     Action::Finalize(proposal, cs.precommits.clone())
                 } else if i_am_active
                     && cs.sent_precommit_for.as_deref() != Some(proposal.block_hash.as_str())
-                    && has_weighted_quorum(
+                    && vote_tally_certified(
                         &cs.prevotes,
                         &active,
                         weights.as_ref(),
@@ -2455,7 +2590,9 @@ impl P2pNode {
                         next_height,
                         cs.round,
                         &proposal.block_hash,
+                        Some(&proposal.module_state_hash_post),
                     )
+                    .quorum_reached
                 {
                     let round = cs.round;
                     cs.lock_state.on_prevote_quorum(round, &proposal.block_hash);
@@ -2468,6 +2605,7 @@ impl P2pNode {
                                 && v.height == proposal.height
                                 && v.round == round
                                 && v.block_hash == proposal.block_hash
+                                && v.state_hash == proposal.module_state_hash_post
                                 && active.contains(&v.validator)
                                 && !suspended.contains(&v.validator)
                                 && seen_polka.insert(v.validator.clone())
@@ -2495,6 +2633,7 @@ impl P2pNode {
                                 proposal.round,
                                 vr,
                                 &proposal.block_hash,
+                                Some(&proposal.module_state_hash_post),
                             )
                         {
                             cs.valid_proposal = Some(proposal.clone());
@@ -2594,6 +2733,7 @@ impl P2pNode {
                     module_state_hash: String::new(),
                     module_state_hash_post: proposal.module_state_hash_post.clone(),
                     last_commit_signers: proposal.last_commit_signers.clone(),
+                    last_commit_votes: proposal.last_commit_votes.clone(),
                 };
                 match self.apply_block_payload(payload.clone(), true).await {
                     Ok(()) => {
@@ -2681,7 +2821,7 @@ impl P2pNode {
         let proposal = if let (Some(vp), Some(vr)) = (valid_proposal, valid_round) {
             if vp.height == height && vp.prev_hash == prev_hash && vr < round && !polka_votes.is_empty() {
                 let orig_proposer = vp.block_proposer.clone().unwrap_or_else(|| vp.proposer.clone());
-                Some(sign_proposal_with_commit_and_weights(
+                let mut reproposed = sign_proposal_with_commit_and_weights(
                     key,
                     crate::core::nusa_tx::active_chain_id(),
                     height,
@@ -2698,7 +2838,9 @@ impl P2pNode {
                     Some(orig_proposer),
                     vp.last_commit_signers.clone(),
                     self.epoch_weights_hash(height).await,
-                ))
+                );
+                reproposed.last_commit_votes = vp.last_commit_votes.clone();
+                Some(reproposed)
             } else {
                 self.build_fresh_proposal(key, &my_addr, height, round, prev_hash)
                     .await?
@@ -2806,27 +2948,14 @@ impl P2pNode {
             return Err("empty module_state_hash_prev".to_string());
         }
         let mut last_commit_signers: Vec<String> = Vec::new();
+        let mut last_commit_votes: Vec<Vote> = Vec::new();
         let mut active_prev: Vec<String> = Vec::new();
-        if height > 1 {
-            if let Ok(Some(prev_payload_val)) = self.state.load_block_payload((height - 1) as u128).await {
-                if let Ok(prev_bp) = serde_json::from_value::<BlockPayload>(prev_payload_val) {
-                    let (act, _, _) = self.active_set_and_weights(height - 1).await;
-                    let mut set: HashSet<String> = HashSet::new();
-                    for v in &prev_bp.precommits {
-                        if v.phase == VotePhase::Precommit
-                            && v.height == height - 1
-                            && v.block_hash == prev_bp.hash
-                            && v.verify_vote(&act).is_ok()
-                        {
-                            set.insert(v.validator.clone());
-                        }
-                    }
-                    let mut sorted: Vec<String> = set.into_iter().collect();
-                    sorted.sort();
-                    last_commit_signers = sorted;
-                    active_prev = act;
-                }
-            }
+        if let Some(votes) = self.prev_commit_votes(height).await {
+            let (act, _, _) = self.active_set_and_weights(height - 1).await;
+            last_commit_signers = votes.iter().map(|v| v.validator.clone()).collect();
+            last_commit_signers.sort();
+            last_commit_votes = votes;
+            active_prev = act;
         }
         let prev_signers_set: HashSet<String> = last_commit_signers.iter().cloned().collect();
         let liveness_ctx: Option<(&[String], &HashSet<String>)> =
@@ -2872,7 +3001,7 @@ impl P2pNode {
         if !last_commit_signers.is_empty() {
             block.set_last_commit_signers(last_commit_signers.clone());
         }
-        Ok(Some(sign_proposal_with_commit_and_weights(
+        let mut proposal = sign_proposal_with_commit_and_weights(
             key,
             crate::core::nusa_tx::active_chain_id(),
             height,
@@ -2889,7 +3018,9 @@ impl P2pNode {
             None,
             last_commit_signers,
             self.epoch_weights_hash(height).await,
-        )))
+        );
+        proposal.last_commit_votes = last_commit_votes;
+        Ok(Some(proposal))
     }
 
     /// Apply a finalized/synced block: validate linkage + hash +
@@ -2951,7 +3082,10 @@ impl P2pNode {
             // for this height (equal-weight fallback epoch 0).
             let (active, weights, suspended) =
                 self.active_set_and_weights(payload.height).await;
-            let tally = vote_tally(
+            // Batch 20: state-bound tally, matching the snapshot
+            // certification path — precommits for this block hash
+            // but a different post-state hash must not finalize it.
+            let tally = vote_tally_certified(
                 &payload.precommits,
                 &active,
                 weights.as_ref(),
@@ -2960,6 +3094,7 @@ impl P2pNode {
                 payload.height,
                 payload.round,
                 &payload.hash,
+                Some(&payload.module_state_hash_post),
             );
             if !tally.quorum_reached {
                 return Err(format!(
@@ -3009,6 +3144,16 @@ impl P2pNode {
         if !payload.last_commit_signers.windows(2).all(|w| w[0] < w[1]) {
             return Err("block last_commit_signers must be strictly sorted and unique".to_string());
         }
+        // Batch 20: signer list must be backed by carried prev
+        // precommits forming a prev-height quorum.
+        self.verify_last_commit(
+            payload.height,
+            &payload.prev_hash,
+            &payload.module_state_hash_prev,
+            &payload.last_commit_signers,
+            &payload.last_commit_votes,
+        )
+        .await?;
         let (active_prev_apply, prev_signers_apply): (Vec<String>, HashSet<String>) =
             if payload.height > 1 && !payload.last_commit_signers.is_empty() {
                 let (act, _, _) = self.active_set_and_weights(payload.height - 1).await;
@@ -3452,6 +3597,7 @@ mod phase6_weights_tests {
             polka_votes: Vec::new(),
             block_proposer: None,
             last_commit_signers: Vec::new(),
+            last_commit_votes: Vec::new(),
             weights_hash: String::new(),
         };
 
@@ -3613,7 +3759,14 @@ mod wave2_p0_regression_tests {
         node_r1.on_proposal(p_r0.clone()).await;
         // Inject 2/3 prevote polka at round 0 for p_r0.
         for seed in [1u8, 2u8, 3u8] {
-            let v = sign_vote(&val_key(seed), VotePhase::Prevote, 1, 0, &p_r0.block_hash);
+            let v = sign_vote_with_state_hash(
+                &val_key(seed),
+                VotePhase::Prevote,
+                1,
+                0,
+                &p_r0.block_hash,
+                &p_r0.module_state_hash_post,
+            );
             node_r1.on_vote(v).await;
         }
         // consensus_tick transitions to precommit, storing valid_proposal + polka_votes + lock.
@@ -3658,6 +3811,7 @@ mod wave2_p0_regression_tests {
             reproposed.round,
             reproposed.valid_round.unwrap(),
             &reproposed.block_hash,
+            Some(&reproposed.module_state_hash_post),
         ));
 
         let follower = mk_node(state.clone(), vals.clone(), Some(val_key(1)), "node-1");
@@ -3670,9 +3824,9 @@ mod wave2_p0_regression_tests {
 
         // And a polka obtained at round 1 (> locked_round 0) unlocks `conflicting_lock` at round 2.
         let r1_polka = vec![
-            sign_vote(&val_key(1), VotePhase::Prevote, 1, 1, &reproposed.block_hash),
-            sign_vote(&val_key(2), VotePhase::Prevote, 1, 1, &reproposed.block_hash),
-            sign_vote(&val_key(3), VotePhase::Prevote, 1, 1, &reproposed.block_hash),
+            sign_vote_with_state_hash(&val_key(1), VotePhase::Prevote, 1, 1, &reproposed.block_hash, &reproposed.module_state_hash_post),
+            sign_vote_with_state_hash(&val_key(2), VotePhase::Prevote, 1, 1, &reproposed.block_hash, &reproposed.module_state_hash_post),
+            sign_vote_with_state_hash(&val_key(3), VotePhase::Prevote, 1, 1, &reproposed.block_hash, &reproposed.module_state_hash_post),
         ];
         assert!(conflicting_lock.try_unlock(
             &r1_polka,
@@ -3682,6 +3836,7 @@ mod wave2_p0_regression_tests {
             2,
             1,
             &reproposed.block_hash,
+            Some(&reproposed.module_state_hash_post),
         ));
     }
 
@@ -3715,9 +3870,11 @@ mod wave2_p0_regression_tests {
             cs.sent_precommit_for = Some(prop.block_hash.clone());
             // Craft invalid precommits from wrong round? Wait: consensus_tick checks has_weighted_quorum,
             // so give valid precommits + tamper payload failure via tampered block_hash mismatch in cs.
+            // Batch 20: precommits must be state-bound to reach the
+            // finalize attempt whose failure advances the round.
             let bad_precommits = vec![
-                sign_vote(&val_key(1), VotePhase::Precommit, 1, 0, &prop.block_hash),
-                sign_vote(&val_key(2), VotePhase::Precommit, 1, 0, &prop.block_hash),
+                sign_vote_with_state_hash(&val_key(1), VotePhase::Precommit, 1, 0, &prop.block_hash, &prop.module_state_hash_post),
+                sign_vote_with_state_hash(&val_key(2), VotePhase::Precommit, 1, 0, &prop.block_hash, &prop.module_state_hash_post),
             ];
             cs.precommits = bad_precommits;
             // Make proposal.prev_hash bad so apply_block_payload returns Err.
@@ -4290,6 +4447,7 @@ mod wave2_p0_regression_tests {
                     module_state_hash: String::new(),
                     module_state_hash_post: out1.post_state_hash.clone(),
                     last_commit_signers: Vec::new(),
+                    last_commit_votes: Vec::new(),
                 };
                 node.apply_block_payload(p1, true).await.unwrap();
 
@@ -4331,7 +4489,7 @@ mod wave2_p0_regression_tests {
                 let p2 = BlockPayload {
                     height: 2,
                     hash: b2.hash.clone(),
-                    prev_hash: b1.hash,
+                    prev_hash: b1.hash.clone(),
                     timestamp: b2.timestamp,
                     proposer: vals[1].clone(),
                     block_proposer: None,
@@ -4343,6 +4501,22 @@ mod wave2_p0_regression_tests {
                     module_state_hash: String::new(),
                     module_state_hash_post: out2.post_state_hash.clone(),
                     last_commit_signers: canonical_signers,
+                    // Batch 20: carried prev precommits backing the
+                    // canonical signer list (node B's local h1 subset
+                    // differs; verification uses these signatures).
+                    last_commit_votes: [1u8, 2u8, 3u8]
+                        .iter()
+                        .map(|&idx| {
+                            sign_vote_with_state_hash(
+                                &val_key(idx),
+                                VotePhase::Precommit,
+                                1,
+                                0,
+                                &b1.hash,
+                                &out1.post_state_hash,
+                            )
+                        })
+                        .collect(),
                 };
                 node.apply_block_payload(p2, true).await.unwrap();
                 let state_for_hash = Arc::clone(&state);
