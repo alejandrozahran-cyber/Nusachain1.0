@@ -11,8 +11,20 @@ import {
   DEFAULT_UBI_URL,
   MAINNET_CHAIN_ID,
   TESTNET_CHAIN_ID,
+  ETH_LOCAL_SIGNING_DISABLED_REASON,
+  NO_INJECTED_WALLET_REASON,
   UBI_CLAIM_DISABLED_REASON,
+  addNusaChainToInjectedWallet,
+  assertEthChainIdMatches,
   balanceStateFromSettled,
+  buildAddEthereumChainParams,
+  buildEthSendTransactionParams,
+  ethAddressFromNativeAddress,
+  formatEthBalanceWei,
+  hexQuantity,
+  parseEthBalanceWei,
+  recipientToEthAddress,
+  sendEthViaInjectedWallet,
   evaluateNodeChainId,
   formatBalanceState,
   isMainnetNetwork,
@@ -310,5 +322,151 @@ describe("web-wallet honesty: chain-id verification, balance errors, UBI proof",
     assert.ok(html.includes('id="chainIdNotice"'));
     assert.ok(html.includes('id="balanceNotice"'));
     assert.ok(html.includes('id="balNusa">—<'));
+  });
+});
+
+describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendTransaction", () => {
+  it("builds exact EIP-3085 params for mainnet/testnet from a user-entered RPC URL", () => {
+    assert.deepEqual(
+      buildAddEthereumChainParams({ chainId: 1313376900, rpcUrl: "https://rpc.example.org/" }),
+      [{
+        chainId: "0x4e488a84",
+        chainName: "Nusa Chain Mainnet",
+        nativeCurrency: { name: "NUSA", symbol: "NUSA", decimals: 18 },
+        rpcUrls: ["https://rpc.example.org"],
+      }],
+    );
+    assert.deepEqual(
+      buildAddEthereumChainParams({
+        chainId: "0x4e488a85",
+        rpcUrl: "http://127.0.0.1:8545",
+        blockExplorerUrl: "https://explorer.example.org/",
+      }),
+      [{
+        chainId: "0x4e488a85",
+        chainName: "Nusa Chain Testnet",
+        nativeCurrency: { name: "NUSA", symbol: "NUSA", decimals: 18 },
+        rpcUrls: ["http://127.0.0.1:8545"],
+        blockExplorerUrls: ["https://explorer.example.org"],
+      }],
+    );
+    // No guessed/fake live RPC: missing, relative, or unsafe URLs are refused.
+    assert.throws(() => buildAddEthereumChainParams({ chainId: 1313376900 }), /RPC URL wajib diisi manual/);
+    assert.throws(() => buildAddEthereumChainParams({ chainId: 1313376900, rpcUrl: "" }), /RPC URL wajib/);
+    assert.throws(() => buildAddEthereumChainParams({ chainId: 1313376900, rpcUrl: "/rpc" }), /RPC URL wajib/);
+    assert.throws(() => buildAddEthereumChainParams({ chainId: 1313376900, rpcUrl: "http://evil.example.com" }), /RPC URL wajib/);
+    // Unknown chains are never offered to an external wallet.
+    assert.throws(() => buildAddEthereumChainParams({ chainId: 1, rpcUrl: "https://rpc.example.org" }), /bukan jaringan Nusa/);
+  });
+
+  it("adds the chain via the injected wallet, or errors honestly without one", async () => {
+    const calls = [];
+    const provider = { request: async (req) => { calls.push(req); return null; } };
+    const params = buildAddEthereumChainParams({ chainId: 1313376901, rpcUrl: "https://rpc.example.org" });
+    assert.equal(await addNusaChainToInjectedWallet(provider, params), "0x4e488a85");
+    assert.deepEqual(calls, [{ method: "wallet_addEthereumChain", params }]);
+
+    await assert.rejects(() => addNusaChainToInjectedWallet(undefined, params), /window\.ethereum kosong/);
+    await assert.rejects(() => sendEthViaInjectedWallet(null, { expectedChainId: 1313376900, txParams: {} }), /window\.ethereum kosong/);
+    assert.match(NO_INJECTED_WALLET_REASON, /MetaMask, Trust Wallet, atau Rabby/);
+    assert.match(ETH_LOCAL_SIGNING_DISABLED_REASON, /secp256k1/);
+  });
+
+  it("parses eth_getBalance wei exactly and rejects garbage instead of showing zero", () => {
+    assert.equal(parseEthBalanceWei("0x0"), 0n);
+    assert.equal(parseEthBalanceWei("0xde0b6b3a7640000"), 1_000_000_000_000_000_000n); // 1 NUSA
+    assert.equal(formatEthBalanceWei(1_000_000_000_000_000_000n), "1");
+    assert.equal(formatEthBalanceWei(1_500_000_000_000_000_000n), "1.5");
+    assert.equal(formatEthBalanceWei(0n), "0");
+    for (const bad of ["", "0x", "123", "-1", null, undefined, 5, {}]) {
+      assert.throws(() => parseEthBalanceWei(bad), /eth_getBalance tidak valid/);
+    }
+  });
+
+  it("derives the eth-form address from the same 20 account bytes as nusa1", () => {
+    const pub = Buffer.alloc(32, 7);
+    const native = webCryptoMod.addressFromPubkey(pub);
+    const expected = "0x" + Buffer.from(webCryptoMod.blake3(pub).subarray(0, 20)).toString("hex");
+    assert.equal(ethAddressFromNativeAddress(native), expected);
+    assert.equal(recipientToEthAddress(native), expected);
+    assert.equal(recipientToEthAddress(expected.toUpperCase().replace("0X", "0x")), expected);
+    assert.throws(() => recipientToEthAddress("0x1234"), /bech32|invalid/);
+    assert.throws(() => recipientToEthAddress("nusa1qqqq"), /bech32|invalid|checksum/);
+  });
+
+  it("builds exact eth_sendTransaction payloads at native precision", () => {
+    const from = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf";
+    const to = "0x000000000000000000000000000000000000dEaD";
+    assert.deepEqual(buildEthSendTransactionParams({ from, to, amountNusa: "1.5" }), {
+      from: from.toLowerCase(),
+      to: to.toLowerCase(),
+      value: "0x14d1120d7b160000", // 1.5 * 10^18 wei
+      gas: "0x5208", // 21000, node ETH_TRANSFER_GAS
+    });
+    // Smallest native unit (10^-12 NUSA) scales to exactly 10^6 wei.
+    assert.equal(
+      buildEthSendTransactionParams({ from, to, amountNusa: "0.000000000001" }).value,
+      hexQuantity(1_000_000n),
+    );
+    assert.throws(() => buildEthSendTransactionParams({ from, to, amountNusa: "0" }), /lebih dari 0/);
+    assert.throws(() => buildEthSendTransactionParams({ from, to, amountNusa: "0.0000000000001" }), /decimal places/);
+    assert.throws(() => buildEthSendTransactionParams({ from: "0x123", to, amountNusa: "1" }), /tidak valid/);
+    assert.throws(() => buildEthSendTransactionParams({ from, to: "hello", amountNusa: "1" }), /bech32|invalid/);
+  });
+
+  it("refuses to send on chain-id mismatch and never requests a signature", async () => {
+    const txParams = buildEthSendTransactionParams({
+      from: "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
+      to: "0x000000000000000000000000000000000000dead",
+      amountNusa: "2",
+    });
+    // Injected wallet on Ethereum mainnet (0x1) vs expected Nusa mainnet.
+    const wrongChainCalls = [];
+    const wrongChain = {
+      request: async (req) => { wrongChainCalls.push(req.method); return req.method === "eth_chainId" ? "0x1" : "0xhash"; },
+    };
+    await assert.rejects(
+      () => sendEthViaInjectedWallet(wrongChain, { expectedChainId: 1313376900, txParams }),
+      /chain ID 1, bukan 1313376900.*dibatalkan/s,
+    );
+    assert.deepEqual(wrongChainCalls, ["eth_chainId"]); // no eth_sendTransaction
+
+    // Testnet wallet vs mainnet expectation is likewise refused.
+    assert.throws(() => assertEthChainIdMatches("0x4e488a85", 1313376900), /dibatalkan/);
+    assert.throws(() => assertEthChainIdMatches("garbage", 1313376900), /tidak dapat dibaca/);
+    assert.equal(assertEthChainIdMatches("0x4e488a84", 1313376900), 1313376900);
+
+    // Matching chain: exactly one eth_sendTransaction with the built payload.
+    const okCalls = [];
+    const ok = {
+      request: async (req) => {
+        okCalls.push(req);
+        return req.method === "eth_chainId" ? "0x4e488a84" : "0xabc123";
+      },
+    };
+    assert.equal(await sendEthViaInjectedWallet(ok, { expectedChainId: 1313376900, txParams }), "0xabc123");
+    assert.deepEqual(okCalls, [
+      { method: "eth_chainId" },
+      { method: "eth_sendTransaction", params: [txParams] },
+    ]);
+  });
+
+  it("ships the Add Network / eth UI with honest disabled local signing", () => {
+    const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+    for (const id of ["ethNetworkSelect", "ethRpcUrlInput", "addEthChainBtn", "connectEthBtn", "ethAddressText", "ethBalanceValue", "ethSendForm", "ethNotice"]) {
+      assert.ok(html.includes(`id="${id}"`), `missing #${id}`);
+    }
+    assert.ok(html.includes("0x4e488a84") && html.includes("0x4e488a85"));
+    assert.match(html, /tidak ada RPC publik bawaan yang diklaim live/);
+    assert.match(html, /Kirim gaya-Ethereum dari keystore lokal dinonaktifkan/);
+    assert.ok(html.includes('id="ethBalanceValue">—<'), "eth balance starts unknown, not zero");
+
+    const appJs = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+    assert.match(appJs, /wallet_addEthereumChain/);
+    assert.match(appJs, /eth_getBalance/);
+    assert.match(appJs, /eth_sendTransaction/);
+    // Send path retains node chain-id verification before signing.
+    const sendFn = appJs.slice(appJs.indexOf("async function onSendEth"));
+    assert.ok(sendFn.indexOf("await assertVerifiedChainId()") < sendFn.indexOf("await sendEthViaInjectedWallet("));
   });
 });

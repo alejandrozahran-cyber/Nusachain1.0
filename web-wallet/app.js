@@ -6,6 +6,7 @@ import {
   KEYSTORE_STORAGE_KEY,
   addressToBytes,
   buildSignedTx,
+  bytesToHex,
   createEncryptedWallet,
   decryptKeystore,
   formatDecimalUnits,
@@ -96,6 +97,166 @@ export function isMainnetNetwork(chainId = DEFAULT_CHAIN_ID, networkName = MAINN
   return num === MAINNET_CHAIN_ID;
 }
 
+
+// ---------------------------------------------------------------- Ethereum (EIP-3085 / eth_*) compatibility
+//
+// The node exposes an Ethereum JSON-RPC adapter (src/rpc/eth.rs,
+// src/core/eth_tx.rs): eth_chainId / eth_getBalance, and signed legacy or
+// EIP-1559 transfers admitted as tx v3 (secp256k1). Native base units
+// (1 NUSA = 10^12) are scaled by 10^6 into the 18-decimal wei view, and an
+// account's eth address is 0x + the same 20 account bytes as its nusa1
+// address. The browser keystore is Ed25519-only (crypto.js has no
+// secp256k1 signer), so this wallet cannot sign a v3 tx locally; sending
+// is only possible through an injected wallet (MetaMask/Trust/Rabby)
+// that signs eth_sendTransaction itself.
+
+export const NUSA_ETH_DECIMALS = 18;
+export const WEI_PER_NATIVE_BASE_UNIT = 1_000_000n;
+export const ETH_TRANSFER_GAS = 21_000n;
+
+export const NO_INJECTED_WALLET_REASON =
+  "Tidak ada injected wallet terdeteksi (window.ethereum kosong). Pasang/aktifkan MetaMask, Trust Wallet, atau Rabby di browser ini, lalu coba lagi — web wallet ini tidak bisa menambahkan jaringan atau menandatangani tx Ethereum tanpa wallet tersebut.";
+
+export const ETH_LOCAL_SIGNING_DISABLED_REASON =
+  "Kirim gaya-Ethereum dari keystore lokal dinonaktifkan: keystore browser ini Ed25519, sedangkan tx v3 Ethereum membutuhkan tanda tangan secp256k1 yang tidak dimiliki crypto.js. Gunakan injected wallet (MetaMask/Trust/Rabby) untuk menandatangani, atau kirim NUSA native (NusaTxV1) dari form di atas.";
+
+/** Ethereum hex quantity ("0x...") for a non-negative integer. */
+export function hexQuantity(value) {
+  const v = BigInt(value);
+  if (v < 0n) throw new Error("Hex quantity tidak boleh negatif");
+  return "0x" + v.toString(16);
+}
+
+export function isEthAddress(value) {
+  return typeof value === "string" && /^0x[0-9a-fA-F]{40}$/.test(value.trim());
+}
+
+export function normalizeEthAddress(value) {
+  if (!isEthAddress(value)) throw new Error(`Alamat Ethereum tidak valid: ${value}`);
+  return value.trim().toLowerCase();
+}
+
+/** Eth-form address of a native account: 0x + its 20 account bytes. */
+export function ethAddressFromNativeAddress(nativeAddress) {
+  return "0x" + bytesToHex(addressToBytes(nativeAddress));
+}
+
+/** Accept a recipient as 0x... or nusa1...; return the eth form. */
+export function recipientToEthAddress(recipient) {
+  const t = String(recipient ?? "").trim();
+  if (isEthAddress(t)) return t.toLowerCase();
+  return ethAddressFromNativeAddress(t); // throws on invalid nusa1 address
+}
+
+/**
+ * Build EIP-3085 wallet_addEthereumChain params for a known Nusa network.
+ * The RPC URL must be supplied by the user/config: this wallet does not
+ * claim any public RPC endpoint is live, and a relative path is useless
+ * to an external wallet, so both are rejected instead of guessed.
+ */
+export function buildAddEthereumChainParams({ chainId, rpcUrl, blockExplorerUrl } = {}) {
+  const id = parseNodeChainId(chainId);
+  if (id !== MAINNET_CHAIN_ID && id !== TESTNET_CHAIN_ID) {
+    throw new Error(
+      `Chain ID ${chainId} bukan jaringan Nusa yang dikenal (mainnet ${MAINNET_CHAIN_ID} / testnet ${TESTNET_CHAIN_ID}).`,
+    );
+  }
+  const rpc = sanitizeSafeOrigin(rpcUrl);
+  if (!rpc || !/^https?:\/\//.test(rpc)) {
+    throw new Error(
+      "RPC URL wajib diisi manual dengan URL absolut http(s) node Nusa kamu (mis. https://rpc.contoh-kamu.example). Web wallet ini tidak mengklaim ada RPC publik yang live, jadi tidak ada URL bawaan yang ditebak.",
+    );
+  }
+  const params = {
+    chainId: hexQuantity(id),
+    chainName: id === MAINNET_CHAIN_ID ? "Nusa Chain Mainnet" : "Nusa Chain Testnet",
+    nativeCurrency: { name: "NUSA", symbol: "NUSA", decimals: NUSA_ETH_DECIMALS },
+    rpcUrls: [rpc],
+  };
+  if (blockExplorerUrl !== undefined && blockExplorerUrl !== null && String(blockExplorerUrl).trim() !== "") {
+    const explorer = sanitizeSafeOrigin(blockExplorerUrl);
+    if (!explorer || !/^https?:\/\//.test(explorer)) {
+      throw new Error("Block explorer URL harus URL absolut http(s) atau dikosongkan.");
+    }
+    params.blockExplorerUrls = [explorer];
+  }
+  return [params];
+}
+
+/** Parse an eth_getBalance hex-quantity result into wei (BigInt). */
+export function parseEthBalanceWei(result) {
+  if (typeof result !== "string" || !/^0x[0-9a-fA-F]+$/.test(result.trim())) {
+    throw new Error(`Respons eth_getBalance tidak valid: ${JSON.stringify(result)}`);
+  }
+  return BigInt(result.trim().toLowerCase());
+}
+
+/** Display wei as NUSA (18-decimal view; native precision is 12). */
+export function formatEthBalanceWei(wei) {
+  return formatDecimalUnits(BigInt(wei), NUSA_ETH_DECIMALS, 12);
+}
+
+/**
+ * Build the eth_sendTransaction params object an injected wallet signs.
+ * Amount is entered in NUSA at native 12-decimal precision and scaled to
+ * wei, so it is always a multiple of 10^6 wei as the node requires.
+ */
+export function buildEthSendTransactionParams({ from, to, amountNusa } = {}) {
+  const fromEth = normalizeEthAddress(from);
+  const toEth = recipientToEthAddress(to);
+  const nativeUnits = parseDecimalUnits(String(amountNusa ?? "").trim(), 12);
+  if (nativeUnits <= 0n) throw new Error("Jumlah kirim harus lebih dari 0 NUSA");
+  const valueWei = nativeUnits * WEI_PER_NATIVE_BASE_UNIT;
+  return {
+    from: fromEth,
+    to: toEth,
+    value: hexQuantity(valueWei),
+    gas: hexQuantity(ETH_TRANSFER_GAS),
+  };
+}
+
+/** Refuse unless a reported chain id is exactly the expected one. */
+export function assertEthChainIdMatches(reportedChainId, expectedChainId, who = "Injected wallet") {
+  const actual = parseNodeChainId(reportedChainId);
+  if (actual !== expectedChainId) {
+    throw new Error(
+      `${who} berada di chain ID ${actual === null ? "tidak dapat dibaca" : actual}, bukan ${expectedChainId}. ` +
+        `Pengiriman dibatalkan — tambahkan/pindah ke jaringan Nusa yang benar dulu (Add Network), lalu coba lagi.`,
+    );
+  }
+  return actual;
+}
+
+function requireInjectedProvider(provider) {
+  if (!provider || typeof provider.request !== "function") {
+    throw new Error(NO_INJECTED_WALLET_REASON);
+  }
+  return provider;
+}
+
+/** EIP-3085: ask the injected wallet to add a Nusa network. */
+export async function addNusaChainToInjectedWallet(provider, addChainParams) {
+  const eth = requireInjectedProvider(provider);
+  await eth.request({ method: "wallet_addEthereumChain", params: addChainParams });
+  return addChainParams[0].chainId;
+}
+
+/**
+ * Send via the injected wallet, verifying its chain id first. A mismatch
+ * is a hard refusal (no auto-switch, no signature requested) so a tx can
+ * never be signed for the wrong chain by accident.
+ */
+export async function sendEthViaInjectedWallet(provider, { expectedChainId, txParams } = {}) {
+  const eth = requireInjectedProvider(provider);
+  const reported = await eth.request({ method: "eth_chainId" });
+  assertEthChainIdMatches(reported, expectedChainId);
+  return eth.request({ method: "eth_sendTransaction", params: [txParams] });
+}
+
+function injectedProvider() {
+  return typeof window !== "undefined" ? window.ethereum : undefined;
+}
+
 const ASSETS = {
   NUSA: { symbol: "NUSA", decimals: 12, icon: "assets/nusa.svg" },
   NUSD: { symbol: "NUSD", decimals: 12, icon: "assets/nusd.svg", tokenAddr: "0xTOKEN_NUSD" },
@@ -129,6 +290,7 @@ const state = {
   lastQuote: null,
   modalMode: null,
   importMode: "json",
+  ethAccount: null, // connected injected-wallet 0x address, if any
 };
 
 // ---------------------------------------------------------------- Endpoint & DOM Safety
@@ -852,6 +1014,7 @@ async function refreshAll() {
   await refreshNodeStatus();
   await Promise.all([
     refreshBalances(),
+    refreshEthBalance(),
     refreshUbiStatus(),
     refreshDexPools(),
     refreshValidators(),
@@ -1106,6 +1269,118 @@ function updateVaultPreview() {
   $("vaultEstMintLabel").textContent = `${(val / ratio).toFixed(4)} NUSD`;
 }
 
+
+// ---------------------------------------------------------------- Ethereum Wallet UI
+
+function updateEthWalletStatus() {
+  const el = $("ethWalletStatus");
+  if (!el) return;
+  el.textContent = injectedProvider()
+    ? "Injected wallet terdeteksi (window.ethereum)."
+    : "Injected wallet belum terdeteksi — Add Network & kirim Ethereum butuh MetaMask/Trust/Rabby.";
+}
+
+/**
+ * Show eth_getBalance for the connected injected account, or for the
+ * unlocked local account's eth-form address. A failed fetch shows "—"
+ * (unknown), never a fake zero.
+ */
+async function refreshEthBalance() {
+  const addrEl = $("ethAddressText");
+  const balEl = $("ethBalanceValue");
+  if (!addrEl || !balEl) return;
+  const address =
+    state.ethAccount ||
+    (state.unlocked ? ethAddressFromNativeAddress(state.unlocked.address) : null);
+  if (!address) {
+    addrEl.textContent = "— (hubungkan injected wallet atau unlock wallet lokal)";
+    balEl.textContent = "—";
+    return;
+  }
+  addrEl.textContent = state.ethAccount
+    ? `${address} (injected wallet)`
+    : `${address} (bentuk eth dari akun lokal ${state.unlocked.address})`;
+  try {
+    const result = await rpcJsonRpc("eth_getBalance", [address, "latest"]);
+    balEl.textContent = `${formatEthBalanceWei(parseEthBalanceWei(result))} NUSA`;
+    balEl.title = "";
+  } catch (err) {
+    balEl.textContent = "—";
+    balEl.title = `Saldo eth gagal dimuat: ${err.message || err}`;
+  }
+}
+
+async function onAddEthChain() {
+  const notice = $("ethNotice");
+  hideNotice(notice);
+  try {
+    const chainId = Number($("ethNetworkSelect").value);
+    const params = buildAddEthereumChainParams({
+      chainId,
+      rpcUrl: $("ethRpcUrlInput").value,
+    });
+    const added = await addNusaChainToInjectedWallet(injectedProvider(), params);
+    showNotice(
+      notice,
+      `Permintaan Add Network terkirim ke injected wallet: ${params[0].chainName} (${added}, RPC ${params[0].rpcUrls[0]}). ` +
+        `Wallet eksternal yang memutuskan menerima/menolak; endpoint RPC itu tidak diverifikasi live oleh halaman ini.`,
+      "ok",
+    );
+  } catch (err) {
+    showNotice(notice, err.message || String(err), "err");
+  }
+}
+
+async function onConnectEthWallet() {
+  const notice = $("ethNotice");
+  hideNotice(notice);
+  try {
+    const provider = injectedProvider();
+    if (!provider || typeof provider.request !== "function") {
+      throw new Error(NO_INJECTED_WALLET_REASON);
+    }
+    const accounts = await provider.request({ method: "eth_requestAccounts" });
+    const account = Array.isArray(accounts) ? accounts[0] : null;
+    if (!account) throw new Error("Injected wallet tidak memberikan akun apa pun.");
+    state.ethAccount = normalizeEthAddress(account);
+    updateEthWalletStatus();
+    await refreshEthBalance();
+    showNotice(notice, `Injected wallet terhubung: ${state.ethAccount}`, "ok");
+  } catch (err) {
+    showNotice(notice, err.message || String(err), "err");
+  }
+}
+
+async function onSendEth(e) {
+  e.preventDefault();
+  const notice = $("ethNotice");
+  hideNotice(notice);
+  try {
+    // Retain existing chain-id verification: the node must report a known
+    // Nusa chain before anything is signed, and the injected wallet must
+    // be on that same chain (checked inside sendEthViaInjectedWallet).
+    await assertVerifiedChainId();
+    if (!state.ethAccount) {
+      throw new Error(
+        "Hubungkan injected wallet dulu (Connect) — " + ETH_LOCAL_SIGNING_DISABLED_REASON,
+      );
+    }
+    const txParams = buildEthSendTransactionParams({
+      from: state.ethAccount,
+      to: $("ethSendTo").value,
+      amountNusa: $("ethSendAmount").value,
+    });
+    const txHash = await sendEthViaInjectedWallet(injectedProvider(), {
+      expectedChainId: state.chainId,
+      txParams,
+    });
+    showNotice(notice, `Tx Ethereum terkirim via injected wallet! Hash: ${txHash}`, "ok");
+    await refreshEthBalance();
+  } catch (err) {
+    showNotice(notice, err.message || String(err), "err");
+  }
+}
+
 // ---------------------------------------------------------------- Wire DOM Events
 
 function initUI() {
@@ -1157,6 +1432,7 @@ function initUI() {
       state.unlocked = null;
       updateWalletChrome();
       refreshBalances();
+      refreshEthBalance();
       showNotice($("globalNotice"), "Wallet locked (signing keys cleared from memory)", "ok");
     } else {
       openModal(state.keystore ? "unlock" : "create");
@@ -1206,6 +1482,11 @@ function initUI() {
 
   // Actions
   $("sendTxForm").addEventListener("submit", onSendTx);
+  updateEthWalletStatus();
+  $("addEthChainBtn").addEventListener("click", onAddEthChain);
+  $("connectEthBtn").addEventListener("click", onConnectEthWallet);
+  $("refreshEthBalanceBtn").addEventListener("click", refreshEthBalance);
+  $("ethSendForm").addEventListener("submit", onSendEth);
   $("claimUbiBtn").disabled = true;
   $("claimUbiBtn").title = UBI_CLAIM_DISABLED_REASON;
   if ($("ubiHumanId")) $("ubiHumanId").disabled = true;
