@@ -111,7 +111,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2746,7 +2746,12 @@ where
 /// timestamp of `0` from unset.
 static EXECUTION_TIME: AtomicI64 = AtomicI64::new(0);
 static EXECUTION_TIME_SET: AtomicBool = AtomicBool::new(false);
-static EXECUTION_HEIGHT: AtomicI64 = AtomicI64::new(-1);
+// Batch 44: height is u64; the old AtomicI64 cast wrapped
+// heights above i64::MAX to negative, so deterministic height
+// silently read as unset and handlers fell back to latest_block
+// (divergent execution). Same SET-flag pattern as EXECUTION_TIME.
+static EXECUTION_HEIGHT: AtomicU64 = AtomicU64::new(0);
+static EXECUTION_HEIGHT_SET: AtomicBool = AtomicBool::new(false);
 
 pub fn set_execution_time(ts: Option<i64>) {
     match ts {
@@ -2762,15 +2767,23 @@ pub fn set_execution_time(ts: Option<i64>) {
 }
 
 pub fn set_execution_height(height: Option<u64>) {
-    EXECUTION_HEIGHT.store(height.map(|h| h as i64).unwrap_or(-1), Ordering::SeqCst);
+    match height {
+        Some(h) => {
+            EXECUTION_HEIGHT.store(h, Ordering::SeqCst);
+            EXECUTION_HEIGHT_SET.store(true, Ordering::SeqCst);
+        }
+        None => {
+            EXECUTION_HEIGHT_SET.store(false, Ordering::SeqCst);
+            EXECUTION_HEIGHT.store(0, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Deterministic block height while a module op executes; `None`
 /// outside replicated op execution (callers fall back to `latest_block`).
 pub fn deterministic_block_height() -> Option<u64> {
-    let h = EXECUTION_HEIGHT.load(Ordering::SeqCst);
-    if h >= 0 {
-        Some(h as u64)
+    if EXECUTION_HEIGHT_SET.load(Ordering::SeqCst) {
+        Some(EXECUTION_HEIGHT.load(Ordering::SeqCst))
     } else {
         None
     }

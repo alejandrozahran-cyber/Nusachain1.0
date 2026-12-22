@@ -4560,6 +4560,11 @@ mod wave2_p0_regression_tests {
         assert_eq!(crate::core::state::height_u64(0), Some(0));
         assert_eq!(crate::core::state::height_u64(u64::MAX as u128), Some(u64::MAX));
         assert_eq!(crate::core::state::height_u64(u64::MAX as u128 + 1), None);
+        // Batch 44: PG i64 binds checked, sequence exhaustion fail-closed.
+        assert_eq!(crate::core::state::pg_i64("h", i64::MAX as u64), Ok(i64::MAX));
+        assert!(crate::core::state::pg_i64("h", i64::MAX as u64 + 1).is_err());
+        assert!(crate::core::state::pg_next_sequence_i64(u64::MAX).is_err());
+        assert!(crate::core::state::pg_next_sequence_i64(i64::MAX as u64).is_err());
         assert_eq!(resolve_min_block_time_secs(None, false), 12);
         assert_eq!(resolve_min_block_time_secs(None, true), 12);
         assert_eq!(resolve_min_block_time_secs(Some("1"), true), 6);

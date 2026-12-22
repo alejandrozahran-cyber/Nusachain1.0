@@ -3579,6 +3579,22 @@ fn pg_height_i64(field: &str, height: u128) -> Result<i64, String> {
         .map_err(|_| format!("{} height {} out of i64 range", field, height))
 }
 
+/// Batch 44: same checked conversion for u64 counters/heights
+/// bound into Postgres i64 columns (sequence, nonce, receipt
+/// height/index, WAL height/round, epoch). `as i64` wrapped
+/// values above i64::MAX to negative rows; `sender_seq + 1`
+/// additionally panicked/wrapped at u64::MAX.
+pub(crate) fn pg_i64(field: &str, v: u64) -> Result<i64, String> {
+    i64::try_from(v).map_err(|_| format!("{} {} out of i64 range", field, v))
+}
+
+pub(crate) fn pg_next_sequence_i64(sender_seq: u64) -> Result<i64, String> {
+    let next = sender_seq
+        .checked_add(1)
+        .ok_or_else(|| "account sequence exhausted (u64::MAX)".to_string())?;
+    pg_i64("accounts.sequence", next)
+}
+
 /// Batch 40: legacy `Option` read wrappers stay for API
 /// compatibility (hundreds of callers), but a corrupt row /
 /// DB error is no longer clamped into a fake value (height
@@ -3738,7 +3754,7 @@ async fn apply_nusa_tx_pg(conn: &mut PgConnection, from: String, to: String, seq
         // Self-transfer: sequential form (CTE must not touch same row twice).
         sqlx::query(r#"UPDATE accounts SET balance = $1, sequence = $2 WHERE address = $3"#)
             .bind(BigDecimal::from(sender_balance - fee))
-            .bind((sender_seq + 1) as i64)
+            .bind(pg_next_sequence_i64(sender_seq)?)
             .bind(&from)
             .execute(&mut *conn)
             .await
@@ -3759,7 +3775,7 @@ async fn apply_nusa_tx_pg(conn: &mut PgConnection, from: String, to: String, seq
         "#
     )
     .bind(BigDecimal::from(remaining))
-    .bind((sender_seq + 1) as i64)
+    .bind(pg_next_sequence_i64(sender_seq)?)
     .bind(&from)
     .bind(&to)
     .bind(BigDecimal::from(amount))
@@ -3787,10 +3803,10 @@ async fn persist_receipts_pg(conn: &mut PgConnection, ops: Vec<crate::core::modu
         for receipt in &receipts {
             let (signer, path) = op_meta.get(&receipt.op_id).copied().unwrap_or(("", ""));
             op_ids.push(receipt.op_id.clone());
-            heights.push(receipt.height as i64);
-            idxs.push(receipt.index as i64);
+            heights.push(pg_i64("module_receipts.height", receipt.height)?);
+            idxs.push(i64::try_from(receipt.index).map_err(|_| format!("module_receipts.idx {} out of i64 range", receipt.index))?);
             successes.push(receipt.success);
-            http_statuses.push(receipt.http_status as i32);
+            http_statuses.push(i32::try_from(receipt.http_status).map_err(|_| format!("module_receipts.http_status {} out of i32 range", receipt.http_status))?);
             responses.push(receipt.response.to_string());
             signers.push(signer.to_string());
             paths.push(path.to_string());
@@ -3873,7 +3889,7 @@ async fn validator_stake_pg(conn: &mut PgConnection, validator: String, amount: 
     )
     .bind(&validator)
     .bind(amount.to_string())
-    .bind(height as i64)
+    .bind(pg_i64("height", height)?)
     .fetch_one(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
@@ -3914,7 +3930,7 @@ async fn validator_unstake_pg(conn: &mut PgConnection, validator: String, amount
     )
     .bind(&validator)
     .bind(amount.to_string())
-    .bind(height as i64)
+    .bind(pg_i64("height", height)?)
     .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
@@ -3924,7 +3940,7 @@ async fn validator_unstake_pg(conn: &mut PgConnection, validator: String, amount
     )
     .bind(&validator)
     .bind(amount.to_string())
-    .bind(release_height as i64)
+    .bind(pg_i64("release_height", release_height)?)
     .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
@@ -3938,7 +3954,7 @@ async fn validator_slash_pg(conn: &mut PgConnection, validator: String, percent:
     )
     .bind(&evidence_hash)
     .bind(&validator)
-    .bind(height as i64)
+    .bind(pg_i64("height", height)?)
     .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
@@ -3950,7 +3966,7 @@ async fn validator_slash_pg(conn: &mut PgConnection, validator: String, percent:
          VALUES ($1, 0, 'active', $2) ON CONFLICT (validator) DO NOTHING",
     )
     .bind(&validator)
-    .bind(height as i64)
+    .bind(pg_i64("height", height)?)
     .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
@@ -3973,7 +3989,7 @@ async fn validator_slash_pg(conn: &mut PgConnection, validator: String, percent:
     )
     .bind(&validator)
     .bind(stake_slashed.to_string())
-    .bind(height as i64)
+    .bind(pg_i64("height", height)?)
     .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
@@ -4114,7 +4130,7 @@ async fn validator_unsuspend_pg(
          WHERE validator = $1",
     )
     .bind(&validator)
-    .bind(height as i64)
+    .bind(pg_i64("height", height)?)
     .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
@@ -4200,7 +4216,7 @@ async fn validator_unjail_pg(
          WHERE validator = $1",
     )
     .bind(&validator)
-    .bind(height as i64)
+    .bind(pg_i64("height", height)?)
     .execute(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
@@ -4254,7 +4270,7 @@ async fn record_block_liveness_pg(
                      WHERE validator = $1",
                 )
                 .bind(&validator)
-                .bind(height as i64)
+                .bind(pg_i64("height", height)?)
                 .execute(&mut *conn)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -4289,7 +4305,7 @@ async fn process_unbonding_pg(conn: &mut PgConnection, height: u64) -> Result<Ve
         "SELECT id, validator, amount::text FROM validator_unbonding \
          WHERE release_height <= $1 ORDER BY id ASC FOR UPDATE",
     )
-    .bind(height as i64)
+    .bind(pg_i64("height", height)?)
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| e.to_string())?;
@@ -9540,8 +9556,8 @@ impl WorldState {
              wal_json = EXCLUDED.wal_json, updated_at = EXCLUDED.updated_at",
         )
         .bind(node_id)
-        .bind(height as i64)
-        .bind(round as i64)
+        .bind(pg_i64("height", height)?)
+        .bind(pg_i64("consensus_wal.round", round)?)
         .bind(wal_json)
         .bind(now)
         .execute(pool)
@@ -9795,9 +9811,9 @@ impl WorldState {
              effective_height = EXCLUDED.effective_height, \
              weights = EXCLUDED.weights",
         )
-        .bind(epoch as i64)
+        .bind(pg_i64("validator_epochs.epoch", epoch)?)
         .bind(serde_json::json!(validators))
-        .bind(effective_height as i64)
+        .bind(pg_i64("validator_epochs.effective_height", effective_height)?)
         .bind(epoch_weights_json(weights, &suspended_sorted))
         .exec_on(self)
         .await
@@ -9823,7 +9839,7 @@ impl WorldState {
             "SELECT validators, effective_height, weights \
              FROM validator_epochs WHERE epoch = $1",
         )
-        .bind(epoch as i64)
+        .bind(pg_i64("validator_epochs.epoch", epoch)?)
         .fetch_optional_on(self)
         .await
         .map_err(|e| format!("load_validator_epoch: {}", e))?;
