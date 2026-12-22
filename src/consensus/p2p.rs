@@ -677,6 +677,28 @@ impl ConsensusConfig {
             "oracle_max_deviation_pct_bits={:016x}\n",
             oracle_max_deviation_pct.to_bits()
         ));
+        // Batch 48: bind replicated env parameters previously
+        // env-only (staking/liveness/bridge/governance/oracle/
+        // operator/PQ/privacy) via the exact capped resolvers
+        // consumers use; divergence fails handshake, not state.
+        let mut operator_addresses =
+            auth::parse_address_list(get("OPERATOR_ADDRESSES").as_deref());
+        operator_addresses.sort();
+        material.push_str(&format!("operator_addresses={}\n", operator_addresses.join(",")));
+        material.push_str(&format!("require_pq={}\n", crate::core::nusa_tx::resolve_require_pq(get("NUSA_REQUIRE_PQ").as_deref())));
+        material.push_str(&format!("experimental_zk={}\n", crate::rpc::privacy::resolve_experimental_zk(get("NUSA_ENABLE_EXPERIMENTAL_ZK").as_deref())));
+        material.push_str(&format!("shielded_denomination={}\n", crate::rpc::privacy::resolve_denomination(get("SHIELDED_DENOMINATION_BASE_UNITS").as_deref())));
+        material.push_str(&format!("unjail_cooldown_blocks={}\n", crate::core::module_log::resolve_unjail_cooldown_blocks(get("UNJAIL_COOLDOWN_BLOCKS").as_deref(), production)));
+        material.push_str(&format!("unbonding_blocks={}\n", crate::core::module_log::resolve_unbonding_blocks(get("UNBONDING_BLOCKS").as_deref(), self.epoch_blocks)));
+        material.push_str(&format!("slash_percent={}\n", crate::core::module_log::resolve_slash_percent(get("SLASH_PERCENT").as_deref())));
+        material.push_str(&format!("unsuspend_cooldown_blocks={}\n", crate::core::module_log::resolve_unsuspend_cooldown_blocks(get("UNSUSPEND_COOLDOWN_BLOCKS").as_deref(), production)));
+        material.push_str(&format!("liveness_window_blocks={}\n", crate::core::state::resolve_liveness_window_blocks(get("LIVENESS_WINDOW_BLOCKS").as_deref())));
+        material.push_str(&format!("liveness_max_missed_pct={}\n", crate::core::state::resolve_liveness_max_missed_pct(get("LIVENESS_MAX_MISSED_PCT").as_deref())));
+        material.push_str(&format!("bridge_threshold={}\n", auth::resolve_bridge_threshold(get("BRIDGE_THRESHOLD").as_deref(), production)));
+        material.push_str(&format!("bridge_max_daily_outflow={}\n", crate::rpc::bridge::resolve_max_daily_bridge_outflow(get("MAX_DAILY_BRIDGE_OUTFLOW").as_deref())));
+        material.push_str(&format!("governance_min_proposer_balance={}\n", crate::rpc::governance::resolve_min_proposer_balance(get("GOVERNANCE_MIN_PROPOSER_BALANCE").as_deref(), production)));
+        material.push_str(&format!("oracle_deviation_min_observations={}\n", crate::rpc::oracle::resolve_deviation_min_observations(get("ORACLE_DEVIATION_MIN_OBSERVATIONS").as_deref())));
+        material.push_str(&format!("oracle_crash_band_pct_bits={:016x}\n", crate::rpc::oracle::resolve_crash_band_pct(get("ORACLE_CRASH_BAND_PCT").as_deref(), oracle_max_deviation_pct).to_bits()));
         use sha2::{Digest, Sha256};
         format!("0x{:x}", Sha256::digest(material.as_bytes()))
     }
@@ -4756,6 +4778,24 @@ mod wave2_p0_regression_tests {
             }
         };
         assert_eq!(h, base.config_hash_with(&env));
+        // Batch 48: every newly bound env changes the hash.
+        for (k, v) in [
+            ("OPERATOR_ADDRESSES", "nusa1op"), ("NUSA_REQUIRE_PQ", "true"),
+            ("NUSA_ENABLE_EXPERIMENTAL_ZK", "true"),
+            ("SHIELDED_DENOMINATION_BASE_UNITS", "2000000000000"),
+            ("UNJAIL_COOLDOWN_BLOCKS", "60"), ("UNBONDING_BLOCKS", "300"),
+            ("SLASH_PERCENT", "60"), ("UNSUSPEND_COOLDOWN_BLOCKS", "2000"),
+            ("LIVENESS_WINDOW_BLOCKS", "200"), ("LIVENESS_MAX_MISSED_PCT", "40"),
+            ("BRIDGE_THRESHOLD", "3"), ("MAX_DAILY_BRIDGE_OUTFLOW", "2000000"),
+            ("GOVERNANCE_MIN_PROPOSER_BALANCE", "2000000000000"),
+            ("ORACLE_DEVIATION_MIN_OBSERVATIONS", "3"),
+            ("ORACLE_CRASH_BAND_PCT", "2"),
+        ] {
+            let env = |key: &str| -> Option<String> {
+                if key == k { Some(v.to_string()) } else { None }
+            };
+            assert_ne!(h, base.config_hash_with(&env), "{}", k);
+        }
     }
 
     #[tokio::test]

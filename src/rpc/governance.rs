@@ -251,15 +251,16 @@ fn det_now() -> i64 {
     crate::core::module_log::deterministic_now_secs()
 }
 
+pub fn resolve_min_proposer_balance(raw: Option<&str>, production: bool) -> u128 {
+    let v = raw.and_then(|r| r.trim().parse::<u128>().ok())
+        .unwrap_or(DEFAULT_MIN_PROPOSER_BALANCE)
+        .min(crate::core::state::MAX_SUPPLY);
+    if production { v.max(DEFAULT_MIN_PROPOSER_BALANCE) } else { v }
+}
 fn min_proposer_balance() -> Result<u128, String> {
-    match std::env::var("GOVERNANCE_MIN_PROPOSER_BALANCE") {
-        Ok(raw) => raw.trim().parse::<u128>().map_err(|_| {
-            "Invalid GOVERNANCE_MIN_PROPOSER_BALANCE: expected base units \
-             (1 NUSA = 1000000000000)"
-                .to_string()
-        }),
-        Err(_) => Ok(DEFAULT_MIN_PROPOSER_BALANCE),
-    }
+    Ok(resolve_min_proposer_balance(
+        std::env::var("GOVERNANCE_MIN_PROPOSER_BALANCE").ok().as_deref(), production(),
+    ))
 }
 
 fn production() -> bool {
@@ -295,7 +296,8 @@ pub fn resolve_quorum(raw: Option<&str>, production: bool) -> Result<i64, String
         parsed.max(PRODUCTION_MIN_QUORUM)
     } else {
         parsed
-    })
+    }
+    .min(1_000_000))
 }
 
 fn quorum() -> Result<i64, String> {
@@ -324,7 +326,8 @@ pub fn resolve_min_voter_balance(
         parsed.max(DEFAULT_MIN_VOTER_BALANCE)
     } else {
         parsed
-    })
+    }
+    .min(crate::core::state::MAX_SUPPLY))
 }
 
 fn min_voter_balance() -> Result<u128, String> {

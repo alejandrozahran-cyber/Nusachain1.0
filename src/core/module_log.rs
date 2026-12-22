@@ -451,8 +451,10 @@ impl BatchConfig {
         }
         Self {
             window: Duration::from_millis(env_usize("BLOCK_BATCH_WINDOW_MS", 5).min(1_000) as u64),
-            max_module_ops: env_usize("BLOCK_MAX_MODULE_OPS", 500),
-            max_txs: env_usize("BLOCK_MAX_TXS", 500),
+            // Batch 48: never produce a block peers reject for
+            // exceeding MAX_TXS/OPS_PER_BLOCK (2500, p2p.rs).
+            max_module_ops: env_usize("BLOCK_MAX_MODULE_OPS", 500).min(2_500),
+            max_txs: env_usize("BLOCK_MAX_TXS", 500).min(2_500),
         }
     }
 }
@@ -1019,11 +1021,14 @@ async fn rollback_failed_op(
 // ---------------------------------------------------------------------
 
 /// Default unjail cooldown blocks for auto-jailed validators (`UNJAIL_COOLDOWN_BLOCKS`).
+pub fn resolve_unjail_cooldown_blocks(raw: Option<&str>, production: bool) -> u64 {
+    let v = raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.min(1_000_000))
+        .unwrap_or(crate::core::state::DEFAULT_UNJAIL_COOLDOWN_BLOCKS);
+    if production { v.max(crate::core::state::DEFAULT_UNJAIL_COOLDOWN_BLOCKS) } else { v }
+}
 pub fn unjail_cooldown_blocks() -> u64 {
-    std::env::var("UNJAIL_COOLDOWN_BLOCKS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(crate::core::state::DEFAULT_UNJAIL_COOLDOWN_BLOCKS)
+    resolve_unjail_cooldown_blocks(std::env::var("UNJAIL_COOLDOWN_BLOCKS").ok().as_deref(), crate::core::auth::production_env())
 }
 
 pub fn is_validator_path(path: &str) -> bool {
@@ -1050,31 +1055,33 @@ pub fn epoch_blocks() -> u64 {
 /// Must span at least 2 epochs (`>= 2 * epoch_blocks()`, default 200)
 /// so a validator cannot unstake and exit before equivocation slashing
 /// completes across epoch boundaries.
-pub fn unbonding_blocks() -> u64 {
-    let min_safe = epoch_blocks().saturating_mul(2);
-    std::env::var("UNBONDING_BLOCKS")
-        .ok()
-        .and_then(|v| v.parse().ok())
+pub fn resolve_unbonding_blocks(raw: Option<&str>, epoch_blocks: u64) -> u64 {
+    let min_safe = epoch_blocks.saturating_mul(2);
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(min_safe)
-        .max(min_safe)
+        .clamp(min_safe, min_safe.max(1_000_000))
+}
+pub fn unbonding_blocks() -> u64 {
+    resolve_unbonding_blocks(std::env::var("UNBONDING_BLOCKS").ok().as_deref(), epoch_blocks())
 }
 
+pub fn resolve_slash_percent(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(50).min(100)
+}
 pub fn slash_percent() -> u64 {
-    std::env::var("SLASH_PERCENT")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(50)
-        .min(100)
+    resolve_slash_percent(std::env::var("SLASH_PERCENT").ok().as_deref())
 }
 
 /// Phase 6: blocks a validator must stay suspended before an
 /// operator may unsuspend it. Env `UNSUSPEND_COOLDOWN_BLOCKS`,
 /// default 1000. Must be identical on all validators.
+pub fn resolve_unsuspend_cooldown_blocks(raw: Option<&str>, production: bool) -> u64 {
+    let v = raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.min(1_000_000)).unwrap_or(1000);
+    if production { v.max(1000) } else { v }
+}
 pub fn unsuspend_cooldown_blocks() -> u64 {
-    std::env::var("UNSUSPEND_COOLDOWN_BLOCKS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(1000)
+    resolve_unsuspend_cooldown_blocks(std::env::var("UNSUSPEND_COOLDOWN_BLOCKS").ok().as_deref(), crate::core::auth::production_env())
 }
 
 /// Minimum locked stake to (re)join the active set / unsuspend.
@@ -4078,6 +4085,16 @@ mod tests {
     fn c1_8_unbonding_blocks_minimum_two_epochs() {
         assert!(unbonding_blocks() >= 2 * epoch_blocks());
         assert!(unbonding_blocks() >= 200);
+    }
+
+    #[test]
+    fn batch48_staking_param_resolvers_capped() {
+        assert_eq!(resolve_unjail_cooldown_blocks(Some("0"), true), 50);
+        assert_eq!(resolve_unjail_cooldown_blocks(Some("999999999"), false), 1_000_000);
+        assert_eq!(resolve_unbonding_blocks(Some("1"), 100), 200);
+        assert_eq!(resolve_unbonding_blocks(Some("999999999"), 100), 1_000_000);
+        assert_eq!(resolve_slash_percent(Some("999")), 100);
+        assert_eq!(resolve_unsuspend_cooldown_blocks(Some("0"), true), 1000);
     }
 
     #[test]

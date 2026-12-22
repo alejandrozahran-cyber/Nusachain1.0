@@ -279,10 +279,9 @@ impl RpcServer {
             .and_then(|v| v.parse::<u128>().ok())
             .map(|v| v.min(1_000_000_000_000_000))
             .unwrap_or(10_000_000_000_000);
-        let faucet_cooldown_secs = std::env::var("FAUCET_COOLDOWN_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(60);
+        let faucet_cooldown_secs = resolve_capped_u64(
+            std::env::var("FAUCET_COOLDOWN_SECS").ok().as_deref(), 60, 0, 86_400,
+        );
         if faucet_enabled {
             println!("🚰 Dev faucet ENABLED (nusa_faucet, max {} units, cooldown {}s) — local/dev only!", faucet_max_amount, faucet_cooldown_secs);
         }

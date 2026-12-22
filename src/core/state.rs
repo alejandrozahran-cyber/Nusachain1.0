@@ -16,20 +16,24 @@ pub const DEFAULT_LIVENESS_WINDOW_BLOCKS: u64 = 100;
 pub const DEFAULT_LIVENESS_MAX_MISSED_PCT: u64 = 50;
 pub const DEFAULT_UNJAIL_COOLDOWN_BLOCKS: u64 = 50;
 
-pub fn liveness_window_blocks() -> u64 {
-    std::env::var("LIVENESS_WINDOW_BLOCKS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&v| v > 0)
+pub fn resolve_liveness_window_blocks(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0).map(|v| v.min(1_000_000))
         .unwrap_or(DEFAULT_LIVENESS_WINDOW_BLOCKS)
 }
-
+pub fn liveness_window_blocks() -> u64 {
+    resolve_liveness_window_blocks(std::env::var("LIVENESS_WINDOW_BLOCKS").ok().as_deref())
+}
+pub fn resolve_liveness_max_missed_pct(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(1, 99)).unwrap_or(DEFAULT_LIVENESS_MAX_MISSED_PCT)
+}
 pub fn liveness_max_missed_pct() -> u64 {
-    std::env::var("LIVENESS_MAX_MISSED_PCT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|v| v.clamp(1, 99))
-        .unwrap_or(DEFAULT_LIVENESS_MAX_MISSED_PCT)
+    resolve_liveness_max_missed_pct(std::env::var("LIVENESS_MAX_MISSED_PCT").ok().as_deref())
+}
+pub fn resolve_receipt_retention_blocks(raw: Option<&str>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|v| v.clamp(0, 1_000_000)).unwrap_or(0)
 }
 
 /// prev_hash of the genesis block (height 0).
@@ -8970,10 +8974,9 @@ impl WorldState {
         if receipts.is_empty() && ops.is_empty() {
             return Ok(());
         }
-        let retention: i64 = std::env::var("MODULE_RECEIPT_RETENTION_BLOCKS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let retention: i64 = resolve_receipt_retention_blocks(
+            std::env::var("MODULE_RECEIPT_RETENTION_BLOCKS").ok().as_deref(),
+        );
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             for receipt in receipts {
@@ -8986,7 +8989,7 @@ impl WorldState {
             }
             if retention > 0 {
                 if let Some(max_h) = db.module_receipts.values().map(|r| r.height).max() {
-                    let cutoff = (max_h as i64 - retention).max(0) as u64;
+                    let cutoff = max_h.saturating_sub(retention.max(0) as u64);
                     db.module_receipts.retain(|_, r| r.height >= cutoff);
                 }
             }
@@ -9226,7 +9229,8 @@ impl WorldState {
         if amount == 0 {
             return Err("unstake amount must be > 0".to_string());
         }
-        let release_height = height + unbonding_blocks;
+        let release_height = height.checked_add(unbonding_blocks)
+            .ok_or_else(|| "unbonding release height overflow".to_string())?;
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             let entry = db

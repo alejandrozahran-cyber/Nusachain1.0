@@ -161,6 +161,7 @@ impl AccountReadCache {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&c| c > 0)
+            .map(|c| c.min(1_000_000))
             .unwrap_or(10_000);
         Self { lru: StateCache::new(capacity), ultra: UltraCache::new(), enabled }
     }

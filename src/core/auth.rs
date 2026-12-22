@@ -1042,12 +1042,13 @@ pub fn verify_bridge_claim_with(
 
 /// `BRIDGE_THRESHOLD` env (default 2, minimum 1). Identical on every
 /// validator, like the role lists.
+pub fn resolve_bridge_threshold(raw: Option<&str>, production: bool) -> usize {
+    let v = raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1).map(|n| n.min(128)).unwrap_or(2);
+    if production { v.max(2) } else { v }
+}
 pub fn bridge_threshold() -> usize {
-    std::env::var("BRIDGE_THRESHOLD")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(2)
+    resolve_bridge_threshold(std::env::var("BRIDGE_THRESHOLD").ok().as_deref(), production_env())
 }
 
 #[cfg(test)]

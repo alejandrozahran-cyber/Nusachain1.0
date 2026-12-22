@@ -205,6 +205,7 @@ pub fn resolve_min_submitters(raw: Option<&str>, production: bool) -> usize {
     } else {
         v
     }
+    .min(32)
 }
 
 /// Effective oracle quorum for this process. Must be identical on

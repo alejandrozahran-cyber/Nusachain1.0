@@ -164,11 +164,14 @@ fn wrapped_native_cap() -> u128 {
 }
 
 /// Whole-token daily outflow cap (`MAX_DAILY_BRIDGE_OUTFLOW`).
-pub fn max_daily_bridge_outflow_whole() -> u128 {
-    std::env::var("MAX_DAILY_BRIDGE_OUTFLOW")
-        .ok()
-        .and_then(|v| v.trim().parse::<u128>().ok())
+pub fn resolve_max_daily_bridge_outflow(raw: Option<&str>) -> u128 {
+    raw.and_then(|v| v.trim().parse::<u128>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.min(WRAPPED_SUPPLY_CAP_WHOLE))
         .unwrap_or(DEFAULT_MAX_DAILY_BRIDGE_OUTFLOW)
+}
+pub fn max_daily_bridge_outflow_whole() -> u128 {
+    resolve_max_daily_bridge_outflow(std::env::var("MAX_DAILY_BRIDGE_OUTFLOW").ok().as_deref())
 }
 
 /// System escrow accounts must never be usable as a user-side source or
@@ -620,10 +623,12 @@ impl ExternalCheckpoint {
             threshold: get("BRIDGE_EXTERNAL_THRESHOLD")
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|n| *n > 0)
+                .map(|n| n.min(128))
                 .unwrap_or(2),
             max_age_blocks: get("BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS")
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|n| *n > 0)
+                .map(|n| n.min(MAX_CHECKPOINT_AGE_BLOCKS))
                 .unwrap_or(MAX_CHECKPOINT_AGE_BLOCKS),
             require_evm_roots: get("BRIDGE_EXTERNAL_EVM")
                 .map(|v| v == "1")

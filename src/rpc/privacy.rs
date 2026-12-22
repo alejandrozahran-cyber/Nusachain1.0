@@ -16,13 +16,14 @@
 
 /// Whether experimental ZK features (ShieldedPool and ZkRollup, whose
 /// arithmetization/Poseidon2 circuits remain partial) are enabled. Default OFF.
+pub fn resolve_experimental_zk(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        let norm = v.trim().to_ascii_lowercase();
+        norm == "1" || norm == "true" || norm == "yes"
+    }).unwrap_or(false)
+}
 pub fn experimental_zk_enabled() -> bool {
-    std::env::var("NUSA_ENABLE_EXPERIMENTAL_ZK")
-        .map(|v| {
-            let norm = v.trim().to_ascii_lowercase();
-            norm == "1" || norm == "true" || norm == "yes"
-        })
-        .unwrap_or(false)
+    resolve_experimental_zk(std::env::var("NUSA_ENABLE_EXPERIMENTAL_ZK").ok().as_deref())
 }
 
 // ===== Phase 6: shielded pool (real, fixed denomination) =====
@@ -131,12 +132,14 @@ const OUTPUT_K_INDEX: u64 = 1_000_003;
 /// Denomination from env `SHIELDED_DENOMINATION_BASE_UNITS`
 /// (positive integer base units), default 1 NUSA. Must be identical
 /// on all validators.
-pub fn denomination_from_env() -> u128 {
-    std::env::var("SHIELDED_DENOMINATION_BASE_UNITS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u128>().ok())
+pub fn resolve_denomination(raw: Option<&str>) -> u128 {
+    raw.and_then(|v| v.trim().parse::<u128>().ok())
         .filter(|v| *v > 0)
+        .map(|v| v.min(19_000_000_000_000_000_000))
         .unwrap_or(DEFAULT_SHIELDED_DENOMINATION)
+}
+pub fn denomination_from_env() -> u128 {
+    resolve_denomination(std::env::var("SHIELDED_DENOMINATION_BASE_UNITS").ok().as_deref())
 }
 
 /// Merkle node hash H(a,b) = ((a+C1)^2 + b)^2 + C2 (mod p).

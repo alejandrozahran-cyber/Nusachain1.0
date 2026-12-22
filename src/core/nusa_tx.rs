@@ -935,11 +935,11 @@ pub fn sign_nusa_tx_pq(
     tx
 }
 
+pub fn resolve_require_pq(raw: Option<&str>) -> bool {
+    raw.map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false)
+}
 pub fn require_pq() -> bool {
-    std::env::var("NUSA_REQUIRE_PQ")
-        .unwrap_or_else(|_| "false".to_string())
-        .to_lowercase()
-        == "true"
+    resolve_require_pq(std::env::var("NUSA_REQUIRE_PQ").ok().as_deref())
 }
 
 #[cfg(test)]
