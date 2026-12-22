@@ -1349,7 +1349,39 @@ impl RpcServer {
         )
     }
 
-    async fn explorer_address_history(&self, addr: &str) -> (u16, serde_json::Value) {
+    /// Batch 58: `limit` (1..=200, default 200) and
+    /// `offset` (0..=10000, default 0) paginate the merged
+    /// newest-first history. Response adds limit/offset/
+    /// truncated (additive). `truncated` is true when more
+    /// entries exist beyond the page or the KV payload scan
+    /// hit its bound — never a silently partial history.
+    async fn explorer_address_history(
+        &self,
+        addr: &str,
+        limit_raw: Option<&str>,
+        offset_raw: Option<&str>,
+    ) -> (u16, serde_json::Value) {
+        let parse_page = |raw: Option<&str>, default: usize, max: usize, name: &str| {
+            match raw {
+                None => Ok(default),
+                Some(v) => v
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n <= max && (name != "limit" || *n >= 1))
+                    .ok_or_else(|| format!("invalid {}: {:?}", name, v)),
+            }
+        };
+        let (limit, offset) = match (
+            parse_page(limit_raw, 200, 200, "limit"),
+            parse_page(offset_raw, 0, 10_000, "offset"),
+        ) {
+            (Ok(l), Ok(o)) => (l, o),
+            (Err(e), _) | (_, Err(e)) => {
+                return (400, json!({"error": e}));
+            }
+        };
+        let fetch = offset + limit + 1; // +1 detects truncation
         // Batch 41: same absent-vs-corrupt split — absent
         // account reads balance 0 with empty history (an
         // address need not exist to be queried), corrupt
@@ -1364,6 +1396,7 @@ impl RpcServer {
             Err(e) => return err500(e),
         };
         let mut history: Vec<serde_json::Value> = Vec::new();
+        let mut scan_truncated = false;
 
         if let Some(pool) = self.state.pool() {
             use sqlx::Row;
@@ -1371,9 +1404,10 @@ impl RpcServer {
             let rows = match sqlx::query(
                 "SELECT hash, height, from_addr, to_addr, amount::text AS amount, status \
                  FROM transactions WHERE from_addr = $1 OR to_addr = $1 \
-                 ORDER BY height DESC LIMIT 200",
+                 ORDER BY height DESC LIMIT $2",
             )
             .bind(addr)
+            .bind(fetch as i64)
             .fetch_all(&pool)
             .await
             {
@@ -1428,9 +1462,10 @@ impl RpcServer {
                  WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(\
                      COALESCE(payload->'module_ops', '[]'::jsonb)) op \
                      WHERE op->>'signer' = $1) \
-                 ORDER BY height DESC LIMIT 200",
+                 ORDER BY height DESC LIMIT $2",
             )
             .bind(addr)
+            .bind(fetch as i64)
             .fetch_all(&pool)
             .await
             {
@@ -1472,7 +1507,7 @@ impl RpcServer {
         } else {
             // Batch 27: embedded-KV / in-memory native txs via
             // the WorldState accessor (was Postgres-only).
-            let hist = match self.state.address_history(addr, 200).await {
+            let hist = match self.state.address_history(addr, fetch as u32).await {
                 Ok(hist) => hist,
                 Err(e) => return err500(e),
             };
@@ -1499,12 +1534,29 @@ impl RpcServer {
                     }));
                 }
             }
-            // Scan stored payloads for module ops.
-            let payloads = match self.state.load_block_payloads(0, 1000).await {
-                Ok(payloads) => payloads,
+            // Batch 58: scan stored payloads newest-first in
+            // 1000-height windows from the tip. The old scan
+            // read heights 0..1000 only, so module ops above
+            // height 1000 silently vanished from history.
+            // Bounded at 100 windows (100k blocks); hitting
+            // the bound sets `scan_truncated`.
+            let mut ops_found = 0usize;
+            let tip = match self.state.try_latest_block().await {
+                Ok(b) => b.map(|b| b.height).unwrap_or(0),
                 Err(e) => return err500(e),
             };
-            for (height, payload) in payloads {
+            let mut window_top = tip;
+            let mut windows = 0u32;
+            'scan: loop {
+                let from = window_top.saturating_sub(999);
+                let payloads = match self.state.load_block_payloads(from, 1000).await {
+                    Ok(payloads) => payloads,
+                    Err(e) => return err500(e),
+                };
+                for (height, payload) in payloads.into_iter().rev() {
+                    if height > window_top {
+                        continue;
+                    }
                 if let Some(ops) = payload.get("module_ops").and_then(|v| v.as_array()) {
                     for op in ops {
                         if op.get("signer").and_then(|v| v.as_str()) == Some(addr) {
@@ -1519,9 +1571,23 @@ impl RpcServer {
                                 "direction": "self",
                                 "path": op.get("path").and_then(|v| v.as_str()).unwrap_or_default(),
                             }));
+                            ops_found += 1;
                         }
                     }
                 }
+                    if ops_found >= fetch {
+                        break 'scan;
+                    }
+                }
+                windows += 1;
+                if from == 0 {
+                    break 'scan;
+                }
+                if windows >= 100 {
+                    scan_truncated = true;
+                    break 'scan;
+                }
+                window_top = from - 1;
             }
         }
 
@@ -1530,13 +1596,18 @@ impl RpcServer {
                 .and_then(|v| v.as_u64())
                 .cmp(&a.get("height").and_then(|v| v.as_u64()))
         });
-        history.truncate(200);
+        let truncated = scan_truncated || history.len() > offset + limit;
+        let page: Vec<serde_json::Value> =
+            history.into_iter().skip(offset).take(limit).collect();
         (
             200,
             json!({
                 "address": addr,
                 "balance": balance.to_string(),
-                "history": history,
+                "history": page,
+                "limit": limit,
+                "offset": offset,
+                "truncated": truncated,
             }),
         )
     }
@@ -4966,10 +5037,17 @@ impl RpcServer {
         let server_explorer_address = self.clone();
         let explorer_address = warp::path!("explorer" / "address" / String / "history")
             .and(warp::get())
-            .and_then(move |addr: String| {
+            .and(warp::query::<std::collections::HashMap<String, String>>())
+            .and_then(move |addr: String, q: std::collections::HashMap<String, String>| {
                 let server = server_explorer_address.clone();
                 async move {
-                    let (status, body) = server.explorer_address_history(&addr).await;
+                    let (status, body) = server
+                        .explorer_address_history(
+                            &addr,
+                            q.get("limit").map(|v| v.as_str()),
+                            q.get("offset").map(|v| v.as_str()),
+                        )
+                        .await;
                     Ok::<_, warp::Rejection>(warp::reply::with_status(
                         warp::reply::json(&body),
                         warp::http::StatusCode::from_u16(status).unwrap(),
@@ -7054,6 +7132,50 @@ mod batch36_proof_tests {
     /// rejection is unit-tested in state.rs since batch
     /// 40, and no PG server exists in this harness.)
     #[tokio::test]
+    async fn batch58_explorer_history_pagination_and_deep_scan() {
+        let (state, server) = test_server();
+        // Module ops above height 1000 (old KV scan stopped
+        // at 1000 and silently dropped these).
+        let mut prev = state.latest_block().await.unwrap().hash;
+        for h in 1..=1502u128 {
+            let hash = format!("0x{h:064x}");
+            state
+                .insert_block(h, &hash, &prev, 1_700_000_000 + h as i64, 0)
+                .await
+                .unwrap();
+            prev = hash;
+        }
+        for h in [1500u128, 1501, 1502] {
+            state
+                .save_block_payload(
+                    h,
+                    &json!({"module_ops": [{"path": "token/transfer", "signer": "nusa1alice"}]}),
+                )
+                .await
+                .unwrap();
+        }
+        let (status, body) = server
+            .explorer_address_history("nusa1alice", Some("2"), Some("0"))
+            .await;
+        assert_eq!(status, 200, "{}", body);
+        assert_eq!(body["history"].as_array().unwrap().len(), 2);
+        assert_eq!(body["history"][0]["height"], json!(1502));
+        assert_eq!(body["truncated"], json!(true));
+        let (status, body) = server
+            .explorer_address_history("nusa1alice", Some("2"), Some("2"))
+            .await;
+        assert_eq!(status, 200, "{}", body);
+        assert_eq!(body["history"].as_array().unwrap().len(), 1);
+        assert_eq!(body["history"][0]["height"], json!(1500));
+        assert_eq!(body["truncated"], json!(false));
+        // Invalid pagination is 400, never silently clamped.
+        for (l, o) in [(Some("0"), None), (Some("201"), None), (Some("x"), None), (None, Some("-1"))] {
+            let (status, _) = server.explorer_address_history("nusa1alice", l, o).await;
+            assert_eq!(status, 400, "limit={l:?} offset={o:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn batch41_absent_semantics_preserved() {
         let (state, server) = test_server();
         async fn rpc(
@@ -7080,7 +7202,7 @@ mod batch36_proof_tests {
         let (status, _) = server.explorer_block("not-a-height").await;
         assert_eq!(status, 400);
         let (status, body) = server
-            .explorer_address_history("nusa1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")
+            .explorer_address_history("nusa1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq", None, None)
             .await;
         assert_eq!(status, 200, "{}", body);
         assert_eq!(body["balance"], json!("0"));
