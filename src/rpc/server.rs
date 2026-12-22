@@ -271,9 +271,13 @@ impl RpcServer {
             faucet_enabled = false;
         }
         // Default cap: 10 NUSA (1 NUSA = 1_000_000_000_000 units).
+        // Batch 47: cap at 1_000 NUSA even in dev; the supply
+        // invariant already bounds total mint, this bounds a
+        // single claim from a typo'd env.
         let faucet_max_amount = std::env::var("FAUCET_MAX_AMOUNT")
             .ok()
             .and_then(|v| v.parse::<u128>().ok())
+            .map(|v| v.min(1_000_000_000_000_000))
             .unwrap_or(10_000_000_000_000);
         let faucet_cooldown_secs = std::env::var("FAUCET_COOLDOWN_SECS")
             .ok()
@@ -294,15 +298,14 @@ impl RpcServer {
                 rand::rng().fill_bytes(&mut buf);
                 hex::encode(buf)
             },
-            module_wait_secs: std::env::var("MODULE_OP_WAIT_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20),
+            module_wait_secs: resolve_capped_u64(std::env::var("MODULE_OP_WAIT_SECS").ok().as_deref(), 20, 1, 120),
             mining_mode: std::env::var("MINING_MODE").map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(false)
                 && std::env::var("VALIDATORS").map(|v| v.trim().is_empty()).unwrap_or(true),
             compute_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                std::env::var("RPC_MAX_CONCURRENT_COMPUTE")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .filter(|&n| n > 0)
-                    .unwrap_or(4),
+                resolve_capped_usize_env(
+                    std::env::var("RPC_MAX_CONCURRENT_COMPUTE").ok().as_deref(),
+                    4, 1, 64,
+                ),
             )),
             proof_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 std::env::var("RPC_MAX_CONCURRENT_PROOFS")
@@ -312,26 +315,22 @@ impl RpcServer {
                     .map(|n| n.min(8))
                     .unwrap_or(2),
             )),
-            max_body_bytes: std::env::var("RPC_MAX_BODY_BYTES")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&n| n >= 1024)
-                .unwrap_or(2 * 1024 * 1024),
-            max_connections: std::env::var("RPC_MAX_CONNECTIONS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&n| n > 0)
-                .unwrap_or(256),
-            header_read_timeout_secs: std::env::var("RPC_HEADER_READ_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|&n| n > 0)
-                .unwrap_or(10),
-            body_read_timeout_secs: std::env::var("RPC_BODY_READ_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|&n| n > 0)
-                .unwrap_or(15),
+            max_body_bytes: resolve_capped_usize_env(
+                std::env::var("RPC_MAX_BODY_BYTES").ok().as_deref(),
+                2 * 1024 * 1024, 1024, 16 * 1024 * 1024,
+            ),
+            max_connections: resolve_capped_usize_env(
+                std::env::var("RPC_MAX_CONNECTIONS").ok().as_deref(),
+                256, 1, 4_096,
+            ),
+            header_read_timeout_secs: resolve_capped_u64(
+                std::env::var("RPC_HEADER_READ_TIMEOUT_SECS").ok().as_deref(),
+                10, 1, 120,
+            ),
+            body_read_timeout_secs: resolve_capped_u64(
+                std::env::var("RPC_BODY_READ_TIMEOUT_SECS").ok().as_deref(),
+                15, 1, 300,
+            ),
             dirty_modules: Arc::new(std::sync::Mutex::new(
                 ALL_PERSISTED_MODULES.iter().map(|s| (*s).to_string()).collect(),
             )),
@@ -6067,6 +6066,24 @@ impl Drop for EventPollGuard {
 
 /// Clamp a requested long-poll wait to [0, 25_000] ms
 /// (default 20_000); invalid values keep the default.
+/// Batch 47: generic env caps for RPC resource bounds.
+/// Same pattern as batches 42-43: a typo'd env must not
+/// silently disable a DoS bound (body size, connections,
+/// compute concurrency, read timeouts, module wait).
+fn resolve_capped_u64(raw: Option<&str>, default: u64, min: u64, cap: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= min)
+        .map(|v| v.min(cap))
+        .unwrap_or(default)
+}
+
+fn resolve_capped_usize_env(raw: Option<&str>, default: usize, min: usize, cap: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v >= min)
+        .map(|v| v.min(cap))
+        .unwrap_or(default)
+}
+
 fn resolve_poll_timeout_ms(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .map(|v| v.min(25_000))
@@ -7111,5 +7128,10 @@ mod batch36_proof_tests {
         assert_eq!(guards.len(), MAX_EVENT_POLL_WAITERS);
         drop(guards.pop());
         assert!(EventPollGuard::acquire().is_some());
+        // Batch 47 RPC env caps.
+        assert_eq!(resolve_capped_u64(Some("999999"), 20, 1, 120), 120);
+        assert_eq!(resolve_capped_u64(Some("0"), 20, 1, 120), 20);
+        assert_eq!(resolve_capped_usize_env(Some("999999999"), 256, 1, 4_096), 4_096);
+        assert_eq!(resolve_capped_usize_env(None, 256, 1, 4_096), 256);
     }
 }
