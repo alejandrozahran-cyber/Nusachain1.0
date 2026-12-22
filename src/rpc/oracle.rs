@@ -102,6 +102,40 @@ use crate::core::module_log::deterministic_now_secs;
 pub const MIN_PRICE_USD: f64 = 0.01;
 pub const MAX_PRICE_USD: f64 = 100.0;
 
+/// Batch 43: pure resolvers with hard caps. An unbounded stale
+/// window lets ancient prices judge liquidations; an unbounded
+/// deviation pct (e.g. 1e308) silently disables the deviation
+/// guard; an unbounded min-observations keeps the feed in
+/// unjudged bootstrap forever. Caps are safety bounds only —
+/// defaults and in-range values are unchanged.
+pub fn resolve_stale_window_secs(raw: Option<&str>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .map(|n| n.clamp(30, 86_400))
+        .unwrap_or(300)
+}
+
+pub fn resolve_max_deviation_pct(raw: Option<&str>) -> f64 {
+    raw.and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n| n.min(100.0))
+        .unwrap_or(10.0)
+}
+
+pub fn resolve_deviation_min_observations(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .map(|n| n.min(32))
+        .unwrap_or(2)
+}
+
+pub fn resolve_crash_band_pct(raw: Option<&str>, max_deviation_pct: f64) -> f64 {
+    raw.and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n| n.min(100.0))
+        .unwrap_or_else(|| max_deviation_pct / 2.0)
+}
+
 pub fn stale_window_secs() -> i64 {
     stale_window_secs_for("NUSA")
 }
@@ -112,30 +146,18 @@ pub fn stale_window_secs() -> i64 {
 pub fn stale_window_secs_for(asset: &str) -> i64 {
     let asset = normalize_asset(asset).unwrap_or_else(|_| "NUSA".to_string());
     if asset != "NUSA" {
-        if let Some(n) = std::env::var(format!("ORACLE_STALE_SECS_{}", asset))
-            .ok()
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .filter(|n| *n > 0)
-        {
-            return n;
+        if let Ok(raw) = std::env::var(format!("ORACLE_STALE_SECS_{}", asset)) {
+            return resolve_stale_window_secs(Some(&raw));
         }
     }
-    std::env::var("ORACLE_STALE_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(300)
+    resolve_stale_window_secs(std::env::var("ORACLE_STALE_SECS").ok().as_deref())
 }
 
 /// Phase 6: max allowed deviation from the current fresh median, in
 /// percent (`ORACLE_MAX_DEVIATION_PCT`, default 10). Must be identical
 /// on all validators.
 pub fn max_deviation_pct() -> f64 {
-    std::env::var("ORACLE_MAX_DEVIATION_PCT")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or(10.0)
+    resolve_max_deviation_pct(std::env::var("ORACLE_MAX_DEVIATION_PCT").ok().as_deref())
 }
 
 /// Phase 6: other fresh observations required before the deviation
@@ -143,11 +165,9 @@ pub fn max_deviation_pct() -> f64 {
 /// default 2). Below this the feed is bootstrapping and submissions
 /// are accepted unjudged.
 pub fn deviation_min_observations() -> usize {
-    std::env::var("ORACLE_DEVIATION_MIN_OBSERVATIONS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or(2)
+    resolve_deviation_min_observations(
+        std::env::var("ORACLE_DEVIATION_MIN_OBSERVATIONS").ok().as_deref(),
+    )
 }
 
 /// Phase 7: tight band (percent) within which pending deviant
@@ -155,11 +175,10 @@ pub fn deviation_min_observations() -> usize {
 /// (`ORACLE_CRASH_BAND_PCT`, default half of
 /// [`max_deviation_pct`]). Must be identical on all validators.
 pub fn crash_band_pct() -> f64 {
-    std::env::var("ORACLE_CRASH_BAND_PCT")
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or_else(|| max_deviation_pct() / 2.0)
+    resolve_crash_band_pct(
+        std::env::var("ORACLE_CRASH_BAND_PCT").ok().as_deref(),
+        max_deviation_pct(),
+    )
 }
 
 /// Phase 7 quorum of active oracles needed to accept a market move:
@@ -1097,5 +1116,18 @@ mod tests {
         assert_eq!(three.nusa_price_usd().await.unwrap().0, 2.0);
         assert_eq!(three.price_view().await["quorum_met"], true);
         assert_eq!(three.price_view().await["min_submitters"], 3);
+    }
+
+    #[test]
+    fn batch43_oracle_env_resolvers_capped() {
+        assert_eq!(resolve_stale_window_secs(None), 300);
+        assert_eq!(resolve_stale_window_secs(Some("999999999")), 86_400);
+        assert_eq!(resolve_stale_window_secs(Some("-1")), 300);
+        assert_eq!(resolve_stale_window_secs(Some("600")), 600);
+        assert_eq!(resolve_max_deviation_pct(Some("1e308")), 100.0);
+        assert_eq!(resolve_max_deviation_pct(Some("NaN")), 10.0);
+        assert_eq!(resolve_deviation_min_observations(Some("999999")), 32);
+        assert_eq!(resolve_crash_band_pct(Some("1e308"), 10.0), 100.0);
+        assert_eq!(resolve_crash_band_pct(None, 10.0), 5.0);
     }
 }

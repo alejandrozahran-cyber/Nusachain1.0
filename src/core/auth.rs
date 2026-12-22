@@ -703,6 +703,20 @@ fn env_address_list(name: &str) -> Vec<String> {
     parse_address_list(std::env::var(name).ok().as_deref())
 }
 
+/// Batch 43: signed-request replay window (`AUTH_WINDOW_SECS`,
+/// default 300). Previously unbounded: a typo'd huge value made
+/// captured signed requests replayable for that whole window,
+/// and a negative value overflowed `window + 900` age checks in
+/// p2p. Clamp to [30, 3600]; absent/invalid/non-positive falls
+/// back to the 300s default. Single resolver so the RPC server,
+/// p2p config and the consensus config hash always agree.
+pub fn resolve_auth_window_secs(raw: Option<&str>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.clamp(30, 3_600))
+        .unwrap_or(300)
+}
+
 /// `OPERATOR_ADDRESSES` — the operator role set (empty = fail closed).
 pub fn operator_addresses() -> Vec<String> {
     env_address_list("OPERATOR_ADDRESSES")

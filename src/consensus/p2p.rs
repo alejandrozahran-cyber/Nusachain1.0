@@ -101,6 +101,12 @@ pub const MAX_SYNC_BLOCKS_PER_MSG: usize = 100;
 pub const MAX_ROUND_SKIP_LOOKAHEAD: u64 = 16;
 pub const MAX_PROPOSAL_TIME_DRIFT_SECS: i64 = 60;
 pub const DEFAULT_MAX_ACTIVE_VALIDATORS: usize = 50;
+/// Batch 43 caps: BFT vote traffic is O(n^2) in the active set
+/// and a round timeout of 0 view-changes in a busy storm while
+/// a huge one stalls liveness; both were env-unbounded.
+pub const MAX_ACTIVE_VALIDATORS_CAP: usize = 128;
+pub const MAX_ROUND_TIMEOUT_MS: u64 = 60_000;
+pub const MIN_ROUND_TIMEOUT_MS: u64 = 250;
 pub const MAX_PEX_PEERS_PER_RESPONSE: usize = 32;
 pub const PEX_COOLDOWN_SECS: u64 = 30;
 pub const PEER_BAN_SCORE_THRESHOLD: i32 = -100;
@@ -159,10 +165,12 @@ pub fn production_network(get: &impl Fn(&str) -> Option<String>) -> bool {
 /// clamps to the 6s floor (fail-closed); dev may go lower (>= 0,
 /// timestamps must still strictly increase).
 pub fn resolve_min_block_time_secs(raw: Option<&str>, production: bool) -> i64 {
+    // Batch 43: upper safety bound only (1h); the actual block
+    // time remains the Founder's open decision.
     let v = raw
         .and_then(|v| v.trim().parse::<i64>().ok())
         .unwrap_or(DEFAULT_MIN_BLOCK_TIME_SECS)
-        .max(0);
+        .clamp(0, 3_600);
     if production {
         v.max(PRODUCTION_MIN_BLOCK_TIME_FLOOR_SECS)
     } else {
@@ -190,6 +198,24 @@ pub fn resolve_capped_usize(raw: Option<&str>, cap: usize) -> usize {
         .filter(|v| *v > 0)
         .map(|v| v.min(cap))
         .unwrap_or(cap)
+}
+
+/// Batch 43: `MAX_ACTIVE_VALIDATORS` resolver shared by p2p
+/// config and the producer's epoch derivation.
+pub fn resolve_max_active_validators(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.min(MAX_ACTIVE_VALIDATORS_CAP))
+        .unwrap_or(DEFAULT_MAX_ACTIVE_VALIDATORS)
+}
+
+/// Batch 43: `CONSENSUS_ROUND_TIMEOUT_MS` clamped to
+/// [250, 60_000] ms; absent/invalid/0 keeps the 3s default.
+pub fn resolve_round_timeout_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.clamp(MIN_ROUND_TIMEOUT_MS, MAX_ROUND_TIMEOUT_MS))
+        .unwrap_or(3_000)
 }
 
 pub fn max_txs_per_block() -> usize {
@@ -439,11 +465,9 @@ impl ConsensusConfig {
             .ok()
             .and_then(|v| v.trim().parse::<SocketAddr>().ok())
             .or(listen);
-        let max_active_validators = std::env::var("MAX_ACTIVE_VALIDATORS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(DEFAULT_MAX_ACTIVE_VALIDATORS);
+        let max_active_validators = resolve_max_active_validators(
+            std::env::var("MAX_ACTIVE_VALIDATORS").ok().as_deref(),
+        );
         let my_address = signing_key
             .as_ref()
             .map(|k| NusaTxV1::address_from_pubkey(&k.verifying_key().to_bytes()));
@@ -452,12 +476,9 @@ impl ConsensusConfig {
                 .clone()
                 .unwrap_or_else(|| "node".to_string())
         });
-        let round_timeout = Duration::from_millis(
-            std::env::var("CONSENSUS_ROUND_TIMEOUT_MS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(3000),
-        );
+        let round_timeout = Duration::from_millis(resolve_round_timeout_ms(
+            std::env::var("CONSENSUS_ROUND_TIMEOUT_MS").ok().as_deref(),
+        ));
         Self {
             validators,
             signing_key,
@@ -471,15 +492,12 @@ impl ConsensusConfig {
             max_active_validators,
             node_id,
             round_timeout,
-            auth_window_secs: std::env::var("AUTH_WINDOW_SECS")
-                .ok()
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(300),
-            epoch_blocks: std::env::var("EPOCH_BLOCKS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(100),
+            auth_window_secs: auth::resolve_auth_window_secs(
+                std::env::var("AUTH_WINDOW_SECS").ok().as_deref(),
+            ),
+            epoch_blocks: crate::core::module_log::resolve_epoch_blocks(
+                std::env::var("EPOCH_BLOCKS").ok().as_deref(),
+            ),
             min_validator_stake: resolve_min_validator_stake(
                 std::env::var("MIN_VALIDATOR_STAKE").ok().as_deref(),
                 production_network(&|k| std::env::var(k).ok()),
@@ -605,14 +623,13 @@ impl ConsensusConfig {
             production,
         );
         oracle_addresses.sort();
-        let oracle_stale_secs = get("ORACLE_STALE_SECS")
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(300);
-        let oracle_max_deviation_pct = get("ORACLE_MAX_DEVIATION_PCT")
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or(10.0);
+        // Batch 43: same capped resolvers the oracle handler
+        // uses, so hash and execution can never disagree.
+        let oracle_stale_secs =
+            crate::rpc::oracle::resolve_stale_window_secs(get("ORACLE_STALE_SECS").as_deref());
+        let oracle_max_deviation_pct = crate::rpc::oracle::resolve_max_deviation_pct(
+            get("ORACLE_MAX_DEVIATION_PCT").as_deref(),
+        );
         let mut material = String::from("nusa-consensus-config:v1\n");
         material.push_str(&format!("chain_id={}\n", crate::core::nusa_tx::active_chain_id()));
         material.push_str(&format!("genesis_hash={}\n", genesis_block_hash()));
@@ -4526,6 +4543,20 @@ mod wave2_p0_regression_tests {
         assert_eq!(resolve_capped_usize(Some("7"), MAX_P2P_PEERS), 7);
         assert_eq!(resolve_capped_usize(Some("0"), MAX_P2P_PEERS), MAX_P2P_PEERS);
         assert_eq!(resolve_capped_usize(Some("junk"), 4), 4);
+        // Batch 43 clamps.
+        assert_eq!(resolve_max_active_validators(None), DEFAULT_MAX_ACTIVE_VALIDATORS);
+        assert_eq!(resolve_max_active_validators(Some("999999")), MAX_ACTIVE_VALIDATORS_CAP);
+        assert_eq!(resolve_max_active_validators(Some("0")), DEFAULT_MAX_ACTIVE_VALIDATORS);
+        assert_eq!(resolve_round_timeout_ms(None), 3_000);
+        assert_eq!(resolve_round_timeout_ms(Some("0")), 3_000);
+        assert_eq!(resolve_round_timeout_ms(Some("1")), MIN_ROUND_TIMEOUT_MS);
+        assert_eq!(resolve_round_timeout_ms(Some("999999999")), MAX_ROUND_TIMEOUT_MS);
+        assert_eq!(auth::resolve_auth_window_secs(None), 300);
+        assert_eq!(auth::resolve_auth_window_secs(Some("-5")), 300);
+        assert_eq!(auth::resolve_auth_window_secs(Some("999999999")), 3_600);
+        assert_eq!(auth::resolve_auth_window_secs(Some("5")), 30);
+        assert_eq!(crate::core::module_log::resolve_epoch_blocks(Some("999999999")), 1_000_000);
+        assert_eq!(resolve_min_block_time_secs(Some("999999"), false), 3_600);
         assert_eq!(crate::core::state::height_u64(0), Some(0));
         assert_eq!(crate::core::state::height_u64(u64::MAX as u128), Some(u64::MAX));
         assert_eq!(crate::core::state::height_u64(u64::MAX as u128 + 1), None);

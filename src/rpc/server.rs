@@ -286,7 +286,7 @@ impl RpcServer {
         let server = Self { state, mempool, block_producer: block_producer.clone(), trusted_rpc, chain_id, wasm_vm, contract_engine, token_registry, nft_marketplace, dex, lending, stablecoin, bridge, oracle, shielded, private_contracts, zkvm, rollups, wasm_rpc, gamefi, faucet_enabled, faucet_max_amount, faucet_cooldown_secs, faucet_last_claim: Arc::new(Mutex::new(std::collections::HashMap::new())),
             api_key: std::env::var("RPC_API_KEY").ok().filter(|v| !v.is_empty()),
             p2p: Arc::new(Mutex::new(None)),
-            auth_window_secs: std::env::var("AUTH_WINDOW_SECS").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(300),
+            auth_window_secs: auth::resolve_auth_window_secs(std::env::var("AUTH_WINDOW_SECS").ok().as_deref()),
             module_mempool: Arc::new(ModuleMempool::new()),
             internal_secret: {
                 use rand::RngCore;

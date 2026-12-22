@@ -1030,12 +1030,19 @@ pub fn is_validator_path(path: &str) -> bool {
     path.trim_start_matches('/').starts_with("validator/")
 }
 
-pub fn epoch_blocks() -> u64 {
-    std::env::var("EPOCH_BLOCKS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+/// Batch 43: single `EPOCH_BLOCKS` resolver (default 100, cap
+/// 1_000_000) shared by module execution, producer and p2p so
+/// the three can never disagree; an unbounded epoch would
+/// effectively disable validator rotation / unbonding math.
+pub fn resolve_epoch_blocks(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
+        .map(|v| v.min(1_000_000))
         .unwrap_or(100)
+}
+
+pub fn epoch_blocks() -> u64 {
+    resolve_epoch_blocks(std::env::var("EPOCH_BLOCKS").ok().as_deref())
 }
 
 /// Env-tunable staking parameters. Must be identical on all
@@ -1107,10 +1114,12 @@ pub fn min_validator_stake() -> u128 {
 /// max_deviation_pct` (core cannot import rpc): env
 /// `ORACLE_MAX_DEVIATION_PCT`, default 10.
 fn oracle_max_deviation_pct() -> f64 {
+    // Batch 43: same 100% cap as rpc::oracle::resolve_max_deviation_pct.
     std::env::var("ORACLE_MAX_DEVIATION_PCT")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n| n.min(100.0))
         .unwrap_or(10.0)
 }
 
@@ -1118,10 +1127,12 @@ fn oracle_max_deviation_pct() -> f64 {
 /// `rpc::oracle::deviation_min_observations`: env
 /// `ORACLE_DEVIATION_MIN_OBSERVATIONS`, default 2.
 fn oracle_deviation_min_observations() -> usize {
+    // Batch 43: same cap as rpc::oracle::resolve_deviation_min_observations.
     std::env::var("ORACLE_DEVIATION_MIN_OBSERVATIONS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
+        .map(|n| n.min(32))
         .unwrap_or(2)
 }
 

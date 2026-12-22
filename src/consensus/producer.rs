@@ -63,11 +63,9 @@ impl BlockProducer {
             module_mempool: std::sync::Mutex::new(Arc::new(ModuleMempool::new())),
             module_dispatch: std::sync::Mutex::new(None),
             module_restore_hook: std::sync::Mutex::new(None),
-            epoch_blocks: std::env::var("EPOCH_BLOCKS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(100),
+            epoch_blocks: crate::core::module_log::resolve_epoch_blocks(
+                std::env::var("EPOCH_BLOCKS").ok().as_deref(),
+            ),
             // Batch 22: same resolution (default 1000 NUSA,
             // production floor) as ConsensusConfig.
             min_validator_stake: crate::consensus::p2p::resolve_min_validator_stake(
@@ -105,11 +103,9 @@ impl BlockProducer {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let max_active = std::env::var("MAX_ACTIVE_VALIDATORS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(crate::consensus::p2p::DEFAULT_MAX_ACTIVE_VALIDATORS);
+        let max_active = crate::consensus::p2p::resolve_max_active_validators(
+            std::env::var("MAX_ACTIVE_VALIDATORS").ok().as_deref(),
+        );
         let (set, weights, excluded) = crate::consensus::p2p::select_top_n_validators(
             &stakes,
             &static_validators,
