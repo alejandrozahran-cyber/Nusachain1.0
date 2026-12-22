@@ -17,9 +17,11 @@
 // decimals + auto-interest accrual): positions are valued in USD as
 // `amount / 10^decimals * oracle_median_price_usd` for EVERY asset,
 // reading `decimals` dynamically from `TokenRegistry` (12 for native
-// NUSA and default 12 if unspecified). Interest accrues per block
-// automatically via pool supply/borrow indices before every state
-// mutation and on position/pool queries.
+// NUSA and default 12 if unspecified). Interest accrues on
+// elapsed chain time (batch 57; pinned block timestamp during
+// execution, else latest block ts — never wall clock)
+// automatically via pool supply/borrow indices before every
+// state mutation and on position/pool queries.
 //
 // Batch 25: liquidation is PARTIAL (close factor 50% of the debt
 // asset, seize proportional collateral worth repaid + 5% bonus;
@@ -90,8 +92,12 @@ use tokio::sync::RwLock;
 
 /// Fixed-point 1e18 scale for supply/borrow interest indices.
 const INDEX_SCALE: u128 = 1_000_000_000_000_000_000;
-/// 0.5s block time -> 63,072,000 blocks per 365-day year.
-const BLOCKS_PER_YEAR: u128 = 63_072_000;
+/// Batch 57: interest accrues on elapsed chain TIME, not
+/// block count. The old per-block factor hard-coded an
+/// assumed 0.5s block time, so the effective APY silently
+/// depended on a block-time parameter the Founder has not
+/// decided. Seconds per 365-day year:
+const SECONDS_PER_YEAR: u128 = 31_536_000;
 
 /// Exact overflow-safe `(a * b) / denom` and remainder in 256-bit intermediate precision.
 fn mul_div_rem_u128(a: u128, b: u128, denom: u128) -> Result<(u128, u128), String> {
@@ -405,6 +411,12 @@ struct PoolData {
     utilization_rate: f64,
     collateral_factor: f64,
     last_accrual_block: u64,
+    /// Batch 57 accrual clock (chain time, unix secs).
+    /// -1 = uninitialized (pre-batch-57 snapshot or pool
+    /// created before the first block): first accrual with a
+    /// real chain time initializes it without charging
+    /// interest for the unknown interval.
+    last_accrual_time: i64,
     supply_index: u128,
     borrow_index: u128,
     /// Batch 25: cumulative written-off bad debt in this pool.
@@ -831,6 +843,7 @@ impl LendingProtocol {
                         "utilization_rate": pool.utilization_rate,
                         "collateral_factor": pool.collateral_factor,
                         "last_accrual_block": pool.last_accrual_block,
+                        "last_accrual_time": pool.last_accrual_time,
                         "supply_index": pool.supply_index.to_string(),
                         "borrow_index": pool.borrow_index.to_string(),
                         "bad_debt": pool.bad_debt.to_string(),
@@ -954,6 +967,12 @@ impl LendingProtocol {
                     utilization_rate: get_f64("utilization_rate")?.clamp(0.0, 1.0),
                     collateral_factor: get_f64("collateral_factor")?,
                     last_accrual_block,
+                    last_accrual_time: match p.get("last_accrual_time") {
+                        Some(val) => val.as_i64().ok_or_else(|| {
+                            format!("lending snapshot pool {} invalid last_accrual_time", asset)
+                        })?,
+                        None => -1,
+                    },
                     supply_index,
                     borrow_index,
                     bad_debt: match p.get("bad_debt") {
@@ -1271,6 +1290,23 @@ impl LendingProtocol {
         }
     }
 
+    /// Accrual clock (batch 57): pinned block timestamp
+    /// during replicated execution, else latest block ts,
+    /// else 0 (empty chain). Never wall clock, so local and
+    /// replayed execution accrue identically for a given
+    /// chain state and APY is independent of block time.
+    async fn current_accrual_time(&self) -> Result<i64, String> {
+        if let Some(t) = crate::core::module_log::deterministic_execution_time() {
+            return Ok(t);
+        }
+        Ok(self
+            .state
+            .try_latest_block()
+            .await?
+            .map(|b| b.ts)
+            .unwrap_or(0))
+    }
+
     fn update_pool_rates_static(pool: &mut PoolData) {
         if pool.total_supplied == 0 {
             pool.utilization_rate = 0.0;
@@ -1284,18 +1320,36 @@ impl LendingProtocol {
         pool.supply_apy = (pool.borrow_apy * pool.utilization_rate * reserve_keep).min(pool.borrow_apy);
     }
 
-    /// Accrue pool borrow & supply interest indices from `pool.last_accrual_block`
-    /// up to `current_block`. Supply interest is derived strictly from
-    /// `borrow_interest * (1 - reserve_factor)` using normalized shares.
-    fn accrue_pool_at(pool: &mut PoolData, current_block: u64) -> Result<(), String> {
-        if current_block <= pool.last_accrual_block {
+    /// Accrue pool borrow & supply interest indices over
+    /// elapsed chain time `pool.last_accrual_time..now_secs`
+    /// (batch 57). `current_block` is bookkeeping only.
+    /// Supply interest is derived strictly from
+    /// `borrow_interest * (1 - reserve_factor)` using
+    /// normalized shares. An uninitialized `last_accrual_time`
+    /// (-1) initializes the clock without
+    /// charging for the unknown interval; a non-advancing
+    /// clock accrues nothing (never negative interest).
+    fn accrue_pool_at(
+        pool: &mut PoolData,
+        current_block: u64,
+        now_secs: i64,
+    ) -> Result<(), String> {
+        if pool.last_accrual_time < 0 {
+            pool.last_accrual_time = now_secs;
+            if current_block > pool.last_accrual_block {
+                pool.last_accrual_block = current_block;
+            }
+            Self::update_pool_rates_static(pool);
             return Ok(());
         }
-        let delta_blocks = current_block - pool.last_accrual_block;
+        if now_secs <= pool.last_accrual_time {
+            return Ok(());
+        }
+        let delta_secs = (now_secs - pool.last_accrual_time) as u128;
         let mut borrow_interest = 0u128;
         if pool.total_borrowed > 0 && pool.borrow_apy > 0.0 {
             let borrow_rate_annual = ((pool.borrow_apy / 100.0) * INDEX_SCALE as f64).round() as u128;
-            let borrow_factor = mul_div_u128(borrow_rate_annual, delta_blocks as u128, BLOCKS_PER_YEAR)?;
+            let borrow_factor = mul_div_u128(borrow_rate_annual, delta_secs, SECONDS_PER_YEAR)?;
             borrow_interest = mul_div_u128(pool.total_borrowed, borrow_factor, INDEX_SCALE)?;
             let borrow_idx_delta = mul_div_u128(pool.borrow_index, borrow_factor, INDEX_SCALE)?;
             pool.borrow_index = pool
@@ -1330,6 +1384,7 @@ impl LendingProtocol {
             }
         }
         pool.last_accrual_block = current_block;
+        pool.last_accrual_time = now_secs;
         Self::update_pool_rates_static(pool);
         Ok(())
     }
@@ -1425,6 +1480,7 @@ impl LendingProtocol {
         position: &Position,
         extra_assets: &[&str],
         current_block: u64,
+        now_secs: i64,
     ) -> Result<(HashMap<String, PoolData>, Position), String> {
         let mut accrued_pools = pools.clone();
         let mut assets: Vec<String> = position
@@ -1440,7 +1496,7 @@ impl LendingProtocol {
         assets.dedup();
         for asset in &assets {
             if let Some(pool) = accrued_pools.get_mut(asset) {
-                Self::accrue_pool_at(pool, current_block)?;
+                Self::accrue_pool_at(pool, current_block, now_secs)?;
             }
         }
         let mut accrued_pos = position.clone();
@@ -1454,12 +1510,13 @@ impl LendingProtocol {
         self.ensure_no_flash_loan_active("accrue_interest")?;
         let asset = canonical_asset(asset)?;
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
         let pool = pools
             .get_mut(&asset)
             .ok_or_else(|| "Pool not found".to_string())?;
-        Self::accrue_pool_at(pool, current_block)?;
+        Self::accrue_pool_at(pool, current_block, now_secs)?;
         for pos in positions.values_mut() {
             if pos.supplied.contains_key(&asset) || pos.borrowed.contains_key(&asset) {
                 Self::accrue_position_at(pos, &pools, current_block)?;
@@ -1486,6 +1543,7 @@ impl LendingProtocol {
         }
 
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let mut pools = self.pools.write().await;
         
         // Validation
@@ -1504,6 +1562,7 @@ impl LendingProtocol {
             utilization_rate: 0.0,
             collateral_factor: req.collateral_factor,
             last_accrual_block: current_block,
+            last_accrual_time: if now_secs > 0 { now_secs } else { -1 },
             supply_index: INDEX_SCALE,
             borrow_index: INDEX_SCALE,
             bad_debt: 0,
@@ -1517,23 +1576,25 @@ impl LendingProtocol {
     pub async fn get_pool(&self, asset: &str) -> Result<LendingPool, String> {
         let asset = canonical_asset(asset)?;
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let pools = self.pools.read().await;
         let mut pool = pools
             .get(&asset)
             .cloned()
             .ok_or_else(|| "Pool not found".to_string())?;
-        Self::accrue_pool_at(&mut pool, current_block)?;
+        Self::accrue_pool_at(&mut pool, current_block, now_secs)?;
         Ok(self.pool_to_response(&pool))
     }
     
     pub async fn list_pools(&self) -> Result<PoolListResponse, String> {
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let pools = self.pools.read().await;
         
         let pool_list: Vec<LendingPool> = pools.values()
             .map(|p| {
                 let mut cloned = p.clone();
-                let _ = Self::accrue_pool_at(&mut cloned, current_block);
+                let _ = Self::accrue_pool_at(&mut cloned, current_block, now_secs);
                 self.pool_to_response(&cloned)
             })
             .collect();
@@ -1562,6 +1623,7 @@ impl LendingProtocol {
         }
 
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
 
@@ -1571,7 +1633,7 @@ impl LendingProtocol {
             .get(&asset)
             .cloned()
             .ok_or_else(|| "Pool not found".to_string())?;
-        Self::accrue_pool_at(&mut pool, current_block)?;
+        Self::accrue_pool_at(&mut pool, current_block, now_secs)?;
 
         let mut accrued_pools = pools.clone();
         accrued_pools.insert(asset.clone(), pool.clone());
@@ -1605,7 +1667,7 @@ impl LendingProtocol {
         for a in &pos_assets {
             if a != &asset {
                 if let Some(p) = accrued_pools.get_mut(a) {
-                    Self::accrue_pool_at(p, current_block)?;
+                    Self::accrue_pool_at(p, current_block, now_secs)?;
                 }
             }
         }
@@ -1672,6 +1734,7 @@ impl LendingProtocol {
         }
 
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
 
@@ -1683,7 +1746,7 @@ impl LendingProtocol {
             .ok_or_else(|| "User has no position".to_string())?;
 
         let (mut accrued_pools, mut pos) =
-            Self::accrue_cloned_for_position(&pools, orig_pos, &[asset.as_str()], current_block)?;
+            Self::accrue_cloned_for_position(&pools, orig_pos, &[asset.as_str()], current_block, now_secs)?;
 
         let user_supplied = pos.supplied.get(&asset).copied().unwrap_or(0);
         if user_supplied < amount {
@@ -1763,6 +1826,7 @@ impl LendingProtocol {
         }
 
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let min_hf = self.params.read().await.liquidation_threshold;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
@@ -1775,7 +1839,7 @@ impl LendingProtocol {
             .ok_or_else(|| "User has no collateral deposited".to_string())?;
 
         let (mut accrued_pools, mut pos) =
-            Self::accrue_cloned_for_position(&pools, orig_pos, &[asset_name.as_str()], current_block)?;
+            Self::accrue_cloned_for_position(&pools, orig_pos, &[asset_name.as_str()], current_block, now_secs)?;
 
         // Check pool and liquidity after accrual
         let (borrow_apy, borrow_index) = {
@@ -1880,6 +1944,7 @@ impl LendingProtocol {
         }
 
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
 
@@ -1906,7 +1971,7 @@ impl LendingProtocol {
                 last_accrual_block: current_block,
             });
         let (accrued_pools, mut pos) =
-            Self::accrue_cloned_for_position(&pools, &orig_pos, &[], current_block)?;
+            Self::accrue_cloned_for_position(&pools, &orig_pos, &[], current_block, now_secs)?;
 
         let current = pos.collateral.get(&asset).copied().unwrap_or(0);
         let new_collateral = current.checked_add(amount)
@@ -1961,6 +2026,7 @@ impl LendingProtocol {
         }
 
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let min_hf = self.params.read().await.liquidation_threshold;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
@@ -1969,7 +2035,7 @@ impl LendingProtocol {
             .get(&req.user)
             .ok_or_else(|| "User has no position".to_string())?;
         let (accrued_pools, mut pos) =
-            Self::accrue_cloned_for_position(&pools, orig_pos, &[], current_block)?;
+            Self::accrue_cloned_for_position(&pools, orig_pos, &[], current_block, now_secs)?;
 
         let current_collateral = pos.collateral.get(&asset).copied().unwrap_or(0);
         if current_collateral < amount {
@@ -2039,6 +2105,7 @@ impl LendingProtocol {
         }
 
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
 
@@ -2051,7 +2118,7 @@ impl LendingProtocol {
             .ok_or_else(|| "User has no position".to_string())?;
 
         let (mut accrued_pools, mut pos) =
-            Self::accrue_cloned_for_position(&pools, orig_pos, &[asset_name.as_str()], current_block)?;
+            Self::accrue_cloned_for_position(&pools, orig_pos, &[asset_name.as_str()], current_block, now_secs)?;
 
         let borrowed = pos.borrowed.get(&asset_name).copied().unwrap_or(0);
         if borrowed == 0 {
@@ -2200,6 +2267,7 @@ impl LendingProtocol {
         }
 
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let mut pool = {
             let pools = self.pools.read().await;
             pools
@@ -2207,7 +2275,7 @@ impl LendingProtocol {
                 .cloned()
                 .ok_or_else(|| "Pool not found".to_string())?
         };
-        Self::accrue_pool_at(&mut pool, current_block)?;
+        Self::accrue_pool_at(&mut pool, current_block, now_secs)?;
         let available = pool
             .total_supplied
             .checked_sub(pool.total_borrowed)
@@ -2319,7 +2387,7 @@ impl LendingProtocol {
             let live_pool = pools
                 .get_mut(&asset)
                 .ok_or_else(|| "Pool not found".to_string())?;
-            Self::accrue_pool_at(live_pool, current_block)?;
+            Self::accrue_pool_at(live_pool, current_block, now_secs)?;
             Self::distribute_flash_fee(live_pool, fee)?;
             Ok(())
         }
@@ -2432,6 +2500,7 @@ impl LendingProtocol {
         }
         let debt_asset = canonical_asset(&req.asset)?;
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let params = *self.params.read().await;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
@@ -2444,7 +2513,7 @@ impl LendingProtocol {
         }
 
         let (mut accrued_pools, mut pos) =
-            Self::accrue_cloned_for_position(&pools, orig_pos, &[debt_asset.as_str()], current_block)?;
+            Self::accrue_cloned_for_position(&pools, orig_pos, &[debt_asset.as_str()], current_block, now_secs)?;
 
         // Fresh prices for debt asset + every collateral/debt asset.
         let mut price_assets = vec![debt_asset.clone()];
@@ -2675,13 +2744,14 @@ impl LendingProtocol {
     
     pub async fn get_position(&self, user: &str) -> Result<PositionResponse, String> {
         let current_block = self.current_block().await?;
+        let now_secs = self.current_accrual_time().await?;
         let pools = self.pools.read().await;
         let positions = self.positions.read().await;
 
         let orig_pos = positions.get(user)
             .ok_or_else(|| "User has no position".to_string())?;
         let (accrued_pools, mut pos) =
-            Self::accrue_cloned_for_position(&pools, orig_pos, &[], current_block)?;
+            Self::accrue_cloned_for_position(&pools, orig_pos, &[], current_block, now_secs)?;
 
         let price_assets: Vec<String> = pos
             .collateral
@@ -3918,6 +3988,9 @@ mod tests {
     #[tokio::test]
     async fn interest_accrues_deterministically_with_block_height() {
         let (state, lending) = setup().await;
+        // Batch 57: accrual is time-based; the chain (and its
+        // clock) must exist before supply/borrow.
+        advance_blocks(&state, 1).await;
         let whole: u128 = 1_000_000_000_000;
         state.set_balance("supplier", 200 * whole).await;
         state.set_balance("borrower", 200 * whole).await;
@@ -4014,6 +4087,7 @@ mod tests {
     #[tokio::test]
     async fn accrued_interest_can_trigger_liquidation() {
         let (state, lending) = setup().await;
+        advance_blocks(&state, 1).await;
         let whole: u128 = 1_000_000_000_000;
         state.set_balance("supplier", 200 * whole).await;
         state.set_balance("borrower", 200 * whole).await;
@@ -4546,5 +4620,48 @@ mod tests {
         lending3.restore(snap).await.unwrap();
         assert!(lending3.is_paused().await);
         assert_eq!(lending3.get_pool("NUSA").await.unwrap().bad_debt, pool.bad_debt);
+    }
+
+    #[test]
+    fn batch57_accrual_is_time_based_not_block_based() {
+        let mk = |last_time: i64| PoolData {
+            asset: "NUSA".into(),
+            total_supplied: 100_000_000,
+            total_borrowed: 50_000_000,
+            total_supply_shares: 100_000_000,
+            total_borrow_shares: 50_000_000,
+            supply_apy: 0.0,
+            borrow_apy: 12.0,
+            utilization_rate: 0.5,
+            collateral_factor: 0.75,
+            last_accrual_block: 10,
+            last_accrual_time: last_time,
+            supply_index: INDEX_SCALE,
+            borrow_index: INDEX_SCALE,
+            bad_debt: 0,
+        };
+        // One year of chain time at 12% APY: debt +12%
+        // regardless of how many blocks that year contained.
+        let mut a = mk(1_700_000_000);
+        LendingProtocol::accrue_pool_at(
+            &mut a, 11, 1_700_000_000 + SECONDS_PER_YEAR as i64,
+        ).unwrap();
+        assert_eq!(a.total_borrowed, 56_000_000);
+        let mut b = mk(1_700_000_000);
+        LendingProtocol::accrue_pool_at(
+            &mut b, 10_000_000, 1_700_000_000 + SECONDS_PER_YEAR as i64,
+        ).unwrap();
+        assert_eq!(a.total_borrowed, b.total_borrowed);
+        assert_eq!(a.borrow_index, b.borrow_index);
+        // Pre-batch-57 snapshot (time 0): clock initializes,
+        // no interest charged for the unknown interval.
+        let mut c = mk(-1);
+        LendingProtocol::accrue_pool_at(&mut c, 999, 1_700_000_000).unwrap();
+        assert_eq!(c.total_borrowed, 50_000_000);
+        assert_eq!(c.last_accrual_time, 1_700_000_000);
+        // Non-advancing clock: no negative interest.
+        let mut d = mk(1_700_000_000);
+        LendingProtocol::accrue_pool_at(&mut d, 999, 1_600_000_000).unwrap();
+        assert_eq!(d.total_borrowed, 50_000_000);
     }
 }

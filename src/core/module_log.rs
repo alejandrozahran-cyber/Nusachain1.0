@@ -2798,6 +2798,17 @@ pub fn deterministic_block_height() -> Option<u64> {
 
 /// Current time for module handlers: the block timestamp while a
 /// module op executes, wall clock otherwise.
+/// Pinned block timestamp during module execution, if any
+/// (batch 57: lending accrual clock must never fall back to
+/// wall clock, unlike `deterministic_now_secs`).
+pub fn deterministic_execution_time() -> Option<i64> {
+    if EXECUTION_TIME_SET.load(Ordering::SeqCst) {
+        Some(EXECUTION_TIME.load(Ordering::SeqCst))
+    } else {
+        None
+    }
+}
+
 pub fn deterministic_now_secs() -> i64 {
     if EXECUTION_TIME_SET.load(Ordering::SeqCst) {
         EXECUTION_TIME.load(Ordering::SeqCst)
