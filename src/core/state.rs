@@ -192,6 +192,16 @@ pub const WASM_RPC_REGISTRY_STATE_KEY: &str = "wasm-rpc-registry";
 /// other replicated module snapshot; balances stay in the
 /// native accounts table (authoritative, supply-accounted).
 pub const EVM_STATE_KEY: &str = "evm-state-v1";
+/// Batch 74: EVM execution scheme, bound into the consensus
+/// `config_hash`. Pairing (EIP-197) and BLAKE2f now execute,
+/// gas follows the Cancun-era schedule with SSTORE refunds,
+/// and KZG/BLS12-381 precompiles fail closed — a pre-batch-74
+/// node would compute different receipts/state for the same
+/// EVM transaction, so it is rejected at handshake instead of
+/// diverging. (Batch 73's EVM was never bound; this also
+/// separates pre-73 nodes.)
+pub const EVM_SCHEME: &str =
+    "evm-v2:pairing-eip197-blake2f-cancun-gas-sstore-refunds-kzg-bls-fail-closed";
 pub const LOCAL_ONLY_MODULE_STATE_KEYS: &[&str] = &[WASM_STORAGE_STATE_KEY];
 
 /// Batch 23: UBI self-verification is OFF by default. A claimant

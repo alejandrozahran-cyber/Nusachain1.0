@@ -751,6 +751,15 @@ impl ConsensusConfig {
             crate::core::state::DEFLATION_THRESHOLD_SUPPLY,
             crate::core::state::POW_MINING_ENABLED,
         ));
+        // Batch 74: EVM execution scheme is consensus
+        // identity (pairing/BLAKE2f execution, Cancun gas,
+        // SSTORE refunds, KZG/BLS fail-closed). A pre-74 peer
+        // is rejected at handshake instead of diverging
+        // receipts/state on EVM transactions.
+        material.push_str(&format!(
+            "evm_scheme={}\n",
+            crate::core::state::EVM_SCHEME
+        ));
         for bucket in ["dev", "founder"] {
             let cfg = crate::core::auth::resolve_vesting_multisig(bucket, get, production)
                 .unwrap_or(crate::core::auth::VestingMultisigConfig {

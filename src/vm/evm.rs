@@ -16,8 +16,9 @@
 //!   size and EIP-3541 0xef-prefix rules;
 //! - SELFDESTRUCT with Cancun (EIP-6780) semantics: full
 //!   deletion only when created in the same transaction;
-//! - precompiles 0x01..0x07 + 0x09 (see `precompiles.rs`;
-//!   pairing 0x08 and KZG 0x0a fail honestly, not faked);
+//! - precompiles 0x01..0x09 incl. BN254 pairing 0x08 (see
+//!   `precompiles.rs`; KZG 0x0a and BLS12-381 0x0b..=0x11
+//!   fail honestly, not faked);
 //! - transient storage (TLOAD/TSTORE), MCOPY, BLOCKHASH,
 //!   COINBASE, PREVRANDAO, BASEFEE, GASLIMIT, SELFBALANCE,
 //!   EXTCODE* family.
@@ -31,12 +32,17 @@
 //! rule the wallet adapter already enforced for transfers.
 //! Supply accounting therefore stays exact in native units.
 //!
-//! Gas is a simplified, documented schedule (per-opcode costs
-//! in `opcode_cost` + dynamic terms), NOT mainnet-identical:
-//! no warm/cold access lists, no SSTORE refunds, memory
-//! expansion is linear. Do not quote it as Ethereum gas parity.
-//! The transaction fee remains the existing fixed wallet fee;
-//! gas only bounds execution.
+//! Gas schedule (batch 74): Cancun-era mainnet opcode and
+//! precompile costs, including quadratic memory expansion,
+//! EIP-2200/3529 SSTORE pricing with refunds (capped at
+//! gas_used/5), EIP-2565 modexp, and new-account charges on
+//! CALL/SELFDESTRUCT. Remaining deviations, stated plainly:
+//! no warm/cold access lists (every access is charged the
+//! warm price, 100), no intrinsic transaction gas (21000 +
+//! calldata + create) — the transaction fee remains the
+//! existing fixed wallet fee and gas only bounds execution —
+//! memory is capped at 1 MiB, and call depth at 256. Do not
+//! quote it as full Ethereum gas parity.
 //!
 //! [`EvmWorld`] balances are loaded on demand: if execution
 //! needs the absolute balance/existence of an account the
@@ -406,7 +412,7 @@ pub struct EvmAccount {
 /// accounts come from replicated EVM state; native balances /
 /// sequences are loaded on demand by the bridge (see module
 /// docs for the NeedAccount retry contract).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EvmWorld {
     pub accounts: BTreeMap<[u8; 20], EvmAccount>,
     /// Absolute native balances of loaded/touched accounts.
@@ -415,9 +421,43 @@ pub struct EvmWorld {
     pub sequences: BTreeMap<[u8; 20], u64>,
     /// Accounts the bridge loaded and found absent.
     pub absent: BTreeSet<[u8; 20]>,
+    /// Batch 74: contract accounts the bridge has loaded.
+    /// When `accounts_complete` is false, touching contract
+    /// state (code/storage/nonce/existence) of an address
+    /// outside this set aborts with NeedAccount so the bridge
+    /// loads exactly that account — the world no longer needs
+    /// every contract account cloned into it per transaction.
+    pub known_accounts: BTreeSet<[u8; 20]>,
+    /// True for standalone/manually built worlds whose
+    /// `accounts` map is the whole contract state.
+    pub accounts_complete: bool,
+    /// Contract accounts deleted by SELFDESTRUCT (created in
+    /// the same tx) so the bridge can prune them from
+    /// replicated state even though they are absent from
+    /// `accounts`.
+    pub deleted_accounts: BTreeSet<[u8; 20]>,
+}
+
+impl Default for EvmWorld {
+    fn default() -> Self {
+        Self {
+            accounts: BTreeMap::new(),
+            balances_native: BTreeMap::new(),
+            sequences: BTreeMap::new(),
+            absent: BTreeSet::new(),
+            known_accounts: BTreeSet::new(),
+            accounts_complete: true,
+            deleted_accounts: BTreeSet::new(),
+        }
+    }
 }
 
 impl EvmWorld {
+    /// Whether contract state for `addr` is loaded (or the
+    /// world is complete, so absence means no contract).
+    pub fn known(&self, addr: &[u8; 20]) -> bool {
+        self.accounts_complete || self.known_accounts.contains(addr)
+    }
     pub fn code(&self, addr: &[u8; 20]) -> &[u8] {
         self.accounts
             .get(addr)
@@ -449,6 +489,9 @@ impl EvmWorld {
     }
     /// Existence knowledge for EXTCODEHASH: `None` = unknown.
     pub fn exists(&self, addr: &[u8; 20]) -> Option<bool> {
+        if !self.known(addr) {
+            return None;
+        }
         if let Some(account) = self.accounts.get(addr) {
             if !account.code.is_empty() || account.nonce > 0 || !account.storage.is_empty() {
                 return Some(true);
@@ -616,6 +659,15 @@ struct Shared {
     transient: BTreeMap<([u8; 20], [u8; 32]), U256>,
     created: BTreeSet<[u8; 20]>,
     logs: Vec<EvmLog>,
+    /// EIP-3529 refund counter (rolled back with frames).
+    refund: u64,
+    /// Original (transaction-start) storage values for
+    /// EIP-2200 SSTORE pricing, recorded on first SSTORE to
+    /// a slot. Never rolled back: the first recorded value
+    /// is the transaction-start value by construction (any
+    /// earlier modification would have recorded it first, and
+    /// a reverted modification restores exactly that value).
+    original: BTreeMap<([u8; 20], [u8; 32]), U256>,
 }
 
 enum FrameResult {
@@ -636,27 +688,37 @@ struct FrameCtx {
 }
 
 fn opcode_cost(op: u8) -> u64 {
+    // Cancun-era mainnet base costs. Dynamic terms (memory
+    // expansion, word counts, SSTORE state pricing, call
+    // value/new-account, refunds) are charged in the arms.
+    // Warm access price (100) is charged for every account /
+    // storage access: no warm/cold distinction (documented
+    // deviation in the module docs).
     match op {
-        0x00 | 0x5b => 1,
-        0x50 => 2,
-        0x01 | 0x03 | 0x10..=0x15 | 0x16..=0x18 | 0x1a..=0x1d | 0x30 | 0x32..=0x3a
-        | 0x40..=0x48 | 0x51..=0x53 | 0x58..=0x5a | 0x5f..=0x9f => 3,
-        0x02 | 0x04..=0x07 | 0x0b => 5,
-        0x08 | 0x09 => 8,
-        0x0a => 10,
-        0x19 => 3,
-        0x20 => 30,
-        0x31 | 0x3b | 0x3f => 100,
-        0x54 | 0x5c => 100,
-        0x55 => 5_000,
-        0x5d => 100,
-        0x56 => 8,
-        0x57 => 10,
-        0xa0..=0xa4 => 375,
-        0xf0 | 0xf5 => 32_000,
-        0xf1 | 0xf2 | 0xf4 | 0xfa => 100,
-        0xff => 5_000,
-        _ => 3,
+        0x00 | 0xf3 | 0xfd | 0xfe => 0, // STOP RETURN REVERT INVALID
+        0x55 => 0,                      // SSTORE: fully dynamic
+        0x5b => 1,                      // JUMPDEST
+        0x50 | 0x5f => 2,               // POP PUSH0
+        // ADDRESS ORIGIN CALLER CALLVALUE CALLDATASIZE
+        // CODESIZE GASPRICE RETURNDATASIZE COINBASE TIMESTAMP
+        // NUMBER PREVRANDAO GASLIMIT CHAINID SELFBALANCE
+        // BASEFEE PC MSIZE GAS
+        0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x41..=0x48 | 0x58 | 0x59
+        | 0x5a => 2,
+        0x01 | 0x03 | 0x10..=0x1d | 0x35 | 0x37 | 0x39 | 0x3e | 0x51..=0x53 | 0x5e
+        | 0x60..=0x9f => 3,
+        0x02 | 0x04..=0x07 | 0x0b => 5, // MUL DIV SDIV MOD SMOD SIGNEXTEND
+        0x08 | 0x09 | 0x56 => 8,        // ADDMOD MULMOD JUMP
+        0x0a | 0x57 => 10,              // EXP base, JUMPI
+        0x40 => 20,                     // BLOCKHASH
+        0x20 => 30,                     // SHA3 base
+        // BALANCE EXTCODESIZE EXTCODECOPY EXTCODEHASH SLOAD
+        // TLOAD TSTORE CALL CALLCODE DELEGATECALL STATICCALL
+        0x31 | 0x3b | 0x3c | 0x3f | 0x54 | 0x5c | 0x5d | 0xf1 | 0xf2 | 0xf4 | 0xfa => 100,
+        0xa0..=0xa4 => 375,   // LOG base
+        0xf0 | 0xf5 => 32_000, // CREATE CREATE2
+        0xff => 5_000,         // SELFDESTRUCT base
+        _ => 0,                // invalid/unsupported: halt consumes frame gas
     }
 }
 
@@ -691,9 +753,14 @@ impl<'a> Machine<'a> {
             return Err(EvmStatus::MemoryLimit);
         }
         if end > self.memory.len() {
-            let words = (end - self.memory.len()).div_ceil(32) as u64;
-            charge(gas, words * 3)?;
-            self.memory.resize(end, 0);
+            // Ethereum memory cost: C(a) = 3a + a^2/512 for
+            // a = size in 32-byte words; charge the delta.
+            // Memory is word-aligned (MSIZE semantics).
+            let old_words = (self.memory.len() / 32) as u64;
+            let new_words = (end as u64).div_ceil(32);
+            let cost = |a: u64| 3 * a + a * a / 512;
+            charge(gas, cost(new_words) - cost(old_words))?;
+            self.memory.resize((new_words * 32) as usize, 0);
         }
         Ok(())
     }
@@ -789,6 +856,9 @@ fn do_call(
             return Err(target);
         }
     }
+    if !world.known(&target) {
+        return Err(target);
+    }
     // EIP-150: forward at most all-but-one-64th of remaining.
     let max_forward = *gas - *gas / 64;
     let mut child_gas = gas_requested.min(max_forward);
@@ -805,11 +875,13 @@ fn do_call(
     let snapshot_logs = shared.logs.len();
     let snapshot_transient = shared.transient.clone();
     let snapshot_created = shared.created.clone();
+    let snapshot_refund = shared.refund;
     let rollback = |world: &mut EvmWorld, shared: &mut Shared| {
         *world = snapshot_world.clone();
         shared.logs.truncate(snapshot_logs);
         shared.transient = snapshot_transient.clone();
         shared.created = snapshot_created.clone();
+        shared.refund = snapshot_refund;
     };
 
     // Value transfer (DELEGATECALL moves nothing; CALLCODE
@@ -934,7 +1006,7 @@ fn do_create(
         Some(salt) => create2_address(&frame.address, &salt, &initcode),
         None => create_address(&frame.address, creator_nonce),
     };
-    if world.balance_native_known(&new_address).is_none() {
+    if world.balance_native_known(&new_address).is_none() || !world.known(&new_address) {
         return Err(new_address);
     }
     // Creator nonce increments even if creation then fails.
@@ -961,11 +1033,13 @@ fn do_create(
     let snapshot_logs = shared.logs.len();
     let snapshot_transient = shared.transient.clone();
     let snapshot_created = shared.created.clone();
+    let snapshot_refund = shared.refund;
     let rollback = |world: &mut EvmWorld, shared: &mut Shared| {
         *world = snapshot_world.clone();
         shared.logs.truncate(snapshot_logs);
         shared.transient = snapshot_transient.clone();
         shared.created = snapshot_created.clone();
+        shared.refund = snapshot_refund;
     };
 
     if !world.transfer_native(&frame.address, &new_address, value_native) {
@@ -980,6 +1054,8 @@ fn do_create(
         account.code = Vec::new();
         account.storage.clear();
     }
+    world.deleted_accounts.remove(&new_address);
+    world.known_accounts.insert(new_address);
     let child_frame = FrameCtx {
         address: new_address,
         caller: frame.address,
@@ -1154,6 +1230,9 @@ impl<'a> Machine<'a> {
                     // CALLDATACOPY / CODECOPY / EXTCODECOPY / RETURNDATACOPY
                     let (dest, off, len, source): (U256, U256, U256, Vec<u8>) = if op == 0x3c {
                         let addr = pop!().to_address();
+                        if !world.known(&addr) {
+                            return FrameResult::NeedAccount(addr);
+                        }
                         let dest = pop!(); let off = pop!(); let len = pop!();
                         (dest, off, len, world.code(&addr).to_vec())
                     } else {
@@ -1185,6 +1264,9 @@ impl<'a> Machine<'a> {
                 0x3a => { let v = self.tx.gas_price; push!(v); }
                 0x3b => {
                     let addr = pop!().to_address();
+                    if !world.known(&addr) {
+                        return FrameResult::NeedAccount(addr);
+                    }
                     let n = world.code(&addr).len() as u64;
                     push!(U256::from_u64(n));
                 }
@@ -1266,11 +1348,55 @@ impl<'a> Machine<'a> {
                         halt!(EvmStatus::StaticViolation);
                     }
                     let key = pop!(); let value = pop!();
+                    // EIP-2200 sentry: SSTORE with <= 2300 gas
+                    // remaining is an exceptional halt.
+                    if *gas <= 2_300 {
+                        *gas = 0;
+                        halt!(EvmStatus::OutOfGas);
+                    }
+                    let slot = key.to_be_bytes();
+                    let current = world
+                        .accounts
+                        .get(&self.frame.address)
+                        .and_then(|a| a.storage.get(&slot).copied())
+                        .unwrap_or_default();
+                    let original = *shared
+                        .original
+                        .entry((self.frame.address, slot))
+                        .or_insert(current);
+                    // EIP-2200 pricing, EIP-3529 refunds, warm
+                    // access (100) throughout.
+                    let cost = if value == current {
+                        100
+                    } else if original == current {
+                        if original.is_zero() {
+                            20_000
+                        } else {
+                            if value.is_zero() {
+                                shared.refund += 4_800;
+                            }
+                            2_900
+                        }
+                    } else {
+                        if !original.is_zero() {
+                            if current.is_zero() {
+                                shared.refund = shared.refund.saturating_sub(4_800);
+                            }
+                            if value.is_zero() {
+                                shared.refund += 4_800;
+                            }
+                        }
+                        if value == original {
+                            shared.refund += if original.is_zero() { 19_900 } else { 2_800 };
+                        }
+                        100
+                    };
+                    charge!(cost);
                     let account = world.accounts.entry(self.frame.address).or_default();
                     if value.is_zero() {
-                        account.storage.remove(&key.to_be_bytes());
+                        account.storage.remove(&slot);
                     } else {
-                        account.storage.insert(key.to_be_bytes(), value);
+                        account.storage.insert(slot, value);
                     }
                 }
                 0x56 => {
@@ -1391,6 +1517,10 @@ impl<'a> Machine<'a> {
                         Ok(d) => d,
                         Err(s) => halt!(s),
                     };
+                    // EIP-3860 initcode word cost (2/word);
+                    // CREATE2 additionally hashes the initcode
+                    // (6/word, EIP-1014).
+                    charge!(words_cost(initcode.len(), 2));
                     if op == 0xf5 {
                         charge!(words_cost(initcode.len(), 6));
                     }
@@ -1439,6 +1569,15 @@ impl<'a> Machine<'a> {
                     }
                     if !value.is_zero() && matches!(kind, CallKind::Call | CallKind::CallCode) {
                         charge!(9_000);
+                        // New-account charge: value CALL to a
+                        // dead account (EIP-161 emptiness).
+                        if kind == CallKind::Call {
+                            match world.exists(&target) {
+                                None => return FrameResult::NeedAccount(target),
+                                Some(false) => charge!(25_000),
+                                Some(true) => {}
+                            }
+                        }
                     }
                     let gas_requested = gas_req.as_usize().map(|g| g as u64).unwrap_or(u64::MAX);
                     let frame = self.frame.clone();
@@ -1474,7 +1613,10 @@ impl<'a> Machine<'a> {
                     };
                     return FrameResult::Reverted(data);
                 }
-                0xfe => halt!(EvmStatus::InvalidOpcode(op)),
+                0xfe => {
+                    *gas = 0;
+                    halt!(EvmStatus::InvalidOpcode(op))
+                }
                 0xff => {
                     if self.frame.static_ {
                         halt!(EvmStatus::StaticViolation);
@@ -1490,6 +1632,13 @@ impl<'a> Machine<'a> {
                     {
                         return FrameResult::NeedAccount(beneficiary);
                     }
+                    if balance > 0 && beneficiary != self.frame.address {
+                        match world.exists(&beneficiary) {
+                            None => return FrameResult::NeedAccount(beneficiary),
+                            Some(false) => charge!(25_000),
+                            Some(true) => {}
+                        }
+                    }
                     if beneficiary == self.frame.address {
                         if shared.created.contains(&self.frame.address) {
                             // Created + destroyed same tx: balance burned.
@@ -1500,6 +1649,7 @@ impl<'a> Machine<'a> {
                     }
                     if shared.created.contains(&self.frame.address) {
                         world.accounts.remove(&self.frame.address);
+                        world.deleted_accounts.insert(self.frame.address);
                         if beneficiary != self.frame.address {
                             world.balances_native.insert(self.frame.address, 0);
                         }
@@ -1558,10 +1708,18 @@ pub fn execute_top_level(
         if !success {
             *world = snapshot_world.clone();
         }
+        // EIP-3529: refund capped at gas_used / 5, applied
+        // only on success (revert/halt discards the counter).
+        let gas_used = gas_limit - gas;
+        let refund = if success {
+            shared.refund.min(gas_used / 5)
+        } else {
+            0
+        };
         TopOutcome {
             status,
             return_data,
-            gas_used: gas_limit - gas,
+            gas_used: gas_used - refund,
             logs: if success { shared.logs } else { Vec::new() },
             contract_address: if success { contract_address } else { None },
         }
@@ -1573,6 +1731,9 @@ pub fn execute_top_level(
                 return finish(world, shared, EvmStatus::NeedAccount(sender), vec![], None, gas);
             }
             if value_native > 0 && world.balance_native_known(&to).is_none() {
+                return finish(world, shared, EvmStatus::NeedAccount(to), vec![], None, gas);
+            }
+            if !world.known(&to) {
                 return finish(world, shared, EvmStatus::NeedAccount(to), vec![], None, gas);
             }
             if !world.transfer_native(&sender, &to, value_native) {
@@ -1627,7 +1788,9 @@ pub fn execute_top_level(
             if world.balance_native_known(&sender).is_none() {
                 return finish(world, shared, EvmStatus::NeedAccount(sender), vec![], None, gas);
             }
-            if world.balance_native_known(&new_address).is_none() {
+            if world.balance_native_known(&new_address).is_none()
+                || !world.known(&new_address)
+            {
                 return finish(
                     world,
                     shared,
@@ -1654,6 +1817,8 @@ pub fn execute_top_level(
                 account.code = Vec::new();
                 account.storage.clear();
             }
+            world.deleted_accounts.remove(&new_address);
+            world.known_accounts.insert(new_address);
             shared.created.insert(new_address);
             let frame = FrameCtx {
                 address: new_address,
@@ -1766,7 +1931,10 @@ pub fn execute(code: &[u8], env: &EvmEnv, storage: &mut MemoryStorage) -> EvmOut
     {
         FrameResult::Success(data) => (EvmStatus::Success, data),
         FrameResult::Reverted(data) => (EvmStatus::Reverted, data),
-        FrameResult::Halt(status) => (status, Vec::new()),
+        FrameResult::Halt(status) => {
+            gas = 0; // exceptional halt consumes all frame gas
+            (status, Vec::new())
+        }
         FrameResult::NeedAccount(addr) => (EvmStatus::NeedAccount(addr), Vec::new()),
     };
     if status == EvmStatus::Success {
@@ -1776,10 +1944,16 @@ pub fn execute(code: &[u8], env: &EvmEnv, storage: &mut MemoryStorage) -> EvmOut
             .map(|a| a.storage.clone())
             .unwrap_or_default();
     }
+    let gas_used = env.gas_limit - gas;
+    let refund = if status == EvmStatus::Success {
+        shared.refund.min(gas_used / 5)
+    } else {
+        0
+    };
     EvmOutcome {
         status,
         return_data,
-        gas_used: env.gas_limit - gas,
+        gas_used: gas_used - refund,
         logs: shared.logs,
     }
 }
@@ -1864,6 +2038,84 @@ mod tests {
         assert_eq!((q.0[0], r.0[0]), (14, 2));
         assert_eq!(U256::from_u64(2).exp(&U256::from_u64(10)).0[0], 1024);
         assert_eq!(U256::ZERO.wrapping_sub(&U256::ONE).to_be_bytes(), [0xff; 32]);
+    }
+
+    #[test]
+    fn batch74_gas_schedule_exact() {
+        // Base costs (Cancun-era).
+        assert_eq!(opcode_cost(0x00), 0); // STOP
+        assert_eq!(opcode_cost(0xf3), 0); // RETURN
+        assert_eq!(opcode_cost(0x5f), 2); // PUSH0
+        assert_eq!(opcode_cost(0x30), 2); // ADDRESS
+        assert_eq!(opcode_cost(0x40), 20); // BLOCKHASH
+        assert_eq!(opcode_cost(0x3c), 100); // EXTCODECOPY warm
+        assert_eq!(opcode_cost(0x54), 100); // SLOAD warm
+        assert_eq!(opcode_cost(0x5e), 3); // MCOPY base
+        // PUSH1 2 PUSH1 3 ADD PUSH1 0 MSTORE PUSH1 32 PUSH1 0
+        // RETURN = 3*7 + 3 (one-word memory expansion) = 24.
+        let (out, _) = run(&[0x60, 2, 0x60, 3, 0x01, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3]);
+        assert_eq!(out.gas_used, 24);
+        // PUSH0 STOP = 2; ADDRESS POP STOP = 4.
+        let (out, _) = run(&[0x5f, 0x00]);
+        assert_eq!(out.gas_used, 2);
+        let (out, _) = run(&[0x30, 0x50, 0x00]);
+        assert_eq!(out.gas_used, 4);
+        // Exceptional halt consumes all gas.
+        let (out, _) = run(&[0xfe]);
+        assert_eq!(out.status, EvmStatus::InvalidOpcode(0xfe));
+        assert_eq!(out.gas_used, 1_000_000);
+    }
+
+    #[test]
+    fn batch74_memory_quadratic_and_msize() {
+        // PUSH1 1 PUSH2 0x1000 MSTORE STOP: expansion to
+        // 129 words costs 3*129 + 129^2/512 = 387 + 32 = 419;
+        // total 3+3+3+419 = 428.
+        let (out, _) = run(&[0x60, 1, 0x61, 0x10, 0x00, 0x52, 0x00]);
+        assert_eq!(out.status, EvmStatus::Success);
+        assert_eq!(out.gas_used, 428);
+        // MSIZE is word-aligned: after MSTORE at 4096 it is
+        // 4128, not 4097/4127.
+        let (out, _) = run(&[
+            0x60, 1, 0x61, 0x10, 0x00, 0x52, // MSTORE at 4096
+            0x59, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
+        ]);
+        assert_eq!(ret_u64(&out), 4128);
+    }
+
+    #[test]
+    fn batch74_sstore_pricing_and_refunds() {
+        // Fresh slot set: 20000.
+        let (out, _) = run(&[0x60, 42, 0x60, 0, 0x55, 0x00]);
+        assert_eq!(out.gas_used, 3 + 3 + 20_000);
+        // Same value again in one tx: 100 (dirty slot).
+        let (out, _) = run(&[0x60, 42, 0x60, 0, 0x55, 0x60, 42, 0x60, 0, 0x55, 0x00]);
+        assert_eq!(out.gas_used, 3 + 3 + 20_000 + 3 + 3 + 100);
+        // Clearing a preset slot: 2900, refund 4800 capped at
+        // gas_used/5 = 2906/5 = 581 => 2325.
+        let mut st = MemoryStorage::default();
+        st.store(U256::ZERO, U256::from_u64(42));
+        let out = execute(&[0x60, 0, 0x60, 0, 0x55, 0x00], &env(), &mut st);
+        assert_eq!(out.gas_used, 2_906 - 581);
+        assert_eq!(st.load(&U256::ZERO), U256::ZERO);
+        // Change then restore original: 2900 + 100, refund
+        // 2800 capped at 3012/5 = 602 => 2410.
+        let mut st = MemoryStorage::default();
+        st.store(U256::ZERO, U256::from_u64(42));
+        let out = execute(
+            &[0x60, 7, 0x60, 0, 0x55, 0x60, 42, 0x60, 0, 0x55, 0x00],
+            &env(),
+            &mut st,
+        );
+        assert_eq!(out.gas_used, 3_012 - 602);
+        // Sentry: SSTORE with <= 2300 gas left halts OOG even
+        // though the write itself would be a 100-gas no-op.
+        let mut st = MemoryStorage::default();
+        st.store(U256::ZERO, U256::from_u64(42));
+        let mut e = env();
+        e.gas_limit = 2_300;
+        let out = execute(&[0x60, 42, 0x60, 0, 0x55, 0x00], &e, &mut st);
+        assert_eq!(out.status, EvmStatus::OutOfGas);
     }
 
     #[test]
