@@ -29,6 +29,15 @@
 //   `(prev_state_root, state_root, batch_id, tx_count)`.
 // - Internal state (including `l2_states`) is persisted via `snapshot`/`restore`
 //   (versioned JSON, `{"v":1,...}`), keeping full compatibility with `module_log`.
+// - History retention (batch 63) is OFF by default
+//   (`ROLLUP_HISTORY_RETENTION_SECS` /
+//   `ROLLUP_HISTORY_MAX_RETAINED_BATCHES`, both bound into the
+//   consensus `config_hash`). When enabled it prunes only a
+//   contiguous prefix of finalized/reverted batches aged past
+//   their challenge window plus a clamped retention floor,
+//   keeping newest + newest-finalized anchors; pruned ids answer
+//   "410 pruned", batch ids are never reused
+//   (`next_batch_id`/`pruned_through_batch_id` persisted).
 //
 // Lock ordering (std Mutexes; never hold a guard across `.await`):
 // rollups -> deposits -> l2_states -> total_rollups -> total_transactions.
@@ -59,6 +68,97 @@ pub const MAX_PENDING_TXS: usize = 10_000;
 pub const MAX_TX_DATA_BYTES: usize = 256 * 1024;
 /// Maximum from/to address length accepted on L2 submissions.
 pub const MAX_L2_ADDRESS_LEN: usize = 256;
+/// Optimistic challenge window: a batch cannot finalize (and a
+/// fraud proof stays admissible) until this long after creation.
+pub const CHALLENGE_PERIOD_SECS: u128 = 604_800; // 7 days
+/// Batch 63 history retention floor. When retention is enabled at
+/// all, a batch becomes prunable only this long AFTER its
+/// challenge period ends, so no configuration can prune into (or
+/// immediately at the edge of) the challenge window: the earliest
+/// possible prune is creation + 14 days.
+pub const MIN_HISTORY_RETENTION_SECS: u64 = 604_800; // 7 days
+/// Retention ceiling (~10 years); larger values clamp down so a
+/// typo cannot overflow the eligibility arithmetic.
+pub const MAX_HISTORY_RETENTION_SECS: u64 = 315_360_000;
+/// Retained-batch cap ceiling; larger values clamp down.
+pub const MAX_HISTORY_RETAINED_BATCHES: u64 = 10_000_000;
+
+/// Resolve `ROLLUP_HISTORY_RETENTION_SECS` (batch 63). Default is
+/// OFF (0 = keep history forever, mirroring
+/// `MODULE_RECEIPT_RETENTION_BLOCKS`): pruning replicated history
+/// is an operator/Founder policy choice, never a silent default.
+/// Unset, empty, unparsable or negative values fail closed to OFF
+/// (never prune on a typo). A positive value is clamped UP to
+/// [`MIN_HISTORY_RETENTION_SECS`] so it can never reach into the
+/// challenge window, and down to the ceiling above.
+pub fn resolve_rollup_history_retention_secs(raw: Option<&str>) -> u64 {
+    match raw.and_then(|v| v.trim().parse::<i64>().ok()) {
+        Some(v) if v > 0 => (v as u64).clamp(
+            MIN_HISTORY_RETENTION_SECS,
+            MAX_HISTORY_RETENTION_SECS,
+        ),
+        _ => 0,
+    }
+}
+
+/// Resolve `ROLLUP_HISTORY_MAX_RETAINED_BATCHES` (batch 63).
+/// Default OFF (0 = no count cap). Invalid/negative fails closed
+/// to OFF. The cap is a retention target among batches that are
+/// already age-eligible (see `prune_history`); it never overrides
+/// finality or the age gate, and exceeding it never rejects a new
+/// batch (that would block exits). Safety anchors may keep the
+/// retained count above the cap.
+pub fn resolve_rollup_history_max_retained_batches(raw: Option<&str>) -> u64 {
+    match raw.and_then(|v| v.trim().parse::<i64>().ok()) {
+        Some(v) if v > 0 => (v as u64).min(MAX_HISTORY_RETAINED_BATCHES),
+        _ => 0,
+    }
+}
+
+/// Effective history-retention configuration. Both values are
+/// bound into the consensus `config_hash` (batch 63, following the
+/// batch-48 pattern): rollup history lives in the replicated
+/// module snapshot that feeds the state hash, so validators that
+/// prune differently would diverge — divergence must fail the
+/// handshake, not the state. Changing either value is therefore a
+/// coordinated, all-validators change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RollupHistoryRetention {
+    pub retention_secs: u64,
+    pub max_retained_batches: u64,
+}
+
+impl RollupHistoryRetention {
+    pub fn from_env() -> Self {
+        Self {
+            retention_secs: resolve_rollup_history_retention_secs(
+                std::env::var("ROLLUP_HISTORY_RETENTION_SECS")
+                    .ok()
+                    .as_deref(),
+            ),
+            max_retained_batches: resolve_rollup_history_max_retained_batches(
+                std::env::var("ROLLUP_HISTORY_MAX_RETAINED_BATCHES")
+                    .ok()
+                    .as_deref(),
+            ),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.retention_secs > 0 || self.max_retained_batches > 0
+    }
+
+    /// Age a batch must reach past its challenge-period end before
+    /// either mechanism may prune it. With retention set, the cap
+    /// respects it; with only the cap set, the floor applies.
+    fn age_gate_secs(&self) -> u128 {
+        if self.retention_secs > 0 {
+            self.retention_secs as u128
+        } else {
+            MIN_HISTORY_RETENTION_SECS as u128
+        }
+    }
+}
 
 /// Native-balance escrow account for a rollup's bridged deposits.
 pub fn rollup_escrow(rollup_id: &str) -> String {
@@ -205,6 +305,21 @@ pub struct Rollup {
     pub deposit_log: Vec<RollupDepositEvent>,
     #[serde(default)]
     pub withdraw_log: Vec<RollupWithdrawEvent>,
+    /// Batch 63: next batch id to assign. Persisted explicitly so
+    /// pruning old batches can never cause id reuse (ids were
+    /// previously derived from `batches.len() + 1`). 0 in a legacy
+    /// snapshot means "derive on restore" (max retained/pruned id
+    /// + 1); live rollups always carry the real counter.
+    #[serde(default, with = "u128_flex")]
+    pub next_batch_id: u128,
+    /// Batch 63: history-retention watermark. Every batch with
+    /// `batch_id <= pruned_through_batch_id` (and its transactions)
+    /// has been pruned; queries for those ids answer "410 pruned",
+    /// distinct from "not found". 0 = nothing pruned. Pruning only
+    /// ever removes a contiguous prefix, so this single watermark
+    /// describes it exactly.
+    #[serde(default, with = "u128_flex")]
+    pub pruned_through_batch_id: u128,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +378,7 @@ pub struct RollupService {
     /// validate -> transfer -> mutate sequence.
     value_lock: Arc<tokio::sync::Mutex<()>>,
     experimental_zk: bool,
+    history_retention: RollupHistoryRetention,
 }
 
 impl Clone for RollupService {
@@ -277,6 +393,7 @@ impl Clone for RollupService {
             vm: self.vm.clone(),
             value_lock: self.value_lock.clone(),
             experimental_zk: self.experimental_zk,
+            history_retention: self.history_retention,
         }
     }
 }
@@ -311,12 +428,19 @@ impl RollupService {
             vm,
             value_lock: Arc::new(tokio::sync::Mutex::new(())),
             experimental_zk: crate::rpc::privacy::experimental_zk_enabled(),
+            history_retention: RollupHistoryRetention::from_env(),
         }
     }
 
     #[cfg(test)]
     pub fn with_experimental_zk(mut self, enabled: bool) -> Self {
         self.experimental_zk = enabled;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_history_retention(mut self, retention: RollupHistoryRetention) -> Self {
+        self.history_retention = retention;
         self
     }
 
@@ -360,7 +484,7 @@ impl RollupService {
     /// live state, so a bad snapshot leaves the service unchanged.
     /// Synchronous; call only while no deposit/withdraw is in flight.
     pub fn restore(&self, v: serde_json::Value) -> Result<(), String> {
-        let snap: RollupSnapshot =
+        let mut snap: RollupSnapshot =
             serde_json::from_value(v).map_err(|e| format!("Invalid rollup snapshot: {}", e))?;
         if snap.v != 1 {
             return Err(format!("Unsupported rollup snapshot version: {}", snap.v));
@@ -410,6 +534,50 @@ impl RollupService {
             .parse()
             .map_err(|_| "Invalid total_transactions in rollup snapshot".to_string())?;
 
+        // Batch 63: validate history-retention bookkeeping before
+        // touching live state. A pruned history must restore as
+        // pruned (watermark intact, ids never reused); an
+        // inconsistent snapshot is rejected explicitly rather than
+        // silently resurrecting pruned batches/transactions or
+        // reusing a batch id. Legacy snapshots (no counters) derive
+        // next_batch_id from the retained batches.
+        for rollup in snap.rollups.values_mut() {
+            let mut prev_id = rollup.pruned_through_batch_id;
+            for batch in &rollup.batches {
+                if batch.batch_id == 0 || batch.batch_id <= prev_id {
+                    return Err(format!(
+                        "Invalid rollup snapshot: batch id {} in {} is not above pruned watermark / previous batch {}",
+                        batch.batch_id, rollup.rollup_id, prev_id
+                    ));
+                }
+                if batch.finalized && batch.reverted {
+                    return Err(format!(
+                        "Invalid rollup snapshot: batch {} in {} is both finalized and reverted",
+                        batch.batch_id, rollup.rollup_id
+                    ));
+                }
+                prev_id = batch.batch_id;
+            }
+            if rollup.next_batch_id == 0 {
+                rollup.next_batch_id = prev_id + 1;
+            } else if rollup.next_batch_id <= prev_id {
+                return Err(format!(
+                    "Invalid rollup snapshot: next_batch_id {} in {} would reuse an existing/pruned batch id (highest {})",
+                    rollup.next_batch_id, rollup.rollup_id, prev_id
+                ));
+            }
+            let retained_ids: std::collections::HashSet<u128> =
+                rollup.batches.iter().map(|b| b.batch_id).collect();
+            for tx in &rollup.transactions {
+                if tx.batch_id != 0 && !retained_ids.contains(&tx.batch_id) {
+                    return Err(format!(
+                        "Invalid rollup snapshot: transaction {} in {} references pruned/nonexistent batch {}",
+                        tx.tx_hash, rollup.rollup_id, tx.batch_id
+                    ));
+                }
+            }
+        }
+
         // Lock order: rollups -> deposits -> l2_states -> total_rollups -> total_transactions.
         let mut rollups = self.rollups.lock().unwrap();
         let mut deposits_guard = self.deposits.lock().unwrap();
@@ -439,6 +607,129 @@ impl RollupService {
             .unwrap_or(u128::MAX);
         rollup.deposit_log.retain(|ev| ev.after_batch_id >= threshold);
         rollup.withdraw_log.retain(|ev| ev.after_batch_id >= threshold);
+    }
+
+    /// Highest batch id ever assigned in this rollup (0 = none),
+    /// whether retained or pruned. Deposit/withdraw replay logs key
+    /// off this, never off `batches.last()` (batch 63: the last
+    /// retained batch may not be the last assigned once pruning
+    /// and reverts interleave).
+    fn last_batch_id(rollup: &Rollup) -> u128 {
+        rollup
+            .next_batch_id
+            .saturating_sub(1)
+            .max(rollup.pruned_through_batch_id)
+            .max(rollup.batches.last().map(|b| b.batch_id).unwrap_or(0))
+    }
+
+    /// Distinct error for a pruned batch id vs a never-existing
+    /// one (410-style, mirroring the existing "403: ..." string
+    /// convention; the REST envelope is unchanged).
+    fn batch_lookup_error(rollup: &Rollup, batch_id: u128) -> String {
+        if batch_id != 0 && batch_id <= rollup.pruned_through_batch_id {
+            format!(
+                "410: Batch {} pruned by history retention (pruned through batch {}); finalized history beyond the retention window is not stored on this node",
+                batch_id, rollup.pruned_through_batch_id
+            )
+        } else {
+            "Batch not found".to_string()
+        }
+    }
+
+    /// Batch 63: prune aged, irreversible batch history.
+    ///
+    /// What is NEVER pruned, by construction:
+    /// - unfinalized non-reverted batches (still challengeable:
+    ///   fraud-proof re-execution needs their transactions and
+    ///   `pre_batch_state`; exits wait on them);
+    /// - any batch inside its challenge window or inside the
+    ///   retention age gate past it (floor 7 days past challenge
+    ///   end, so earliest prune is creation + 14 days);
+    /// - pending / reverted-pending transactions (`batch_id == 0`),
+    ///   which encumber balances and must survive to re-batch;
+    /// - deposit/withdraw replay logs (separate batch-52 rule),
+    ///   live L2 state, deposits bookkeeping, `state_root`;
+    /// - two anchors: the newest batch overall and the newest
+    ///   finalized batch, so root linkage stays auditable from a
+    ///   retained finalized batch (the L3 watchdog auditor chains
+    ///   `prev_state_root` from the first retained batch) even if
+    ///   everything older is gone.
+    ///
+    /// A finalized batch is already irreversible in this code
+    /// (fraud proofs reject it, cascade-revert cannot cross it,
+    /// sequential finalization has passed it), and an aged
+    /// reverted batch's transactions already returned to pending,
+    /// so removing their records + batched transactions cannot
+    /// change balances, the state root, withdrawability, or any
+    /// future fraud verdict. Only a contiguous prefix is removed
+    /// (stop at the first ineligible batch), which is what makes
+    /// the single `pruned_through_batch_id` watermark exact.
+    ///
+    /// Runs only inside replicated batch-lifecycle ops
+    /// (create/finalize/validity/fraud) with the deterministic
+    /// execution clock, never on reads or restore, and the config
+    /// is bound into `config_hash`: every validator prunes
+    /// identically or fails the handshake. Returns batches pruned.
+    fn prune_history(
+        rollup: &mut Rollup,
+        cfg: RollupHistoryRetention,
+        now: u128,
+    ) -> usize {
+        if !cfg.enabled() || rollup.batches.is_empty() {
+            return 0;
+        }
+        let age_gate = cfg.age_gate_secs();
+        let newest_id = rollup.batches.last().map(|b| b.batch_id).unwrap_or(0);
+        let newest_finalized_id = rollup
+            .batches
+            .iter()
+            .filter(|b| b.finalized && !b.reverted)
+            .map(|b| b.batch_id)
+            .max()
+            .unwrap_or(0);
+
+        // Count how much of the prefix is eligible. A batch is
+        // prunable when it is irreversible, not an anchor, past
+        // the minimum age gate, and either past the (possibly
+        // longer) retention age or excess over the count cap.
+        // Anchors/ineligible stop the prefix either way, so the
+        // cap is a target, never a reason to prune young or
+        // challengeable history, and exceeding it never rejects
+        // new batches/exits.
+        let total = rollup.batches.len();
+        let mut prune_count = 0usize;
+        for batch in &rollup.batches {
+            let irreversible = batch.finalized || batch.reverted;
+            let past_min_age = now
+                >= batch
+                    .challenge_period_end
+                    .saturating_add(MIN_HISTORY_RETENTION_SECS as u128);
+            let past_retention_age = cfg.retention_secs > 0
+                && now >= batch.challenge_period_end.saturating_add(age_gate);
+            let cap_excess = cfg.max_retained_batches > 0
+                && (total - prune_count) > cfg.max_retained_batches as usize;
+            if !irreversible
+                || !past_min_age
+                || !(past_retention_age || cap_excess)
+                || batch.batch_id == newest_id
+                || batch.batch_id == newest_finalized_id
+            {
+                break;
+            }
+            prune_count += 1;
+        }
+        if prune_count == 0 {
+            return 0;
+        }
+        let watermark = rollup.batches[prune_count - 1].batch_id;
+        rollup.batches.drain(..prune_count);
+        rollup.pruned_through_batch_id = watermark;
+        // Batched transactions of pruned batches go with them;
+        // pending/reverted-pending (batch_id == 0) always stay.
+        rollup
+            .transactions
+            .retain(|tx| tx.batch_id == 0 || tx.batch_id > watermark);
+        prune_count
     }
 
     // Deploy new rollup (gates ZkRollup behind NUSA_ENABLE_EXPERIMENTAL_ZK)
@@ -471,6 +762,8 @@ impl RollupService {
             active: true,
             deposit_log: Vec::new(),
             withdraw_log: Vec::new(),
+            next_batch_id: 1,
+            pruned_through_batch_id: 0,
         };
 
         rollups.insert(rollup_id.clone(), rollup);
@@ -664,7 +957,10 @@ impl RollupService {
             ));
         };
 
-        let batch_id = rollup.batches.len() as u128 + 1;
+        // Batch 63: ids come from the persisted counter, never
+        // from the retained length, so pruned ids are never reused.
+        let batch_id = Self::last_batch_id(rollup) + 1;
+        rollup.next_batch_id = batch_id + 1;
         let current_time = Self::current_timestamp();
 
         for (&idx, executed_tx) in selected_indices.iter().zip(batch_txs.iter()) {
@@ -683,7 +979,7 @@ impl RollupService {
             proof: None,
             timestamp: current_time,
             finalized: false,
-            challenge_period_end: current_time + 604800, // 7 days
+            challenge_period_end: current_time + CHALLENGE_PERIOD_SECS,
             pre_batch_state: Some(pre_state.to_snapshot()),
             reverted: false,
         };
@@ -692,6 +988,7 @@ impl RollupService {
         rollup.batches.push(batch);
         rollup.state_root = committed_root;
         Self::prune_replay_logs(rollup);
+        Self::prune_history(rollup, self.history_retention, current_time);
 
         println!(
             "📦 Batch created: {} in rollup {} ({} txs)",
@@ -733,7 +1030,7 @@ impl RollupService {
             .batches
             .iter()
             .position(|b| b.batch_id == batch_id)
-            .ok_or("Batch not found")?;
+            .ok_or_else(|| Self::batch_lookup_error(rollup, batch_id))?;
 
         if rollup.batches[batch_idx].finalized {
             return Err("Batch already finalized".to_string());
@@ -821,6 +1118,11 @@ impl RollupService {
                 }
             }
             Self::prune_replay_logs(rollup);
+            Self::prune_history(
+                rollup,
+                self.history_retention,
+                Self::current_timestamp(),
+            );
             rollup.state_root = prev_state_root;
             l2_states.insert(rollup_id, working_restore);
             Ok("Fraud proven, batch reverted".to_string())
@@ -877,25 +1179,33 @@ impl RollupService {
                         batch_id
                     ));
                 }
-                let batch = rollup
-                    .batches
-                    .iter_mut()
-                    .find(|b| b.batch_id == batch_id)
-                    .ok_or("Batch not found")?;
+                {
+                    let lookup_err = Self::batch_lookup_error(rollup, batch_id);
+                    let batch = rollup
+                        .batches
+                        .iter_mut()
+                        .find(|b| b.batch_id == batch_id)
+                        .ok_or(lookup_err)?;
 
-                if batch.reverted {
-                    return Err("Batch was reverted".to_string());
+                    if batch.reverted {
+                        return Err("Batch was reverted".to_string());
+                    }
+                    if batch.finalized {
+                        return Err("Batch already finalized".to_string());
+                    }
+
+                    Self::verify_validity_proof(batch, &validity_proof)?;
+
+                    batch.proof = Some(validity_proof);
+                    batch.finalized = true;
                 }
-                if batch.finalized {
-                    return Err("Batch already finalized".to_string());
-                }
-
-                Self::verify_validity_proof(batch, &validity_proof)?;
-
-                batch.proof = Some(validity_proof);
-                batch.finalized = true;
 
                 println!("✅ Validity proof verified: Batch {} finalized", batch_id);
+                Self::prune_history(
+                    rollup,
+                    self.history_retention,
+                    Self::current_timestamp(),
+                );
 
                 Ok("Batch finalized instantly".to_string())
             }
@@ -925,47 +1235,54 @@ impl RollupService {
             ));
         }
 
-        let batch = rollup
-            .batches
-            .iter_mut()
-            .find(|b| b.batch_id == batch_id)
-            .ok_or("Batch not found")?;
-
-        if batch.reverted {
-            return Err("Batch was reverted".to_string());
-        }
-        if batch.finalized {
-            return Err("Already finalized".to_string());
-        }
-
         let current_time = Self::current_timestamp();
+        let msg = {
+            let lookup_err = Self::batch_lookup_error(rollup, batch_id);
+            let batch = rollup
+                .batches
+                .iter_mut()
+                .find(|b| b.batch_id == batch_id)
+                .ok_or(lookup_err)?;
 
-        match rollup.rollup_type {
-            RollupType::Optimistic => {
-                if current_time < batch.challenge_period_end {
-                    return Err("Challenge period not ended".to_string());
+            if batch.reverted {
+                return Err("Batch was reverted".to_string());
+            }
+            if batch.finalized {
+                return Err("Already finalized".to_string());
+            }
+
+            match rollup.rollup_type {
+                RollupType::Optimistic => {
+                    if current_time < batch.challenge_period_end {
+                        return Err("Challenge period not ended".to_string());
+                    }
+
+                    batch.finalized = true;
+
+                    println!("✅ Batch finalized: {} (challenge period ended)", batch_id);
+                    "Batch finalized after challenge period".to_string()
                 }
+                RollupType::ZkRollup => {
+                    if batch.proof.is_none() {
+                        return Err("No validity proof".to_string());
+                    }
 
-                batch.finalized = true;
+                    batch.finalized = true;
 
-                println!("✅ Batch finalized: {} (challenge period ended)", batch_id);
-                Ok("Batch finalized after challenge period".to_string())
-            }
-            RollupType::ZkRollup => {
-                if batch.proof.is_none() {
-                    return Err("No validity proof".to_string());
+                    println!("✅ Batch finalized: {} (validity proof)", batch_id);
+                    "Batch finalized with validity proof".to_string()
                 }
-
-                batch.finalized = true;
-
-                println!("✅ Batch finalized: {} (validity proof)", batch_id);
-                Ok("Batch finalized with validity proof".to_string())
+                RollupType::Sovereign => {
+                    batch.finalized = true;
+                    "Sovereign rollup batch finalized".to_string()
+                }
             }
-            RollupType::Sovereign => {
-                batch.finalized = true;
-                Ok("Sovereign rollup batch finalized".to_string())
-            }
-        }
+        };
+        // Batch 63: finalizing may make older batches prunable
+        // (the just-finalized batch itself is an anchor and inside
+        // the age gate, so it is never pruned by its own finalize).
+        Self::prune_history(rollup, self.history_retention, current_time);
+        Ok(msg)
     }
 
     // Bridge deposit L1 -> Rollup: debit `from` into the rollup escrow
@@ -1027,7 +1344,7 @@ impl RollupService {
         let tx_hash = {
             let mut rollups = self.rollups.lock().unwrap();
             if let Some(rollup) = rollups.get_mut(&rollup_id) {
-                let after_batch_id = rollup.batches.last().map(|b| b.batch_id).unwrap_or(0);
+                let after_batch_id = Self::last_batch_id(rollup);
                 rollup.deposit_log.push(RollupDepositEvent {
                     address: from.clone(),
                     amount,
@@ -1163,8 +1480,7 @@ impl RollupService {
             {
                 let mut rollups = self.rollups.lock().unwrap();
                 if let Some(rollup) = rollups.get_mut(&rollup_id) {
-                    let after_batch_id =
-                        rollup.batches.last().map(|b| b.batch_id).unwrap_or(0);
+                    let after_batch_id = Self::last_batch_id(rollup);
                     rollup.withdraw_log.push(RollupWithdrawEvent {
                         address: to.clone(),
                         amount,
@@ -1268,7 +1584,7 @@ impl RollupService {
             .iter()
             .find(|b| b.batch_id == batch_id)
             .cloned()
-            .ok_or("Batch not found".to_string())
+            .ok_or_else(|| Self::batch_lookup_error(rollup, batch_id))
     }
 
     // Get stats
@@ -1279,7 +1595,16 @@ impl RollupService {
         let total_tx = self.total_transactions.lock().unwrap();
 
         let active_rollups = rollups.values().filter(|r| r.active).count() as u128;
-        let total_batches: u128 = rollups.values().map(|r| r.batches.len() as u128).sum();
+        // Batch 63: total_batches is the lifetime count (retained
+        // + pruned, identical to the old retained count when
+        // retention is off); retained/pruned split out explicitly.
+        let retained_batches: u128 =
+            rollups.values().map(|r| r.batches.len() as u128).sum();
+        let pruned_batches: u128 = rollups
+            .values()
+            .map(|r| r.pruned_through_batch_id)
+            .sum();
+        let total_batches = retained_batches + pruned_batches;
         let total_deposits: u128 = deposits
             .values()
             .flat_map(|per_addr| per_addr.values())
@@ -1290,6 +1615,8 @@ impl RollupService {
         stats.insert("active_rollups".to_string(), active_rollups);
         stats.insert("total_transactions".to_string(), *total_tx);
         stats.insert("total_batches".to_string(), total_batches);
+        stats.insert("retained_batches".to_string(), retained_batches);
+        stats.insert("pruned_batches".to_string(), pruned_batches);
         stats.insert("total_deposits".to_string(), total_deposits);
 
         stats
@@ -2623,6 +2950,308 @@ mod tests {
         svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
         assert_eq!(svc.get_l2_balance(&rid, "alice"), 0);
         assert_eq!(svc.get_l2_balance(&rid, "bob"), 200);
+    }
+
+    // ---- Batch 63: history retention ----
+
+    #[test]
+    fn batch63_retention_resolvers_default_off_clamp_and_fail_closed() {
+        // Default OFF: unset/empty/invalid/negative/zero never prune.
+        for raw in [None, Some(""), Some("  "), Some("abc"), Some("-5"), Some("0"), Some("1.5")] {
+            assert_eq!(resolve_rollup_history_retention_secs(raw), 0, "{raw:?}");
+            assert_eq!(resolve_rollup_history_max_retained_batches(raw), 0, "{raw:?}");
+        }
+        // Positive retention clamps UP to the 7-day floor (never
+        // into the challenge window) and down to the ceiling.
+        assert_eq!(resolve_rollup_history_retention_secs(Some("1")), MIN_HISTORY_RETENTION_SECS);
+        assert_eq!(
+            resolve_rollup_history_retention_secs(Some("2592000")),
+            2_592_000
+        );
+        assert_eq!(
+            resolve_rollup_history_retention_secs(Some("999999999999")),
+            MAX_HISTORY_RETENTION_SECS
+        );
+        assert_eq!(resolve_rollup_history_max_retained_batches(Some("1000")), 1000);
+        assert_eq!(
+            resolve_rollup_history_max_retained_batches(Some("999999999999")),
+            MAX_HISTORY_RETAINED_BATCHES
+        );
+    }
+
+    fn batch63_rollup(batches: Vec<RollupBatch>) -> Rollup {
+        let next = batches.last().map(|b| b.batch_id + 1).unwrap_or(1);
+        Rollup {
+            rollup_id: "rollup_1".into(),
+            rollup_type: RollupType::Optimistic,
+            name: "r".into(),
+            operator: "seq".into(),
+            state_root: "root_latest".into(),
+            transactions: batches
+                .iter()
+                .map(|b| RollupTransaction {
+                    tx_hash: format!("tx_b{}", b.batch_id),
+                    from: "alice".into(),
+                    to: "bob".into(),
+                    value: 1,
+                    data: vec![7u8; 16],
+                    batch_id: b.batch_id,
+                    execution_output: None,
+                    fuel_consumed: 0,
+                    reverted_pending: false,
+                })
+                .collect(),
+            batches,
+            active: true,
+            deposit_log: vec![],
+            withdraw_log: vec![],
+            next_batch_id: next,
+            pruned_through_batch_id: 0,
+        }
+    }
+
+    fn batch63_batch(id: u128, finalized: bool, reverted: bool, challenge_end: u128) -> RollupBatch {
+        RollupBatch {
+            batch_id: id,
+            tx_count: 1,
+            prev_state_root: format!("root{}", id - 1),
+            state_root: format!("root{}", id),
+            proof: None,
+            timestamp: challenge_end.saturating_sub(CHALLENGE_PERIOD_SECS),
+            finalized,
+            challenge_period_end: challenge_end,
+            pre_batch_state: Some(L2State::default().to_snapshot()),
+            reverted,
+        }
+    }
+
+    #[test]
+    fn batch63_prune_only_aged_irreversible_prefix_keeps_anchors_and_pending() {
+        let now = 10_000_000u128;
+        let aged_end = now - MIN_HISTORY_RETENTION_SECS as u128; // exactly at gate
+        let cfg = RollupHistoryRetention {
+            retention_secs: MIN_HISTORY_RETENTION_SECS,
+            max_retained_batches: 0,
+        };
+        // 1,2 finalized+aged; 3 unfinalized (challengeable) blocks
+        // the prefix; 4 finalized+aged behind it must also stay.
+        let mut r = batch63_rollup(vec![
+            batch63_batch(1, true, false, aged_end),
+            batch63_batch(2, true, false, aged_end),
+            batch63_batch(3, false, false, aged_end),
+            batch63_batch(4, true, false, aged_end),
+        ]);
+        // Pending + reverted-pending txs are never pruned.
+        r.transactions.push(RollupTransaction {
+            tx_hash: "tx_pending".into(),
+            from: "alice".into(),
+            to: "bob".into(),
+            value: 5,
+            data: vec![],
+            batch_id: 0,
+            execution_output: None,
+            fuel_consumed: 0,
+            reverted_pending: true,
+        });
+        let root_before = r.state_root.clone();
+        assert_eq!(RollupService::prune_history(&mut r, cfg, now), 2);
+        assert_eq!(r.pruned_through_batch_id, 2);
+        assert_eq!(
+            r.batches.iter().map(|b| b.batch_id).collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert_eq!(r.state_root, root_before, "prune must not move the root");
+        assert!(r.transactions.iter().any(|t| t.tx_hash == "tx_pending"));
+        assert!(!r.transactions.iter().any(|t| t.batch_id == 1 || t.batch_id == 2));
+        assert!(r.transactions.iter().any(|t| t.batch_id == 3));
+
+        // Inside challenge window / inside retention age: nothing.
+        let mut young = batch63_rollup(vec![
+            batch63_batch(1, true, false, now), // challenge just ended
+            batch63_batch(2, true, false, now - MIN_HISTORY_RETENTION_SECS as u128 + 1),
+            batch63_batch(3, true, false, aged_end),
+        ]);
+        assert_eq!(RollupService::prune_history(&mut young, cfg, now), 0);
+        assert_eq!(young.batches.len(), 3);
+
+        // Anchors: newest + newest-finalized survive even when
+        // everything is aged; an aged reverted batch prunes but
+        // its re-pended tx (batch_id 0) stays.
+        let mut anchored = batch63_rollup(vec![
+            batch63_batch(1, true, false, aged_end),
+            batch63_batch(2, false, true, aged_end),
+            batch63_batch(3, true, false, aged_end),
+        ]);
+        anchored.transactions[1].batch_id = 0; // re-pended by revert
+        anchored.transactions[1].reverted_pending = true;
+        assert_eq!(RollupService::prune_history(&mut anchored, cfg, now), 2);
+        assert_eq!(
+            anchored.batches.iter().map(|b| b.batch_id).collect::<Vec<_>>(),
+            vec![3],
+            "newest-finalized anchor retained"
+        );
+        assert!(anchored.transactions.iter().any(|t| t.tx_hash == "tx_b2" && t.batch_id == 0));
+
+        // Retention OFF: never prunes, however old.
+        let mut off = batch63_rollup(vec![
+            batch63_batch(1, true, false, 0),
+            batch63_batch(2, true, false, 0),
+            batch63_batch(3, true, false, 0),
+        ]);
+        assert_eq!(
+            RollupService::prune_history(
+                &mut off,
+                RollupHistoryRetention { retention_secs: 0, max_retained_batches: 0 },
+                now
+            ),
+            0
+        );
+        assert_eq!(off.batches.len(), 3);
+    }
+
+    #[test]
+    fn batch63_count_cap_prunes_aged_excess_never_young_or_challengeable() {
+        let now = 10_000_000u128;
+        let aged_end = now - MIN_HISTORY_RETENTION_SECS as u128;
+        let cap = RollupHistoryRetention { retention_secs: 0, max_retained_batches: 2 };
+        let mut r = batch63_rollup(vec![
+            batch63_batch(1, true, false, aged_end),
+            batch63_batch(2, true, false, aged_end),
+            batch63_batch(3, true, false, aged_end),
+            batch63_batch(4, false, false, now + CHALLENGE_PERIOD_SECS),
+        ]);
+        // Cap 2: prune 1,2 (aged excess); 3 is newest-finalized
+        // anchor, 4 is newest/challengeable.
+        assert_eq!(RollupService::prune_history(&mut r, cap, now), 2);
+        assert_eq!(r.batches.len(), 2);
+
+        // Cap exceeded by young/challengeable history: tolerated,
+        // nothing pruned (and create_batch is never rejected).
+        let mut young = batch63_rollup(vec![
+            batch63_batch(1, true, false, now),
+            batch63_batch(2, false, false, now + CHALLENGE_PERIOD_SECS),
+            batch63_batch(3, false, false, now + CHALLENGE_PERIOD_SECS),
+        ]);
+        assert_eq!(RollupService::prune_history(&mut young, cap, now), 0);
+        assert_eq!(young.batches.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn batch63_prune_then_fraud_revert_withdraw_and_id_continuity() {
+        let (state, svc, rid) = gate3_setup().await;
+        let svc = svc.with_history_retention(RollupHistoryRetention {
+            retention_secs: MIN_HISTORY_RETENTION_SECS,
+            max_retained_batches: 0,
+        });
+        // Batch 1 honest, finalized after challenge, Bob exits.
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
+            .unwrap();
+        let b1 = svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
+        let mut snap = svc.snapshot();
+        snap["rollups"][&rid]["batches"][0]["challenge_period_end"] = serde_json::json!(0);
+        svc.restore(snap).unwrap();
+        svc.finalize_batch(rid.clone(), b1, Some("seq")).unwrap();
+        // b1 is the newest-finalized anchor: not pruned by its own finalize.
+        assert_eq!(svc.get_rollup(rid.clone()).unwrap().pruned_through_batch_id, 0);
+        svc.bridge_withdraw(rid.clone(), "bob".into(), 100).await.unwrap();
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 900);
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 0);
+
+        // Batch 2 honest + aged + finalized: finalizing it makes
+        // b1 prunable (b2 becomes the anchor) and prunes b1.
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 50, vec![])
+            .unwrap();
+        let b2 = svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
+        let mut snap = svc.snapshot();
+        snap["rollups"][&rid]["batches"][1]["challenge_period_end"] = serde_json::json!(0);
+        svc.restore(snap).unwrap();
+        svc.finalize_batch(rid.clone(), b2, Some("seq")).unwrap();
+        let r = svc.get_rollup(rid.clone()).unwrap();
+        assert_eq!(r.pruned_through_batch_id, 1);
+        assert_eq!(r.batches.len(), 1);
+        assert_eq!(r.batches[0].batch_id, 2);
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 850);
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 50);
+        // Pruned vs never-existing are distinguished.
+        assert!(svc.get_batch(rid.clone(), 1).unwrap_err().starts_with("410:"));
+        assert_eq!(svc.get_batch(rid.clone(), 99).unwrap_err(), "Batch not found");
+        assert!(svc
+            .submit_fraud_proof(rid.clone(), 1, b"late".to_vec())
+            .unwrap_err()
+            .starts_with("410:"));
+        assert_eq!(svc.get_stats()["total_batches"], 2);
+        assert_eq!(svc.get_stats()["retained_batches"], 1);
+        assert_eq!(svc.get_stats()["pruned_batches"], 1);
+
+        // Snapshot/restore after prune is consistent (watermark +
+        // counter survive a restart into a fresh service).
+        let restored = RollupService::new(state.clone());
+        restored.restore(svc.snapshot()).unwrap();
+        assert_eq!(restored.get_rollup(rid.clone()).unwrap().pruned_through_batch_id, 1);
+        assert!(restored.get_batch(rid.clone(), 1).unwrap_err().starts_with("410:"));
+
+        // Batch 3 fake root; fraud-revert still exact after b1 was
+        // pruned, and Bob's already-paid b1-era withdrawal (100)
+        // does not resurrect: he holds only his b2 50.
+        let root_before_b3 = svc.get_rollup(rid.clone()).unwrap().state_root;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 25, vec![])
+            .unwrap();
+        let b3 = svc.create_batch(rid.clone(), 1, "fake_root".into(), Some("seq")).unwrap();
+        assert_eq!(b3, 3);
+        svc.submit_fraud_proof(rid.clone(), b3, b"proof".to_vec()).unwrap();
+        assert_eq!(svc.get_rollup(rid.clone()).unwrap().state_root, root_before_b3);
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 850);
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 50);
+        assert!(svc.bridge_withdraw(rid.clone(), "bob".into(), 51).await.is_err());
+        svc.bridge_withdraw(rid.clone(), "bob".into(), 50).await.unwrap();
+        // Alice's re-pended 25 encumbers her: 825 exits, 826 cannot.
+        assert!(svc.bridge_withdraw(rid.clone(), "alice".into(), 826).await.is_err());
+        svc.bridge_withdraw(rid.clone(), "alice".into(), 825).await.unwrap();
+
+        // Next batch id continues at 4, never reusing pruned 1.
+        let b4 = svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
+        assert_eq!(b4, 4);
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 25);
+    }
+
+    #[tokio::test]
+    async fn batch63_restore_rejects_inconsistent_pruned_history_and_derives_legacy() {
+        let (_state, svc, rid) = gate3_setup().await;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 10, vec![])
+            .unwrap();
+        svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
+        let good = svc.snapshot();
+
+        // Legacy snapshot without the batch-63 counters: derives
+        // next_batch_id, next batch continues at 2.
+        let mut legacy = good.clone();
+        legacy["rollups"][&rid].as_object_mut().unwrap().remove("next_batch_id");
+        legacy["rollups"][&rid]
+            .as_object_mut()
+            .unwrap()
+            .remove("pruned_through_batch_id");
+        let svc2 = RollupService::new(Arc::new(WorldState::new_in_memory()));
+        svc2.restore(legacy).unwrap();
+        assert_eq!(svc2.get_rollup(rid.clone()).unwrap().next_batch_id, 2);
+
+        // Tx referencing a pruned batch: rejected, state untouched.
+        let mut bad = good.clone();
+        bad["rollups"][&rid]["pruned_through_batch_id"] = serde_json::json!(1);
+        bad["rollups"][&rid]["batches"] = serde_json::json!([]);
+        // (the batched tx still references batch 1)
+        assert!(svc.restore(bad).unwrap_err().contains("pruned/nonexistent"));
+        assert_eq!(svc.get_rollup(rid.clone()).unwrap().batches.len(), 1);
+
+        // Retained batch at/below the watermark: rejected.
+        let mut bad2 = good.clone();
+        bad2["rollups"][&rid]["pruned_through_batch_id"] = serde_json::json!(1);
+        assert!(svc.restore(bad2).is_err());
+
+        // next_batch_id that would reuse an id: rejected.
+        let mut bad3 = good.clone();
+        bad3["rollups"][&rid]["next_batch_id"] = serde_json::json!(1);
+        assert!(svc.restore(bad3).unwrap_err().contains("reuse"));
+        assert_eq!(svc.get_rollup(rid.clone()).unwrap().next_batch_id, 2);
     }
 
     /// Regression: GET /rollups/stats must reach the stats handler, not

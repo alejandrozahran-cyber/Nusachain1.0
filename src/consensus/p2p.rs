@@ -699,6 +699,14 @@ impl ConsensusConfig {
         material.push_str(&format!("governance_min_proposer_balance={}\n", crate::rpc::governance::resolve_min_proposer_balance(get("GOVERNANCE_MIN_PROPOSER_BALANCE").as_deref(), production)));
         material.push_str(&format!("oracle_deviation_min_observations={}\n", crate::rpc::oracle::resolve_deviation_min_observations(get("ORACLE_DEVIATION_MIN_OBSERVATIONS").as_deref())));
         material.push_str(&format!("oracle_crash_band_pct_bits={:016x}\n", crate::rpc::oracle::resolve_crash_band_pct(get("ORACLE_CRASH_BAND_PCT").as_deref(), oracle_max_deviation_pct).to_bits()));
+        // Batch 63: rollup history retention prunes replicated
+        // module state (state-hash input), so the resolved values
+        // are bound here via the exact resolvers the rollup
+        // service uses; a validator pruning differently fails the
+        // handshake instead of diverging state. Defaults (off)
+        // normalize identically whether unset, invalid or "0".
+        material.push_str(&format!("rollup_history_retention_secs={}\n", crate::rpc::rollups::resolve_rollup_history_retention_secs(get("ROLLUP_HISTORY_RETENTION_SECS").as_deref())));
+        material.push_str(&format!("rollup_history_max_retained_batches={}\n", crate::rpc::rollups::resolve_rollup_history_max_retained_batches(get("ROLLUP_HISTORY_MAX_RETAINED_BATCHES").as_deref())));
         use sha2::{Digest, Sha256};
         format!("0x{:x}", Sha256::digest(material.as_bytes()))
     }
@@ -4790,6 +4798,10 @@ mod wave2_p0_regression_tests {
             ("GOVERNANCE_MIN_PROPOSER_BALANCE", "2000000000000"),
             ("ORACLE_DEVIATION_MIN_OBSERVATIONS", "3"),
             ("ORACLE_CRASH_BAND_PCT", "2"),
+            // Batch 63: rollup history retention (resolved values;
+            // "1" clamps up to the 7-day floor, still != off).
+            ("ROLLUP_HISTORY_RETENTION_SECS", "1"),
+            ("ROLLUP_HISTORY_MAX_RETAINED_BATCHES", "1000"),
         ] {
             let env = |key: &str| -> Option<String> {
                 if key == k { Some(v.to_string()) } else { None }

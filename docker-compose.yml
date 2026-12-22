@@ -47,6 +47,10 @@ services:
       VALIDATORS: "${VALIDATORS:-}"
       OPERATOR_ADDRESSES: "${OPERATOR_ADDRESSES:-}"
       ORACLE_ADDRESSES: "${ORACLE_ADDRESSES:-}"
+      # Batch 63 rollup history retention (default off; consensus
+      # config-hash bound, identical on every validator).
+      ROLLUP_HISTORY_RETENTION_SECS: "${ROLLUP_HISTORY_RETENTION_SECS:-}"
+      ROLLUP_HISTORY_MAX_RETAINED_BATCHES: "${ROLLUP_HISTORY_MAX_RETAINED_BATCHES:-}"
       NUSA_PRODUCTION: "${NUSA_PRODUCTION:-}"
       NUSA_CHAIN_ID: "${NUSA_CHAIN_ID:-1313376900}"
     ports:
