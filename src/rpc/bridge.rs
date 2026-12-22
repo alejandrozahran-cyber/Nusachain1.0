@@ -1242,6 +1242,25 @@ impl BridgeService {
     /// Restore a snapshot produced by `snapshot`, fully replacing all
     /// internal state. Parses and validates everything before touching
     /// live state, so a bad snapshot leaves the service unchanged.
+    ///
+    /// Batch 64 restore invariants. Internal coherence: every
+    /// locked/wrapped entry points at a real transaction in the
+    /// matching status (Locked = full amount locked, no wrapped;
+    /// Minted = wrapped issued, 0 < locked <= amount, native token;
+    /// Completed/other = no locked, no wrapped), claim ids are
+    /// non-empty and unique (replay set), withdrawals/outflow name
+    /// only canonical assets with live-path shapes, and the
+    /// committee list is non-empty/unique with a sane threshold.
+    /// Cross-ledger (data IS available at every production restore
+    /// point: boot and rollback restore the token registry before
+    /// the bridge and account balances are already final/rolled
+    /// back): total locked native must be covered by the escrow
+    /// balance, WNUSA outstanding must equal minted backing (a
+    /// minted bookkeeping entry without the WNUSA token is
+    /// phantom), and each canonical asset's circulating supply
+    /// must not exceed net deposits-minus-withdrawals recorded
+    /// here. A snapshot violating any of these could otherwise
+    /// unlock/mint against backing that does not exist.
     pub async fn restore(&self, v: serde_json::Value) -> Result<(), String> {
         let snap: BridgeSnapshot =
             serde_json::from_value(v).map_err(|e| format!("Invalid bridge snapshot: {}", e))?;
@@ -1249,38 +1268,317 @@ impl BridgeService {
             return Err(format!("Unsupported bridge snapshot version: {}", snap.v));
         }
         let mut locked_assets = HashMap::with_capacity(snap.locked_assets.len());
-        for (tx_id, amount) in snap.locked_assets {
+        for (tx_id, amount) in &snap.locked_assets {
             let amount: u128 = amount
                 .parse()
                 .map_err(|_| format!("Invalid locked amount for tx {}", tx_id))?;
-            locked_assets.insert(tx_id, amount);
+            locked_assets.insert(tx_id.clone(), amount);
         }
         let total_volume: u128 = snap
             .total_volume
             .parse()
             .map_err(|_| "Invalid total_volume in bridge snapshot".to_string())?;
         let mut outflow = HashMap::with_capacity(snap.outflow.len());
-        for (asset, entry) in snap.outflow {
+        for (asset, entry) in &snap.outflow {
+            if asset != "NUSA" && canonical_asset(asset).is_none() {
+                return Err(format!(
+                    "bridge snapshot outflow for unknown asset {:?}",
+                    asset
+                ));
+            }
             let amount: u128 = entry
                 .amount
                 .parse()
                 .map_err(|_| format!("Invalid outflow amount for asset {}", asset))?;
-            outflow.insert(asset, OutflowWindow { day: entry.day, amount });
+            outflow.insert(asset.clone(), OutflowWindow { day: entry.day, amount });
+        }
+
+        // Committee sanity (authorization itself comes from env
+        // operators/validators, never from this list; a corrupt
+        // list is still rejected rather than silently installed).
+        if snap.validators.is_empty()
+            || snap.min_validators == 0
+            || snap.min_validators > snap.validators.len()
+        {
+            return Err("bridge snapshot committee/min_validators invalid".to_string());
+        }
+        let mut seen_validators = std::collections::HashSet::new();
+        for validator in &snap.validators {
+            if validator.trim().is_empty() || !seen_validators.insert(validator) {
+                return Err("bridge snapshot validators empty/duplicate".to_string());
+            }
+        }
+        // Replay set: empty or duplicated claim ids are corrupt
+        // (live verify_claim rejects empty; insertion is a set).
+        let mut processed_claims = std::collections::HashSet::new();
+        for claim_id in &snap.processed_claims {
+            if claim_id.trim().is_empty() || !processed_claims.insert(claim_id.clone()) {
+                return Err("bridge snapshot processed_claims empty/duplicate".to_string());
+            }
+        }
+
+        // Transaction / locked / wrapped coherence.
+        let mut locked_total: u128 = 0;
+        let mut volume_floor: u128 = 0;
+        for (tx_id, tx) in &snap.transactions {
+            if tx.id != *tx_id || tx.from_address.is_empty() || tx.to_address.is_empty() {
+                return Err(format!(
+                    "bridge snapshot transaction {} id/address mismatch",
+                    tx_id
+                ));
+            }
+            let amount: u128 = tx
+                .amount
+                .parse()
+                .map_err(|_| format!("bridge snapshot tx {} invalid amount", tx_id))?;
+            if amount == 0 {
+                return Err(format!("bridge snapshot tx {} zero amount", tx_id));
+            }
+            tx.fee
+                .parse::<u128>()
+                .map_err(|_| format!("bridge snapshot tx {} invalid fee", tx_id))?;
+            let locked = locked_assets.get(tx_id).copied();
+            let wrapped = snap.wrapped_tokens.get(tx_id);
+            match tx.status {
+                BridgeStatus::Locked => {
+                    if locked != Some(amount) || wrapped.is_some() {
+                        return Err(format!(
+                            "bridge snapshot locked tx {} locked/wrapped incoherent",
+                            tx_id
+                        ));
+                    }
+                    volume_floor = volume_floor
+                        .checked_add(amount)
+                        .ok_or("bridge snapshot volume overflow")?;
+                }
+                BridgeStatus::Minted => {
+                    if !tx.token.eq_ignore_ascii_case("NUSA")
+                        || wrapped.map(|w| w.is_empty()).unwrap_or(true)
+                        || locked.map(|l| l == 0 || l > amount).unwrap_or(true)
+                    {
+                        return Err(format!(
+                            "bridge snapshot minted tx {} locked/wrapped incoherent",
+                            tx_id
+                        ));
+                    }
+                    volume_floor = volume_floor
+                        .checked_add(amount)
+                        .ok_or("bridge snapshot volume overflow")?;
+                }
+                _ => {
+                    if locked.is_some() || wrapped.is_some() {
+                        return Err(format!(
+                            "bridge snapshot tx {} not locked/minted but carries locked/wrapped entry",
+                            tx_id
+                        ));
+                    }
+                }
+            }
+            if let Some(l) = locked {
+                locked_total = locked_total
+                    .checked_add(l)
+                    .ok_or("bridge snapshot locked total overflow")?;
+            }
+        }
+        for tx_id in locked_assets.keys() {
+            if !snap.transactions.contains_key(tx_id) {
+                return Err(format!(
+                    "bridge snapshot locked_assets for unknown tx {}",
+                    tx_id
+                ));
+            }
+        }
+        for tx_id in snap.wrapped_tokens.keys() {
+            if !snap.transactions.contains_key(tx_id) {
+                return Err(format!(
+                    "bridge snapshot wrapped_tokens for unknown tx {}",
+                    tx_id
+                ));
+            }
+        }
+        if total_volume < volume_floor {
+            return Err(format!(
+                "bridge snapshot total_volume {} below locked/minted volume {}",
+                total_volume, volume_floor
+            ));
+        }
+
+        // Withdrawals: live-path shape only.
+        for (id, w) in &snap.withdrawals {
+            let amount: u128 = w
+                .amount
+                .parse()
+                .map_err(|_| format!("bridge snapshot withdrawal {} invalid amount", id))?;
+            if w.id != *id
+                || id.trim().is_empty()
+                || id.len() > 128
+                || canonical_asset(&w.asset).map(|a| a.symbol) != Some(w.asset.as_str())
+                || amount == 0
+                || w.from_address.is_empty()
+                || is_system_address(&w.from_address)
+                || !is_evm_address(&w.evm_recipient)
+                || w.destination_chain.is_empty()
+                || w.status != "pending"
+            {
+                return Err(format!(
+                    "bridge snapshot withdrawal {} incoherent",
+                    id
+                ));
+            }
+        }
+
+        // Cross-ledger escrow/backing checks (see doc comment).
+        let escrow_balance = self
+            .state
+            .try_get_balance(BRIDGE_ESCROW)
+            .await?
+            .unwrap_or(0);
+        if locked_total > escrow_balance {
+            return Err(format!(
+                "bridge snapshot locked total {} exceeds escrow balance {} (phantom lock rejected)",
+                locked_total, escrow_balance
+            ));
+        }
+        let candidate = BridgeData {
+            transactions: snap.transactions.clone(),
+            processed_claims: processed_claims.clone(),
+            locked_assets: locked_assets.clone(),
+            wrapped_tokens: snap.wrapped_tokens.clone(),
+            validators: snap.validators.clone(),
+            min_validators: snap.min_validators,
+            total_volume,
+            outflow: outflow.clone(),
+            withdrawals: snap.withdrawals.clone(),
+        };
+        let backing = Self::wrapped_backing(&candidate)?;
+        match self
+            .wrapped_token_supply(WRAPPED_NATIVE_SYMBOL)
+            .await?
+        {
+            Some((decimals, supply)) => {
+                if decimals != NATIVE_DECIMALS || supply != wrapped_native_cap() {
+                    return Err(format!(
+                        "bridge restore: {} token decimals/supply {}/{} != canonical {}/{}",
+                        WRAPPED_NATIVE_SYMBOL,
+                        decimals,
+                        supply,
+                        NATIVE_DECIMALS,
+                        wrapped_native_cap()
+                    ));
+                }
+                let outstanding = self.wrapped_native_outstanding().await?;
+                if outstanding != backing {
+                    return Err(format!(
+                        "bridge snapshot WNUSA outstanding {} != locked backing {} (phantom mint rejected)",
+                        outstanding, backing
+                    ));
+                }
+            }
+            None => {
+                if backing != 0 {
+                    return Err(format!(
+                        "bridge snapshot minted backing {} but {} token does not exist (phantom mint rejected)",
+                        backing, WRAPPED_NATIVE_SYMBOL
+                    ));
+                }
+            }
+        }
+        for asset in CANONICAL_ASSETS.iter() {
+            let cap = WRAPPED_SUPPLY_CAP_WHOLE
+                .checked_mul(10u128.pow(asset.decimals as u32))
+                .ok_or("wrapped supply cap overflow")?;
+            let mut net: i128 = 0;
+            for tx in snap.transactions.values() {
+                if matches!(tx.status, BridgeStatus::Completed)
+                    && tx.token.eq_ignore_ascii_case(asset.symbol)
+                {
+                    let amount: u128 = tx.amount.parse().unwrap_or(0);
+                    net = net
+                        .checked_add(i128::try_from(amount).map_err(|_| {
+                            "bridge snapshot deposit amount overflow".to_string()
+                        })?)
+                        .ok_or("bridge snapshot net deposit overflow")?;
+                }
+            }
+            for w in snap.withdrawals.values() {
+                if w.asset == asset.symbol {
+                    let amount: u128 = w.amount.parse().unwrap_or(0);
+                    net = net
+                        .checked_sub(i128::try_from(amount).map_err(|_| {
+                            "bridge snapshot withdrawal amount overflow".to_string()
+                        })?)
+                        .ok_or("bridge snapshot net deposit overflow")?;
+                }
+            }
+            if net < 0 {
+                return Err(format!(
+                    "bridge snapshot {} withdrawals exceed deposits",
+                    asset.symbol
+                ));
+            }
+            match self.wrapped_token_supply(asset.symbol).await? {
+                Some((decimals, supply)) => {
+                    if decimals != asset.decimals || supply != cap {
+                        return Err(format!(
+                            "bridge restore: {} token decimals/supply {}/{} != canonical {}/{}",
+                            asset.symbol, decimals, supply, asset.decimals, cap
+                        ));
+                    }
+                    let reserve = self
+                        .tokens
+                        .erc20_balance_amount(
+                            &format!("0xTOKEN_{}", asset.symbol),
+                            &wrapped_reserve_account(asset.symbol),
+                        )
+                        .await?;
+                    let circulating = cap.checked_sub(reserve).ok_or_else(|| {
+                        format!("bridge restore: {} reserve exceeds cap", asset.symbol)
+                    })?;
+                    if i128::try_from(circulating).unwrap_or(i128::MAX) > net {
+                        return Err(format!(
+                            "bridge snapshot {} circulating {} exceeds net recorded deposits {} (phantom mint rejected)",
+                            asset.symbol, circulating, net
+                        ));
+                    }
+                }
+                None => {
+                    if net != 0 {
+                        return Err(format!(
+                            "bridge snapshot {} net deposits {} but token does not exist",
+                            asset.symbol, net
+                        ));
+                    }
+                }
+            }
         }
 
         let mut data = self.data.write().await;
-        *data = BridgeData {
-            transactions: snap.transactions,
-            processed_claims: snap.processed_claims.into_iter().collect(),
-            locked_assets,
-            wrapped_tokens: snap.wrapped_tokens,
-            validators: snap.validators,
-            min_validators: snap.min_validators,
-            total_volume,
-            outflow,
-            withdrawals: snap.withdrawals,
-        };
+        *data = candidate;
         Ok(())
+    }
+
+    /// `(decimals, total_supply)` of a wrapped token in the shared
+    /// registry, or `None` when it has not been created yet.
+    async fn wrapped_token_supply(
+        &self,
+        symbol: &str,
+    ) -> Result<Option<(u8, u128)>, String> {
+        if self.tokens.resolve_erc20(symbol).await.is_err() {
+            return Ok(None);
+        }
+        let decimals = self.tokens.token_decimals(symbol).await?;
+        let listed = self.tokens.list_erc20_tokens().await?;
+        let supply = listed["tokens"]
+            .as_array()
+            .and_then(|tokens| {
+                tokens
+                    .iter()
+                    .find(|t| t["symbol"].as_str() == Some(symbol))
+            })
+            .and_then(|t| t["total_supply"].as_str())
+            .and_then(|s| s.parse::<u128>().ok())
+            .ok_or_else(|| format!("wrapped token {} supply not found", symbol))?;
+        Ok(Some((decimals, supply)))
     }
 
 
@@ -2799,9 +3097,13 @@ mod tests {
         // survives restart).
         assert_eq!(snap["processed_claims"][0], "claim-snap");
 
-        let other_state = Arc::new(WorldState::new_in_memory());
-        other_state.set_balance("carol", 50).await;
-        let restored = BridgeService::new(other_state.clone());
+        // Batch 64: restore cross-checks escrow + WNUSA backing,
+        // so the target must share the ledger the snapshot was
+        // taken against (as boot/rollback restore order
+        // guarantees), not a fresh mismatched one.
+        state.set_balance("carol", 50).await;
+        let restored =
+            BridgeService::with_deps(state.clone(), bridge.tokens.clone(), None);
         restored.lock_assets(lock_req("tx-other", "carol", 50)).await.unwrap();
         restored.restore(snap).await.unwrap();
 
@@ -2817,6 +3119,86 @@ mod tests {
             .await
             .is_err());
         assert_eq!(restored.get_stats().await.total_transactions, 1);
+    }
+
+    /// Batch 64: phantom bridge snapshots are rejected before live
+    /// state is touched — locked total above escrow, minted
+    /// backing without WNUSA outstanding, wrapped/locked entries
+    /// pointing at unknown or wrong-status transactions, replay
+    /// set corruption, committee corruption — while the valid
+    /// snapshot restores and a later lock/mint cannot collide
+    /// with restored ids/claims.
+    #[tokio::test]
+    async fn batch64_restore_rejects_phantom_bridge_state() {
+        setup_env();
+        let state = Arc::new(WorldState::new_in_memory());
+        state.set_balance("alice", 1_000).await;
+        let bridge = BridgeService::new(state.clone());
+        bridge.lock_assets(lock_req("tx1", "alice", 400)).await.unwrap();
+        bridge
+            .mint_wrapped(MintWrappedRequest {
+                tx_id: "tx1".to_string(),
+                to_chain: Chain::Ethereum,
+                to_address: "0xdest".to_string(),
+                amount: "400".to_string(),
+                operator: Some(addr(11)),
+                claim_id: Some("claim-64".to_string()),
+                source_chain: Some("NUSA".to_string()),
+                signatures: claim_sigs("mint", "tx1", "claim-64", "0xdest", 400, "NUSA"),
+                light_client: None,
+            })
+            .await
+            .unwrap();
+        let snap = bridge.snapshot().await;
+        let before = snap.clone();
+
+        // Phantom lock: inflate locked amount + tx amount together
+        // (internally coherent, but escrow only holds 400).
+        let mut bad = snap.clone();
+        bad["locked_assets"]["tx1"] = serde_json::json!("900");
+        bad["transactions"]["tx1"]["amount"] = serde_json::json!("900");
+        bad["total_volume"] = serde_json::json!("900");
+        assert!(bridge.restore(bad).await.is_err());
+        // Phantom mint: backing shrinks below WNUSA outstanding.
+        let mut bad = snap.clone();
+        bad["locked_assets"]["tx1"] = serde_json::json!("100");
+        assert!(bridge.restore(bad).await.is_err());
+        // Wrapped entry for a nonexistent transaction.
+        let mut bad = snap.clone();
+        bad["wrapped_tokens"]["tx-ghost"] = serde_json::json!("wEthereum-tx-ghost");
+        bad["locked_assets"]["tx-ghost"] = serde_json::json!("1");
+        assert!(bridge.restore(bad).await.is_err());
+        // Status flipped to Completed while locked/wrapped remain
+        // (burn path keys off wrapped entry, not status).
+        let mut bad = snap.clone();
+        bad["transactions"]["tx1"]["status"] = serde_json::json!("Completed");
+        assert!(bridge.restore(bad).await.is_err());
+        // Replay-set corruption: duplicate claim id.
+        let mut bad = snap.clone();
+        bad["processed_claims"] = serde_json::json!(["claim-64", "claim-64"]);
+        assert!(bridge.restore(bad).await.is_err());
+        // Committee corruption: threshold above committee size.
+        let mut bad = snap.clone();
+        bad["min_validators"] = serde_json::json!(99);
+        assert!(bridge.restore(bad).await.is_err());
+        // Phantom withdrawal exceeding recorded deposits.
+        let mut bad = snap.clone();
+        bad["withdrawals"]["wd-ghost"] = serde_json::json!({
+            "id": "wd-ghost", "from_address": "mallory", "asset": "USDC",
+            "amount": "1000",
+            "evm_recipient": "0x1111111111111111111111111111111111111111",
+            "destination_chain": "Ethereum", "timestamp": 1,
+            "status": "pending"
+        });
+        assert!(bridge.restore(bad).await.is_err());
+
+        assert_eq!(bridge.snapshot().await, before, "live state untouched");
+
+        // Valid snapshot restores; restored ids/claims still
+        // collide-proof (re-lock same tx id and claim replay fail).
+        bridge.restore(snap).await.unwrap();
+        assert!(bridge.lock_assets(lock_req("tx1", "alice", 1)).await.is_err());
+        assert_eq!(bridge.get_stats().await.locked_assets["tx1"], "400");
     }
 
     /// Phase 6 light client: 3-header external chain from a trusted

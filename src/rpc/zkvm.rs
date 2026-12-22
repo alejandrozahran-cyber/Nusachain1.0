@@ -587,6 +587,14 @@ impl ZkVmService {
             Some(v) if !v.is_null() => Some(parse_u64(v, "initial_acc")?),
             _ => None,
         };
+        // Batch 64: reject oversized proofs before hex decoding
+        // allocates (verifier cap is MAX_STARK_PROOF_BYTES).
+        if req.proof_hex.trim().len() > 2 * zkvm_real::MAX_STARK_PROOF_BYTES + 2 {
+            return Err(format!(
+                "proof_hex exceeds maximum {} proof bytes",
+                zkvm_real::MAX_STARK_PROOF_BYTES
+            ));
+        }
         let proof_bytes = hex::decode(req.proof_hex.trim().trim_start_matches("0x"))
             .map_err(|_| "proof_hex is not valid hex".to_string())?;
         let program_id = req.program_id.clone();
@@ -837,6 +845,12 @@ impl ZkVmService {
         };
         if agg_initial_acc != Some(0) {
             return Err("aggregate initial_acc must be public 0".to_string());
+        }
+        if agg.proof_hex.trim().len() > 2 * zkvm_real::MAX_STARK_PROOF_BYTES + 2 {
+            return Err(format!(
+                "aggregate proof_hex exceeds maximum {} proof bytes",
+                zkvm_real::MAX_STARK_PROOF_BYTES
+            ));
         }
         let proof_bytes = hex::decode(agg.proof_hex.trim().trim_start_matches("0x"))
             .map_err(|_| "aggregate proof_hex is not valid hex".to_string())?;

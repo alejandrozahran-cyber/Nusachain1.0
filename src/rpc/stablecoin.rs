@@ -409,6 +409,10 @@ impl Stablecoin {
                         "last_action": pos.last_action,
                         "collateral_asset": pos.collateral_asset,
                         "collateral_amount": pos.collateral_amount.to_string(),
+                        // Batch 64: per-position bad debt was read
+                        // on restore but never written, so it was
+                        // silently lost across restart.
+                        "bad_debt": pos.bad_debt.to_string(),
                     }),
                 )
             })
@@ -526,11 +530,202 @@ impl Stablecoin {
         let liquidation_threshold = match obj.get("liquidation_threshold") {
             Some(x) => Some(
                 x.as_f64()
-                    .filter(|t| t.is_finite() && *t > 0.0)
+                    .filter(|t| t.is_finite() && *t > 1.0 && *t <= BASE_COLLATERAL_RATIO)
                     .ok_or("stablecoin snapshot liquidation_threshold invalid")?,
             ),
             None => None,
         };
+
+        // Batch 64 restore invariants, validated before live state
+        // is touched. Internal: supply ledger coherence
+        // (total == nusd_supply <= fixed cap), protocol params in
+        // the ranges the live paths maintain (a snapshot ratio
+        // below the base would mint unbacked NUSD per collateral;
+        // a raised cap would mint past the token reserve),
+        // positions keyed by their user with normalized collateral
+        // asset, native/non-native collateral mirrors exact, no
+        // debt without collateral, per-user mint cap, and the
+        // aggregate ledgers (reserves = native collateral sum;
+        // minted + bad debt <= supply, the difference being
+        // rebalance expansion held by the rebalance account).
+        if data.max_supply_cap != MAX_TOTAL_SUPPLY
+            || data.nusd_supply > data.max_supply_cap
+            || data.total_supply != data.nusd_supply
+        {
+            return Err("stablecoin snapshot supply/cap incoherent".to_string());
+        }
+        if data.target_price != 1.0
+            || !(MIN_PRICE..=MAX_PRICE).contains(&data.current_price)
+            || !(BASE_COLLATERAL_RATIO..=MAX_COLLATERAL_RATIO)
+                .contains(&data.collateral_ratio)
+        {
+            return Err("stablecoin snapshot price/ratio params out of range".to_string());
+        }
+        let mut sum_minted: u128 = 0;
+        let mut sum_position_bad_debt: u128 = 0;
+        let mut sum_native_collateral: u128 = 0;
+        let mut collateral_by_asset: HashMap<String, u128> = HashMap::new();
+        for (user, pos) in &positions {
+            if pos.user != *user || user.trim().is_empty() || user.starts_with("system:") {
+                return Err(format!(
+                    "stablecoin snapshot position {} user mismatch/system",
+                    user
+                ));
+            }
+            if crate::rpc::oracle::normalize_asset(&pos.collateral_asset)
+                .map(|a| a != pos.collateral_asset)
+                .unwrap_or(true)
+            {
+                return Err(format!(
+                    "stablecoin snapshot position {} collateral asset {:?} not normalized",
+                    user, pos.collateral_asset
+                ));
+            }
+            if is_native(&pos.collateral_asset) {
+                if pos.nusa_deposited != pos.collateral_amount {
+                    return Err(format!(
+                        "stablecoin snapshot position {} native collateral mirror mismatch",
+                        user
+                    ));
+                }
+                sum_native_collateral = sum_native_collateral
+                    .checked_add(pos.collateral_amount)
+                    .ok_or("stablecoin snapshot collateral overflow")?;
+            } else if pos.nusa_deposited != 0 {
+                return Err(format!(
+                    "stablecoin snapshot position {} non-native nusa_deposited nonzero",
+                    user
+                ));
+            }
+            if pos.nusd_minted > MAX_MINT_PER_USER {
+                return Err(format!(
+                    "stablecoin snapshot position {} minted above per-user cap",
+                    user
+                ));
+            }
+            if pos.nusd_minted > 0 && pos.collateral_amount == 0 {
+                return Err(format!(
+                    "stablecoin snapshot position {} debt without collateral",
+                    user
+                ));
+            }
+            sum_minted = sum_minted
+                .checked_add(pos.nusd_minted)
+                .ok_or("stablecoin snapshot minted overflow")?;
+            sum_position_bad_debt = sum_position_bad_debt
+                .checked_add(pos.bad_debt)
+                .ok_or("stablecoin snapshot bad debt overflow")?;
+            let entry = collateral_by_asset
+                .entry(pos.collateral_asset.clone())
+                .or_insert(0);
+            *entry = entry
+                .checked_add(pos.collateral_amount)
+                .ok_or("stablecoin snapshot collateral overflow")?;
+        }
+        if data.nusa_reserves != sum_native_collateral {
+            return Err(format!(
+                "stablecoin snapshot nusa_reserves {} != native collateral sum {}",
+                data.nusa_reserves, sum_native_collateral
+            ));
+        }
+        // Per-position bad debt only started persisting in batch
+        // 64 snapshots; older ones restore it as 0, so the sum may
+        // legitimately lag the protocol total — never exceed it.
+        if sum_position_bad_debt > data.bad_debt {
+            return Err("stablecoin snapshot position bad debt exceeds protocol bad debt".to_string());
+        }
+        if sum_minted
+            .checked_add(data.bad_debt)
+            .map(|t| t > data.nusd_supply)
+            .unwrap_or(true)
+        {
+            return Err(format!(
+                "stablecoin snapshot minted {} + bad debt {} exceeds supply {}",
+                sum_minted, data.bad_debt, data.nusd_supply
+            ));
+        }
+
+        // Cross-ledger escrow checks. Data is available at every
+        // production restore point (token registry restored
+        // before stablecoin; account balances final/rolled back):
+        // native escrow must cover reserves, each token-collateral
+        // escrow holder must cover that asset's collateral, and
+        // when the NUSD token exists its circulating supply must
+        // equal the ledger exactly (same invariant rebalance
+        // enforces). NUSD token absent = legacy pre-token
+        // snapshot: the designed migration on first use credits
+        // positions from a freshly created reserve, so only the
+        // internal bounds above apply.
+        let native_escrow = self
+            .state
+            .try_get_balance(ESCROW_ACCOUNT)
+            .await?
+            .unwrap_or(0);
+        if native_escrow < data.nusa_reserves {
+            return Err(format!(
+                "stablecoin snapshot reserves {} exceed native escrow {} (phantom collateral rejected)",
+                data.nusa_reserves, native_escrow
+            ));
+        }
+        for (asset, total) in &collateral_by_asset {
+            if is_native(asset) || *total == 0 {
+                continue;
+            }
+            let holder = collateral_escrow(asset);
+            let balance = self
+                .tokens
+                .erc20_balance_amount(&format!("0xTOKEN_{}", asset), &holder)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "stablecoin snapshot collateral asset {} token unavailable: {}",
+                        asset, e
+                    )
+                })?;
+            if balance < *total {
+                return Err(format!(
+                    "stablecoin snapshot {} collateral {} exceeds escrow holder balance {}",
+                    asset, total, balance
+                ));
+            }
+        }
+        if self.tokens.resolve_erc20(NUSD_SYMBOL).await.is_ok() {
+            let decimals = self.tokens.token_decimals(NUSD_SYMBOL).await?;
+            if decimals != crate::rpc::token::DEFAULT_DECIMALS {
+                return Err(format!(
+                    "stablecoin restore: NUSD decimals {} != canonical {}",
+                    decimals,
+                    crate::rpc::token::DEFAULT_DECIMALS
+                ));
+            }
+            let listed = self.tokens.list_erc20_tokens().await?;
+            let supply = listed["tokens"]
+                .as_array()
+                .and_then(|tokens| {
+                    tokens
+                        .iter()
+                        .find(|t| t["symbol"].as_str() == Some(NUSD_SYMBOL))
+                })
+                .and_then(|t| t["total_supply"].as_str())
+                .and_then(|s| s.parse::<u128>().ok())
+                .ok_or("stablecoin restore: NUSD supply not found")?;
+            if supply != MAX_TOTAL_SUPPLY {
+                return Err(format!(
+                    "stablecoin restore: NUSD total supply {} != cap {} (counterfeit rejected)",
+                    supply, MAX_TOTAL_SUPPLY
+                ));
+            }
+            let reserve_bal = self.nusd_balance(NUSD_RESERVE).await;
+            let circulating = MAX_TOTAL_SUPPLY.checked_sub(reserve_bal).ok_or(
+                "stablecoin restore: NUSD reserve balance exceeds total cap",
+            )?;
+            if circulating != data.nusd_supply {
+                return Err(format!(
+                    "stablecoin snapshot supply ledger {} != NUSD circulating {} (phantom supply rejected)",
+                    data.nusd_supply, circulating
+                ));
+            }
+        }
         // Fully parsed: swap in (lock order data -> positions -> threshold).
         let mut live_data = self.data.write().await;
         let mut live_positions = self.positions.write().await;
@@ -1938,6 +2133,70 @@ mod tests {
         assert_eq!(coin.snapshot().await, before);
     }
 
+    /// Batch 64: phantom stablecoin snapshots rejected with live
+    /// state untouched — collateral above escrow, supply ledger
+    /// above NUSD circulating, debt without collateral, lowered
+    /// collateral ratio / raised cap, reserves incoherent with
+    /// positions. Valid snapshot restores (incl. bad_debt field).
+    #[tokio::test]
+    async fn batch64_restore_rejects_phantom_stablecoin_state() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let coin = Stablecoin::new(state.clone());
+        seed_oracle(&coin, 1.0).await;
+        state.set_balance("alice", 10_000).await;
+        coin.mint(MintRequest {
+            user: "alice".to_string(),
+            nusa_amount: "1500".to_string(),
+            collateral_asset: None,
+            collateral_amount: None,
+            nusa_price: 1.0,
+        })
+        .await
+        .unwrap();
+        let snap = coin.snapshot().await;
+        assert_eq!(snap["positions"]["alice"]["bad_debt"], "0");
+        let before = snap.clone();
+
+        // Phantom collateral: position + reserves inflated past
+        // the real escrow balance (1500).
+        let mut bad = snap.clone();
+        bad["positions"]["alice"]["collateral_amount"] = json!("999999");
+        bad["positions"]["alice"]["nusa_deposited"] = json!("999999");
+        bad["data"]["nusa_reserves"] = json!("999999");
+        assert!(coin.restore(bad).await.is_err());
+        // Phantom supply: ledger above circulating (1000).
+        let mut bad = snap.clone();
+        bad["data"]["nusd_supply"] = json!("5000");
+        bad["data"]["total_supply"] = json!("5000");
+        assert!(coin.restore(bad).await.is_err());
+        // Debt without collateral.
+        let mut bad = snap.clone();
+        bad["positions"]["alice"]["collateral_amount"] = json!("0");
+        bad["positions"]["alice"]["nusa_deposited"] = json!("0");
+        bad["data"]["nusa_reserves"] = json!("0");
+        assert!(coin.restore(bad).await.is_err());
+        // Lowered collateral ratio would mint unbacked NUSD.
+        let mut bad = snap.clone();
+        bad["data"]["collateral_ratio"] = json!(0.1);
+        assert!(coin.restore(bad).await.is_err());
+        // Raised supply cap past the token reserve.
+        let mut bad = snap.clone();
+        bad["data"]["max_supply_cap"] = json!("999999999999999999999999");
+        assert!(coin.restore(bad).await.is_err());
+        // Reserves incoherent with position collateral sum.
+        let mut bad = snap.clone();
+        bad["data"]["nusa_reserves"] = json!("1");
+        assert!(coin.restore(bad).await.is_err());
+        // Non-normalized collateral asset (escrow holder mismatch).
+        let mut bad = snap.clone();
+        bad["positions"]["alice"]["collateral_asset"] = json!("nusa");
+        assert!(coin.restore(bad).await.is_err());
+
+        assert_eq!(coin.snapshot().await, before, "live state untouched");
+        coin.restore(snap).await.unwrap();
+        assert_eq!(coin.get_stats().await.nusd_supply, "1000");
+    }
+
     fn mint_req(user: &str, amount: &str) -> MintRequest {
         MintRequest {
             user: user.to_string(),
@@ -2304,13 +2563,21 @@ mod tests {
         assert_eq!(r.action_taken, "Expansion blocked: no excess collateral");
         assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, expanded);
 
-        // Accounting drift (tampered ledger) fails closed: no leg moves.
+        // Accounting drift (tampered ledger) fails closed: since
+        // batch 64 the tampered snapshot is already rejected at
+        // restore (ledger != circulating), live state untouched;
+        // rebalance's own accounting check remains defense in
+        // depth behind it.
         let mut snap = coin.snapshot().await;
         snap["data"]["last_rebalance"] = json!(0);
         snap["data"]["nusd_supply"] = json!((1000 * whole + expanded + whole).to_string());
-        coin.restore(snap).await.unwrap();
-        let err = coin.rebalance(req(Some(op))).await.unwrap_err();
-        assert!(err.contains("accounting mismatch"), "unexpected: {}", err);
+        snap["data"]["total_supply"] = json!((1000 * whole + expanded + whole).to_string());
+        let err = coin.restore(snap).await.unwrap_err();
+        assert!(err.contains("circulating"), "unexpected: {}", err);
+        assert_eq!(
+            coin.get_stats().await.nusd_supply,
+            (1000 * whole + expanded).to_string()
+        );
         assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, expanded);
     }
 

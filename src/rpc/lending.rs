@@ -890,12 +890,139 @@ impl LendingProtocol {
     /// (threshold/bonus/flash fee) are restored when present.
     pub async fn restore(&self, v: serde_json::Value) -> Result<(), String> {
         self.ensure_no_flash_loan_active("restore")?;
-        self.restore_inner(v).await
+        let parsed = Self::parse_snapshot(v)?;
+        // Batch 64 cross-ledger escrow checks, only on this
+        // production restore path (boot / rollback / state-sync:
+        // token registry restored first, account balances final
+        // or rolled back). The flash-loan revert path uses
+        // `restore_inner` directly because token escrow balances
+        // are restored from their own snapshot AFTER lending
+        // there, so they are legitimately mid-revert at that
+        // point and must not gate the revert.
+        self.validate_escrow_coverage(&parsed.0, &parsed.1).await?;
+        self.swap_snapshot(parsed).await
     }
 
-    /// `restore` without the flash-loan reentrancy check, for the
-    /// flash-loan revert path itself.
+    /// `restore` without the flash-loan reentrancy check and
+    /// without cross-ledger escrow checks, for the flash-loan
+    /// revert path itself (see `restore`). Internal snapshot
+    /// invariants still apply.
     async fn restore_inner(&self, v: serde_json::Value) -> Result<(), String> {
+        let parsed = Self::parse_snapshot(v)?;
+        self.swap_snapshot(parsed).await
+    }
+
+    /// Escrow-vs-ledger coverage for a parsed snapshot:
+    /// collateral escrow per asset must cover total position
+    /// collateral, and pool escrow must cover available
+    /// liquidity net of written-off bad debt (interest accrual
+    /// moves the ledger diff and cash together except for the
+    /// reserve-factor cut, which only lowers the diff, and bad
+    /// debt write-off, which raises the diff without cash —
+    /// hence `escrow + bad_debt >= supplied - borrowed`, with
+    /// 2 units of share/index floor-rounding tolerance).
+    async fn validate_escrow_coverage(
+        &self,
+        pools: &HashMap<String, PoolData>,
+        positions: &HashMap<String, Position>,
+    ) -> Result<(), String> {
+        for (asset, pool) in pools {
+            let collateral_total: u128 = positions
+                .values()
+                .map(|pos| pos.collateral.get(asset).copied().unwrap_or(0))
+                .try_fold(0u128, |acc, amt| acc.checked_add(amt))
+                .ok_or("lending snapshot collateral overflow")?;
+            if collateral_total > 0 {
+                let balance = self
+                    .asset_balance(asset, &collateral_escrow_account(asset))
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "lending snapshot collateral asset {} escrow unavailable: {}",
+                            asset, e
+                        )
+                    })?;
+                if balance < collateral_total {
+                    return Err(format!(
+                        "lending snapshot {} collateral {} exceeds collateral escrow {} (phantom collateral rejected)",
+                        asset, collateral_total, balance
+                    ));
+                }
+            }
+            let available = pool.total_supplied.saturating_sub(pool.total_borrowed);
+            let obligation = available.saturating_sub(pool.bad_debt).saturating_sub(2);
+            if obligation > 0 {
+                let balance = self
+                    .asset_balance(asset, &pool_escrow_account(asset))
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "lending snapshot pool asset {} escrow unavailable: {}",
+                            asset, e
+                        )
+                    })?;
+                if balance < obligation {
+                    return Err(format!(
+                        "lending snapshot {} pool liquidity obligation {} exceeds pool escrow {} (phantom supply rejected)",
+                        asset, obligation, balance
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn swap_snapshot(
+        &self,
+        parsed: (
+            HashMap<String, PoolData>,
+            HashMap<String, Position>,
+            Option<f64>,
+            Option<f64>,
+            Option<f64>,
+            Option<bool>,
+        ),
+    ) -> Result<(), String> {
+        let (pools, positions, liquidation_threshold, liquidation_bonus, flash_loan_fee, paused) =
+            parsed;
+        // Fully parsed: swap in (lock order pools -> positions -> params).
+        let mut live_pools = self.pools.write().await;
+        let mut live_positions = self.positions.write().await;
+        let mut live_params = self.params.write().await;
+        *live_pools = pools;
+        *live_positions = positions;
+        if let Some(x) = liquidation_threshold {
+            live_params.liquidation_threshold = x;
+        }
+        if let Some(x) = liquidation_bonus {
+            live_params.liquidation_bonus = x;
+        }
+        if let Some(x) = flash_loan_fee {
+            live_params.flash_loan_fee = x;
+        }
+        if let Some(paused) = paused {
+            live_params.paused = paused;
+        }
+        Ok(())
+    }
+
+    /// Parse + internally validate a snapshot (batch 64
+    /// invariants) without touching live state. Returns
+    /// (pools, positions, liquidation_threshold,
+    /// liquidation_bonus, flash_loan_fee, paused).
+    fn parse_snapshot(
+        v: serde_json::Value,
+    ) -> Result<
+        (
+            HashMap<String, PoolData>,
+            HashMap<String, Position>,
+            Option<f64>,
+            Option<f64>,
+            Option<f64>,
+            Option<bool>,
+        ),
+        String,
+    > {
         let obj = v.as_object().ok_or("lending snapshot must be a JSON object")?;
         if obj.get("v").and_then(|x| x.as_u64()) != Some(1) {
             return Err("unsupported lending snapshot version".to_string());
@@ -949,30 +1076,73 @@ impl LendingProtocol {
                 Some(val) => parse_u128_value(val)?,
                 None => mul_div_u128(total_borrowed, INDEX_SCALE, borrow_index)?,
             };
-            let canon = canonical_asset(asset).unwrap_or_else(|_| asset.clone());
+            // Batch 64: pool keys are canonical asset symbols in
+            // every live path; a non-canonical key (or one whose
+            // embedded asset disagrees) would silently collide /
+            // shadow another pool on insert. Rates/factors must
+            // stay in the ranges create_pool + update_pool_rates
+            // maintain (collateral factor <= MAX, APYs <= 22%:
+            // borrow = 2 + utilization*20, supply <= borrow) — a
+            // phantom APY would accrue interest from nothing.
+            if canonical_asset(asset).map(|c| c != *asset).unwrap_or(true) {
+                return Err(format!(
+                    "lending snapshot pool key {:?} is not a canonical asset",
+                    asset
+                ));
+            }
+            if let Some(embedded) = p.get("asset").and_then(|x| x.as_str()) {
+                if embedded != asset.as_str() {
+                    return Err(format!(
+                        "lending snapshot pool {} embedded asset {:?} mismatch",
+                        asset, embedded
+                    ));
+                }
+            }
+            let supply_apy = get_f64("supply_apy")?;
+            let borrow_apy = get_f64("borrow_apy")?;
+            let utilization_rate = get_f64("utilization_rate")?;
+            let collateral_factor = get_f64("collateral_factor")?;
+            if !supply_apy.is_finite()
+                || !(0.0..=22.0).contains(&supply_apy)
+                || !borrow_apy.is_finite()
+                || !(0.0..=22.0).contains(&borrow_apy)
+                || !utilization_rate.is_finite()
+                || !(0.0..=1.0).contains(&utilization_rate)
+                || !collateral_factor.is_finite()
+                || collateral_factor <= 0.0
+                || collateral_factor > MAX_COLLATERAL_FACTOR
+            {
+                return Err(format!(
+                    "lending snapshot pool {} rate/factor out of range",
+                    asset
+                ));
+            }
+            let last_accrual_time = match p.get("last_accrual_time") {
+                Some(val) => val.as_i64().ok_or_else(|| {
+                    format!("lending snapshot pool {} invalid last_accrual_time", asset)
+                })?,
+                None => -1,
+            };
+            if last_accrual_time < -1 {
+                return Err(format!(
+                    "lending snapshot pool {} last_accrual_time {} invalid",
+                    asset, last_accrual_time
+                ));
+            }
             pools.insert(
-                canon.clone(),
+                asset.clone(),
                 PoolData {
-                    asset: p
-                        .get("asset")
-                        .and_then(|x| x.as_str())
-                        .and_then(|a| canonical_asset(a).ok())
-                        .unwrap_or(canon),
+                    asset: asset.clone(),
                     total_supplied,
                     total_borrowed,
                     total_supply_shares,
                     total_borrow_shares,
-                    supply_apy: get_f64("supply_apy")?,
-                    borrow_apy: get_f64("borrow_apy")?,
-                    utilization_rate: get_f64("utilization_rate")?.clamp(0.0, 1.0),
-                    collateral_factor: get_f64("collateral_factor")?,
+                    supply_apy,
+                    borrow_apy,
+                    utilization_rate,
+                    collateral_factor,
                     last_accrual_block,
-                    last_accrual_time: match p.get("last_accrual_time") {
-                        Some(val) => val.as_i64().ok_or_else(|| {
-                            format!("lending snapshot pool {} invalid last_accrual_time", asset)
-                        })?,
-                        None => -1,
-                    },
+                    last_accrual_time,
                     supply_index,
                     borrow_index,
                     bad_debt: match p.get("bad_debt") {
@@ -1065,39 +1235,121 @@ impl LendingProtocol {
                 },
             );
         }
+        // Batch 64 aggregate invariants: every position asset
+        // entry must reference an existing pool (phantom
+        // collateral/supply in a nonexistent pool would inflate
+        // borrow power / withdraw claims), position users are
+        // real accounts, and per-pool position sums cannot
+        // exceed pool totals — supplied/borrowed amounts move
+        // together with pool totals on every leg and accrual
+        // only raises pool totals to share value, while shares
+        // are minted/burned in lockstep with pool share totals
+        // (1 share of floor-rounding tolerance per holder, for
+        // legacy snapshots whose shares are derived here).
+        for (user, pos) in &positions {
+            if pos.user != *user || user.trim().is_empty() || user.starts_with("system:") {
+                return Err(format!(
+                    "lending snapshot position {} user mismatch/system",
+                    user
+                ));
+            }
+            if !pos.health_factor.is_finite() || pos.health_factor < 0.0 {
+                return Err(format!(
+                    "lending snapshot position {} health_factor invalid",
+                    user
+                ));
+            }
+            for map in [
+                &pos.supplied,
+                &pos.borrowed,
+                &pos.collateral,
+                &pos.supply_shares,
+                &pos.borrow_shares,
+                &pos.supply_index,
+                &pos.borrow_index,
+                &pos.accrued_supply_interest,
+                &pos.accrued_borrow_interest,
+            ] {
+                for asset in map.keys() {
+                    if !pools.contains_key(asset) {
+                        return Err(format!(
+                            "lending snapshot position {} references unknown pool {}",
+                            user, asset
+                        ));
+                    }
+                }
+            }
+        }
+        for (asset, pool) in &pools {
+            let mut sum_supplied: u128 = 0;
+            let mut sum_borrowed: u128 = 0;
+            let mut sum_supply_shares: u128 = 0;
+            let mut sum_borrow_shares: u128 = 0;
+            let mut holders: u128 = 0;
+            for pos in positions.values() {
+                let supplied = pos.supplied.get(asset).copied().unwrap_or(0);
+                let borrowed = pos.borrowed.get(asset).copied().unwrap_or(0);
+                let s_shares = pos.supply_shares.get(asset).copied().unwrap_or(0);
+                let b_shares = pos.borrow_shares.get(asset).copied().unwrap_or(0);
+                if supplied > 0 || borrowed > 0 || s_shares > 0 || b_shares > 0 {
+                    holders += 1;
+                }
+                sum_supplied = sum_supplied
+                    .checked_add(supplied)
+                    .ok_or("lending snapshot supplied overflow")?;
+                sum_borrowed = sum_borrowed
+                    .checked_add(borrowed)
+                    .ok_or("lending snapshot borrowed overflow")?;
+                sum_supply_shares = sum_supply_shares
+                    .checked_add(s_shares)
+                    .ok_or("lending snapshot supply shares overflow")?;
+                sum_borrow_shares = sum_borrow_shares
+                    .checked_add(b_shares)
+                    .ok_or("lending snapshot borrow shares overflow")?;
+            }
+            if sum_supplied > pool.total_supplied
+                || sum_borrowed > pool.total_borrowed
+                || sum_supply_shares > pool.total_supply_shares.saturating_add(holders)
+                || sum_borrow_shares > pool.total_borrow_shares.saturating_add(holders)
+            {
+                return Err(format!(
+                    "lending snapshot pool {} position sums exceed pool totals (phantom shares/claims rejected)",
+                    asset
+                ));
+            }
+        }
+
         let liquidation_threshold = obj.get("liquidation_threshold").and_then(|x| x.as_f64());
         let liquidation_bonus = obj.get("liquidation_bonus").and_then(|x| x.as_f64());
         let flash_loan_fee = obj.get("flash_loan_fee").and_then(|x| x.as_f64());
+        // Params have no live setter (defaults 1.2 / 0.05 /
+        // 0.0009); restore-only values outside sane ranges are
+        // corrupt (e.g. threshold <= 1 liquidates healthy
+        // positions, fee > 100% breaks flash-loan repayment).
+        if let Some(x) = liquidation_threshold {
+            if !x.is_finite() || x <= 1.0 || x > 2.0 {
+                return Err("lending snapshot liquidation_threshold is invalid".to_string());
+            }
+        }
         for (name, val) in [
-            ("liquidation_threshold", liquidation_threshold),
             ("liquidation_bonus", liquidation_bonus),
             ("flash_loan_fee", flash_loan_fee),
         ] {
             if let Some(x) = val {
-                if !x.is_finite() || x < 0.0 {
+                if !x.is_finite() || !(0.0..=1.0).contains(&x) {
                     return Err(format!("lending snapshot {} is invalid", name));
                 }
             }
         }
-        // Fully parsed: swap in (lock order pools -> positions -> params).
-        let mut live_pools = self.pools.write().await;
-        let mut live_positions = self.positions.write().await;
-        let mut live_params = self.params.write().await;
-        *live_pools = pools;
-        *live_positions = positions;
-        if let Some(x) = liquidation_threshold {
-            live_params.liquidation_threshold = x;
-        }
-        if let Some(x) = liquidation_bonus {
-            live_params.liquidation_bonus = x;
-        }
-        if let Some(x) = flash_loan_fee {
-            live_params.flash_loan_fee = x;
-        }
-        if let Some(paused) = obj.get("paused").and_then(|x| x.as_bool()) {
-            live_params.paused = paused;
-        }
-        Ok(())
+        let paused = obj.get("paused").and_then(|x| x.as_bool());
+        Ok((
+            pools,
+            positions,
+            liquidation_threshold,
+            liquidation_bonus,
+            flash_loan_fee,
+            paused,
+        ))
     }
     
 
@@ -3757,6 +4009,86 @@ mod tests {
         let before = lending.snapshot().await;
         assert!(lending.restore(json!({"v": 99})).await.is_err());
         assert_eq!(lending.snapshot().await, before);
+    }
+
+    /// Batch 64: phantom lending snapshots rejected with live
+    /// state untouched — supplied/shares above pool totals,
+    /// collateral above collateral escrow, pool liquidity above
+    /// pool escrow, position referencing a nonexistent pool,
+    /// phantom APY/collateral factor. Valid snapshot restores
+    /// and withdraw still works (no counter/claim collision).
+    #[tokio::test]
+    async fn batch64_restore_rejects_phantom_lending_state() {
+        let (state, lending) = setup().await;
+        state.set_balance("supplier", 100_000).await;
+        lending
+            .supply(SupplyRequest {
+                user: "supplier".to_string(),
+                asset: "NUSA".to_string(),
+                amount: "10000".to_string(),
+            })
+            .await
+            .unwrap();
+        lending
+            .deposit_collateral(DepositCollateralRequest {
+                user: "supplier".to_string(),
+                asset: "NUSA".to_string(),
+                amount: "4000".to_string(),
+            })
+            .await
+            .unwrap();
+        let snap = lending.snapshot().await;
+        let before = snap.clone();
+
+        // Phantom supplied amount above pool total.
+        let mut bad = snap.clone();
+        bad["positions"]["supplier"]["supplied"]["NUSA"] = json!("999999");
+        assert!(lending.restore(bad).await.is_err());
+        // Phantom supply shares above pool share total.
+        let mut bad = snap.clone();
+        bad["positions"]["supplier"]["supply_shares"]["NUSA"] = json!("999999");
+        assert!(lending.restore(bad).await.is_err());
+        // Phantom collateral above collateral escrow (4000 real).
+        let mut bad = snap.clone();
+        bad["positions"]["supplier"]["collateral"]["NUSA"] = json!("999999");
+        assert!(lending.restore(bad).await.is_err());
+        // Phantom pool liquidity: totals inflated coherently with
+        // the position, but pool escrow only holds 10000.
+        let mut bad = snap.clone();
+        bad["pools"]["NUSA"]["total_supplied"] = json!("999999");
+        bad["pools"]["NUSA"]["total_supply_shares"] = json!("999999");
+        bad["positions"]["supplier"]["supplied"]["NUSA"] = json!("999999");
+        bad["positions"]["supplier"]["supply_shares"]["NUSA"] = json!("999999");
+        assert!(lending.restore(bad).await.is_err());
+        // Collateral in a nonexistent pool (borrow-power phantom).
+        let mut bad = snap.clone();
+        bad["positions"]["supplier"]["collateral"]["GHOST"] = json!("999999");
+        assert!(lending.restore(bad).await.is_err());
+        // Phantom APY / collateral factor.
+        let mut bad = snap.clone();
+        bad["pools"]["NUSA"]["borrow_apy"] = json!(999.0);
+        assert!(lending.restore(bad).await.is_err());
+        let mut bad = snap.clone();
+        bad["pools"]["NUSA"]["collateral_factor"] = json!(1.5);
+        assert!(lending.restore(bad).await.is_err());
+        // Non-canonical pool key shadowing the real pool.
+        let mut bad = snap.clone();
+        let pool = bad["pools"]["NUSA"].clone();
+        bad["pools"]["nusa"] = pool;
+        assert!(lending.restore(bad).await.is_err());
+
+        assert_eq!(lending.snapshot().await, before, "live state untouched");
+
+        lending.restore(snap).await.unwrap();
+        let withdrawn = lending
+            .withdraw(WithdrawRequest {
+                user: "supplier".to_string(),
+                asset: "NUSA".to_string(),
+                amount: "10000".to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(withdrawn.remaining_balance, "0");
     }
 
     #[tokio::test]

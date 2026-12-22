@@ -1045,6 +1045,13 @@ impl PrivateContractRegistry {
         auth_signature: &[u8; 64],
         proof_bytes: &[u8],
     ) -> Result<CallReceipt, String> {
+        // Batch 64: explicit proof size cap at submit entry.
+        if proof_bytes.len() > zkvm_real::MAX_STARK_PROOF_BYTES {
+            return Err(format!(
+                "proof exceeds maximum {} bytes",
+                zkvm_real::MAX_STARK_PROOF_BYTES
+            ));
+        }
         if !self.experimental_zk {
             return Err(DISABLED_MSG.to_string());
         }

@@ -404,6 +404,32 @@ impl TokenRegistry {
         let mut new_erc20_allowances: HashMap<String, HashMap<String, HashMap<String, u128>>> =
             HashMap::new();
         for (address, entry) in snap.erc20 {
+            // Batch 64 restore invariants: the create path derives
+            // the address from the symbol (`0xTOKEN_{symbol}`), and
+            // every module resolves assets through that binding. A
+            // snapshot entry whose address does not match its
+            // symbol (or a case-variant of a protocol-reserved
+            // symbol, which users can never create and the system
+            // only creates in canonical form) is a counterfeit /
+            // shadow token the live paths could never have
+            // produced — reject it instead of letting resolution
+            // pick between two tokens claiming one symbol.
+            if entry.symbol.trim().is_empty()
+                || address != format!("0xTOKEN_{}", entry.symbol)
+            {
+                return Err(format!(
+                    "ERC20 snapshot address {} does not match symbol {:?}",
+                    address, entry.symbol
+                ));
+            }
+            if Self::is_reserved_symbol(&entry.symbol)
+                && entry.symbol != entry.symbol.trim().to_ascii_uppercase()
+            {
+                return Err(format!(
+                    "ERC20 snapshot reserved symbol {:?} is not in canonical form",
+                    entry.symbol
+                ));
+            }
             if entry.decimals > MAX_DECIMALS {
                 return Err(format!(
                     "Invalid ERC20 decimals {} for {} in snapshot: must be in range 0..={}",
@@ -431,6 +457,7 @@ impl TokenRegistry {
                     address, sum, total_supply
                 ));
             }
+            let reserved_symbol = Self::is_reserved_symbol(&entry.symbol);
             let token = ERC20Token::new_with_decimals(
                 entry.name,
                 entry.symbol,
@@ -451,11 +478,25 @@ impl TokenRegistry {
             // rejects the whole restore like a malformed balance does.
             // Zero entries are pruned to match live-state invariants.
             let mut allowances: HashMap<String, HashMap<String, u128>> = HashMap::new();
+            // Batch 64: the live allowance path rejects reserved
+            // tokens and system/zero delegators entirely
+            // (`check_allowance_path_allowed`), so a snapshot
+            // carrying such an allowance is phantom delegation
+            // over escrow/reserve balances.
+            if reserved_symbol && !entry.allowances.is_empty() {
+                return Err(format!(
+                    "ERC20 snapshot for {}: protocol-reserved token cannot carry allowances",
+                    address
+                ));
+            }
             for (owner, spenders) in &entry.allowances {
-                if owner.trim().is_empty() {
+                if owner.trim().is_empty()
+                    || owner.starts_with("system:")
+                    || owner == ERC20_SUPPLY_HOLDER
+                {
                     return Err(format!(
-                        "ERC20 snapshot for {}: empty allowance owner",
-                        address
+                        "ERC20 snapshot for {}: allowance owner {:?} cannot delegate",
+                        address, owner
                     ));
                 }
                 let mut parsed_spenders: HashMap<String, u128> = HashMap::new();
@@ -488,10 +529,35 @@ impl TokenRegistry {
             HashMap<String, HashMap<String, bool>>,
         > = HashMap::new();
         for (address, entry) in snap.erc721 {
+            // Batch 64: same address<->symbol binding as ERC20
+            // (create derives `0xNFT_{symbol}`); a mismatched or
+            // case-variant-reserved collection is counterfeit.
+            if entry.symbol.trim().is_empty()
+                || address != format!("0xNFT_{}", entry.symbol)
+            {
+                return Err(format!(
+                    "ERC721 snapshot address {} does not match symbol {:?}",
+                    address, entry.symbol
+                ));
+            }
+            if Self::is_reserved_symbol(&entry.symbol)
+                && entry.symbol != entry.symbol.trim().to_ascii_uppercase()
+            {
+                return Err(format!(
+                    "ERC721 snapshot reserved symbol {:?} is not in canonical form",
+                    entry.symbol
+                ));
+            }
             let reserved = Self::is_reserved_symbol(&entry.symbol);
             let token = ERC721Token::new_with_creator(entry.name, entry.symbol, entry.creator);
             let mut owners: HashMap<u128, String> = HashMap::new();
             for (token_id, owner) in &entry.owners {
+                if owner.trim().is_empty() {
+                    return Err(format!(
+                        "ERC721 snapshot for {}: token {} has empty owner",
+                        address, token_id
+                    ));
+                }
                 let token_id = parse_u128(token_id, "erc721 token_id")?;
                 token.mint(token_id, owner.clone()).await.map_err(|e| {
                     format!("Rebuilding ERC721 {} token {}: {}", address, token_id, e)
@@ -1712,6 +1778,88 @@ mod tests {
             .is_err());
         assert_eq!(balance(&reg, "0xTOKEN_TST", "alice").await, "10");
         assert_eq!(balance(&reg, "0xTOKEN_TST", "bob").await, "0");
+    }
+
+    /// Batch 64: phantom token snapshots (address/symbol mismatch,
+    /// case-variant reserved symbol, allowance on a reserved token
+    /// or from a system escrow delegator, NFT approval already
+    /// covered batch 15) are rejected with live state untouched;
+    /// a valid snapshot still restores.
+    #[tokio::test]
+    async fn batch64_restore_rejects_phantom_tokens_and_allowances() {
+        let reg = registry();
+        reg.create_token(CreateTokenRequest {
+            creator: Some("alice".into()),
+            name: "Test Token".into(),
+            symbol: "TST".into(),
+            total_supply: 100,
+            token_type: "ERC20".into(),
+            decimals: None,
+        })
+        .await
+        .unwrap();
+        let before = reg.snapshot().await;
+
+        let erc20 = |addr: &str, sym: &str, allowances: serde_json::Value| {
+            json!({"v": 1, "erc20": {addr: {
+                "name": "X", "symbol": sym, "decimals": 12,
+                "total_supply": "100",
+                "balances": {"alice": "100"},
+                "allowances": allowances,
+            }}, "erc721": {}})
+        };
+        // Shadow token: symbol WNUSA at a non-canonical address.
+        assert!(reg
+            .restore(erc20("0xTOKEN_SHADOW", "WNUSA", json!({})))
+            .await
+            .is_err());
+        // Case-variant reserved symbol at its derived address.
+        assert!(reg
+            .restore(erc20("0xTOKEN_wnusa", "wnusa", json!({})))
+            .await
+            .is_err());
+        // Allowance on a reserved token (live path forbids it).
+        assert!(reg
+            .restore(erc20(
+                "0xTOKEN_WNUSA",
+                "WNUSA",
+                json!({"alice": {"mallory": "100"}})
+            ))
+            .await
+            .is_err());
+        // Allowance delegating from a system escrow account.
+        assert!(reg
+            .restore(erc20(
+                "0xTOKEN_TST",
+                "TST",
+                json!({"system:bridge:reserve:WNUSA": {"mallory": "100"}})
+            ))
+            .await
+            .is_err());
+        // NFT collection address/symbol mismatch.
+        assert!(reg
+            .restore(json!({"v": 1, "erc20": {}, "erc721": {
+                "0xNFT_OTHER": {"name": "N", "symbol": "TNFT",
+                                "owners": {"1": "alice"}}
+            }}))
+            .await
+            .is_err());
+        assert_eq!(reg.snapshot().await, before, "live state untouched");
+
+        // Valid snapshot (with a normal allowance) still restores.
+        reg.restore(erc20(
+            "0xTOKEN_TST",
+            "TST",
+            json!({"alice": {"bob": "40"}}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            reg.get_erc20_allowance("0xTOKEN_TST", "alice", "bob")
+                .await
+                .unwrap()["allowance"],
+            json!("40")
+        );
     }
 
     #[tokio::test]

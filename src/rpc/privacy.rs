@@ -745,6 +745,14 @@ impl ShieldedPool {
         leaf_index: usize,
         auth_signature: &[u8; 64],
     ) -> Result<u128, String> {
+        // Batch 64: explicit proof size cap at submit entry,
+        // before any state/signature/STARK work.
+        if proof_bytes.len() > zkvm_real::MAX_STARK_PROOF_BYTES {
+            return Err(format!(
+                "proof exceeds maximum {} bytes",
+                zkvm_real::MAX_STARK_PROOF_BYTES
+            ));
+        }
         if !self.experimental_zk {
             return Err(
                 "Shielded withdraw is disabled by default (experimental, not unlinkable in v2; set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing only)"

@@ -58,6 +58,15 @@ pub const MAX_BATCH_TXS: usize = 1_000;
 /// Maximum accepted fraud-proof payload. The payload is untrusted and not
 /// parsed (verdict = re-execution), so this only bounds stored/snapshot size.
 pub const MAX_FRAUD_PROOF_BYTES: usize = 64 * 1024;
+/// Maximum accepted validity-proof payload (batch 64). A real
+/// Winterfell STARK proof is far larger than a fraud-proof
+/// marker, so the cap is the verifier's own bound
+/// (`zkvm_real::MAX_STARK_PROOF_BYTES`, 512 KiB) — the same
+/// limit `verify_proof` enforces internally, now checked
+/// explicitly at submit time before locking/verifying/storing,
+/// mirroring the fraud-proof cap. Stored batch proofs are
+/// likewise capped on restore.
+pub const MAX_VALIDITY_PROOF_BYTES: usize = zkvm_real::MAX_STARK_PROOF_BYTES;
 /// Maximum pending (unbatched) transactions per rollup (batch 52).
 /// Bounds memory/snapshot size and the pending-outgoing scan in
 /// `submit_transaction`; excess submissions are rejected, never
@@ -555,6 +564,24 @@ impl RollupService {
                         "Invalid rollup snapshot: batch {} in {} is both finalized and reverted",
                         batch.batch_id, rollup.rollup_id
                     ));
+                }
+                // Batch 64: stored proofs obey the submit caps;
+                // a sovereign rollup never carries a proof.
+                if let Some(proof) = &batch.proof {
+                    let cap = match rollup.rollup_type {
+                        RollupType::Optimistic => MAX_FRAUD_PROOF_BYTES,
+                        RollupType::ZkRollup => MAX_VALIDITY_PROOF_BYTES,
+                        RollupType::Sovereign => 0,
+                    };
+                    if proof.is_empty() || proof.len() > cap {
+                        return Err(format!(
+                            "Invalid rollup snapshot: batch {} in {} stored proof {} bytes exceeds cap {}",
+                            batch.batch_id,
+                            rollup.rollup_id,
+                            proof.len(),
+                            cap
+                        ));
+                    }
                 }
                 prev_id = batch.batch_id;
             }
@@ -1158,6 +1185,17 @@ impl RollupService {
         batch_id: u128,
         validity_proof: Vec<u8>,
     ) -> Result<String, String> {
+        // Batch 64: explicit size cap before any lock/verify/store
+        // work, mirroring submit_fraud_proof.
+        if validity_proof.is_empty() {
+            return Err("Invalid validity proof: proof payload cannot be empty".to_string());
+        }
+        if validity_proof.len() > MAX_VALIDITY_PROOF_BYTES {
+            return Err(format!(
+                "Invalid validity proof: proof payload exceeds {} bytes",
+                MAX_VALIDITY_PROOF_BYTES
+            ));
+        }
         if !self.experimental_zk {
             return Err(
                 "ZK rollup validity proofs are disabled by default (set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing)"
@@ -2185,6 +2223,73 @@ mod tests {
         assert_eq!(svc.get_l2_balance(&rid, "bob"), 0);
         assert_eq!(svc.get_stats()["total_deposits"], 0);
         assert_eq!(svc.get_stats()["total_transactions"], 0);
+    }
+
+    /// Batch 64: validity-proof size cap at submit (empty and
+    /// cap+1 rejected explicitly before lock/verify; exactly cap
+    /// passes the size gate and fails later for a different
+    /// reason), fraud cap unchanged, and stored-proof caps on
+    /// restore.
+    #[tokio::test]
+    async fn batch64_validity_proof_size_cap_boundary() {
+        let state = Arc::new(WorldState::new_in_memory());
+        state.set_balance("alice", 1_000).await;
+        let svc = RollupService::new(state);
+        // Empty rejected.
+        let err = svc
+            .submit_validity_proof("rollup_1".to_string(), 1, Vec::new())
+            .unwrap_err();
+        assert!(err.contains("cannot be empty"), "unexpected: {}", err);
+        // Cap + 1 rejected explicitly (before ZK-disabled gate).
+        let err = svc
+            .submit_validity_proof(
+                "rollup_1".to_string(),
+                1,
+                vec![7u8; MAX_VALIDITY_PROOF_BYTES + 1],
+            )
+            .unwrap_err();
+        assert!(
+            err.contains(&format!("exceeds {} bytes", MAX_VALIDITY_PROOF_BYTES)),
+            "unexpected: {}",
+            err
+        );
+        // Exactly cap passes the size gate (fails on ZK gate /
+        // unknown rollup instead, never on size).
+        let err = svc
+            .submit_validity_proof(
+                "rollup_1".to_string(),
+                1,
+                vec![7u8; MAX_VALIDITY_PROOF_BYTES],
+            )
+            .unwrap_err();
+        assert!(!err.contains("exceeds"), "unexpected: {}", err);
+        assert_eq!(MAX_VALIDITY_PROOF_BYTES, 512 * 1024);
+        assert_eq!(MAX_FRAUD_PROOF_BYTES, 64 * 1024);
+
+        // Stored proof above cap in a snapshot is rejected on
+        // restore, live state untouched.
+        let rid = svc
+            .deploy_rollup("cap".to_string(), RollupType::Optimistic, "op".to_string())
+            .unwrap();
+        svc.bridge_deposit(rid.clone(), "alice".to_string(), 100)
+            .await
+            .unwrap();
+        svc.submit_transaction(
+            rid.clone(),
+            "alice".to_string(),
+            "bob".to_string(),
+            5,
+            Vec::new(),
+        )
+        .unwrap();
+        svc.create_batch(rid.clone(), 1, String::new(), Some("op"))
+            .unwrap();
+        let mut snap = svc.snapshot();
+        snap["rollups"][&rid]["batches"][0]["proof"] =
+            serde_json::json!(vec![1u8; MAX_FRAUD_PROOF_BYTES + 1]);
+        let before = svc.snapshot();
+        assert!(svc.restore(snap).is_err());
+        assert_eq!(svc.snapshot(), before);
     }
 
     #[tokio::test]
