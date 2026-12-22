@@ -18,9 +18,9 @@ pub const VERSION_PQ: u8 = 2;
 /// mempool/executor/state sequence+balance rules.
 pub const VERSION_SECP256K1: u8 = 3;
 /// Native denomination already used across the codebase:
-/// 1 NUSA = 10^12 native base units. EVM wallets display 18 decimals,
+/// 1 ZRAX = 10^12 native base units. EVM wallets display 18 decimals,
 /// so the adapter scales native base units by 10^6 into the wei
-/// representation (1 NUSA = 10^18 wei-equivalent) instead of
+/// representation (1 ZRAX = 10^18 wei-equivalent) instead of
 /// redefining the native unit and breaking existing balances.
 pub const NATIVE_BASE_UNITS_PER_NUSA: u128 = 1_000_000_000_000;
 pub const WEI_PER_NATIVE_BASE_UNIT: u128 = 1_000_000;

@@ -1,4 +1,4 @@
-# kms — Nusa Chain HD wallet (secure rewrite)
+# kms — Zarax HD wallet (secure rewrite)
 
 De-quarantine batch 3 (20 Dec 2026). This replaces the quarantined
 `archive/kms/wallet.go`, whose mnemonic was deterministic (the same
@@ -18,7 +18,7 @@ derive every wallet it made.**
 - **HD derivation**: SLIP-0010 Ed25519 (hardened only), path
   `m/44'/1313376900'/account'/0'` — **identical to `wallet-app`**, so
   the same mnemonic + passphrase + account gives the same wallet in
-  both. `1313376900'` is the Nusa chain_id used as a private,
+  both. `1313376900'` is the Zarax chain_id used as a private,
   unregistered SLIP-44 coin type: other wallets will not derive this
   address from the mnemonic unless they implement this exact path.
 - **Address**: `bech32("nusa", blake3(pubkey)[0..20])`, identical to

@@ -29,7 +29,7 @@ const (
 	banner         = `
 ╔═══════════════════════════════════════════╗
 ║                                           ║
-║           🔥 NUSA CHAIN 🔥                ║
+║           🔥 ZRAX CHAIN 🔥                ║
 ║   Dual-Core Consensus Controller (Go)     ║
 ║                                           ║
 ║          Version: %s                  ║
@@ -108,7 +108,7 @@ func loadSidecarConfig(getenv func(string) string) (sidecarConfig, error) {
 
 // requireEventAuth guards mutating ingestion endpoints. With a
 // token configured, callers must send `Authorization: Bearer
-// <token>` or `X-Nusa-Event-Token: <token>` (constant-time
+// <token>` or `X-Zarax-Event-Token: <token>` (constant-time
 // compare). With no token (only possible without a database —
 // loadSidecarConfig fails closed otherwise) it passes through;
 // the localhost bind is then the boundary.
@@ -118,7 +118,7 @@ func requireEventAuth(token string, next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		presented := strings.TrimSpace(r.Header.Get("X-Nusa-Event-Token"))
+		presented := strings.TrimSpace(r.Header.Get("X-Zarax-Event-Token"))
 		if presented == "" {
 			auth := strings.TrimSpace(r.Header.Get("Authorization"))
 			if strings.HasPrefix(auth, "Bearer ") {
@@ -646,7 +646,7 @@ func (s *EventStore) handleMempoolSubmit(w http.ResponseWriter, r *http.Request)
 func main() {
 	fmt.Printf(banner, version)
 	fmt.Println()
-	log.Println("🚀 NUSA Go Core starting (event receiver)...")
+	log.Println("🚀 ZRAX Go Core starting (event receiver)...")
 
 	cfg, err := loadSidecarConfig(os.Getenv)
 	if err != nil {
@@ -853,7 +853,7 @@ func withCORS(allowedOrigins []string, next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Nusa-Event-Token")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Zarax-Event-Token")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

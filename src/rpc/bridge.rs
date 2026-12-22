@@ -1,22 +1,22 @@
-// NUSA Cross-Chain Bridge RPC Wrapper
+// ZRAX Cross-Chain Bridge RPC Wrapper
 // REST API for universal bridge supporting 6+ chains
 //
 // Phase 2 (persistence + real balance effects):
-// - All amounts are native NUSA base units (1 NUSA = 1_000_000_000_000 units).
+// - All amounts are native ZRAX base units (1 ZRAX = 1_000_000_000_000 units).
 // - `lock_assets` debits the user into the bridge escrow account
 //   (`system:bridge:locked`); `burn_and_unlock` credits escrow -> user,
 //   capped by the locked bookkeeping for that tx. Both validate first,
 //   transfer second, mutate bookkeeping last, so a failed transfer leaves
 //   bridge state unchanged.
-// - `mint_wrapped` credits a real wrapped-native balance: WNUSA
-//   (12 decimals, like native NUSA) held in the shared TokenRegistry.
-//   The full WNUSA supply cap sits in the bridge reserve
-//   (`system:bridge:reserve:WNUSA`); mint moves reserve -> recipient
+// - `mint_wrapped` credits a real wrapped-native balance: WZRAX
+//   (12 decimals, like native ZRAX) held in the shared TokenRegistry.
+//   The full WZRAX supply cap sits in the bridge reserve
+//   (`system:bridge:reserve:WZRAX`); mint moves reserve -> recipient
 //   and `burn_and_unlock` moves holder -> reserve before unlocking
-//   native, so outstanding WNUSA (cap - reserve balance) must always
+//   native, so outstanding WZRAX (cap - reserve balance) must always
 //   equal the locked backing of minted transactions. That invariant
 //   is checked before and after every mint/burn and fails closed
-//   (e.g. a counterfeit front-run WNUSA token, or a pre-fix
+//   (e.g. a counterfeit front-run WZRAX token, or a pre-fix
 //   bookkeeping-only mint restored from an old snapshot, cannot be
 //   burned/unlocked until the wrapped balance really exists).
 //   Phase 5 makes mint/unlock threshold-authorized: the operator
@@ -154,10 +154,10 @@ pub fn wrapped_reserve_account(symbol: &str) -> String {
 }
 
 /// Wrapped-native token symbol credited by `mint_wrapped` against
-/// native NUSA locked in `BRIDGE_ESCROW` (12 decimals, 1:1 base units).
-pub const WRAPPED_NATIVE_SYMBOL: &str = "WNUSA";
+/// native ZRAX locked in `BRIDGE_ESCROW` (12 decimals, 1:1 base units).
+pub const WRAPPED_NATIVE_SYMBOL: &str = "WZRAX";
 
-/// WNUSA supply cap in base units (held by the reserve; outstanding
+/// WZRAX supply cap in base units (held by the reserve; outstanding
 /// = cap - reserve balance).
 fn wrapped_native_cap() -> u128 {
     WRAPPED_SUPPLY_CAP_WHOLE * 10u128.pow(NATIVE_DECIMALS as u32)
@@ -191,7 +191,7 @@ pub enum Chain {
     Polygon,
     BSC,
     Avalanche,
-    NUSA,
+    ZRAX,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,7 +280,7 @@ pub struct ExternalLockEvent {
     pub amount: String,
     pub source_chain: String,
     /// Cross-chain asset symbol (USDC/USDT/WETH). `None` = native
-    /// NUSA lock event (legacy v1 leaf format).
+    /// ZRAX lock event (legacy v1 leaf format).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset: Option<String>,
 }
@@ -356,7 +356,7 @@ pub fn external_header_hash(chain_id: &str, header: &ExternalHeader) -> String {
 
 /// Canonical lock-event leaf hash (module doc). Asset-bearing events
 /// use the v2 leaf so a proof for one asset can never be replayed as
-/// another asset (or as a native NUSA event).
+/// another asset (or as a native ZRAX event).
 pub fn external_event_leaf(chain_id: &str, event: &ExternalLockEvent) -> String {
     match &event.asset {
         Some(asset) => sha256_hex(&format!(
@@ -852,7 +852,7 @@ pub struct BurnUnlockRequest {
     pub source_chain: Option<String>,
     /// >= BRIDGE_THRESHOLD distinct co-signatures over the claim
     /// message (recipient = `to_address`, batch 23: `from_address`
-    /// — the WNUSA holder debited — is bound into the signed
+    /// — the WZRAX holder debited — is bound into the signed
     /// payload and cannot be swapped after signing).
     #[serde(default)]
     pub signatures: Vec<ClaimSignatureInput>,
@@ -880,11 +880,11 @@ pub struct MintWrappedResponse {
     pub wrapped_token_id: String,
     pub amount: String,
     pub to_address: String,
-    /// Wrapped-native token credited to `to_address` (WNUSA).
+    /// Wrapped-native token credited to `to_address` (WZRAX).
     pub wrapped_symbol: String,
-    /// Recipient's WNUSA balance after the mint.
+    /// Recipient's WZRAX balance after the mint.
     pub recipient_wrapped_balance: String,
-    /// Total WNUSA outstanding after the mint (== `total_backing`).
+    /// Total WZRAX outstanding after the mint (== `total_backing`).
     pub total_wrapped_outstanding: String,
     /// Total locked native backing minted transactions after the mint.
     pub total_backing: String,
@@ -901,9 +901,9 @@ pub struct BurnUnlockResponse {
     pub tx_id: String,
     pub amount_unlocked: String,
     pub to_address: String,
-    /// WNUSA debited from `from_address` back to the reserve.
+    /// WZRAX debited from `from_address` back to the reserve.
     pub wrapped_burned: String,
-    /// Total WNUSA outstanding after the burn (== `total_backing`).
+    /// Total WZRAX outstanding after the burn (== `total_backing`).
     pub total_wrapped_outstanding: String,
     /// Total locked native backing minted transactions after the burn.
     pub total_backing: String,
@@ -920,9 +920,9 @@ pub struct BridgeStats {
     pub supported_chains: Vec<String>,
     pub locked_assets: HashMap<String, String>,
     pub validators_count: usize,
-    /// Wrapped-native token symbol (WNUSA).
+    /// Wrapped-native token symbol (WZRAX).
     pub wrapped_symbol: String,
-    /// WNUSA outstanding (cap - reserve balance); 0 before first mint.
+    /// WZRAX outstanding (cap - reserve balance); 0 before first mint.
     pub total_wrapped_outstanding: String,
     /// Locked native backing minted transactions. Must equal
     /// `total_wrapped_outstanding`; a mismatch is reported honestly
@@ -955,7 +955,7 @@ struct OutflowEntry {
     amount: String,
 }
 
-/// A Nusa -> EVM withdrawal of a wrapped asset awaiting relayer
+/// A Zarax -> EVM withdrawal of a wrapped asset awaiting relayer
 /// release on the external chain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalWithdrawal {
@@ -971,7 +971,7 @@ pub struct ExternalWithdrawal {
 
 #[derive(Debug, Deserialize)]
 pub struct ExternalDepositRequest {
-    /// Unique Nusa-side bridge tx id for this deposit.
+    /// Unique Zarax-side bridge tx id for this deposit.
     pub tx_id: String,
     /// Canonical asset symbol (USDC/USDT/WETH).
     pub asset: String,
@@ -1037,7 +1037,7 @@ fn parse_source_chain(name: &str) -> Chain {
         "polygon" => Chain::Polygon,
         "bsc" => Chain::BSC,
         "avalanche" => Chain::Avalanche,
-        "nusa" => Chain::NUSA,
+        "zarax" | "nusa" => Chain::ZRAX,
         _ => Chain::Ethereum,
     }
 }
@@ -1059,7 +1059,7 @@ struct BridgeData {
     total_volume: u128,
     /// Per-asset outflow in the current UTC-day window.
     outflow: HashMap<String, OutflowWindow>,
-    /// Nusa -> EVM wrapped-asset withdrawals.
+    /// Zarax -> EVM wrapped-asset withdrawals.
     withdrawals: HashMap<String, ExternalWithdrawal>,
 }
 
@@ -1255,8 +1255,8 @@ impl BridgeService {
     /// point: boot and rollback restore the token registry before
     /// the bridge and account balances are already final/rolled
     /// back): total locked native must be covered by the escrow
-    /// balance, WNUSA outstanding must equal minted backing (a
-    /// minted bookkeeping entry without the WNUSA token is
+    /// balance, WZRAX outstanding must equal minted backing (a
+    /// minted bookkeeping entry without the WZRAX token is
     /// phantom), and each canonical asset's circulating supply
     /// must not exceed net deposits-minus-withdrawals recorded
     /// here. A snapshot violating any of these could otherwise
@@ -1280,7 +1280,7 @@ impl BridgeService {
             .map_err(|_| "Invalid total_volume in bridge snapshot".to_string())?;
         let mut outflow = HashMap::with_capacity(snap.outflow.len());
         for (asset, entry) in &snap.outflow {
-            if asset != "NUSA" && canonical_asset(asset).is_none() {
+            if asset != "ZRAX" && canonical_asset(asset).is_none() {
                 return Err(format!(
                     "bridge snapshot outflow for unknown asset {:?}",
                     asset
@@ -1352,7 +1352,7 @@ impl BridgeService {
                         .ok_or("bridge snapshot volume overflow")?;
                 }
                 BridgeStatus::Minted => {
-                    if !tx.token.eq_ignore_ascii_case("NUSA")
+                    if !tx.token.eq_ignore_ascii_case("ZRAX")
                         || wrapped.map(|w| w.is_empty()).unwrap_or(true)
                         || locked.map(|l| l == 0 || l > amount).unwrap_or(true)
                     {
@@ -1469,7 +1469,7 @@ impl BridgeService {
                 let outstanding = self.wrapped_native_outstanding().await?;
                 if outstanding != backing {
                     return Err(format!(
-                        "bridge snapshot WNUSA outstanding {} != locked backing {} (phantom mint rejected)",
+                        "bridge snapshot WZRAX outstanding {} != locked backing {} (phantom mint rejected)",
                         outstanding, backing
                     ));
                 }
@@ -1590,7 +1590,7 @@ impl BridgeService {
             Chain::Polygon => "Polygon",
             Chain::BSC => "BSC",
             Chain::Avalanche => "Avalanche",
-            Chain::NUSA => "NUSA",
+            Chain::ZRAX => "ZRAX",
         }
     }
 
@@ -1662,7 +1662,7 @@ impl BridgeService {
                     || proof.event.amount != amount.to_string()
                     || proof.event.source_chain != source_chain
                     // Native flows never accept an asset-bound event
-                    // (USDC/WETH deposit proofs cannot unlock NUSA).
+                    // (USDC/WETH deposit proofs cannot unlock ZRAX).
                     || proof.event.asset.is_some()
                 {
                     return Err(format!(
@@ -1712,10 +1712,10 @@ impl BridgeService {
             .map_err(|e| format!("creating canonical {} token failed: {}", asset.symbol, e))
     }
 
-    /// Make sure the WNUSA wrapped-native token exists with native
+    /// Make sure the WZRAX wrapped-native token exists with native
     /// decimals and exactly the reserve supply cap. An existing
-    /// WNUSA with different decimals/supply is a counterfeit
-    /// front-run and is rejected (WNUSA is not in TokenRegistry's
+    /// WZRAX with different decimals/supply is a counterfeit
+    /// front-run and is rejected (WZRAX is not in TokenRegistry's
     /// reserved-symbol list, so supply is verified here).
     async fn ensure_wrapped_native_token(&self) -> Result<(), String> {
         let cap = wrapped_native_cap();
@@ -1749,7 +1749,7 @@ impl BridgeService {
         self.tokens
             .create_system_token(CreateTokenRequest {
                 creator: Some(wrapped_reserve_account(WRAPPED_NATIVE_SYMBOL)),
-                name: "Wrapped NUSA (bridged)".to_string(),
+                name: "Wrapped ZRAX (bridged)".to_string(),
                 symbol: WRAPPED_NATIVE_SYMBOL.to_string(),
                 total_supply: cap,
                 token_type: "ERC20".to_string(),
@@ -1760,7 +1760,7 @@ impl BridgeService {
             .map_err(|e| format!("creating {} token failed: {}", WRAPPED_NATIVE_SYMBOL, e))
     }
 
-    /// WNUSA outstanding = cap - reserve balance (0 if the token
+    /// WZRAX outstanding = cap - reserve balance (0 if the token
     /// has not been created yet).
     async fn wrapped_native_outstanding(&self) -> Result<u128, String> {
         if self.tokens.resolve_erc20(WRAPPED_NATIVE_SYMBOL).await.is_err() {
@@ -1796,7 +1796,7 @@ impl BridgeService {
         Ok(total)
     }
 
-    /// Supply invariant: WNUSA outstanding must equal locked
+    /// Supply invariant: WZRAX outstanding must equal locked
     /// backing. Returns (outstanding, backing).
     async fn verify_wrapped_invariant(
         &self,
@@ -1840,7 +1840,7 @@ impl BridgeService {
         Ok(OutflowWindow { day, amount: total })
     }
 
-    /// EVM -> Nusa: mint a canonical wrapped asset against a verified
+    /// EVM -> Zarax: mint a canonical wrapped asset against a verified
     /// deposit. Requires (1) a submitting operator, (2) >= threshold
     /// distinct claim co-signatures bound to the asset, and (3) a
     /// light-client proof from the configured checkpoint whose header
@@ -1940,7 +1940,7 @@ impl BridgeService {
             BridgeTransaction {
                 id: req.tx_id.clone(),
                 from_chain: parse_source_chain(&source_chain),
-                to_chain: Chain::NUSA,
+                to_chain: Chain::ZRAX,
                 from_address: ev.event_id.clone(),
                 to_address: req.to_address.clone(),
                 amount: amount.to_string(),
@@ -1965,7 +1965,7 @@ impl BridgeService {
         })
     }
 
-    /// Nusa -> EVM: burn a canonical wrapped asset (user -> reserve)
+    /// Zarax -> EVM: burn a canonical wrapped asset (user -> reserve)
     /// and queue a withdrawal for the relayers to release. Subject to
     /// the per-asset daily outflow cap (`MAX_DAILY_BRIDGE_OUTFLOW`).
     pub async fn withdraw_external(
@@ -2074,14 +2074,14 @@ impl BridgeService {
                 "outflow_today": used.to_string(),
             }));
         }
-        let native_used = match data.outflow.get("NUSA") {
+        let native_used = match data.outflow.get("ZRAX") {
             Some(w) if w.day == day => w.amount,
             _ => 0,
         };
         serde_json::json!({
             "assets": assets,
             "native": {
-                "symbol": "NUSA",
+                "symbol": "ZRAX",
                 "decimals": NATIVE_DECIMALS,
                 "daily_outflow_limit": self.effective_daily_limit_units(NATIVE_DECIMALS).to_string(),
                 "outflow_today": native_used.to_string(),
@@ -2091,7 +2091,7 @@ impl BridgeService {
         })
     }
 
-    // Lock native NUSA: debit `from_address` into the bridge escrow
+    // Lock native ZRAX: debit `from_address` into the bridge escrow
     // (`system:bridge:locked`), then record the lock. The write lock is
     // held across the transfer so concurrent lock/unlock/snapshot cannot
     // observe or create inconsistent bookkeeping. On transfer failure
@@ -2165,7 +2165,7 @@ impl BridgeService {
         })
     }
 
-    // Mint wrapped-native (WNUSA) against locked native NUSA: real
+    // Mint wrapped-native (WZRAX) against locked native ZRAX: real
     // reserve -> recipient token credit in the shared TokenRegistry.
     //
     // Phase 5 authorization: submitting operator must be in
@@ -2177,7 +2177,7 @@ impl BridgeService {
     // fresh claim id), and the claim id is consumed (replay rejected,
     // persisted in the snapshot). Phase 6: with a checkpoint
     // configured, a verified light-client proof of the matching lock
-    // event is additionally required (module doc). The WNUSA supply
+    // event is additionally required (module doc). The WZRAX supply
     // invariant (outstanding == locked backing) is verified before
     // and after the credit; bookkeeping is mutated only after the
     // credit succeeds, and a post-credit invariant failure credits
@@ -2195,9 +2195,9 @@ impl BridgeService {
         if !matches!(status, BridgeStatus::Locked) {
             return Err("Transaction not in locked state (already minted or completed; double-mint rejected)".to_string());
         }
-        if !locked_token.eq_ignore_ascii_case("NUSA") {
+        if !locked_token.eq_ignore_ascii_case("ZRAX") {
             return Err(format!(
-                "mint_wrapped only wraps locked native NUSA, tx token is {:?} (canonical assets mint via deposit_external)",
+                "mint_wrapped only wraps locked native ZRAX, tx token is {:?} (canonical assets mint via deposit_external)",
                 locked_token
             ));
         }
@@ -2299,16 +2299,16 @@ impl BridgeService {
         })
     }
 
-    // Burn wrapped and unlock original assets: debit WNUSA
+    // Burn wrapped and unlock original assets: debit WZRAX
     // holder -> reserve, then credit native escrow -> user.
     // Phase 5: operator-only submission plus >= BRIDGE_THRESHOLD
     // distinct co-signatures over the claim message (recipient =
     // to_address); claim id consumed on success (replay rejected).
     // The unlocked amount is capped by the locked bookkeeping for
     // this tx (partial unlocks allowed, each with its own claim)
-    // and by the holder's real WNUSA balance — unlocking without
+    // and by the holder's real WZRAX balance — unlocking without
     // burning wrapped is impossible. Everything is validated
-    // (including the WNUSA supply invariant) before either leg
+    // (including the WZRAX supply invariant) before either leg
     // moves; if the native leg fails after the burn, the wrapped
     // leg is credited back. Bookkeeping is mutated only after both
     // legs succeed.
@@ -2349,13 +2349,13 @@ impl BridgeService {
             .transactions
             .get(&req.tx_id)
             .map(|tx| Self::chain_name(&tx.to_chain).to_string())
-            .unwrap_or_else(|| "NUSA".to_string());
+            .unwrap_or_else(|| "ZRAX".to_string());
         let claim_id = req
             .claim_id
             .clone()
             .unwrap_or_else(|| format!("{}:unlock:{}", req.tx_id, amount));
         let source_chain = req.source_chain.clone().unwrap_or(default_source);
-        // Batch 23: from_address (the WNUSA holder to debit) is
+        // Batch 23: from_address (the WZRAX holder to debit) is
         // bound into the threshold claim payload, so signatures
         // collected for one holder cannot be replayed with the
         // holder swapped to someone else.
@@ -2379,18 +2379,18 @@ impl BridgeService {
             &source_chain,
         )?;
 
-        // Daily outflow cap (native NUSA leaving the escrow).
+        // Daily outflow cap (native ZRAX leaving the escrow).
         let now = crate::core::module_log::deterministic_now_secs() as u64;
         let outflow_window = Self::outflow_after(
             &data.outflow,
-            "NUSA",
+            "ZRAX",
             amount,
             self.effective_daily_limit_units(NATIVE_DECIMALS),
             now,
         )?;
 
         // Invariant + holder balance validated before any leg moves.
-        // (No ensure_*: a missing WNUSA token here means the mint
+        // (No ensure_*: a missing WZRAX token here means the mint
         // was bookkeeping-only/legacy — fail closed, do not invent
         // a wrapped balance to burn.)
         self.verify_wrapped_invariant(&data).await?;
@@ -2422,7 +2422,7 @@ impl BridgeService {
             ));
         }
 
-        // Leg 1: burn WNUSA holder -> reserve.
+        // Leg 1: burn WZRAX holder -> reserve.
         let reserve = wrapped_reserve_account(WRAPPED_NATIVE_SYMBOL);
         self.tokens
             .transfer_asset(WRAPPED_NATIVE_SYMBOL, &req.from_address, &reserve, amount)
@@ -2445,7 +2445,7 @@ impl BridgeService {
             });
         }
 
-        data.outflow.insert("NUSA".to_string(), outflow_window);
+        data.outflow.insert("ZRAX".to_string(), outflow_window);
         data.processed_claims.insert(claim_id);
         let remaining = locked_amount - amount;
         let status = if remaining == 0 {
@@ -2513,7 +2513,7 @@ impl BridgeService {
                 "Polygon".to_string(),
                 "BSC".to_string(),
                 "Avalanche".to_string(),
-                "NUSA".to_string(),
+                "ZRAX".to_string(),
             ],
             locked_assets,
             validators_count: data.validators.len(),
@@ -2598,7 +2598,7 @@ mod tests {
         source: &str,
     ) -> Vec<ClaimSignatureInput> {
         // Fixture holder for unlock claims is "0xdest" (the minted
-        // WNUSA holder in these tests); mint/deposit sign empty.
+        // WZRAX holder in these tests); mint/deposit sign empty.
         let from = if action == "unlock" { "0xdest" } else { "" };
         claim_sigs_from(action, tx_id, claim_id, recipient, from, amount, source)
     }
@@ -2633,12 +2633,12 @@ mod tests {
     fn lock_req(tx_id: &str, from: &str, amount: u128) -> LockAssetsRequest {
         LockAssetsRequest {
             tx_id: tx_id.to_string(),
-            from_chain: Chain::NUSA,
+            from_chain: Chain::ZRAX,
             from_address: from.to_string(),
             to_chain: Chain::Ethereum,
             to_address: "0xdest".to_string(),
             amount: amount.to_string(),
-            token: "NUSA".to_string(),
+            token: "ZRAX".to_string(),
         }
     }
 
@@ -2662,7 +2662,7 @@ mod tests {
                 amount: "400".to_string(),
                 operator: Some(addr(11)),
                 claim_id: Some("claim-mint-1".to_string()),
-                source_chain: Some("NUSA".to_string()),
+                source_chain: Some("ZRAX".to_string()),
                 signatures: vec![
                     ClaimSignatureInput::Legacy("sig1".to_string()),
                     ClaimSignatureInput::Legacy("sig2".to_string()),
@@ -2672,7 +2672,7 @@ mod tests {
             .await
             .is_err());
         // Single-operator signature set rejected (threshold 2).
-        let mut one = claim_sigs("mint", "tx1", "claim-mint-1", "0xdest", 400, "NUSA");
+        let mut one = claim_sigs("mint", "tx1", "claim-mint-1", "0xdest", 400, "ZRAX");
         one.truncate(1);
         assert!(bridge
             .mint_wrapped(MintWrappedRequest {
@@ -2682,7 +2682,7 @@ mod tests {
                 amount: "400".to_string(),
                 operator: Some(addr(11)),
                 claim_id: Some("claim-mint-1".to_string()),
-                source_chain: Some("NUSA".to_string()),
+                source_chain: Some("ZRAX".to_string()),
                 signatures: one,
                 light_client: None,
             })
@@ -2697,8 +2697,8 @@ mod tests {
                 amount: "400".to_string(),
                 operator: Some(addr(99)),
                 claim_id: Some("claim-mint-1".to_string()),
-                source_chain: Some("NUSA".to_string()),
-                signatures: claim_sigs("mint", "tx1", "claim-mint-1", "0xdest", 400, "NUSA"),
+                source_chain: Some("ZRAX".to_string()),
+                signatures: claim_sigs("mint", "tx1", "claim-mint-1", "0xdest", 400, "ZRAX"),
                 light_client: None,
             })
             .await
@@ -2712,20 +2712,20 @@ mod tests {
                 amount: "400".to_string(),
                 operator: Some(addr(11)),
                 claim_id: Some("claim-mint-1".to_string()),
-                source_chain: Some("NUSA".to_string()),
-                signatures: claim_sigs("mint", "tx1", "claim-mint-1", "0xdest", 400, "NUSA"),
+                source_chain: Some("ZRAX".to_string()),
+                signatures: claim_sigs("mint", "tx1", "claim-mint-1", "0xdest", 400, "ZRAX"),
                 light_client: None,
             })
             .await
             .unwrap();
         assert_eq!(minted.validators_count, 2);
-        // Real WNUSA credit: recipient balance + supply invariant.
-        assert_eq!(minted.wrapped_symbol, "WNUSA");
+        // Real WZRAX credit: recipient balance + supply invariant.
+        assert_eq!(minted.wrapped_symbol, "WZRAX");
         assert_eq!(minted.recipient_wrapped_balance, "400");
         assert_eq!(minted.total_wrapped_outstanding, "400");
         assert_eq!(minted.total_backing, "400");
         assert_eq!(
-            bridge.tokens.erc20_balance_amount("0xTOKEN_WNUSA", "0xdest").await.unwrap(),
+            bridge.tokens.erc20_balance_amount("0xTOKEN_WZRAX", "0xdest").await.unwrap(),
             400
         );
 
@@ -2765,9 +2765,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.get_balance("alice").await, Some(750));
-        // Burn debited WNUSA: 400 - 150 = 250 outstanding == backing.
+        // Burn debited WZRAX: 400 - 150 = 250 outstanding == backing.
         assert_eq!(
-            bridge.tokens.erc20_balance_amount("0xTOKEN_WNUSA", "0xdest").await.unwrap(),
+            bridge.tokens.erc20_balance_amount("0xTOKEN_WZRAX", "0xdest").await.unwrap(),
             250
         );
         let stats = bridge.get_stats().await;
@@ -2813,15 +2813,15 @@ mod tests {
         assert_eq!(state.get_balance("alice").await, Some(1_000));
         assert_eq!(state.get_balance(BRIDGE_ESCROW).await, Some(0));
         assert_eq!(
-            bridge.tokens.erc20_balance_amount("0xTOKEN_WNUSA", "0xdest").await.unwrap(),
+            bridge.tokens.erc20_balance_amount("0xTOKEN_WZRAX", "0xdest").await.unwrap(),
             0
         );
     }
 
     /// Batch 23: threshold signatures bind `from_address`. Sigs
     /// collected for holder 0xdest cannot be replayed with
-    /// from_address swapped to another WNUSA holder (victim),
-    /// which previously burned the victim's WNUSA and unlocked
+    /// from_address swapped to another WZRAX holder (victim),
+    /// which previously burned the victim's WZRAX and unlocked
     /// native to the recipient.
     #[tokio::test]
     async fn batch23_burn_unlock_holder_swap_after_signatures_rejected() {
@@ -2834,7 +2834,7 @@ mod tests {
             .mint_wrapped(mint_req("txswap", "claim-swap-mint", "0xdest", 400))
             .await
             .unwrap();
-        // Victim also holds WNUSA (received half from 0xdest).
+        // Victim also holds WZRAX (received half from 0xdest).
         bridge
             .tokens
             .transfer_asset(WRAPPED_NATIVE_SYMBOL, "0xdest", "victim", 200)
@@ -2864,7 +2864,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("signature"), "swap must fail signature check: {err}");
-        // Nothing moved: victim WNUSA, escrow and alice intact.
+        // Nothing moved: victim WZRAX, escrow and alice intact.
         assert_eq!(wnusa(&bridge, "victim").await, 200);
         assert_eq!(wnusa(&bridge, "0xdest").await, 200);
         assert_eq!(state.get_balance(BRIDGE_ESCROW).await, Some(400));
@@ -2900,8 +2900,8 @@ mod tests {
             amount: amount.to_string(),
             operator: Some(addr(11)),
             claim_id: Some(claim_id.to_string()),
-            source_chain: Some("NUSA".to_string()),
-            signatures: claim_sigs("mint", tx_id, claim_id, to, amount, "NUSA"),
+            source_chain: Some("ZRAX".to_string()),
+            signatures: claim_sigs("mint", tx_id, claim_id, to, amount, "ZRAX"),
             light_client: None,
         }
     }
@@ -2909,7 +2909,7 @@ mod tests {
     async fn wnusa(bridge: &BridgeService, holder: &str) -> u128 {
         bridge
             .tokens
-            .erc20_balance_amount("0xTOKEN_WNUSA", holder)
+            .erc20_balance_amount("0xTOKEN_WZRAX", holder)
             .await
             .unwrap_or(0)
     }
@@ -2936,7 +2936,7 @@ mod tests {
         assert_eq!(stats.total_wrapped_outstanding, "0");
         assert_eq!(stats.total_backing, "0");
 
-        // Authorized mint credits WNUSA; outstanding == backing.
+        // Authorized mint credits WZRAX; outstanding == backing.
         let minted = bridge.mint_wrapped(mint_req("txw", "claim-w1", "0xdest", 400)).await.unwrap();
         assert_eq!(wnusa(&bridge, "0xdest").await, 400);
         assert_eq!(minted.total_wrapped_outstanding, minted.total_backing);
@@ -2958,7 +2958,7 @@ mod tests {
         assert_eq!(stats.total_backing, "400");
 
         // Unlock without burning wrapped is impossible: a holder
-        // with no WNUSA cannot unlock native.
+        // with no WZRAX cannot unlock native.
         let err = bridge
             .burn_and_unlock(BurnUnlockRequest {
                 tx_id: "txw".to_string(),
@@ -3011,7 +3011,7 @@ mod tests {
         let state = Arc::new(WorldState::new_in_memory());
         state.set_balance("alice", 1_000).await;
         let bridge = BridgeService::new(state.clone());
-        // Attacker front-run of WNUSA is now rejected at creation
+        // Attacker front-run of WZRAX is now rejected at creation
         // (reserved symbol); simulate a legacy counterfeit that predates
         // the reservation via the system path to prove mint still
         // fail-closes on it.
@@ -3083,8 +3083,8 @@ mod tests {
                 amount: "400".to_string(),
                 operator: Some(addr(11)),
                 claim_id: Some("claim-snap".to_string()),
-                source_chain: Some("NUSA".to_string()),
-                signatures: claim_sigs("mint", "tx1", "claim-snap", "0xdest", 400, "NUSA"),
+                source_chain: Some("ZRAX".to_string()),
+                signatures: claim_sigs("mint", "tx1", "claim-snap", "0xdest", 400, "ZRAX"),
                 light_client: None,
             })
             .await
@@ -3097,7 +3097,7 @@ mod tests {
         // survives restart).
         assert_eq!(snap["processed_claims"][0], "claim-snap");
 
-        // Batch 64: restore cross-checks escrow + WNUSA backing,
+        // Batch 64: restore cross-checks escrow + WZRAX backing,
         // so the target must share the ledger the snapshot was
         // taken against (as boot/rollback restore order
         // guarantees), not a fresh mismatched one.
@@ -3123,7 +3123,7 @@ mod tests {
 
     /// Batch 64: phantom bridge snapshots are rejected before live
     /// state is touched — locked total above escrow, minted
-    /// backing without WNUSA outstanding, wrapped/locked entries
+    /// backing without WZRAX outstanding, wrapped/locked entries
     /// pointing at unknown or wrong-status transactions, replay
     /// set corruption, committee corruption — while the valid
     /// snapshot restores and a later lock/mint cannot collide
@@ -3143,8 +3143,8 @@ mod tests {
                 amount: "400".to_string(),
                 operator: Some(addr(11)),
                 claim_id: Some("claim-64".to_string()),
-                source_chain: Some("NUSA".to_string()),
-                signatures: claim_sigs("mint", "tx1", "claim-64", "0xdest", 400, "NUSA"),
+                source_chain: Some("ZRAX".to_string()),
+                signatures: claim_sigs("mint", "tx1", "claim-64", "0xdest", 400, "ZRAX"),
                 light_client: None,
             })
             .await
@@ -3159,7 +3159,7 @@ mod tests {
         bad["transactions"]["tx1"]["amount"] = serde_json::json!("900");
         bad["total_volume"] = serde_json::json!("900");
         assert!(bridge.restore(bad).await.is_err());
-        // Phantom mint: backing shrinks below WNUSA outstanding.
+        // Phantom mint: backing shrinks below WZRAX outstanding.
         let mut bad = snap.clone();
         bad["locked_assets"]["tx1"] = serde_json::json!("100");
         assert!(bridge.restore(bad).await.is_err());

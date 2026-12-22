@@ -33,9 +33,9 @@ type Transaction struct {
 
 func NewFeeMarket() *FeeMarket {
 	return &FeeMarket{
-		BaseFee:            1000,     // 0.00001 NUSA
-		MaxBaseFee:         1000000,  // 0.01 NUSA
-		MinBaseFee:         100,      // 0.000001 NUSA
+		BaseFee:            1000,     // 0.00001 ZRAX
+		MaxBaseFee:         1000000,  // 0.01 ZRAX
+		MinBaseFee:         100,      // 0.000001 ZRAX
 		TargetGasPerBlock:  15000000, // 15M gas (50% of max)
 		MaxGasPerBlock:     30000000, // 30M gas max
 		BaseFeeChangeDenom: 8,        // 12.5% max change per block

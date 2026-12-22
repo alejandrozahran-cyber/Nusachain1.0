@@ -1,4 +1,4 @@
-// Nusa Chain Zero-Friction Web Wallet & dApp Portal Controller
+// Zarax Zero-Friction Web Wallet & dApp Portal Controller
 // Strict DOM sanitation: uses textContent / createElement only (never innerHTML for data).
 
 import {
@@ -20,7 +20,7 @@ const $ = (id) => document.getElementById(id);
 
 const SETTINGS_STORAGE_KEY = "nusa_web_wallet_settings_v1";
 const NONCE_STORAGE_KEY = "nusa_web_wallet_nonce_v1";
-// Batch 26 honest default: there is NO live public Nusa RPC /
+// Batch 26 honest default: there is NO live public Zarax RPC /
 // mainnet / testnet yet, so the wallet defaults to a LOCAL node
 // the user runs themselves (same default as wallet-app,
 // web3-client, bridge-relayer and the explorer). It previously
@@ -32,7 +32,7 @@ export const DEFAULT_RPC_URL = "http://127.0.0.1:8545";
 export const DEFAULT_UBI_URL = DEFAULT_RPC_URL;
 export const LEGACY_DEFAULT_RPC_URL = "https://rpc.zahran.live";
 export const NO_PUBLIC_RPC_NOTICE =
-  "Belum ada RPC publik/mainnet/testnet Nusa yang live. Default wallet ini node lokal " +
+  "Belum ada RPC publik/mainnet/testnet Zarax yang live. Default wallet ini node lokal " +
   "http://127.0.0.1:8545 (jalankan node Anda sendiri), atau isi endpoint https node Anda " +
   "sendiri di pengaturan RPC.";
 
@@ -68,7 +68,7 @@ export function parseNodeChainId(result) {
 }
 
 /**
- * Evaluate the node's reported chain id against the known Nusa networks.
+ * Evaluate the node's reported chain id against the known Zarax networks.
  * Only mainnet/testnet are accepted; anything else (or unparseable) is a
  * mismatch that must block sending.
  */
@@ -84,7 +84,7 @@ export function evaluateNodeChainId(result) {
     status: "mismatch",
     actual,
     networkName: null,
-    error: `Chain ID node ${actual === null ? "tidak dapat dibaca" : actual} tidak cocok dengan jaringan Nusa yang dikenal (mainnet ${MAINNET_CHAIN_ID} / testnet ${TESTNET_CHAIN_ID}).`,
+    error: `Chain ID node ${actual === null ? "tidak dapat dibaca" : actual} tidak cocok dengan jaringan Zarax yang dikenal (mainnet ${MAINNET_CHAIN_ID} / testnet ${TESTNET_CHAIN_ID}).`,
   };
 }
 
@@ -182,7 +182,7 @@ export function isMainnetNetwork(chainId = DEFAULT_CHAIN_ID, networkName = MAINN
 // The node exposes an Ethereum JSON-RPC adapter (src/rpc/eth.rs,
 // src/core/eth_tx.rs): eth_chainId / eth_getBalance, and signed legacy or
 // EIP-1559 transfers admitted as tx v3 (secp256k1). Native base units
-// (1 NUSA = 10^12) are scaled by 10^6 into the 18-decimal wei view, and an
+// (1 ZRAX = 10^12) are scaled by 10^6 into the 18-decimal wei view, and an
 // account's eth address is 0x + the same 20 account bytes as its nusa1
 // address. The browser keystore is Ed25519-only (crypto.js has no
 // secp256k1 signer), so this wallet cannot sign a v3 tx locally; sending
@@ -197,7 +197,7 @@ export const NO_INJECTED_WALLET_REASON =
   "Tidak ada injected wallet terdeteksi (window.ethereum kosong). Pasang/aktifkan MetaMask, Trust Wallet, atau Rabby di browser ini, lalu coba lagi — web wallet ini tidak bisa menambahkan jaringan atau menandatangani tx Ethereum tanpa wallet tersebut.";
 
 export const ETH_LOCAL_SIGNING_DISABLED_REASON =
-  "Kirim gaya-Ethereum dari keystore lokal dinonaktifkan: keystore browser ini Ed25519, sedangkan tx v3 Ethereum membutuhkan tanda tangan secp256k1 yang tidak dimiliki crypto.js. Gunakan injected wallet (MetaMask/Trust/Rabby) untuk menandatangani, atau kirim NUSA native (NusaTxV1) dari form di atas.";
+  "Kirim gaya-Ethereum dari keystore lokal dinonaktifkan: keystore browser ini Ed25519, sedangkan tx v3 Ethereum membutuhkan tanda tangan secp256k1 yang tidak dimiliki crypto.js. Gunakan injected wallet (MetaMask/Trust/Rabby) untuk menandatangani, atau kirim ZRAX native (NusaTxV1) dari form di atas.";
 
 /** Ethereum hex quantity ("0x...") for a non-negative integer. */
 export function hexQuantity(value) {
@@ -228,7 +228,7 @@ export function recipientToEthAddress(recipient) {
 }
 
 /**
- * Build EIP-3085 wallet_addEthereumChain params for a known Nusa network.
+ * Build EIP-3085 wallet_addEthereumChain params for a known Zarax network.
  * The RPC URL must be supplied by the user/config: this wallet does not
  * claim any public RPC endpoint is live, and a relative path is useless
  * to an external wallet, so both are rejected instead of guessed.
@@ -237,19 +237,19 @@ export function buildAddEthereumChainParams({ chainId, rpcUrl, blockExplorerUrl 
   const id = parseNodeChainId(chainId);
   if (id !== MAINNET_CHAIN_ID && id !== TESTNET_CHAIN_ID) {
     throw new Error(
-      `Chain ID ${chainId} bukan jaringan Nusa yang dikenal (mainnet ${MAINNET_CHAIN_ID} / testnet ${TESTNET_CHAIN_ID}).`,
+      `Chain ID ${chainId} bukan jaringan Zarax yang dikenal (mainnet ${MAINNET_CHAIN_ID} / testnet ${TESTNET_CHAIN_ID}).`,
     );
   }
   const rpc = sanitizeSafeOrigin(rpcUrl);
   if (!rpc || !/^https?:\/\//.test(rpc)) {
     throw new Error(
-      "RPC URL wajib diisi manual dengan URL absolut http(s) node Nusa kamu (mis. https://rpc.contoh-kamu.example). Web wallet ini tidak mengklaim ada RPC publik yang live, jadi tidak ada URL bawaan yang ditebak.",
+      "RPC URL wajib diisi manual dengan URL absolut http(s) node Zarax kamu (mis. https://rpc.contoh-kamu.example). Web wallet ini tidak mengklaim ada RPC publik yang live, jadi tidak ada URL bawaan yang ditebak.",
     );
   }
   const params = {
     chainId: hexQuantity(id),
-    chainName: id === MAINNET_CHAIN_ID ? "Nusa Chain Mainnet" : "Nusa Chain Testnet",
-    nativeCurrency: { name: "NUSA", symbol: "NUSA", decimals: NUSA_ETH_DECIMALS },
+    chainName: id === MAINNET_CHAIN_ID ? "Zarax Mainnet" : "Zarax Testnet",
+    nativeCurrency: { name: "ZRAX", symbol: "ZRAX", decimals: NUSA_ETH_DECIMALS },
     rpcUrls: [rpc],
   };
   if (blockExplorerUrl !== undefined && blockExplorerUrl !== null && String(blockExplorerUrl).trim() !== "") {
@@ -270,21 +270,21 @@ export function parseEthBalanceWei(result) {
   return BigInt(result.trim().toLowerCase());
 }
 
-/** Display wei as NUSA (18-decimal view; native precision is 12). */
+/** Display wei as ZRAX (18-decimal view; native precision is 12). */
 export function formatEthBalanceWei(wei) {
   return formatDecimalUnits(BigInt(wei), NUSA_ETH_DECIMALS, 12);
 }
 
 /**
  * Build the eth_sendTransaction params object an injected wallet signs.
- * Amount is entered in NUSA at native 12-decimal precision and scaled to
+ * Amount is entered in ZRAX at native 12-decimal precision and scaled to
  * wei, so it is always a multiple of 10^6 wei as the node requires.
  */
 export function buildEthSendTransactionParams({ from, to, amountNusa } = {}) {
   const fromEth = normalizeEthAddress(from);
   const toEth = recipientToEthAddress(to);
   const nativeUnits = parseDecimalUnits(String(amountNusa ?? "").trim(), 12);
-  if (nativeUnits <= 0n) throw new Error("Jumlah kirim harus lebih dari 0 NUSA");
+  if (nativeUnits <= 0n) throw new Error("Jumlah kirim harus lebih dari 0 ZRAX");
   const valueWei = nativeUnits * WEI_PER_NATIVE_BASE_UNIT;
   return {
     from: fromEth,
@@ -300,7 +300,7 @@ export function assertEthChainIdMatches(reportedChainId, expectedChainId, who = 
   if (actual !== expectedChainId) {
     throw new Error(
       `${who} berada di chain ID ${actual === null ? "tidak dapat dibaca" : actual}, bukan ${expectedChainId}. ` +
-        `Pengiriman dibatalkan — tambahkan/pindah ke jaringan Nusa yang benar dulu (Add Network), lalu coba lagi.`,
+        `Pengiriman dibatalkan — tambahkan/pindah ke jaringan Zarax yang benar dulu (Add Network), lalu coba lagi.`,
     );
   }
   return actual;
@@ -313,8 +313,8 @@ function requireInjectedProvider(provider) {
   return provider;
 }
 
-/** EIP-3085: ask the injected wallet to add a Nusa network. */
-export async function addNusaChainToInjectedWallet(provider, addChainParams) {
+/** EIP-3085: ask the injected wallet to add a Zarax network. */
+export async function addZaraxToInjectedWallet(provider, addChainParams) {
   const eth = requireInjectedProvider(provider);
   await eth.request({ method: "wallet_addEthereumChain", params: addChainParams });
   return addChainParams[0].chainId;
@@ -337,15 +337,15 @@ function injectedProvider() {
 }
 
 const ASSETS = {
-  NUSA: { symbol: "NUSA", decimals: 12, icon: "assets/nusa.svg" },
-  NUSD: { symbol: "NUSD", decimals: 12, icon: "assets/nusd.svg", tokenAddr: "0xTOKEN_NUSD" },
+  ZRAX: { symbol: "ZRAX", decimals: 12, icon: "assets/nusa.svg" },
+  ZRAXD: { symbol: "ZRAXD", decimals: 12, icon: "assets/nusd.svg", tokenAddr: "0xTOKEN_ZRAXD" },
   USDC: { symbol: "USDC", decimals: 6, icon: null, tokenAddr: "0xTOKEN_USDC" },
 };
 
 const PAIRS = {
-  "NUSA-NUSD": { a: "NUSA", b: "NUSD", defaultFeeLabel: "0.30%" },
-  "NUSA-USDC": { a: "NUSA", b: "USDC", defaultFeeLabel: "0.30%" },
-  "NUSD-USDC": { a: "NUSD", b: "USDC", defaultFeeLabel: "0.05%" },
+  "ZRAX-ZRAXD": { a: "ZRAX", b: "ZRAXD", defaultFeeLabel: "0.30%" },
+  "ZRAX-USDC": { a: "ZRAX", b: "USDC", defaultFeeLabel: "0.30%" },
+  "ZRAXD-USDC": { a: "ZRAXD", b: "USDC", defaultFeeLabel: "0.05%" },
 };
 
 const state = {
@@ -356,14 +356,14 @@ const state = {
   networkName: MAINNET_NETWORK_ID,
   keystore: null,
   unlocked: null, // { privateKey, publicKeyBytes, publicKeyHex, address, pqPubkeyHex, hybridAddress }
-  balances: { NUSA: null, NUSD: null, USDC: null }, // null = unknown/not loaded, never a fake 0
-  balanceErrors: { NUSA: null, NUSD: null, USDC: null },
+  balances: { ZRAX: null, ZRAXD: null, USDC: null }, // null = unknown/not loaded, never a fake 0
+  balanceErrors: { ZRAX: null, ZRAXD: null, USDC: null },
   sequence: null,
   chainIdVerified: false,
   nodeChainId: null,
   chainIdError: "Chain ID node belum terverifikasi. Pengiriman diblokir sampai verifikasi berhasil.",
   moduleNonce: loadNonce(),
-  swapPair: "NUSA-NUSD",
+  swapPair: "ZRAX-ZRAXD",
   swapFlipped: false,
   poolsCache: {},
   lastQuote: null,
@@ -552,7 +552,7 @@ async function signedPost(baseUrl, path, bodyString) {
 }
 
 /**
- * Verify the connected node's chain id via eth_chainId. Known Nusa networks
+ * Verify the connected node's chain id via eth_chainId. Known Zarax networks
  * (mainnet/testnet) are adopted for signing with a visible notice when they
  * differ from the previously configured chain; unknown/unreadable/unreachable
  * chain ids leave the wallet unverified and block sending.
@@ -640,7 +640,7 @@ function loadSavedSettings() {
       const ubi = resolveStoredEndpoint(parsed.ubiUrl);
       if (rpc) state.rpcUrl = rpc;
       if (ubi) state.ubiUrl = ubi;
-      // Previously confirmed chain (batch 49): only a known Nusa id is
+      // Previously confirmed chain (batch 49): only a known Zarax id is
       // restored; verifyChainId still re-checks the node and blocks
       // the first action if the node now reports a different chain.
       const savedChain = parseNodeChainId(parsed.confirmedChainId);
@@ -947,8 +947,8 @@ async function refreshNodeStatus() {
 
 async function refreshBalances() {
   if (!state.unlocked) {
-    state.balances = { NUSA: null, NUSD: null, USDC: null };
-    state.balanceErrors = { NUSA: null, NUSD: null, USDC: null };
+    state.balances = { ZRAX: null, ZRAXD: null, USDC: null };
+    state.balanceErrors = { ZRAX: null, ZRAXD: null, USDC: null };
     state.sequence = null;
     $("balNusa").textContent = "—";
     $("balNusaRaw").textContent = "—";
@@ -962,7 +962,7 @@ async function refreshBalances() {
   const [nusaSettled, seqSettled, nusdSettled, usdcSettled] = await Promise.allSettled([
     rpcJsonRpc("nusa_getBalance", [addr]),
     rpcJsonRpc("nusa_getSequence", [addr]),
-    rpcGet(`/token/balance/0xTOKEN_NUSD/${encodeURIComponent(addr)}`),
+    rpcGet(`/token/balance/0xTOKEN_ZRAXD/${encodeURIComponent(addr)}`),
     rpcGet(`/token/balance/0xTOKEN_USDC/${encodeURIComponent(addr)}`),
   ]);
 
@@ -970,11 +970,11 @@ async function refreshBalances() {
   const nusd = balanceStateFromSettled(nusdSettled, (v) => v?.balance);
   const usdc = balanceStateFromSettled(usdcSettled, (v) => v?.balance);
   state.balances = {
-    NUSA: nusa.ok ? nusa.value : null,
-    NUSD: nusd.ok ? nusd.value : null,
+    ZRAX: nusa.ok ? nusa.value : null,
+    ZRAXD: nusd.ok ? nusd.value : null,
     USDC: usdc.ok ? usdc.value : null,
   };
-  state.balanceErrors = { NUSA: nusa.error, NUSD: nusd.error, USDC: usdc.error };
+  state.balanceErrors = { ZRAX: nusa.error, ZRAXD: nusd.error, USDC: usdc.error };
   state.sequence =
     seqSettled.status === "fulfilled" && Number.isFinite(Number(seqSettled.value))
       ? Number(seqSettled.value)
@@ -988,8 +988,8 @@ async function refreshBalances() {
   $("balUsdc").title = usdc.ok ? "" : `Saldo gagal dimuat: ${usdc.error}`;
 
   const failures = [
-    ["NUSA", nusa],
-    ["NUSD", nusd],
+    ["ZRAX", nusa],
+    ["ZRAXD", nusd],
     ["USDC", usdc],
   ].filter(([, b]) => !b.ok);
   if (seqSettled.status !== "fulfilled") {
@@ -1016,9 +1016,9 @@ async function refreshUbiStatus() {
     if (!poolResp.ok || !pool) throw new Error("offline");
     $("ubiStatusLabel").textContent = "Active (L1 On-Chain)";
     if (pool.pool_balance !== undefined) {
-      $("ubiPoolBalance").textContent = `${formatDecimalUnits(String(pool.pool_balance), 12)} NUSA`;
+      $("ubiPoolBalance").textContent = `${formatDecimalUnits(String(pool.pool_balance), 12)} ZRAX`;
     } else if (pool.pool_remaining !== undefined) {
-      $("ubiPoolBalance").textContent = `${pool.pool_remaining} NUSA`;
+      $("ubiPoolBalance").textContent = `${pool.pool_remaining} ZRAX`;
     } else {
       $("ubiPoolBalance").textContent = "— tidak diketahui";
     }
@@ -1081,7 +1081,7 @@ async function refreshValidators() {
       const tdStake = document.createElement("td");
       tdStake.className = "mono";
       const wRaw = BigInt(weights[valAddr] || "0");
-      tdStake.textContent = `${formatDecimalUnits(wRaw, 12, 2)} NUSA`;
+      tdStake.textContent = `${formatDecimalUnits(wRaw, 12, 2)} ZRAX`;
 
       const tdStatus = document.createElement("td");
       const badge = document.createElement("span");
@@ -1117,7 +1117,7 @@ async function refreshValidators() {
 async function refreshVault() {
   try {
     const stats = await rpcGet("/stablecoin/stats");
-    $("vaultTotalSupply").textContent = `${formatDecimalUnits(stats.nusd_supply || "0", 12, 2)} NUSD`;
+    $("vaultTotalSupply").textContent = `${formatDecimalUnits(stats.nusd_supply || "0", 12, 2)} ZRAXD`;
     $("vaultMarketPrice").textContent = `$${Number(stats.current_price || 1).toFixed(4)}`;
     $("vaultPegDev").textContent = stats.peg_deviation || "0.00%";
   } catch {
@@ -1132,16 +1132,16 @@ async function refreshVault() {
   try {
     const pos = await rpcGet(`/stablecoin/position/${encodeURIComponent(state.unlocked.address)}`);
     if (pos.error) {
-      renderVaultHealth(100, "No Position", "0", "0 NUSD");
+      renderVaultHealth(100, "No Position", "0", "0 ZRAXD");
     } else {
       const dec = ASSETS[pos.collateral_asset]?.decimals ?? 12;
-      const collText = `${formatDecimalUnits(pos.collateral_amount || "0", dec, 4)} ${pos.collateral_asset || "NUSA"}`;
-      const debtText = `${formatDecimalUnits(pos.nusd_minted || "0", 12, 4)} NUSD`;
+      const collText = `${formatDecimalUnits(pos.collateral_amount || "0", dec, 4)} ${pos.collateral_asset || "ZRAX"}`;
+      const debtText = `${formatDecimalUnits(pos.nusd_minted || "0", 12, 4)} ZRAXD`;
       const crNum = Number(pos.collateral_ratio || 100);
       renderVaultHealth(crNum, pos.health_status || "safe", collText, debtText);
     }
   } catch {
-    renderVaultHealth(100, "No Position", "0", "0 NUSD");
+    renderVaultHealth(100, "No Position", "0", "0 ZRAXD");
   }
 }
 
@@ -1310,7 +1310,7 @@ async function onClaimFaucet() {
     const res = await rpcJsonRpc("nusa_faucet", [state.unlocked.address]);
     showNotice(
       notice,
-      `Faucet credited ${formatDecimalUnits(res.amount || "0", 12)} NUSA! New balance: ${formatDecimalUnits(res.balance || "0", 12)} NUSA`,
+      `Faucet credited ${formatDecimalUnits(res.amount || "0", 12)} ZRAX! New balance: ${formatDecimalUnits(res.balance || "0", 12)} ZRAX`,
       "ok",
     );
     await refreshBalances();
@@ -1404,14 +1404,14 @@ async function onVaultMint(e) {
     const collUnits = parseDecimalUnits($("vaultCollateralAmount").value.trim(), dec);
     const payload = JSON.stringify({
       user: state.unlocked.address,
-      nusa_amount: asset === "NUSA" ? collUnits.toString() : "0",
+      nusa_amount: asset === "ZRAX" ? collUnits.toString() : "0",
       collateral_asset: asset,
       collateral_amount: collUnits.toString(),
     });
     const res = await signedPost(state.rpcUrl, "/stablecoin/mint", payload);
     showNotice(
       notice,
-      `Minted ${formatDecimalUnits(res.nusd_minted || "0", 12)} NUSD against ${asset} collateral (CR ${(Number(res.collateral_ratio || 1.5) * 100).toFixed(0)}%)`,
+      `Minted ${formatDecimalUnits(res.nusd_minted || "0", 12)} ZRAXD against ${asset} collateral (CR ${(Number(res.collateral_ratio || 1.5) * 100).toFixed(0)}%)`,
       "ok",
     );
     await refreshAll();
@@ -1434,7 +1434,7 @@ async function onVaultBurn(e) {
     const res = await signedPost(state.rpcUrl, "/stablecoin/burn", payload);
     showNotice(
       notice,
-      `Burned ${formatDecimalUnits(res.nusd_burned || "0", 12)} NUSD · Returned ${res.collateral_returned} ${res.collateral_asset}`,
+      `Burned ${formatDecimalUnits(res.nusd_burned || "0", 12)} ZRAXD · Returned ${res.collateral_returned} ${res.collateral_asset}`,
       "ok",
     );
     await refreshAll();
@@ -1449,10 +1449,10 @@ function updateVaultPreview() {
   $("vaultRatioBadge").textContent = `Target CR: ${Math.round(ratio * 100)}%`;
   const val = Number($("vaultCollateralAmount").value.trim() || "0");
   if (!Number.isFinite(val) || val <= 0) {
-    $("vaultEstMintLabel").textContent = "0 NUSD";
+    $("vaultEstMintLabel").textContent = "0 ZRAXD";
     return;
   }
-  $("vaultEstMintLabel").textContent = `${(val / ratio).toFixed(4)} NUSD`;
+  $("vaultEstMintLabel").textContent = `${(val / ratio).toFixed(4)} ZRAXD`;
 }
 
 
@@ -1488,7 +1488,7 @@ async function refreshEthBalance() {
     : `${address} (bentuk eth dari akun lokal ${state.unlocked.address})`;
   try {
     const result = await rpcJsonRpc("eth_getBalance", [address, "latest"]);
-    balEl.textContent = `${formatEthBalanceWei(parseEthBalanceWei(result))} NUSA`;
+    balEl.textContent = `${formatEthBalanceWei(parseEthBalanceWei(result))} ZRAX`;
     balEl.title = "";
   } catch (err) {
     balEl.textContent = "—";
@@ -1505,7 +1505,7 @@ async function onAddEthChain() {
       chainId,
       rpcUrl: $("ethRpcUrlInput").value,
     });
-    const added = await addNusaChainToInjectedWallet(injectedProvider(), params);
+    const added = await addZaraxToInjectedWallet(injectedProvider(), params);
     showNotice(
       notice,
       `Permintaan Add Network terkirim ke injected wallet: ${params[0].chainName} (${added}, RPC ${params[0].rpcUrls[0]}). ` +
@@ -1543,7 +1543,7 @@ async function onSendEth(e) {
   hideNotice(notice);
   try {
     // Retain existing chain-id verification: the node must report a known
-    // Nusa chain before anything is signed, and the injected wallet must
+    // Zarax chain before anything is signed, and the injected wallet must
     // be on that same chain (checked inside sendEthViaInjectedWallet).
     await assertVerifiedChainId();
     if (!state.ethAccount) {

@@ -132,7 +132,7 @@ pub struct MintNFTRequest {
 pub struct TokenRegistry {
     /// World state handle, stored for parity with the other phase-2
     /// modules and future native-balance effects. Token/NFT ledgers
-    /// themselves persist via `snapshot()`/`restore()`; no native NUSA
+    /// themselves persist via `snapshot()`/`restore()`; no native ZRAX
     /// moves in this module.
     #[allow(dead_code)]
     state: Arc<WorldState>,
@@ -654,7 +654,7 @@ impl TokenRegistry {
         self.create_token_inner(req, false).await
     }
 
-    /// Create a system-reserved token (e.g. NUSD at boot/genesis initialization).
+    /// Create a system-reserved token (e.g. ZRAXD at boot/genesis initialization).
     pub async fn create_system_token(
         &self,
         req: CreateTokenRequest,
@@ -669,10 +669,10 @@ impl TokenRegistry {
     ) -> Result<serde_json::Value, String> {
         if !is_system_init {
             let sym_upper = req.symbol.trim().to_ascii_uppercase();
-            // NUSD/NUSA plus the canonical bridged assets (USDC/USDT/WETH):
+            // ZRAXD/ZRAX plus the canonical bridged assets (USDC/USDT/WETH):
             // nobody may front-run a counterfeit token the stablecoin or
             // DEX would later treat as the real one.
-            if matches!(sym_upper.as_str(), "NUSD" | "NUSA" | "WNUSA")
+            if matches!(sym_upper.as_str(), "ZRAXD" | "ZRAX" | "WZRAX")
                 || crate::rpc::bridge::is_canonical_bridge_symbol(&sym_upper)
             {
                 return Err(format!(
@@ -830,16 +830,16 @@ impl TokenRegistry {
     }
 
     /// Protocol-reserved symbols (same set `create_token` rejects for
-    /// users: NUSD/NUSA/WNUSA + canonical bridged USDC/USDT/WETH).
+    /// users: ZRAXD/ZRAX/WZRAX + canonical bridged USDC/USDT/WETH).
     fn is_reserved_symbol(symbol: &str) -> bool {
         let sym_upper = symbol.trim().to_ascii_uppercase();
-        matches!(sym_upper.as_str(), "NUSD" | "NUSA" | "WNUSA")
+        matches!(sym_upper.as_str(), "ZRAXD" | "ZRAX" | "WZRAX")
             || crate::rpc::bridge::is_canonical_bridge_symbol(&sym_upper)
     }
 
     /// Guard for the batch-14 allowance path. Plain `transfer_erc20`
     /// deliberately has no reserved-symbol guard (stablecoin/bridge
-    /// move NUSD/WNUSA/USDC internally), but approve/transferFrom is a
+    /// move ZRAXD/WZRAX/USDC internally), but approve/transferFrom is a
     /// new user-facing delegation path: reserved system tokens are
     /// excluded from it entirely, and system escrow / zero supply-holder
     /// accounts can never be the delegating owner. Stricter than the
@@ -1037,7 +1037,7 @@ impl TokenRegistry {
     // ===== Phase 5: non-native leg support for DEX/lending =====
     //
     // Other modules name a non-native asset by its token *symbol*
-    // (e.g. pool "NUSA-DEMO", lending asset "DEMO") or, equivalently,
+    // (e.g. pool "ZRAX-DEMO", lending asset "DEMO") or, equivalently,
     // by its token address ("0xTOKEN_DEMO"). `resolve_erc20` maps
     // either form to the canonical token address and fails if no such
     // ERC20 exists — modules must not invent ledger-only balances for
@@ -1063,11 +1063,11 @@ impl TokenRegistry {
     }
 
     /// Return token decimals for an asset: `NATIVE_DECIMALS` (12) for
-    /// native NUSA, or the ERC20 metadata `decimals` for a registered
+    /// native ZRAX, or the ERC20 metadata `decimals` for a registered
     /// token (by symbol or `0xTOKEN_{symbol}` address).
     #[allow(dead_code)]
     pub async fn token_decimals(&self, asset: &str) -> Result<u8, String> {
-        if asset.eq_ignore_ascii_case("NUSA") {
+        if asset.eq_ignore_ascii_case("ZRAX") {
             return Ok(NATIVE_DECIMALS);
         }
         let addr = self.resolve_erc20(asset).await?;
@@ -1088,7 +1088,7 @@ impl TokenRegistry {
     /// Return token decimals for an asset, falling back to
     /// `DEFAULT_DECIMALS` (12) if the token is not yet registered.
     pub async fn asset_decimals_or_default(&self, asset: &str) -> u8 {
-        if asset.eq_ignore_ascii_case("NUSA") {
+        if asset.eq_ignore_ascii_case("ZRAX") {
             return NATIVE_DECIMALS;
         }
         let tokens = self.erc20_tokens.read().await;
@@ -1808,21 +1808,21 @@ mod tests {
                 "allowances": allowances,
             }}, "erc721": {}})
         };
-        // Shadow token: symbol WNUSA at a non-canonical address.
+        // Shadow token: symbol WZRAX at a non-canonical address.
         assert!(reg
-            .restore(erc20("0xTOKEN_SHADOW", "WNUSA", json!({})))
+            .restore(erc20("0xTOKEN_SHADOW", "WZRAX", json!({})))
             .await
             .is_err());
         // Case-variant reserved symbol at its derived address.
         assert!(reg
-            .restore(erc20("0xTOKEN_wnusa", "wnusa", json!({})))
+            .restore(erc20("0xTOKEN_wzrax", "wzrax", json!({})))
             .await
             .is_err());
         // Allowance on a reserved token (live path forbids it).
         assert!(reg
             .restore(erc20(
-                "0xTOKEN_WNUSA",
-                "WNUSA",
+                "0xTOKEN_WZRAX",
+                "WZRAX",
                 json!({"alice": {"mallory": "100"}})
             ))
             .await
@@ -1832,7 +1832,7 @@ mod tests {
             .restore(erc20(
                 "0xTOKEN_TST",
                 "TST",
-                json!({"system:bridge:reserve:WNUSA": {"mallory": "100"}})
+                json!({"system:bridge:reserve:WZRAX": {"mallory": "100"}})
             ))
             .await
             .is_err());
@@ -2057,7 +2057,7 @@ mod tests {
     #[tokio::test]
     async fn c3_5_reserved_nusd_and_nusa_rejected_for_users() {
         let reg = registry();
-        for sym in ["NUSD", "nusd", "NUSA", "nusa", "WNUSA", "wnusa", "USDC", "usdc", "USDT", "WETH"] {
+        for sym in ["ZRAXD", "zraxd", "ZRAX", "zrax", "WZRAX", "wzrax", "USDC", "usdc", "USDT", "WETH"] {
             let err = reg
                 .create_token(CreateTokenRequest {
                     creator: Some("attacker".into()),
@@ -2073,15 +2073,15 @@ mod tests {
         }
         reg.create_system_token(CreateTokenRequest {
             creator: Some("system:stablecoin:nusd_reserve".into()),
-            name: "Nusa USD".into(),
-            symbol: "NUSD".into(),
+            name: "Zarax USD".into(),
+            symbol: "ZRAXD".into(),
             total_supply: 1_000_000,
             token_type: "ERC20".into(),
             decimals: Some(12),
         })
         .await
         .unwrap();
-        assert!(reg.resolve_erc20("NUSD").await.is_ok());
+        assert!(reg.resolve_erc20("ZRAXD").await.is_ok());
     }
 
     // ---- Batch 14: ERC-20-like approve/allowance/transferFrom ----
@@ -2223,7 +2223,7 @@ mod tests {
         let reg = registry();
         // System tokens exist (created via create_system_token, as at
         // boot) but the allowance path must refuse them all.
-        for sym in ["NUSD", "WNUSA", "USDC", "USDT", "WETH"] {
+        for sym in ["ZRAXD", "WZRAX", "USDC", "USDT", "WETH"] {
             reg.create_system_token(CreateTokenRequest {
                 creator: Some("alice".into()),
                 name: sym.into(),
@@ -2577,7 +2577,7 @@ mod tests {
         reg.create_system_token(CreateTokenRequest {
             creator: Some("alice".into()),
             name: "Reserved NFTs".into(),
-            symbol: "NUSD".into(),
+            symbol: "ZRAXD".into(),
             total_supply: 0,
             token_type: "ERC721".into(),
             decimals: None,
@@ -2585,17 +2585,17 @@ mod tests {
         .await
         .unwrap();
         reg.mint_nft(MintNFTRequest {
-            token_address: "0xNFT_NUSD".into(),
+            token_address: "0xNFT_ZRAXD".into(),
             token_id: 1,
             owner: "alice".into(),
             creator: Some("alice".into()),
         })
         .await
         .unwrap();
-        assert!(reg.approve_nft("0xNFT_NUSD", "alice", 1, Some("bob")).await.is_err());
-        assert!(reg.set_approval_for_all_nft("0xNFT_NUSD", "alice", "bob", true).await.is_err());
-        assert!(reg.transfer_from_nft("0xNFT_NUSD", "alice", "alice", "bob", 1).await.is_err());
-        reg.transfer_nft("0xNFT_NUSD", "alice", 1, "bob".into()).await.unwrap();
+        assert!(reg.approve_nft("0xNFT_ZRAXD", "alice", 1, Some("bob")).await.is_err());
+        assert!(reg.set_approval_for_all_nft("0xNFT_ZRAXD", "alice", "bob", true).await.is_err());
+        assert!(reg.transfer_from_nft("0xNFT_ZRAXD", "alice", "alice", "bob", 1).await.is_err());
+        reg.transfer_nft("0xNFT_ZRAXD", "alice", 1, "bob".into()).await.unwrap();
     }
 
     #[tokio::test]
@@ -2652,7 +2652,7 @@ mod tests {
                    "operators": {"alice": ["op", "op"]}}),
             json!({"name": "A", "symbol": "ANFT", "owners": {"1": "alice"},
                    "operators": {"system:escrow": ["op"]}}),
-            json!({"name": "A", "symbol": "NUSD", "owners": {"1": "alice"},
+            json!({"name": "A", "symbol": "ZRAXD", "owners": {"1": "alice"},
                    "approvals": {"1": "bob"}}),
         ] {
             let bad = json!({"v": 1, "erc20": {}, "erc721": {"0xNFT_ANFT": bad_entry}});

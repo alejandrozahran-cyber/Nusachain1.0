@@ -2,7 +2,7 @@
 //!
 //! Balance effects (phase 2 native, phase 5 non-native): every leg
 //! moves a real balance through the per-pool escrow holder
-//! `system:dex:{pool_id}`. The native leg (token string "NUSA",
+//! `system:dex:{pool_id}`. The native leg (token string "ZRAX",
 //! case-insensitive) moves native balance via
 //! `WorldState::transfer_balance`; a non-native leg moves ERC20
 //! balance in the shared `TokenRegistry` (asset named by symbol, e.g.
@@ -28,7 +28,7 @@ pub const MINIMUM_LIQUIDITY: u128 = 1_000;
 pub const DEX_BURN_ADDRESS: &str = "system:dex:burn";
 /// Default swap fee: 0.30% (30 bps).
 pub const DEFAULT_FEE_BPS: u128 = 30;
-/// Swap fee for stablecoin/stablecoin pairs (NUSD/USDC): 0.05% (5 bps).
+/// Swap fee for stablecoin/stablecoin pairs (ZRAXD/USDC): 0.05% (5 bps).
 pub const STABLE_PAIR_FEE_BPS: u128 = 5;
 
 /// Bare upper-case symbol of an asset string (`0xTOKEN_USDC` -> `USDC`).
@@ -38,11 +38,11 @@ fn base_symbol(asset: &str) -> String {
 }
 
 fn is_stable_symbol(sym: &str) -> bool {
-    matches!(sym, "NUSD" | "USDC" | "USDT")
+    matches!(sym, "ZRAXD" | "USDC" | "USDT")
 }
 
 /// Fee (bps) for a pair: 0.05% when both legs are stablecoins
-/// (NUSD/USDC), otherwise 0.30% (e.g. NUSA/USDC).
+/// (ZRAXD/USDC), otherwise 0.30% (e.g. ZRAX/USDC).
 pub fn pool_fee_bps(token_a: &str, token_b: &str) -> u128 {
     if is_stable_symbol(&base_symbol(token_a)) && is_stable_symbol(&base_symbol(token_b)) {
         STABLE_PAIR_FEE_BPS
@@ -54,17 +54,22 @@ pub fn pool_fee_bps(token_a: &str, token_b: &str) -> u128 {
 /// Batch 33: canonical ordering for ALL pairs (was global
 /// pairs only), so `B-A` and `A-B` can never split liquidity
 /// into two pools. Global pairs keep their established order
-/// (NUSA-USDC, NUSD-USDC — existing pool ids unchanged);
+/// (ZRAX-USDC, ZRAXD-USDC — existing pool ids unchanged);
 /// every other pair sorts by base symbol. Asset strings are
 /// normalized to base symbols (`0xTOKEN_USDC` -> `USDC`),
 /// which the token registry resolves identically.
 fn canonical_pair(token_a: &str, token_b: &str) -> (String, String) {
     let (a, b) = (base_symbol(token_a), base_symbol(token_b));
     let is = |x: &str, y: &str| (a == x && b == y) || (a == y && b == x);
-    if is("NUSA", "USDC") {
-        ("NUSA".to_string(), "USDC".to_string())
-    } else if is("NUSD", "USDC") {
-        ("NUSD".to_string(), "USDC".to_string())
+    // Batch 75: native/stable legs first (ZRAX-TOK, not
+    // TOK-ZRAX) so pool ids keep the established shape after
+    // the ZRAX rebrand changed alphabetical order.
+    if a == "ZRAX" || b == "ZRAX" {
+        let other = if a == "ZRAX" { b } else { a };
+        ("ZRAX".to_string(), other)
+    } else if a == "ZRAXD" || b == "ZRAXD" {
+        let other = if a == "ZRAXD" { b } else { a };
+        ("ZRAXD".to_string(), other)
     } else if a <= b {
         (a, b)
     } else {
@@ -112,10 +117,10 @@ fn bps_percent_string(bps: u128) -> String {
 }
 
 /// Global liquidity pairs bootstrapped by the operator.
-pub const GLOBAL_POOL_PAIRS: [(&str, &str); 2] = [("NUSA", "USDC"), ("NUSD", "USDC")];
+pub const GLOBAL_POOL_PAIRS: [(&str, &str); 2] = [("ZRAX", "USDC"), ("ZRAXD", "USDC")];
 
 fn is_native(token: &str) -> bool {
-    token.eq_ignore_ascii_case("NUSA")
+    token.eq_ignore_ascii_case("ZRAX")
 }
 
 fn escrow_account(pool_id: &str) -> String {
@@ -733,8 +738,8 @@ impl DEX {
         }))
     }
 
-    /// Operator-only: create the global liquidity pools `NUSA-USDC`
-    /// (0.30%) and `NUSD-USDC` (0.05%) if absent. Idempotent and
+    /// Operator-only: create the global liquidity pools `ZRAX-USDC`
+    /// (0.30%) and `ZRAXD-USDC` (0.05%) if absent. Idempotent and
     /// liquidity-free: providers seed them via `add_liquidity`.
     pub async fn bootstrap_global_pools(
         &self,
@@ -1399,7 +1404,7 @@ mod tests {
             .await
             .unwrap();
         dex.create_pool(CreatePoolRequest {
-            token_a: "NUSA".to_string(),
+            token_a: "ZRAX".to_string(),
             token_b: "TOK".to_string(),
         })
         .await
@@ -1413,11 +1418,11 @@ mod tests {
         state.set_balance("provider", 20_000).await;
         state.set_balance("trader", 1_000).await;
 
-        // Add 10_000 NUSA / 10_000 TOK: provider debited 10_000 native into escrow
+        // Add 10_000 ZRAX / 10_000 TOK: provider debited 10_000 native into escrow
         // (1_000 shares locked as MINIMUM_LIQUIDITY, 9_000 minted to provider).
         let added = dex
             .add_liquidity(AddLiquidityRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 provider: "provider".to_string(),
                 amount_a: 10_000,
                 amount_b: 10_000,
@@ -1429,14 +1434,14 @@ mod tests {
         let provider_shares: u128 = added["shares_minted"].as_str().unwrap().parse().unwrap();
         assert_eq!(provider_shares, 9_000);
         assert_eq!(state.get_balance("provider").await, Some(10_000));
-        assert_eq!(state.get_balance("system:dex:NUSA-TOK").await, Some(10_000));
+        assert_eq!(state.get_balance("system:dex:ZRAX-TOK").await, Some(10_000));
 
-        // Swap 100 NUSA -> TOK: trader debited, escrow grows.
+        // Swap 100 ZRAX -> TOK: trader debited, escrow grows.
         let out = dex
             .swap(SwapRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 trader: "trader".to_string(),
-                token_in: "nusa".to_string(), // native id is case-insensitive
+                token_in: "zrax".to_string(), // native id is case-insensitive
                 amount_in: 100,
                 min_amount_out: 1,
             deadline: None,
@@ -1445,12 +1450,12 @@ mod tests {
             .unwrap();
         assert_eq!(out["native_debited"], "100");
         assert_eq!(state.get_balance("trader").await, Some(900));
-        assert_eq!(state.get_balance("system:dex:NUSA-TOK").await, Some(10_100));
+        assert_eq!(state.get_balance("system:dex:ZRAX-TOK").await, Some(10_100));
 
-        // Swap TOK -> NUSA: escrow pays trader the native leg.
+        // Swap TOK -> ZRAX: escrow pays trader the native leg.
         let back = dex
             .swap(SwapRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 trader: "trader".to_string(),
                 token_in: "TOK".to_string(),
                 amount_in: 50,
@@ -1463,16 +1468,16 @@ mod tests {
         assert!(credited > 0);
         assert_eq!(state.get_balance("trader").await, Some(900 + credited));
         assert_eq!(
-            state.get_balance("system:dex:NUSA-TOK").await,
+            state.get_balance("system:dex:ZRAX-TOK").await,
             Some(10_100 - credited)
         );
 
         // Remove all provider shares: provider receives their proportional share
         // while MINIMUM_LIQUIDITY (10% of pool) stays permanently locked in escrow.
-        let escrow_before = state.get_balance("system:dex:NUSA-TOK").await.unwrap();
+        let escrow_before = state.get_balance("system:dex:ZRAX-TOK").await.unwrap();
         let removed = dex
             .remove_liquidity(RemoveLiquidityRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 provider: "provider".to_string(),
                 shares: provider_shares,
             deadline: None,
@@ -1484,7 +1489,7 @@ mod tests {
         assert_eq!(paid, escrow_before * 9 / 10);
         assert_eq!(state.get_balance("provider").await, Some(10_000 + paid));
         assert_eq!(
-            state.get_balance("system:dex:NUSA-TOK").await,
+            state.get_balance("system:dex:ZRAX-TOK").await,
             Some(escrow_before - paid)
         );
     }
@@ -1495,7 +1500,7 @@ mod tests {
         state.set_balance("provider", 20_000).await;
         state.set_balance("poor", 10).await;
         dex.add_liquidity(AddLiquidityRequest {
-            pool_id: "NUSA-TOK".to_string(),
+            pool_id: "ZRAX-TOK".to_string(),
             provider: "provider".to_string(),
             amount_a: 10_000,
             amount_b: 10_000,
@@ -1506,12 +1511,12 @@ mod tests {
         .unwrap();
         let before = dex.snapshot().await;
 
-        // Swap more NUSA than the trader has.
+        // Swap more ZRAX than the trader has.
         let err = dex
             .swap(SwapRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 trader: "poor".to_string(),
-                token_in: "NUSA".to_string(),
+                token_in: "ZRAX".to_string(),
                 amount_in: 500,
                 min_amount_out: 1,
             deadline: None,
@@ -1523,7 +1528,7 @@ mod tests {
         // Add liquidity beyond balance.
         assert!(dex
             .add_liquidity(AddLiquidityRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 provider: "poor".to_string(),
                 amount_a: 500,
                 amount_b: 500,
@@ -1536,7 +1541,7 @@ mod tests {
         // Removing shares you do not own must not drain the escrow.
         assert!(dex
             .remove_liquidity(RemoveLiquidityRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 provider: "poor".to_string(),
                 shares: 1,
             deadline: None,
@@ -1547,7 +1552,7 @@ mod tests {
 
         assert_eq!(dex.snapshot().await, before);
         assert_eq!(state.get_balance("poor").await, Some(10));
-        assert_eq!(state.get_balance("system:dex:NUSA-TOK").await, Some(10_000));
+        assert_eq!(state.get_balance("system:dex:ZRAX-TOK").await, Some(10_000));
     }
 
     #[tokio::test]
@@ -1555,7 +1560,7 @@ mod tests {
         let (state, dex) = setup().await;
         state.set_balance("provider", 10_000).await;
         dex.add_liquidity(AddLiquidityRequest {
-            pool_id: "NUSA-TOK".to_string(),
+            pool_id: "ZRAX-TOK".to_string(),
             provider: "provider".to_string(),
             amount_a: 1_000,
             amount_b: 2_000,
@@ -1575,7 +1580,7 @@ mod tests {
         let dex2 = DEX::with_tokens(state.clone(), dex.tokens.clone());
         dex2.restore(snap.clone()).await.unwrap();
         assert_eq!(dex2.snapshot().await, snap);
-        let pool = dex2.get_pool("NUSA-TOK".to_string()).await.unwrap();
+        let pool = dex2.get_pool("ZRAX-TOK".to_string()).await.unwrap();
         assert_eq!(pool["reserve_a"], "1000");
         assert_eq!(pool["reserve_b"], "2000");
         let positions = dex2.get_positions("provider".to_string()).await.unwrap();
@@ -1829,8 +1834,8 @@ mod tests {
         dex.tokens
             .create_system_token(crate::rpc::token::CreateTokenRequest {
                 creator: Some("lp".to_string()),
-                name: "Nusa USD".to_string(),
-                symbol: "NUSD".to_string(),
+                name: "Zarax USD".to_string(),
+                symbol: "ZRAXD".to_string(),
                 total_supply: 2_000_000 * nusd_whole,
                 token_type: "ERC20".to_string(),
                 decimals: Some(12),
@@ -1842,45 +1847,45 @@ mod tests {
             .await
             .unwrap();
         dex.tokens
-            .transfer_asset("NUSD", "lp", "trader", 10_000 * nusd_whole)
+            .transfer_asset("ZRAXD", "lp", "trader", 10_000 * nusd_whole)
             .await
             .unwrap();
 
-        // Non-operator bootstrap rejected; operator bootstrap creates NUSA-USDC & NUSD-USDC idempotently.
+        // Non-operator bootstrap rejected; operator bootstrap creates ZRAX-USDC & ZRAXD-USDC idempotently.
         assert!(dex.bootstrap_global_pools(Some("nusa1nobody")).await.is_err());
         let boot = dex.bootstrap_global_pools(Some(&op_addr)).await.unwrap();
-        assert_eq!(boot["created"], serde_json::json!(["NUSA-USDC", "NUSD-USDC"]));
+        assert_eq!(boot["created"], serde_json::json!(["ZRAX-USDC", "ZRAXD-USDC"]));
         let boot2 = dex.bootstrap_global_pools(Some(&op_addr)).await.unwrap();
         assert_eq!(boot2["created"], serde_json::json!([]));
-        assert_eq!(boot2["existing"], serde_json::json!(["NUSA-USDC", "NUSD-USDC"]));
+        assert_eq!(boot2["existing"], serde_json::json!(["ZRAX-USDC", "ZRAXD-USDC"]));
 
         // Reverse order is canonicalized onto existing global pools (no liquidity fragmentation).
         assert!(dex
             .create_pool(CreatePoolRequest {
                 token_a: "USDC".to_string(),
-                token_b: "NUSA".to_string(),
+                token_b: "ZRAX".to_string(),
             })
             .await
             .is_err());
         assert!(dex
             .create_pool(CreatePoolRequest {
                 token_a: "USDC".to_string(),
-                token_b: "NUSD".to_string(),
+                token_b: "ZRAXD".to_string(),
             })
             .await
             .is_err());
 
-        // Fee tiers: NUSA-USDC = 30 bps (0.3%), NUSD-USDC = 5 bps (0.05%).
-        let nusa_usdc_info = dex.get_pool("NUSA-USDC".to_string()).await.unwrap();
+        // Fee tiers: ZRAX-USDC = 30 bps (0.3%), ZRAXD-USDC = 5 bps (0.05%).
+        let nusa_usdc_info = dex.get_pool("ZRAX-USDC".to_string()).await.unwrap();
         assert_eq!(nusa_usdc_info["fee_bps"], "30");
         assert_eq!(nusa_usdc_info["fee"], "0.3%");
-        let nusd_usdc_info = dex.get_pool("NUSD-USDC".to_string()).await.unwrap();
+        let nusd_usdc_info = dex.get_pool("ZRAXD-USDC".to_string()).await.unwrap();
         assert_eq!(nusd_usdc_info["fee_bps"], "5");
         assert_eq!(nusd_usdc_info["fee"], "0.05%");
 
-        // Seed 100,000 NUSA / 100,000 USDC and 100,000 NUSD / 100,000 USDC.
+        // Seed 100,000 ZRAX / 100,000 USDC and 100,000 ZRAXD / 100,000 USDC.
         dex.add_liquidity(AddLiquidityRequest {
-            pool_id: "NUSA-USDC".to_string(),
+            pool_id: "ZRAX-USDC".to_string(),
             provider: "lp".to_string(),
             amount_a: 100_000 * nusa_whole,
             amount_b: 100_000 * usdc_whole,
@@ -1890,7 +1895,7 @@ mod tests {
         .await
         .unwrap();
         dex.add_liquidity(AddLiquidityRequest {
-            pool_id: "NUSD-USDC".to_string(),
+            pool_id: "ZRAXD-USDC".to_string(),
             provider: "lp".to_string(),
             amount_a: 100_000 * nusd_whole,
             amount_b: 100_000 * usdc_whole,
@@ -1900,10 +1905,10 @@ mod tests {
         .await
         .unwrap();
 
-        // Swap 1,000 USDC -> NUSA (0.30% fee => 3 USDC fee) vs 1,000 USDC -> NUSD (0.05% fee => 0.5 USDC fee).
+        // Swap 1,000 USDC -> ZRAX (0.30% fee => 3 USDC fee) vs 1,000 USDC -> ZRAXD (0.05% fee => 0.5 USDC fee).
         let sw_nusa = dex
             .swap(SwapRequest {
-                pool_id: "NUSA-USDC".to_string(),
+                pool_id: "ZRAX-USDC".to_string(),
                 trader: "trader".to_string(),
                 token_in: "USDC".to_string(),
                 amount_in: 1_000 * usdc_whole,
@@ -1916,7 +1921,7 @@ mod tests {
 
         let sw_nusd = dex
             .swap(SwapRequest {
-                pool_id: "NUSD-USDC".to_string(),
+                pool_id: "ZRAXD-USDC".to_string(),
                 trader: "trader".to_string(),
                 token_in: "USDC".to_string(),
                 amount_in: 1_000 * usdc_whole,
@@ -1936,8 +1941,8 @@ mod tests {
         let snap = dex.snapshot().await;
         let dex2 = DEX::with_tokens(state.clone(), dex.tokens.clone());
         dex2.restore(snap).await.unwrap();
-        assert_eq!(dex2.get_pool("NUSD-USDC".to_string()).await.unwrap()["fee_bps"], "5");
-        assert_eq!(dex2.get_pool("NUSA-USDC".to_string()).await.unwrap()["fee_bps"], "30");
+        assert_eq!(dex2.get_pool("ZRAXD-USDC".to_string()).await.unwrap()["fee_bps"], "5");
+        assert_eq!(dex2.get_pool("ZRAX-USDC".to_string()).await.unwrap()["fee_bps"], "30");
     }
 
     #[tokio::test]
@@ -1945,12 +1950,12 @@ mod tests {
         let (state, dex) = setup().await;
         state.set_balance("provider", 100_000).await;
         state.set_balance("trader", 10_000).await;
-        // setup() already created canonical NUSA-TOK; reversed
+        // setup() already created canonical ZRAX-TOK; reversed
         // creation must collide with it, not split liquidity.
         assert!(dex
             .create_pool(CreatePoolRequest {
                 token_a: "TOK".to_string(),
-                token_b: "NUSA".to_string(),
+                token_b: "ZRAX".to_string(),
             })
             .await
             .is_err());
@@ -1965,7 +1970,7 @@ mod tests {
         assert_eq!(created["pool_id"], "AAA-ZZZ");
         let added = dex
             .add_liquidity(AddLiquidityRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 provider: "provider".to_string(),
                 amount_a: 10_000,
                 amount_b: 10_000,
@@ -1978,9 +1983,9 @@ mod tests {
         // Expired deadline: swap rejected, balances untouched.
         let err = dex
             .swap(SwapRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 trader: "trader".to_string(),
-                token_in: "NUSA".to_string(),
+                token_in: "ZRAX".to_string(),
                 amount_in: 100,
                 min_amount_out: 1,
                 deadline: Some(1),
@@ -1993,7 +1998,7 @@ mod tests {
         // and burn-address transfer rejected.
         assert!(dex
             .transfer_shares(TransferSharesRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 from: "provider".to_string(),
                 to: "trader".to_string(),
                 shares: shares + 1,
@@ -2002,7 +2007,7 @@ mod tests {
             .is_err());
         assert!(dex
             .transfer_shares(TransferSharesRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 from: DEX_BURN_ADDRESS.to_string(),
                 to: "trader".to_string(),
                 shares: 1,
@@ -2010,7 +2015,7 @@ mod tests {
             .await
             .is_err());
         dex.transfer_shares(TransferSharesRequest {
-            pool_id: "NUSA-TOK".to_string(),
+            pool_id: "ZRAX-TOK".to_string(),
             from: "provider".to_string(),
             to: "trader".to_string(),
             shares: shares / 2,
@@ -2020,7 +2025,7 @@ mod tests {
         // Recipient can remove the transferred liquidity.
         let removed = dex
             .remove_liquidity(RemoveLiquidityRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 provider: "trader".to_string(),
                 shares: shares / 2,
                 deadline: None,
@@ -2040,7 +2045,7 @@ mod tests {
         // min_shares above what the deposit mints: rejected, no debit.
         let err = dex
             .add_liquidity(AddLiquidityRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 provider: "provider".to_string(),
                 amount_a: 10_000,
                 amount_b: 10_000,
@@ -2054,7 +2059,7 @@ mod tests {
         // Exact min_shares passes; second deposit merges position.
         for _ in 0..2 {
             dex.add_liquidity(AddLiquidityRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 provider: "provider".to_string(),
                 amount_a: 10_000,
                 amount_b: 10_000,
@@ -2070,7 +2075,7 @@ mod tests {
         // min_amount guard on remove.
         let err = dex
             .remove_liquidity(RemoveLiquidityRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 provider: "provider".to_string(),
                 shares: 1_000,
                 min_amount_a: u128::MAX,
@@ -2108,7 +2113,7 @@ mod tests {
         let (state, dex) = setup().await;
         state.set_balance("provider", 100_000).await;
         dex.add_liquidity(AddLiquidityRequest {
-            pool_id: "NUSA-TOK".to_string(),
+            pool_id: "ZRAX-TOK".to_string(),
             provider: "provider".to_string(),
             amount_a: 10_000,
             amount_b: 10_000,
@@ -2129,7 +2134,7 @@ mod tests {
         assert!(dex.restore(bad).await.is_err());
         // Fee above 100%.
         let mut bad = snap.clone();
-        bad["pools"]["NUSA-TOK"]["fee"] = json!("10001");
+        bad["pools"]["ZRAX-TOK"]["fee"] = json!("10001");
         assert!(dex.restore(bad).await.is_err());
         assert_eq!(dex.snapshot().await, snap);
         // Clean snapshot restores fine.
@@ -2141,7 +2146,7 @@ mod tests {
         let (state, dex) = setup().await;
         state.set_balance("provider", 100_000).await;
         dex.add_liquidity(AddLiquidityRequest {
-            pool_id: "NUSA-TOK".to_string(),
+            pool_id: "ZRAX-TOK".to_string(),
             provider: "provider".to_string(),
             amount_a: 10_000,
             amount_b: 10_000,
@@ -2153,19 +2158,19 @@ mod tests {
         let snap = dex.snapshot().await;
         // Phantom native reserve above escrow balance.
         let mut bad = snap.clone();
-        bad["pools"]["NUSA-TOK"]["reserve_a"] = json!("10001");
+        bad["pools"]["ZRAX-TOK"]["reserve_a"] = json!("10001");
         let err = dex.restore(bad).await.unwrap_err();
         assert!(err.contains("phantom reserve"), "unexpected: {err}");
         assert_eq!(dex.snapshot().await, snap, "live state untouched");
         // Phantom token reserve above escrow token balance.
         let mut bad = snap.clone();
-        bad["pools"]["NUSA-TOK"]["reserve_b"] = json!("999999999");
+        bad["pools"]["ZRAX-TOK"]["reserve_b"] = json!("999999999");
         assert!(dex.restore(bad).await.is_err());
         assert_eq!(dex.snapshot().await, snap);
         // Nonzero reserve in a token that does not exist.
         let mut bad = snap.clone();
-        bad["pools"]["NUSA-NOPE"] = json!({
-            "token_a": "NUSA", "token_b": "NOPE",
+        bad["pools"]["ZRAX-NOPE"] = json!({
+            "token_a": "ZRAX", "token_b": "NOPE",
             "reserve_a": "0", "reserve_b": "1",
             "total_shares": "0", "fee": "30"
         });
@@ -2190,7 +2195,7 @@ mod tests {
         dex.restore(snap).await.unwrap();
         let removed = dex
             .remove_liquidity(RemoveLiquidityRequest {
-                pool_id: "NUSA-TOK".to_string(),
+                pool_id: "ZRAX-TOK".to_string(),
                 provider: "provider".to_string(),
                 shares: 9_000,
                 min_amount_a: 0,

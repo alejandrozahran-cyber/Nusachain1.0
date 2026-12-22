@@ -184,7 +184,7 @@ services:
 ### Grafana Dashboard
 1. Open http://localhost:3001
 2. Login with `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD` from `.env`
-3. Open the provisioned **Nusa Node** dashboard
+3. Open the provisioned **Zarax Node** dashboard
 
 Prometheus (http://localhost:9090, localhost only) scrapes the node's
 real `GET /metrics` every 15s. Config lives in `monitoring/`

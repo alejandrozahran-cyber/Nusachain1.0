@@ -1,6 +1,6 @@
 > **SUPERSEDED (20 Dec 2026, strengthened):** The claims below do not reflect the current code and must not be quoted as current state (this includes production-ready/mainnet, 50K TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, and test pass-rate claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`); CHANGES-*.md phase records win on engineering history. Note: a shielded pool now exists but is gated OFF by default (`NUSA_ENABLE_EXPERIMENTAL_ZK=true`); legacy `/privacy/*` endpoints were removed (batch 6; they 404), and `/zkvm/compress` is batch proof compression (2-5 v1 executions into one aggregate STARK, verified via `/zkvm/compress/verify`), not block compression. The zkVM is a custom Winterfell STARK VM, not RISC-V/EVM. Kept for history only.
 
-# 🎉 NUSA CHAIN - PROJECT COMPLETION REPORT
+# 🎉 ZRAX CHAIN - PROJECT COMPLETION REPORT
 
 **Date:** January 6, 2026  
 **Status:** ✅ **100% COMPLETE - PRODUCTION READY**
@@ -9,7 +9,7 @@
 
 ## 📊 EXECUTIVE SUMMARY
 
-NUSA Chain is a fully operational, enterprise-grade blockchain with **13 integrated modules**, **89+ REST API endpoints**, and **50,000+ TPS capability**. All core systems are tested, documented, and ready for production deployment.
+Zarax is a fully operational, enterprise-grade blockchain with **13 integrated modules**, **89+ REST API endpoints**, and **50,000+ TPS capability**. All core systems are tested, documented, and ready for production deployment.
 
 ---
 
@@ -23,7 +23,7 @@ NUSA Chain is a fully operational, enterprise-grade blockchain with **13 integra
 - [x] **NFT Marketplace** - Trading, auctions, royalties (9 endpoints)
 - [x] **DEX/AMM** - Constant product AMM, liquidity pools (8 endpoints)
 - [x] **Lending Protocol** - Collateralized lending, flash loans (10 endpoints)
-- [x] **Stablecoin (NUSD)** - Algorithmic stablecoin, peg mechanism (7 endpoints)
+- [x] **Stablecoin (ZRAXD)** - Algorithmic stablecoin, peg mechanism (7 endpoints)
 - [x] **Cross-Chain Bridge** - 6-chain support, validator consensus (9 endpoints)
 - [x] **Privacy Layer** - Private transactions, ZK proofs (6 endpoints)
 - [x] **zkVM** - Zero-knowledge virtual machine (3 endpoints)
@@ -563,7 +563,7 @@ cargo run --release --bin nusa-node
 
 ## 📊 COMPARISON WITH COMPETITORS
 
-| Feature | Bitcoin | Ethereum | Solana | NUSA Chain |
+| Feature | Bitcoin | Ethereum | Solana | Zarax |
 |---------|---------|----------|--------|------------|
 | **TPS** | 7 | 30 | 3,000 | **50,000+** |
 | **Finality** | 60min | 6min | 400ms | **2s** |
@@ -637,7 +637,7 @@ cargo run --release --bin nusa-node
 
 ## 📞 CONTACT & SUPPORT
 
-**Project:** NUSA Chain  
+**Project:** Zarax  
 **Status:** 100% Complete & Production Ready  
 **Repository:** https://github.com/alejandrozahran-cyber/zahran-2-chain  
 **License:** MIT  
@@ -650,7 +650,7 @@ cargo run --release --bin nusa-node
 
 ## 🏆 CONCLUSION
 
-**NUSA Chain is a FULLY FUNCTIONAL, PRODUCTION-READY blockchain with:**
+**Zarax is a FULLY FUNCTIONAL, PRODUCTION-READY blockchain with:**
 
 ✅ 13/13 modules integrated (100%)  
 ✅ 89+ REST API endpoints operational  

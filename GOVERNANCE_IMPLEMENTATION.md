@@ -39,7 +39,7 @@ Requirement: 3 of 5 signatures to spend
 ```
 
 **Dev Fund Address:** `nusa1multisig_1_a35b07b06b5d89e7f6d3`  
-**Balance:** 950,000 NUSA (5% of max supply)
+**Balance:** 950,000 ZRAX (5% of max supply)
 
 ### 3. **RPC Endpoints** ✅
 Added 5 new governance endpoints:
@@ -47,11 +47,11 @@ Added 5 new governance endpoints:
 ```
 POST /governance/create_proposal
 - Create new spending proposal
-- Requires 100 NUSA minimum balance (anti-spam)
+- Requires 100 ZRAX minimum balance (anti-spam)
 
 POST /governance/vote
 - Vote FOR or AGAINST proposal
-- Voting power = wallet balance in NUSA
+- Voting power = wallet balance in ZRAX
 
 GET /governance/proposal/{id}
 - Get proposal details
@@ -67,7 +67,7 @@ POST /governance/execute/{id}
 ### 4. **Core Logic** ✅
 Implemented:
 - Proposal creation with voting period
-- Balance-weighted voting (1 NUSA = 1 vote)
+- Balance-weighted voting (1 ZRAX = 1 vote)
 - One vote per address per proposal
 - Automatic vote tallying
 - Transfer execution for passed proposals
@@ -83,7 +83,7 @@ curl -X POST http://localhost:8545/governance/create_proposal \
   -H "Content-Type: application/json" \
   -d '{
     "title": "Developer Salary - January 2026",
-    "description": "Pay 3 developers: 10,000 NUSA total",
+    "description": "Pay 3 developers: 10,000 ZRAX total",
     "proposer": "nusa1...",
     "amount": 10000000000000000,
     "recipient": "nusa1...",
@@ -150,13 +150,13 @@ Test will:
 ## 🔐 Security Features:
 
 ### **Anti-Spam:**
-- Minimum 100 NUSA to create proposals
+- Minimum 100 ZRAX to create proposals
 
 ### **One Vote Per Address:**
 - Database constraint prevents double-voting
 
 ### **Voting Power:**
-- Based on wallet balance (1 NUSA = 1 vote)
+- Based on wallet balance (1 ZRAX = 1 vote)
 - Plutocratic but transparent
 
 ### **Multi-Sig Ready:**
@@ -228,7 +228,7 @@ Test will:
 {
   "title": "Q1 Developer Salaries",
   "description": "Pay 5 developers for Q1 2026",
-  "amount": 50000000000000000,  // 50K NUSA
+  "amount": 50000000000000000,  // 50K ZRAX
   "recipient": "nusa1dev_team_wallet",
   "voting_period_days": 14
 }
@@ -238,8 +238,8 @@ Test will:
 ```json
 {
   "title": "Twitter Ad Campaign",
-  "description": "Run 30-day Twitter ads for NUSA",
-  "amount": 20000000000000000,  // 20K NUSA
+  "description": "Run 30-day Twitter ads for ZRAX",
+  "amount": 20000000000000000,  // 20K ZRAX
   "recipient": "nusa1marketing_wallet",
   "voting_period_days": 7
 }
@@ -250,7 +250,7 @@ Test will:
 {
   "title": "Binance Listing Fee",
   "description": "Pay Binance listing fee",
-  "amount": 100000000000000000,  // 100K NUSA
+  "amount": 100000000000000000,  // 100K ZRAX
   "recipient": "nusa1binance_deposit",
   "voting_period_days": 14
 }
@@ -260,7 +260,7 @@ Test will:
 
 ## 🎉 ACHIEVEMENT UNLOCKED!
 
-**NUSA Blockchain now has:**
+**ZRAX Blockchain now has:**
 - ✅ Fair mining (Bitcoin-style)
 - ✅ Sustainable UBI (revolutionary!)
 - ✅ **On-chain governance (DAO-ready!)** 🆕

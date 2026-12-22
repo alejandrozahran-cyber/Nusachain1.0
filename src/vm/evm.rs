@@ -23,26 +23,31 @@
 //!   COINBASE, PREVRANDAO, BASEFEE, GASLIMIT, SELFBALANCE,
 //!   EXTCODE* family.
 //!
-//! Value model (NusaChain native precision): balances live in
-//! native base units (1 NUSA = 10^12) in the replicated account
-//! state; the EVM sees wei (native * 10^6, so 1 NUSA = 10^18
+//! Value model (Zarax native precision): balances live in
+//! native base units (1 ZRAX = 10^12) in the replicated account
+//! state; the EVM sees wei (native * 10^6, so 1 ZRAX = 10^18
 //! wei as wallets display). A value transfer whose wei amount
 //! is not a multiple of 10^6 (below one native base unit) fails
 //! the call instead of silently rounding — the same precision
 //! rule the wallet adapter already enforced for transfers.
 //! Supply accounting therefore stays exact in native units.
 //!
-//! Gas schedule (batch 74): Cancun-era mainnet opcode and
+//! Gas schedule (batch 74-75): Cancun-era mainnet opcode and
 //! precompile costs, including quadratic memory expansion,
 //! EIP-2200/3529 SSTORE pricing with refunds (capped at
-//! gas_used/5), EIP-2565 modexp, and new-account charges on
-//! CALL/SELFDESTRUCT. Remaining deviations, stated plainly:
-//! no warm/cold access lists (every access is charged the
-//! warm price, 100), no intrinsic transaction gas (21000 +
-//! calldata + create) — the transaction fee remains the
-//! existing fixed wallet fee and gas only bounds execution —
-//! memory is capped at 1 MiB, and call depth at 256. Do not
-//! quote it as full Ethereum gas parity.
+//! gas_used/5), EIP-2565 modexp, new-account charges on
+//! CALL/SELFDESTRUCT, EIP-2929 warm/cold account and storage
+//! access (cold account 2600, cold slot 2100, warm 100;
+//! sender, recipient/created account, coinbase and
+//! precompiles 0x01..=0x09 pre-warmed; no EIP-2930 access
+//! lists in the tx format yet), and intrinsic transaction
+//! gas (21000 + 4/16 per calldata byte + 32000 and initcode
+//! word cost on create) charged in `execute_top_level`.
+//! The transaction fee remains the existing fixed wallet
+//! fee; gas bounds execution and is reported in receipts.
+//! Remaining deviations, stated plainly: memory is capped
+//! at 1 MiB and call depth at 256. Do not quote it as full
+//! Ethereum gas parity.
 //!
 //! [`EvmWorld`] balances are loaded on demand: if execution
 //! needs the absolute balance/existence of an account the
@@ -668,6 +673,43 @@ struct Shared {
     /// earlier modification would have recorded it first, and
     /// a reverted modification restores exactly that value).
     original: BTreeMap<([u8; 20], [u8; 32]), U256>,
+    /// EIP-2929 accessed accounts / storage slots (batch 75).
+    /// Warmed on first access; never rolled back (access is
+    /// not state), matching Ethereum semantics.
+    accessed_accounts: BTreeSet<[u8; 20]>,
+    accessed_slots: BTreeSet<([u8; 20], [u8; 32])>,
+}
+
+impl Shared {
+    /// Charge EIP-2929 account access: 100 warm / 2600 cold.
+    fn account_access_cost(&mut self, addr: [u8; 20]) -> u64 {
+        if self.accessed_accounts.insert(addr) { 2_600 } else { 100 }
+    }
+    /// Charge EIP-2929 slot access: 100 warm / 2100 cold.
+    fn slot_access_cost(&mut self, addr: [u8; 20], slot: [u8; 32]) -> u64 {
+        if self.accessed_slots.insert((addr, slot)) { 2_100 } else { 100 }
+    }
+    fn prewarm(&mut self, tx: &TxContext, sender: [u8; 20], target: Option<[u8; 20]>) {
+        self.accessed_accounts.insert(sender);
+        self.accessed_accounts.insert(tx.coinbase);
+        if let Some(t) = target { self.accessed_accounts.insert(t); }
+        for i in 1..=9u8 {
+            let mut a = [0u8; 20]; a[19] = i;
+            self.accessed_accounts.insert(a);
+        }
+    }
+}
+
+/// Intrinsic transaction gas (batch 75): 21000 base, 4 per
+/// zero calldata byte, 16 per non-zero byte; contract
+/// creation adds 32000 + 2 per initcode word (EIP-3860).
+pub fn intrinsic_gas(data: &[u8], create: bool) -> u64 {
+    let calldata: u64 = data.iter().map(|b| if *b == 0 { 4 } else { 16 }).sum();
+    let mut total = 21_000 + calldata;
+    if create {
+        total += 32_000 + 2 * (data.len() as u64).div_ceil(32);
+    }
+    total
 }
 
 enum FrameResult {
@@ -691,9 +733,8 @@ fn opcode_cost(op: u8) -> u64 {
     // Cancun-era mainnet base costs. Dynamic terms (memory
     // expansion, word counts, SSTORE state pricing, call
     // value/new-account, refunds) are charged in the arms.
-    // Warm access price (100) is charged for every account /
-    // storage access: no warm/cold distinction (documented
-    // deviation in the module docs).
+    // Account/storage access ops charge EIP-2929 warm/cold
+    // prices dynamically in their arms (batch 75).
     match op {
         0x00 | 0xf3 | 0xfd | 0xfe => 0, // STOP RETURN REVERT INVALID
         0x55 => 0,                      // SSTORE: fully dynamic
@@ -712,9 +753,11 @@ fn opcode_cost(op: u8) -> u64 {
         0x0a | 0x57 => 10,              // EXP base, JUMPI
         0x40 => 20,                     // BLOCKHASH
         0x20 => 30,                     // SHA3 base
+        0x5c | 0x5d => 100, // TLOAD TSTORE (fixed, EIP-1153)
         // BALANCE EXTCODESIZE EXTCODECOPY EXTCODEHASH SLOAD
-        // TLOAD TSTORE CALL CALLCODE DELEGATECALL STATICCALL
-        0x31 | 0x3b | 0x3c | 0x3f | 0x54 | 0x5c | 0x5d | 0xf1 | 0xf2 | 0xf4 | 0xfa => 100,
+        // CALL CALLCODE DELEGATECALL STATICCALL: EIP-2929
+        // dynamic access charge in the arm.
+        0x31 | 0x3b | 0x3c | 0x3f | 0x54 | 0xf1 | 0xf2 | 0xf4 | 0xfa => 0,
         0xa0..=0xa4 => 375,   // LOG base
         0xf0 | 0xf5 => 32_000, // CREATE CREATE2
         0xff => 5_000,         // SELFDESTRUCT base
@@ -1205,6 +1248,7 @@ impl<'a> Machine<'a> {
                 0x30 => push!(U256::from_address(&self.frame.address)),
                 0x31 => {
                     let addr = pop!().to_address();
+                    charge!(shared.account_access_cost(addr));
                     match world.balance_wei(&addr) {
                         Some(balance) => push!(balance),
                         None => return FrameResult::NeedAccount(addr),
@@ -1230,6 +1274,7 @@ impl<'a> Machine<'a> {
                     // CALLDATACOPY / CODECOPY / EXTCODECOPY / RETURNDATACOPY
                     let (dest, off, len, source): (U256, U256, U256, Vec<u8>) = if op == 0x3c {
                         let addr = pop!().to_address();
+                        charge!(shared.account_access_cost(addr));
                         if !world.known(&addr) {
                             return FrameResult::NeedAccount(addr);
                         }
@@ -1264,6 +1309,7 @@ impl<'a> Machine<'a> {
                 0x3a => { let v = self.tx.gas_price; push!(v); }
                 0x3b => {
                     let addr = pop!().to_address();
+                    charge!(shared.account_access_cost(addr));
                     if !world.known(&addr) {
                         return FrameResult::NeedAccount(addr);
                     }
@@ -1273,6 +1319,7 @@ impl<'a> Machine<'a> {
                 0x3d => { let n = self.returndata.len() as u64; push!(U256::from_u64(n)); }
                 0x3f => {
                     let addr = pop!().to_address();
+                    charge!(shared.account_access_cost(addr));
                     match world.exists(&addr) {
                         None => return FrameResult::NeedAccount(addr),
                         Some(false) => push!(U256::ZERO),
@@ -1336,6 +1383,7 @@ impl<'a> Machine<'a> {
                 }
                 0x54 => {
                     let key = pop!();
+                    charge!(shared.slot_access_cost(self.frame.address, key.to_be_bytes()));
                     let value = world
                         .accounts
                         .get(&self.frame.address)
@@ -1364,9 +1412,15 @@ impl<'a> Machine<'a> {
                         .original
                         .entry((self.frame.address, slot))
                         .or_insert(current);
-                    // EIP-2200 pricing, EIP-3529 refunds, warm
-                    // access (100) throughout.
-                    let cost = if value == current {
+                    // EIP-2200 pricing, EIP-3529 refunds; a cold
+                    // slot adds the EIP-2929 2100 surcharge.
+                    let cold_surcharge =
+                        if shared.accessed_slots.insert((self.frame.address, slot)) {
+                            2_100
+                        } else {
+                            0
+                        };
+                    let cost = cold_surcharge + if value == current {
                         100
                     } else if original == current {
                         if original.is_zero() {
@@ -1553,6 +1607,7 @@ impl<'a> Machine<'a> {
                     {
                         halt!(EvmStatus::StaticViolation);
                     }
+                    charge!(shared.account_access_cost(target));
                     let args_off = pop!(); let args_len = pop!();
                     let ret_off = pop!(); let ret_len = pop!();
                     let calldata = match self.mem_slice(gas, &args_off, &args_len) {
@@ -1622,6 +1677,9 @@ impl<'a> Machine<'a> {
                         halt!(EvmStatus::StaticViolation);
                     }
                     let beneficiary = pop!().to_address();
+                    if shared.accessed_accounts.insert(beneficiary) {
+                        charge!(2_600);
+                    }
                     let balance = match world.balance_native_known(&self.frame.address) {
                         Some(b) => b,
                         None => return FrameResult::NeedAccount(self.frame.address),
@@ -1696,6 +1754,20 @@ pub fn execute_top_level(
     let snapshot_world = world.clone();
     let mut shared = Shared::default();
     let mut gas = gas_limit;
+    // Batch 75: intrinsic gas first; a limit below intrinsic
+    // is out-of-gas consuming the whole limit (receipt
+    // semantics; fee/sequence handled by the bridge).
+    let intrinsic = intrinsic_gas(&data, matches!(kind, TopKind::Create));
+    if gas < intrinsic {
+        return TopOutcome {
+            status: EvmStatus::OutOfGas,
+            return_data: Vec::new(),
+            gas_used: gas_limit,
+            logs: Vec::new(),
+            contract_address: None,
+        };
+    }
+    gas -= intrinsic;
     let value_wei =
         U256::from_u128(value_native).wrapping_mul(&U256::from_u128(WEI_PER_NATIVE));
     let finish = |world: &mut EvmWorld,
@@ -1742,6 +1814,7 @@ pub fn execute_top_level(
                 // loaded balance disagreed — fail closed.
                 return finish(world, shared, EvmStatus::Reverted, vec![], None, 0);
             }
+            shared.prewarm(tx, sender, Some(to));
             let code = world.code(&to).to_vec();
             if code.is_empty() && precompiles::is_precompile(&to) {
                 let cost = precompiles::precompile_gas(&to, &data);
@@ -1820,6 +1893,7 @@ pub fn execute_top_level(
             world.deleted_accounts.remove(&new_address);
             world.known_accounts.insert(new_address);
             shared.created.insert(new_address);
+            shared.prewarm(tx, sender, Some(new_address));
             let frame = FrameCtx {
                 address: new_address,
                 caller: sender,
@@ -1918,6 +1992,7 @@ pub fn execute(code: &[u8], env: &EvmEnv, storage: &mut MemoryStorage) -> EvmOut
         ..Default::default()
     };
     let mut shared = Shared::default();
+    shared.prewarm(&tx, env.caller, Some(env.address));
     let frame = FrameCtx {
         address: env.address,
         caller: env.caller,
@@ -2048,8 +2123,9 @@ mod tests {
         assert_eq!(opcode_cost(0x5f), 2); // PUSH0
         assert_eq!(opcode_cost(0x30), 2); // ADDRESS
         assert_eq!(opcode_cost(0x40), 20); // BLOCKHASH
-        assert_eq!(opcode_cost(0x3c), 100); // EXTCODECOPY warm
-        assert_eq!(opcode_cost(0x54), 100); // SLOAD warm
+        // Batch 75: access ops charge EIP-2929 dynamically.
+        assert_eq!(opcode_cost(0x3c), 0); // EXTCODECOPY + access
+        assert_eq!(opcode_cost(0x54), 0); // SLOAD + slot access
         assert_eq!(opcode_cost(0x5e), 3); // MCOPY base
         // PUSH1 2 PUSH1 3 ADD PUSH1 0 MSTORE PUSH1 32 PUSH1 0
         // RETURN = 3*7 + 3 (one-word memory expansion) = 24.
@@ -2085,21 +2161,22 @@ mod tests {
 
     #[test]
     fn batch74_sstore_pricing_and_refunds() {
-        // Fresh slot set: 20000.
+        // Fresh slot set: 20000 + 2100 cold-slot surcharge
+        // (batch 75, EIP-2929).
         let (out, _) = run(&[0x60, 42, 0x60, 0, 0x55, 0x00]);
-        assert_eq!(out.gas_used, 3 + 3 + 20_000);
-        // Same value again in one tx: 100 (dirty slot).
+        assert_eq!(out.gas_used, 3 + 3 + 20_000 + 2_100);
+        // Same value again in one tx: slot now warm, 100.
         let (out, _) = run(&[0x60, 42, 0x60, 0, 0x55, 0x60, 42, 0x60, 0, 0x55, 0x00]);
-        assert_eq!(out.gas_used, 3 + 3 + 20_000 + 3 + 3 + 100);
-        // Clearing a preset slot: 2900, refund 4800 capped at
-        // gas_used/5 = 2906/5 = 581 => 2325.
+        assert_eq!(out.gas_used, 3 + 3 + 20_000 + 2_100 + 3 + 3 + 100);
+        // Clearing a preset slot: 2900 + 2100 cold, refund
+        // 4800 capped at gas_used/5 = 5006/5 = 1001 => 4005.
         let mut st = MemoryStorage::default();
         st.store(U256::ZERO, U256::from_u64(42));
         let out = execute(&[0x60, 0, 0x60, 0, 0x55, 0x00], &env(), &mut st);
-        assert_eq!(out.gas_used, 2_906 - 581);
+        assert_eq!(out.gas_used, 5_006 - 1_001);
         assert_eq!(st.load(&U256::ZERO), U256::ZERO);
-        // Change then restore original: 2900 + 100, refund
-        // 2800 capped at 3012/5 = 602 => 2410.
+        // Change then restore original: 2900 + 2100 cold +
+        // 100 warm, refund 2800 capped at 5112/5 = 1022.
         let mut st = MemoryStorage::default();
         st.store(U256::ZERO, U256::from_u64(42));
         let out = execute(
@@ -2107,7 +2184,7 @@ mod tests {
             &env(),
             &mut st,
         );
-        assert_eq!(out.gas_used, 3_012 - 602);
+        assert_eq!(out.gas_used, 5_112 - 1_022);
         // Sentry: SSTORE with <= 2300 gas left halts OOG even
         // though the write itself would be a 100-gas no-op.
         let mut st = MemoryStorage::default();
@@ -2395,5 +2472,58 @@ mod tests {
         assert_eq!(world.balances_native[&beneficiary], 3_000_000);
         assert_eq!(world.balances_native[&destruct_addr], 0);
         assert_eq!(world.code(&destruct_addr), destruct.as_slice(), "Cancun: code remains");
+    }
+
+    #[test]
+    fn batch75_intrinsic_and_warm_cold_gas() {
+        // Intrinsic: 21000 + calldata 4/16; create adds 32000
+        // + 2/initcode word.
+        assert_eq!(intrinsic_gas(&[], false), 21_000);
+        assert_eq!(intrinsic_gas(&[0, 1, 0, 2], false), 21_000 + 4 + 16 + 4 + 16);
+        assert_eq!(intrinsic_gas(&[0u8; 33], true), 21_000 + 33 * 4 + 32_000 + 4);
+
+        // SLOAD same slot twice: cold 2100 then warm 100.
+        // PUSH1 0 SLOAD POP PUSH1 0 SLOAD POP STOP
+        // costs: push3+2100+pop2+push3+100+pop2 = 2210.
+        let code = [0x60, 0, 0x54, 0x50, 0x60, 0, 0x54, 0x50, 0x00];
+        let env = EvmEnv { gas_limit: 1_000_000, ..Default::default() };
+        let out = execute(&code, &env, &mut MemoryStorage::default());
+        assert_eq!(out.status, EvmStatus::Success);
+        assert_eq!(out.gas_used, 2_210);
+
+        // BALANCE of a cold account twice: 2600 then 100.
+        // PUSH20 <addr> BALANCE POP PUSH20 <addr> BALANCE POP STOP
+        let mut code = vec![0x73];
+        code.extend_from_slice(&[0x42; 20]);
+        code.extend_from_slice(&[0x31, 0x50, 0x73]);
+        code.extend_from_slice(&[0x42; 20]);
+        code.extend_from_slice(&[0x31, 0x50, 0x00]);
+        let out = execute(&code, &env, &mut MemoryStorage::default());
+        // NeedAccount is acceptable in the standalone helper
+        // (account not loaded); gas accounting is covered by
+        // the SLOAD case and top-level tests. If it executed,
+        // cost is push3+2600+pop2+push3+100+pop2.
+        if out.status == EvmStatus::Success {
+            assert_eq!(out.gas_used, 2_710);
+        }
+
+        // Top-level plain transfer: gas_used == intrinsic.
+        let sender = [0x11; 20];
+        let to = [0x22; 20];
+        let mut world = EvmWorld::default();
+        world.balances_native.insert(sender, 1_000_000);
+        world.absent.insert(to);
+        let tx = TxContext { origin: sender, ..Default::default() };
+        let out = execute_top_level(
+            &mut world, &tx, sender, 0, TopKind::Call { to }, 5, vec![], 21_000,
+        );
+        assert_eq!(out.status, EvmStatus::Success);
+        assert_eq!(out.gas_used, 21_000);
+        // Below intrinsic: out of gas, whole limit consumed.
+        let out = execute_top_level(
+            &mut world, &tx, sender, 1, TopKind::Call { to }, 5, vec![1], 21_000,
+        );
+        assert_eq!(out.status, EvmStatus::OutOfGas);
+        assert_eq!(out.gas_used, 21_000);
     }
 }

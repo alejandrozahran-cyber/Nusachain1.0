@@ -12,7 +12,7 @@ func TestEd25519VerifyRejectsForgedHashSignature(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg := []byte("transfer 10 NUSA")
+	msg := []byte("transfer 10 ZRAX")
 	sig := Ed25519Sign(kp.PrivateKey, msg)
 	if !Ed25519Verify(kp.PublicKey, msg, sig) {
 		t.Fatal("genuine Ed25519 signature must verify")
@@ -29,7 +29,7 @@ func TestEd25519VerifyRejectsForgedHashSignature(t *testing.T) {
 		t.Fatal("sha512(pubkey||msg) forgery must not verify")
 	}
 	// Wrong message / wrong key / truncated signature fail closed.
-	if Ed25519Verify(kp.PublicKey, []byte("transfer 10000 NUSA"), sig) {
+	if Ed25519Verify(kp.PublicKey, []byte("transfer 10000 ZRAX"), sig) {
 		t.Fatal("signature must not verify for a different message")
 	}
 	other, err := GenerateEd25519Keypair()

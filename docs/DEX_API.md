@@ -2,7 +2,7 @@
 
 ## Overview
 
-Nusa Chain DEX adalah **Automated Market Maker (AMM)** dengan constant product formula (x × y = k), serupa dengan Uniswap V2. Mendukung liquidity pools multi-token dengan LP tokens dan fee 0.3% untuk liquidity providers.
+Zarax DEX adalah **Automated Market Maker (AMM)** dengan constant product formula (x × y = k), serupa dengan Uniswap V2. Mendukung liquidity pools multi-token dengan LP tokens dan fee 0.3% untuk liquidity providers.
 
 **Key Features:**
 - ✅ Constant product AMM (x × y = k)
@@ -29,8 +29,8 @@ Inisialisasi liquidity pool baru untuk trading pair.
 **Request:**
 ```json
 {
-  "token_a": "NUSA",
-  "token_b": "NUSD"
+  "token_a": "ZRAX",
+  "token_b": "ZRAXD"
 }
 ```
 
@@ -38,12 +38,12 @@ Inisialisasi liquidity pool baru untuk trading pair.
 ```json
 {
   "success": true,
-  "pool_id": "NUSA-NUSD"
+  "pool_id": "ZRAX-ZRAXD"
 }
 ```
 
 **Rules:**
-- Token pairs diurutkan alphabetically (NUSA-NUSD, bukan NUSD-NUSA)
+- Token pairs diurutkan alphabetically (ZRAX-ZRAXD, bukan ZRAXD-ZRAX)
 - Pool ID unique per pair
 - Tidak bisa create duplicate pool
 
@@ -51,7 +51,7 @@ Inisialisasi liquidity pool baru untuk trading pair.
 ```bash
 curl -X POST http://localhost:8545/dex/pool/create \
   -H "Content-Type: application/json" \
-  -d '{"token_a":"NUSA","token_b":"NUSD"}'
+  -d '{"token_a":"ZRAX","token_b":"ZRAXD"}'
 ```
 
 ---
@@ -65,9 +65,9 @@ Ambil informasi pool termasuk reserves dan harga.
 **Response:**
 ```json
 {
-  "pool_id": "NUSA-NUSD",
-  "token_a": "NUSA",
-  "token_b": "NUSD",
+  "pool_id": "ZRAX-ZRAXD",
+  "token_a": "ZRAX",
+  "token_b": "ZRAXD",
   "reserve_a": "10000",
   "reserve_b": "10000",
   "total_shares": "10000",
@@ -85,14 +85,14 @@ Ambil informasi pool termasuk reserves dan harga.
 
 **Example:**
 ```bash
-curl http://localhost:8545/dex/pool/NUSA-NUSD
+curl http://localhost:8545/dex/pool/ZRAX-ZRAXD
 ```
 
 ```javascript
 // JavaScript
-const response = await fetch('http://localhost:8545/dex/pool/NUSA-NUSD');
+const response = await fetch('http://localhost:8545/dex/pool/ZRAX-ZRAXD');
 const pool = await response.json();
-console.log(`1 NUSA = ${pool.prices.token_a_to_b} NUSD`);
+console.log(`1 ZRAX = ${pool.prices.token_a_to_b} ZRAXD`);
 ```
 
 ---
@@ -109,9 +109,9 @@ List semua liquidity pools yang ada.
   "count": 2,
   "pools": [
     {
-      "pool_id": "NUSA-NUSD",
-      "token_a": "NUSA",
-      "token_b": "NUSD",
+      "pool_id": "ZRAX-ZRAXD",
+      "token_a": "ZRAX",
+      "token_b": "ZRAXD",
       "reserve_a": "10000",
       "reserve_b": "10000",
       "total_shares": "10000",
@@ -122,8 +122,8 @@ List semua liquidity pools yang ada.
       }
     },
     {
-      "pool_id": "NUSA-BTC",
-      "token_a": "NUSA",
+      "pool_id": "ZRAX-BTC",
+      "token_a": "ZRAX",
       "token_b": "BTC",
       "reserve_a": "50000",
       "reserve_b": "100",
@@ -165,7 +165,7 @@ Deposit tokens ke pool dan minta LP tokens.
 **Request:**
 ```json
 {
-  "pool_id": "NUSA-NUSD",
+  "pool_id": "ZRAX-ZRAXD",
   "user": "0x123abc",
   "amount_a": "10000",
   "amount_b": "10000"
@@ -177,7 +177,7 @@ Deposit tokens ke pool dan minta LP tokens.
 {
   "success": true,
   "shares_minted": "10000",
-  "pool_id": "NUSA-NUSD"
+  "pool_id": "ZRAX-ZRAXD"
 }
 ```
 
@@ -198,11 +198,11 @@ shares = min(
 
 **Example:**
 ```bash
-# First LP: 10000 NUSA + 10000 NUSD
+# First LP: 10000 ZRAX + 10000 ZRAXD
 curl -X POST http://localhost:8545/dex/liquidity/add \
   -H "Content-Type: application/json" \
   -d '{
-    "pool_id": "NUSA-NUSD",
+    "pool_id": "ZRAX-ZRAXD",
     "user": "0x123abc",
     "amount_a": "10000",
     "amount_b": "10000"
@@ -227,8 +227,8 @@ async function addLiquidity(poolId, user, amountA, amountB) {
   return await response.json();
 }
 
-// Add 5000 NUSA + 5000 NUSD
-const result = await addLiquidity('NUSA-NUSD', '0xabc', '5000', '5000');
+// Add 5000 ZRAX + 5000 ZRAXD
+const result = await addLiquidity('ZRAX-ZRAXD', '0xabc', '5000', '5000');
 console.log(`Minted ${result.shares_minted} LP tokens`);
 ```
 
@@ -243,7 +243,7 @@ Burn LP tokens dan withdraw tokens + fees.
 **Request:**
 ```json
 {
-  "pool_id": "NUSA-NUSD",
+  "pool_id": "ZRAX-ZRAXD",
   "user": "0x123abc",
   "shares": "5000"
 }
@@ -255,7 +255,7 @@ Burn LP tokens dan withdraw tokens + fees.
   "success": true,
   "amount_a": "5000",
   "amount_b": "5025",
-  "pool_id": "NUSA-NUSD"
+  "pool_id": "ZRAX-ZRAXD"
 }
 ```
 
@@ -270,7 +270,7 @@ amount_b = (shares × reserve_b) / total_shares
 curl -X POST http://localhost:8545/dex/liquidity/remove \
   -H "Content-Type: application/json" \
   -d '{
-    "pool_id": "NUSA-NUSD",
+    "pool_id": "ZRAX-ZRAXD",
     "user": "0x123abc",
     "shares": "5000"
   }'
@@ -292,8 +292,8 @@ def remove_liquidity(pool_id, user, shares):
     return response.json()
 
 # Remove 50% liquidity
-result = remove_liquidity('NUSA-NUSD', '0xabc', 5000)
-print(f"Withdrew {result['amount_a']} NUSA + {result['amount_b']} NUSD")
+result = remove_liquidity('ZRAX-ZRAXD', '0xabc', 5000)
+print(f"Withdrew {result['amount_a']} ZRAX + {result['amount_b']} ZRAXD")
 ```
 
 ---
@@ -311,13 +311,13 @@ List semua LP positions user.
   "count": 2,
   "positions": [
     {
-      "pool_id": "NUSA-NUSD",
+      "pool_id": "ZRAX-ZRAXD",
       "shares": "10000",
       "token_a_deposited": "10000",
       "token_b_deposited": "10000"
     },
     {
-      "pool_id": "NUSA-BTC",
+      "pool_id": "ZRAX-BTC",
       "shares": "2236",
       "token_a_deposited": "50000",
       "token_b_deposited": "100"
@@ -370,9 +370,9 @@ Swap satu token ke token lain via AMM.
 **Request:**
 ```json
 {
-  "pool_id": "NUSA-NUSD",
+  "pool_id": "ZRAX-ZRAXD",
   "user": "0x123abc",
-  "token_in": "NUSA",
+  "token_in": "ZRAX",
   "amount_in": "1000",
   "min_amount_out": "900"
 }
@@ -384,7 +384,7 @@ Swap satu token ke token lain via AMM.
   "success": true,
   "amount_out": "906",
   "price_impact": "17.33%",
-  "pool_id": "NUSA-NUSD"
+  "pool_id": "ZRAX-ZRAXD"
 }
 ```
 
@@ -410,13 +410,13 @@ price_impact = (1 - (amount_out / (amount_in × price))) × 100%
 
 **Example:**
 ```bash
-# Swap 1000 NUSA → NUSD
+# Swap 1000 ZRAX → ZRAXD
 curl -X POST http://localhost:8545/dex/swap \
   -H "Content-Type: application/json" \
   -d '{
-    "pool_id": "NUSA-NUSD",
+    "pool_id": "ZRAX-ZRAXD",
     "user": "0x123abc",
-    "token_in": "NUSA",
+    "token_in": "ZRAX",
     "amount_in": "1000",
     "min_amount_out": "900"
   }'
@@ -453,7 +453,7 @@ async function swap(poolId, user, tokenIn, amountIn, maxSlippage = 0.01) {
 }
 
 // Usage
-await swap('NUSA-NUSD', '0xabc', 'NUSA', '1000', 0.01);
+await swap('ZRAX-ZRAXD', '0xabc', 'ZRAX', '1000', 0.01);
 ```
 
 ```python
@@ -481,14 +481,14 @@ def swap_token(pool_id, user, token_in, amount_in, max_slippage=0.01):
     )
     return response.json()
 
-# Multi-hop: NUSA → NUSD → BTC
-result1 = swap_token('NUSA-NUSD', '0xabc', 'NUSA', 1000)
+# Multi-hop: ZRAX → ZRAXD → BTC
+result1 = swap_token('ZRAX-ZRAXD', '0xabc', 'ZRAX', 1000)
 nusd_amount = int(result1['amount_out'])
 
-result2 = swap_token('NUSD-BTC', '0xabc', 'NUSD', nusd_amount)
+result2 = swap_token('ZRAXD-BTC', '0xabc', 'ZRAXD', nusd_amount)
 btc_amount = result2['amount_out']
 
-print(f"Swapped 1000 NUSA → {btc_amount} BTC")
+print(f"Swapped 1000 ZRAX → {btc_amount} BTC")
 ```
 
 ---
@@ -502,8 +502,8 @@ Preview swap output tanpa execute transaction.
 **Response:**
 ```json
 {
-  "pool_id": "NUSA-NUSD",
-  "token_in": "NUSA",
+  "pool_id": "ZRAX-ZRAXD",
+  "token_in": "ZRAX",
   "amount_in": "1000",
   "amount_out": "906",
   "price_impact": "10.00%"
@@ -512,8 +512,8 @@ Preview swap output tanpa execute transaction.
 
 **Example:**
 ```bash
-# Quote untuk 1000 NUSA
-curl http://localhost:8545/dex/quote/NUSA-NUSD/NUSA/1000
+# Quote untuk 1000 ZRAX
+curl http://localhost:8545/dex/quote/ZRAX-ZRAXD/ZRAX/1000
 ```
 
 ```javascript
@@ -533,17 +533,17 @@ async function findBestRoute(fromToken, toToken, amount) {
     };
   }
   
-  // Try via NUSD
+  // Try via ZRAXD
   const hop1 = await fetch(
-    `http://localhost:8545/dex/quote/${fromToken}-NUSD/${fromToken}/${amount}`
+    `http://localhost:8545/dex/quote/${fromToken}-ZRAXD/${fromToken}/${amount}`
   ).then(r => r.json());
   
   const hop2 = await fetch(
-    `http://localhost:8545/dex/quote/NUSD-${toToken}/NUSD/${hop1.amount_out}`
+    `http://localhost:8545/dex/quote/ZRAXD-${toToken}/ZRAXD/${hop1.amount_out}`
   ).then(r => r.json());
   
   return {
-    route: [fromToken, 'NUSD', toToken],
+    route: [fromToken, 'ZRAXD', toToken],
     output: hop2.amount_out,
     impact: `${hop1.price_impact} + ${hop2.price_impact}`
   };
@@ -566,7 +566,7 @@ console.log(`Output: ${route.output} ETH`);
 await fetch('http://localhost:8545/dex/pool/create', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ token_a: 'NUSA', token_b: 'ETH' })
+  body: JSON.stringify({ token_a: 'ZRAX', token_b: 'ETH' })
 });
 
 // 2. Add initial liquidity
@@ -574,7 +574,7 @@ const result = await fetch('http://localhost:8545/dex/liquidity/add', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
-    pool_id: 'NUSA-ETH',
+    pool_id: 'ZRAX-ETH',
     user: '0xmyaddress',
     amount_a: '100000',
     amount_b: '50'
@@ -592,7 +592,7 @@ await fetch('http://localhost:8545/dex/liquidity/remove', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
-    pool_id: 'NUSA-ETH',
+    pool_id: 'ZRAX-ETH',
     user: '0xmyaddress',
     shares: result.shares_minted
   })
@@ -606,10 +606,10 @@ await fetch('http://localhost:8545/dex/liquidity/remove', {
 const pools = await fetch('http://localhost:8545/dex/pools').then(r => r.json());
 
 // 2. Get quote for desired swap
-const quote = await fetch('http://localhost:8545/dex/quote/NUSA-NUSD/NUSA/5000')
+const quote = await fetch('http://localhost:8545/dex/quote/ZRAX-ZRAXD/ZRAX/5000')
   .then(r => r.json());
 
-console.log(`You'll receive ~${quote.amount_out} NUSD`);
+console.log(`You'll receive ~${quote.amount_out} ZRAXD`);
 console.log(`Price impact: ${quote.price_impact}`);
 
 // 3. Execute if acceptable
@@ -620,9 +620,9 @@ if (parseFloat(quote.price_impact) < 5.0) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      pool_id: 'NUSA-NUSD',
+      pool_id: 'ZRAX-ZRAXD',
       user: '0xmyaddress',
-      token_in: 'NUSA',
+      token_in: 'ZRAX',
       amount_in: '5000',
       min_amount_out: minOut.toString()
     })
@@ -682,8 +682,8 @@ async function getDexPrices() {
 
 // Use for collateral valuation in lending protocol
 const prices = await getDexPrices();
-const nusaPrice = prices['NUSA/NUSD'];
-console.log(`1 NUSA = ${nusaPrice} NUSD`);
+const nusaPrice = prices['ZRAX/ZRAXD'];
+console.log(`1 ZRAX = ${nusaPrice} ZRAXD`);
 ```
 
 ---
@@ -699,15 +699,15 @@ console.log(`1 NUSA = ${nusaPrice} NUSD`);
 
 **Fee Calculation Example:**
 
-Pool: 10000 NUSA - 10000 NUSD  
+Pool: 10000 ZRAX - 10000 ZRAXD  
 Total shares: 10000  
 Your shares: 1000 (10%)
 
-Swap terjadi: 1000 NUSA → 906 NUSD  
-Fee: 3 NUSD (0.3% dari 1000)
+Swap terjadi: 1000 ZRAX → 906 ZRAXD  
+Fee: 3 ZRAXD (0.3% dari 1000)
 
-New reserves: 11000 NUSA - 9094 NUSD  
-Your share: 1100 NUSA + 909.4 NUSD = **Earned 100 NUSA + 9.4 NUSD in fees**
+New reserves: 11000 ZRAX - 9094 ZRAXD  
+Your share: 1100 ZRAX + 909.4 ZRAXD = **Earned 100 ZRAX + 9.4 ZRAXD in fees**
 
 ---
 
@@ -750,9 +750,9 @@ try {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      pool_id: 'NUSA-NUSD',
+      pool_id: 'ZRAX-ZRAXD',
       user: '0xabc',
-      token_in: 'NUSA',
+      token_in: 'ZRAX',
       amount_in: '1000',
       min_amount_out: '950'
     })
@@ -818,7 +818,7 @@ try {
 
 ## Comparison with Other DEXes
 
-| Feature | Nusa DEX | Uniswap V2 | PancakeSwap |
+| Feature | Zarax DEX | Uniswap V2 | PancakeSwap |
 |---------|----------|------------|-------------|
 | Formula | x × y = k | x × y = k | x × y = k |
 | Trading Fee | 0.3% | 0.3% | 0.25% |
@@ -830,7 +830,7 @@ try {
 
 **Advantages:**
 - Native REST API (tidak perlu Web3.js)
-- Integrated dengan Nusa ecosystem
+- Integrated dengan Zarax ecosystem
 - Lower gas fees (PoS consensus)
 - Built-in dengan Token/NFT/Marketplace
 

@@ -1,4 +1,4 @@
-//! NUSA Chain L2 VM - Deterministic WebAssembly Runtime & State Helpers
+//! Zarax L2 VM - Deterministic WebAssembly Runtime & State Helpers
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -85,7 +85,7 @@ pub fn is_wasm_bytecode(data: &[u8]) -> bool {
     data.len() >= 4 && &data[0..4] == b"\0asm"
 }
 
-/// Deterministic WebAssembly runtime for NUSA Layer-2 rollups.
+/// Deterministic WebAssembly runtime for ZRAX Layer-2 rollups.
 pub struct NusaVM {
     engine: Engine,
     default_fuel: u64,

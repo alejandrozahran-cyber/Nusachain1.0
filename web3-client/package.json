@@ -1,6 +1,6 @@
 {
     "author": "Zahran",
-    "description": "Zero-dependency Node.js client for the NusaChain JSON-RPC surface (native Ed25519 + secp256k1 v3 transfer signing; no EVM).",
+    "description": "Zero-dependency Node.js client for the Zarax JSON-RPC surface (native Ed25519 + secp256k1 v3 transfer signing; no EVM).",
     "engines": {
         "node": ">=18"
     },

@@ -59,7 +59,7 @@ const (
 
 type Member struct {
 	Address        string
-	VotingPower    uint64 // Based on NUSA holdings + reputation
+	VotingPower    uint64 // Based on ZRAX holdings + reputation
 	Reputation     int
 	ProposalsVoted int
 	DelegatedTo    string // Can delegate voting power

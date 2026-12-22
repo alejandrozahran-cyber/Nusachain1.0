@@ -1,4 +1,4 @@
-// Package kms is the Nusa Chain key-management / HD-wallet library: a
+// Package kms is the Zarax key-management / HD-wallet library: a
 // secure rewrite (20 Dec 2026, de-quarantine batch 3) replacing the
 // quarantined archive/kms/wallet.go, whose mnemonic was deterministic
 // (the same first words for every wallet), whose "signing" was
@@ -21,7 +21,7 @@
 //     data=BIP39 seed); each child = HMAC-SHA512(key=chain code,
 //     data=0x00 || parent key || index+2^31 big-endian).
 //     Path: m/44'/1313376900'/account'/0'
-//     (44' = BIP44 purpose; 1313376900' = coin type = Nusa chain_id, a
+//     (44' = BIP44 purpose; 1313376900' = coin type = Zarax chain_id, a
 //     private UNREGISTERED SLIP-44 coin type — other wallets will not
 //     derive this address from the mnemonic unless they implement this
 //     exact path; account' defaults to 0; 0' is the fixed

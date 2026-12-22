@@ -1,10 +1,10 @@
-// NUSA Lending Protocol RPC Wrapper
+// ZRAX Lending Protocol RPC Wrapper
 // REST API for borrowing, lending, flash loans, liquidations
 //
 // Balance effects (phase 2 native, phase 5 non-native + oracle):
 // every asset moves a real balance through the per-asset escrow
 // holder `system:lending:{asset}` (native normalized to
-// `system:lending:NUSA`). Native legs use
+// `system:lending:ZRAX`). Native legs use
 // `WorldState::transfer_balance`; non-native legs move ERC20 balance
 // in the shared TokenRegistry (asset = token symbol or
 // `0xTOKEN_{symbol}` address; unknown assets are rejected).
@@ -17,7 +17,7 @@
 // decimals + auto-interest accrual): positions are valued in USD as
 // `amount / 10^decimals * oracle_median_price_usd` for EVERY asset,
 // reading `decimals` dynamically from `TokenRegistry` (12 for native
-// NUSA and default 12 if unspecified). Interest accrues on
+// ZRAX and default 12 if unspecified). Interest accrues on
 // elapsed chain time (batch 57; pinned block timestamp during
 // execution, else latest block ts — never wall clock)
 // automatically via pool supply/borrow indices before every
@@ -162,7 +162,7 @@ fn mul_div_u128_ceil(a: u128, b: u128, denom: u128) -> Result<u128, String> {
 }
 
 fn is_native(asset: &str) -> bool {
-    asset.eq_ignore_ascii_case("NUSA")
+    asset.eq_ignore_ascii_case("ZRAX")
 }
 
 fn canonical_asset(asset: &str) -> Result<String, String> {
@@ -1411,7 +1411,7 @@ impl LendingProtocol {
     }
 
     /// Resolve token decimals (keyed by `Self::price_key(asset)`) from
-    /// `TokenRegistry`, falling back to 12 for NUSA or unregistered tokens.
+    /// `TokenRegistry`, falling back to 12 for ZRAX or unregistered tokens.
     async fn decimals_for(&self, assets: &[String]) -> HashMap<String, u8> {
         let mut out = HashMap::new();
         for asset in assets {
@@ -3220,12 +3220,12 @@ mod tests {
         let now = crate::core::module_log::deterministic_now_secs();
         lending
             .oracle
-            .restore(json!({"v":1,"submissions":{"NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}}}}))
+            .restore(json!({"v":1,"submissions":{"ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}}}}))
             .await
             .unwrap();
         lending
             .create_pool(CreatePoolRequest {
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 collateral_factor: 0.75,
                 operator: Some(op),
             })
@@ -3240,56 +3240,56 @@ mod tests {
         state.set_balance("supplier", 100_000).await;
         state.set_balance("borrower", 100_000).await;
 
-        // Supply 10_000 NUSA: supplier -> isolated pool escrow.
+        // Supply 10_000 ZRAX: supplier -> isolated pool escrow.
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
             })
             .await
             .unwrap();
         assert_eq!(state.get_balance("supplier").await, Some(90_000));
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
 
-        // Collateral 10_000 NUSA: borrower -> isolated collateral escrow.
+        // Collateral 10_000 ZRAX: borrower -> isolated collateral escrow.
         lending
             .deposit_collateral(DepositCollateralRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
             })
             .await
             .unwrap();
         assert_eq!(state.get_balance("borrower").await, Some(90_000));
-        assert_eq!(state.get_balance("system:lending:collateral:NUSA").await, Some(10_000));
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+        assert_eq!(state.get_balance("system:lending:collateral:ZRAX").await, Some(10_000));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
 
         // Borrow 5_000: pool escrow -> borrower.
         lending
             .borrow(BorrowRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "5000".to_string(),
             })
             .await
             .unwrap();
         assert_eq!(state.get_balance("borrower").await, Some(95_000));
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(5_000));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(5_000));
 
         // Repay 2_000: borrower -> pool escrow.
         lending
             .repay(RepayRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "2000".to_string(),
             })
             .await
             .unwrap();
         assert_eq!(state.get_balance("borrower").await, Some(93_000));
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(7_000));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(7_000));
         let pos = lending.get_position("borrower").await.unwrap();
-        assert_eq!(pos.borrowed.get("NUSA").map(|s| s.as_str()), Some("3000"));
+        assert_eq!(pos.borrowed.get("ZRAX").map(|s| s.as_str()), Some("3000"));
     }
 
     #[tokio::test]
@@ -3300,7 +3300,7 @@ mod tests {
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
             })
             .await
@@ -3311,14 +3311,14 @@ mod tests {
         assert!(lending
             .supply(SupplyRequest {
                 user: "poor".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "5000".to_string(),
             })
             .await
             .is_err());
         assert_eq!(lending.snapshot().await, before);
         assert_eq!(state.get_balance("poor").await, Some(10));
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
 
         // Legacy no-callback flash loan 10_000 (fee 9): escrow nets
         // +9 and the fee is distributed to suppliers (pool supplied
@@ -3326,7 +3326,7 @@ mod tests {
         state.set_balance("flasher", 100).await;
         let resp = lending
             .flash_loan(FlashLoanRequest {
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
                 callback_data: None,
                 user: Some("flasher".to_string()),
@@ -3336,14 +3336,14 @@ mod tests {
         assert_eq!(resp.fee, "9");
         assert!(!resp.callback_invoked);
         assert_eq!(state.get_balance("flasher").await, Some(91));
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
-        assert_eq!(lending.get_pool("NUSA").await.unwrap().total_supplied, "10009");
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
+        assert_eq!(lending.get_pool("ZRAX").await.unwrap().total_supplied, "10009");
 
         // Flash loan without user, and under-repay (borrower cannot
         // cover amount + fee): fail clean, whole loan reverted.
         assert!(lending
             .flash_loan(FlashLoanRequest {
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
                 callback_data: None,
                 user: None,
@@ -3353,7 +3353,7 @@ mod tests {
         state.set_balance("broke", 1).await;
         assert!(lending
             .flash_loan(FlashLoanRequest {
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
                 callback_data: None,
                 user: Some("broke".to_string()),
@@ -3361,7 +3361,7 @@ mod tests {
             .await
             .is_err());
         assert_eq!(state.get_balance("broke").await, Some(1));
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
     }
 
     /// Register a callback built from an async closure body helper:
@@ -3380,7 +3380,7 @@ mod tests {
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
             })
             .await
@@ -3390,7 +3390,7 @@ mod tests {
 
     fn flash_req(user: &str) -> FlashLoanRequest {
         FlashLoanRequest {
-            asset: "NUSA".to_string(),
+            asset: "ZRAX".to_string(),
             amount: "10000".to_string(),
             callback_data: Some("arb".to_string()),
             user: Some(user.to_string()),
@@ -3434,12 +3434,12 @@ mod tests {
         // 1_000 + 10_000 - 500 (callback) - 10_009 (repayment pull).
         assert_eq!(state.get_balance("flasher").await, Some(491));
         assert_eq!(state.get_balance("counterparty").await, Some(500));
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
         // Fee distributed to suppliers: pool supplied + supplier
         // position both grow by the fee.
-        assert_eq!(lending.get_pool("NUSA").await.unwrap().total_supplied, "10009");
+        assert_eq!(lending.get_pool("ZRAX").await.unwrap().total_supplied, "10009");
         let pos = lending.get_position("supplier").await.unwrap();
-        assert_eq!(pos.supplied.get("NUSA").map(|s| s.as_str()), Some("10009"));
+        assert_eq!(pos.supplied.get("ZRAX").map(|s| s.as_str()), Some("10009"));
     }
 
     #[tokio::test]
@@ -3459,8 +3459,8 @@ mod tests {
         // Whole loan reverted: borrower, sink and escrow restored.
         assert_eq!(state.get_balance("flasher").await, Some(100));
         assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
-        assert_eq!(lending.get_pool("NUSA").await.unwrap().total_supplied, "10000");
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
+        assert_eq!(lending.get_pool("ZRAX").await.unwrap().total_supplied, "10000");
 
         // No-repay: callback spends everything including the fee.
         let (state, lending) = flash_setup().await;
@@ -3476,7 +3476,7 @@ mod tests {
         assert!(err.contains("under-repaid"), "unexpected: {}", err);
         assert_eq!(state.get_balance("flasher").await, Some(100));
         assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
 
         // Callback error also reverts, including its transfers.
         let (state, lending) = flash_setup().await;
@@ -3495,7 +3495,7 @@ mod tests {
         assert!(err.contains("callback failed"), "unexpected: {}", err);
         assert_eq!(state.get_balance("flasher").await, Some(100));
         assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
     }
 
     #[tokio::test]
@@ -3514,7 +3514,7 @@ mod tests {
                         let nested = ctx
                             .lending()
                             .flash_loan(FlashLoanRequest {
-                                asset: "NUSA".to_string(),
+                                asset: "ZRAX".to_string(),
                                 amount: "100".to_string(),
                                 callback_data: None,
                                 user: Some("flasher".to_string()),
@@ -3528,7 +3528,7 @@ mod tests {
                             .lending()
                             .supply(SupplyRequest {
                                 user: "flasher".to_string(),
-                                asset: "NUSA".to_string(),
+                                asset: "ZRAX".to_string(),
                                 amount: "100".to_string(),
                             })
                             .await;
@@ -3548,7 +3548,7 @@ mod tests {
         assert!(inner[0].contains("reentrant flash loan"), "unexpected: {}", inner[0]);
         assert!(inner[1].contains("reentrant"), "unexpected: {}", inner[1]);
         assert_eq!(state.get_balance("flasher").await, Some(991));
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
     }
 
     #[tokio::test]
@@ -3558,7 +3558,7 @@ mod tests {
         let err = lending.flash_loan(flash_req("flasher")).await.unwrap_err();
         assert!(err.contains("no callback is registered"), "unexpected: {}", err);
         assert_eq!(state.get_balance("flasher").await, Some(1_000));
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
     }
 
     #[tokio::test]
@@ -3782,8 +3782,8 @@ mod tests {
         // 1_000 + 10_000 - 500 (wasm leg) - 10_009 (repayment pull).
         assert_eq!(state.get_balance("flasher").await, Some(491));
         assert_eq!(state.get_balance("counterparty").await, Some(500));
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
-        assert_eq!(lending.get_pool("NUSA").await.unwrap().total_supplied, "10009");
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
+        assert_eq!(lending.get_pool("ZRAX").await.unwrap().total_supplied, "10009");
     }
 
     #[tokio::test]
@@ -3813,8 +3813,8 @@ mod tests {
         assert!(err.contains("under-repaid"), "unexpected: {}", err);
         assert_eq!(state.get_balance("flasher").await, Some(100));
         assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
-        assert_eq!(lending.get_pool("NUSA").await.unwrap().total_supplied, "10000");
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
+        assert_eq!(lending.get_pool("ZRAX").await.unwrap().total_supplied, "10000");
     }
 
     #[tokio::test]
@@ -3849,7 +3849,7 @@ mod tests {
             assert!(err.contains(expect), "expected {:?} in: {}", expect, err);
             assert_eq!(state.get_balance("flasher").await, Some(1_000));
             assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
-            assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_000));
+            assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
         }
     }
 
@@ -3889,7 +3889,7 @@ mod tests {
         assert!(resp.callback_invoked);
         assert_eq!(state.get_balance("flasher").await, Some(991));
         assert_eq!(state.get_balance("system:evil").await.unwrap_or(0), 0);
-        assert_eq!(state.get_balance("system:lending:pool:NUSA").await, Some(10_009));
+        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
     }
 
     #[tokio::test]
@@ -3976,7 +3976,7 @@ mod tests {
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
             })
             .await
@@ -3984,7 +3984,7 @@ mod tests {
         lending
             .deposit_collateral(DepositCollateralRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "4000".to_string(),
             })
             .await
@@ -3997,10 +3997,10 @@ mod tests {
         let lending2 = LendingProtocol::new(state.clone());
         lending2.restore(snap.clone()).await.unwrap();
         assert_eq!(lending2.snapshot().await, snap);
-        let pool = lending2.get_pool("NUSA").await.unwrap();
+        let pool = lending2.get_pool("ZRAX").await.unwrap();
         assert_eq!(pool.total_supplied, "10000");
         let pos = lending2.get_position("supplier").await.unwrap();
-        assert_eq!(pos.collateral.get("NUSA").map(|s| s.as_str()), Some("4000"));
+        assert_eq!(pos.collateral.get("ZRAX").map(|s| s.as_str()), Some("4000"));
 
         // Restore fully replaces; bad snapshot rejected, state unchanged.
         let empty = LendingProtocol::new(state.clone()).snapshot().await;
@@ -4024,7 +4024,7 @@ mod tests {
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
             })
             .await
@@ -4032,7 +4032,7 @@ mod tests {
         lending
             .deposit_collateral(DepositCollateralRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "4000".to_string(),
             })
             .await
@@ -4042,23 +4042,23 @@ mod tests {
 
         // Phantom supplied amount above pool total.
         let mut bad = snap.clone();
-        bad["positions"]["supplier"]["supplied"]["NUSA"] = json!("999999");
+        bad["positions"]["supplier"]["supplied"]["ZRAX"] = json!("999999");
         assert!(lending.restore(bad).await.is_err());
         // Phantom supply shares above pool share total.
         let mut bad = snap.clone();
-        bad["positions"]["supplier"]["supply_shares"]["NUSA"] = json!("999999");
+        bad["positions"]["supplier"]["supply_shares"]["ZRAX"] = json!("999999");
         assert!(lending.restore(bad).await.is_err());
         // Phantom collateral above collateral escrow (4000 real).
         let mut bad = snap.clone();
-        bad["positions"]["supplier"]["collateral"]["NUSA"] = json!("999999");
+        bad["positions"]["supplier"]["collateral"]["ZRAX"] = json!("999999");
         assert!(lending.restore(bad).await.is_err());
         // Phantom pool liquidity: totals inflated coherently with
         // the position, but pool escrow only holds 10000.
         let mut bad = snap.clone();
-        bad["pools"]["NUSA"]["total_supplied"] = json!("999999");
-        bad["pools"]["NUSA"]["total_supply_shares"] = json!("999999");
-        bad["positions"]["supplier"]["supplied"]["NUSA"] = json!("999999");
-        bad["positions"]["supplier"]["supply_shares"]["NUSA"] = json!("999999");
+        bad["pools"]["ZRAX"]["total_supplied"] = json!("999999");
+        bad["pools"]["ZRAX"]["total_supply_shares"] = json!("999999");
+        bad["positions"]["supplier"]["supplied"]["ZRAX"] = json!("999999");
+        bad["positions"]["supplier"]["supply_shares"]["ZRAX"] = json!("999999");
         assert!(lending.restore(bad).await.is_err());
         // Collateral in a nonexistent pool (borrow-power phantom).
         let mut bad = snap.clone();
@@ -4066,15 +4066,15 @@ mod tests {
         assert!(lending.restore(bad).await.is_err());
         // Phantom APY / collateral factor.
         let mut bad = snap.clone();
-        bad["pools"]["NUSA"]["borrow_apy"] = json!(999.0);
+        bad["pools"]["ZRAX"]["borrow_apy"] = json!(999.0);
         assert!(lending.restore(bad).await.is_err());
         let mut bad = snap.clone();
-        bad["pools"]["NUSA"]["collateral_factor"] = json!(1.5);
+        bad["pools"]["ZRAX"]["collateral_factor"] = json!(1.5);
         assert!(lending.restore(bad).await.is_err());
         // Non-canonical pool key shadowing the real pool.
         let mut bad = snap.clone();
-        let pool = bad["pools"]["NUSA"].clone();
-        bad["pools"]["nusa"] = pool;
+        let pool = bad["pools"]["ZRAX"].clone();
+        bad["pools"]["zrax"] = pool;
         assert!(lending.restore(bad).await.is_err());
 
         assert_eq!(lending.snapshot().await, before, "live state untouched");
@@ -4083,7 +4083,7 @@ mod tests {
         let withdrawn = lending
             .withdraw(WithdrawRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
             })
             .await
@@ -4168,7 +4168,7 @@ mod tests {
         let lending = LendingProtocol::new(state.clone());
         lending
             .create_pool(CreatePoolRequest {
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 collateral_factor: 0.75,
                 operator: Some(op),
             })
@@ -4179,7 +4179,7 @@ mod tests {
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
             })
             .await
@@ -4187,7 +4187,7 @@ mod tests {
         lending
             .deposit_collateral(DepositCollateralRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "10000".to_string(),
             })
             .await
@@ -4196,7 +4196,7 @@ mod tests {
         let err = lending
             .borrow(BorrowRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "100".to_string(),
             })
             .await
@@ -4209,7 +4209,7 @@ mod tests {
     /// DEMO price fails the borrow safely.
     #[tokio::test]
     async fn token_collateral_valued_via_oracle() {
-        let (state, lending) = setup().await; // NUSA pool, NUSA oracle $1
+        let (state, lending) = setup().await; // ZRAX pool, ZRAX oracle $1
         let whole: u128 = 1_000_000_000_000;
         state.set_balance("supplier", 1_000 * whole).await;
         lending
@@ -4232,7 +4232,7 @@ mod tests {
             })
             .await
             .unwrap();
-        // Borrower holds 10 DEMO; supplier supplies 100 NUSA liquidity.
+        // Borrower holds 10 DEMO; supplier supplies 100 ZRAX liquidity.
         lending
             .tokens
             .transfer_asset("DEMO", "supplier", "borrower", 10 * whole)
@@ -4241,7 +4241,7 @@ mod tests {
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (100 * whole).to_string(),
             })
             .await
@@ -4260,7 +4260,7 @@ mod tests {
         let err = lending
             .borrow(BorrowRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (10 * whole).to_string(),
             })
             .await
@@ -4272,7 +4272,7 @@ mod tests {
         lending
             .oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
                 "DEMO":{"nusa1oracle":{"price_usd":2.0,"timestamp":now},"nusa1oracle2":{"price_usd":2.0,"timestamp":now},"nusa1oracle3":{"price_usd":2.0,"timestamp":now}}
             }}))
             .await
@@ -4281,7 +4281,7 @@ mod tests {
         assert!(lending
             .borrow(BorrowRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (20 * whole).to_string(),
             })
             .await
@@ -4290,7 +4290,7 @@ mod tests {
         lending
             .borrow(BorrowRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (10 * whole).to_string(),
             })
             .await
@@ -4330,7 +4330,7 @@ mod tests {
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (100 * whole).to_string(),
             })
             .await
@@ -4338,7 +4338,7 @@ mod tests {
         lending
             .deposit_collateral(DepositCollateralRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (100 * whole).to_string(),
             })
             .await
@@ -4346,47 +4346,47 @@ mod tests {
         lending
             .borrow(BorrowRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (50 * whole).to_string(),
             })
             .await
             .unwrap();
 
         let pos_b0 = lending.get_position("borrower").await.unwrap();
-        let debt_0: u128 = pos_b0.borrowed["NUSA"].parse().unwrap();
+        let debt_0: u128 = pos_b0.borrowed["ZRAX"].parse().unwrap();
         assert_eq!(debt_0, 50 * whole);
 
         // Advance 1,000 blocks so both borrow and supply interest accrue meaningfully.
         advance_blocks(&state, 1_000).await;
 
         let pos_b1 = lending.get_position("borrower").await.unwrap();
-        let debt_1: u128 = pos_b1.borrowed["NUSA"].parse().unwrap();
-        let accrued_borrow: u128 = pos_b1.accrued_borrow_interest["NUSA"].parse().unwrap();
+        let debt_1: u128 = pos_b1.borrowed["ZRAX"].parse().unwrap();
+        let accrued_borrow: u128 = pos_b1.accrued_borrow_interest["ZRAX"].parse().unwrap();
         assert!(debt_1 > debt_0, "debt must grow with block height");
         assert_eq!(debt_1 - debt_0, accrued_borrow);
         assert!(pos_b1.health_factor < pos_b0.health_factor);
 
         let pos_s1 = lending.get_position("supplier").await.unwrap();
-        let sup_1: u128 = pos_s1.supplied["NUSA"].parse().unwrap();
-        let accrued_sup: u128 = pos_s1.accrued_supply_interest["NUSA"].parse().unwrap();
+        let sup_1: u128 = pos_s1.supplied["ZRAX"].parse().unwrap();
+        let accrued_sup: u128 = pos_s1.accrued_supply_interest["ZRAX"].parse().unwrap();
         assert!(sup_1 > 100 * whole, "supplier balance must earn interest");
         assert_eq!(sup_1 - 100 * whole, accrued_sup);
         // Reserve factor invariants: supply_apy <= borrow_apy and borrow interest >= supply interest.
-        let pool_info = lending.get_pool("NUSA").await.unwrap();
+        let pool_info = lending.get_pool("ZRAX").await.unwrap();
         assert!(pool_info.supply_apy <= pool_info.borrow_apy);
         assert!(accrued_borrow > accrued_sup);
         // Deterministic: repeated query at same block yields identical values.
         let pos_s1_again = lending.get_position("supplier").await.unwrap();
-        assert_eq!(pos_s1_again.supplied["NUSA"], pos_s1.supplied["NUSA"]);
+        assert_eq!(pos_s1_again.supplied["ZRAX"], pos_s1.supplied["ZRAX"]);
 
         // Materialize via accrue_interest and verify snapshot/restore keeps accrued indices.
-        lending.accrue_interest("NUSA").await.unwrap();
+        lending.accrue_interest("ZRAX").await.unwrap();
         let snap = lending.snapshot().await;
         let lending2 = LendingProtocol::new(state.clone());
         lending2.restore(snap.clone()).await.unwrap();
         assert_eq!(lending2.snapshot().await, snap);
         assert_eq!(
-            lending2.get_position("borrower").await.unwrap().borrowed["NUSA"],
+            lending2.get_position("borrower").await.unwrap().borrowed["ZRAX"],
             debt_1.to_string()
         );
 
@@ -4395,7 +4395,7 @@ mod tests {
         let repaid = lending2
             .repay(RepayRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: debt_1.to_string(),
             })
             .await
@@ -4406,7 +4406,7 @@ mod tests {
         let withdrawn = lending2
             .withdraw(WithdrawRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: sup_1.to_string(),
             })
             .await
@@ -4428,17 +4428,17 @@ mod tests {
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (100 * whole).to_string(),
             })
             .await
             .unwrap();
-        // 100 NUSA collateral -> 75 NUSA borrow power (HF threshold 1.2 => max healthy debt 62.5 NUSA).
-        // Borrow 62.49999 NUSA so HF is just above 1.20 initially.
+        // 100 ZRAX collateral -> 75 ZRAX borrow power (HF threshold 1.2 => max healthy debt 62.5 ZRAX).
+        // Borrow 62.49999 ZRAX so HF is just above 1.20 initially.
         lending
             .deposit_collateral(DepositCollateralRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (100 * whole).to_string(),
             })
             .await
@@ -4447,22 +4447,22 @@ mod tests {
         lending
             .borrow(BorrowRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: initial_debt.to_string(),
             })
             .await
             .unwrap();
         assert!(lending.get_position("borrower").await.unwrap().health_factor >= 1.2);
 
-        // Advance 500 blocks at ~14.5% borrow APY -> debt crosses 62.5 NUSA -> HF < 1.2!
+        // Advance 500 blocks at ~14.5% borrow APY -> debt crosses 62.5 ZRAX -> HF < 1.2!
         advance_blocks(&state, 500).await;
         let pos = lending.get_position("borrower").await.unwrap();
         assert!(pos.health_factor < 1.2, "HF should drop below 1.2: {}", pos.health_factor);
 
         let liq_before = state.get_balance("liquidator").await.unwrap();
-        let pool_escrow_before = state.get_balance("system:lending:pool:NUSA").await.unwrap();
+        let pool_escrow_before = state.get_balance("system:lending:pool:ZRAX").await.unwrap();
         let col_escrow_before = state
-            .get_balance("system:lending:collateral:NUSA")
+            .get_balance("system:lending:collateral:ZRAX")
             .await
             .unwrap();
 
@@ -4470,7 +4470,7 @@ mod tests {
             .liquidate(LiquidateRequest {
                 liquidator: "liquidator".to_string(),
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
             })
             .await
             .unwrap();
@@ -4485,7 +4485,7 @@ mod tests {
             .get_position("borrower")
             .await
             .unwrap()
-            .borrowed["NUSA"]
+            .borrowed["ZRAX"]
             .parse()
             .unwrap();
         assert!(remaining > 0 && remaining < initial_debt);
@@ -4493,12 +4493,12 @@ mod tests {
         // Pool escrow gained debt repayment; collateral escrow paid debt + 5% bonus;
         // liquidator netted +5% bonus rather than getting free debt+collateral.
         assert_eq!(
-            state.get_balance("system:lending:pool:NUSA").await.unwrap(),
+            state.get_balance("system:lending:pool:ZRAX").await.unwrap(),
             pool_escrow_before + cleared
         );
         let liq_after = state.get_balance("liquidator").await.unwrap();
         let col_escrow_after = state
-            .get_balance("system:lending:collateral:NUSA")
+            .get_balance("system:lending:collateral:ZRAX")
             .await
             .unwrap();
         assert_eq!(liq_after - liq_before, (col_escrow_before - col_escrow_after) - cleared);
@@ -4558,7 +4558,7 @@ mod tests {
         lending
             .oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
                 "USDC":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
                 "WETH":{"nusa1oracle":{"price_usd":2000.0,"timestamp":now},"nusa1oracle2":{"price_usd":2000.0,"timestamp":now},"nusa1oracle3":{"price_usd":2000.0,"timestamp":now}}
             }}))
@@ -4568,13 +4568,13 @@ mod tests {
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (5_000 * nusa_whole).to_string(),
             })
             .await
             .unwrap();
 
-        // 100 USDC (6 dec) * $1.00 * 0.80 = $80 borrow power -> max borrow with HF >= 1.2 is 66.66 NUSA.
+        // 100 USDC (6 dec) * $1.00 * 0.80 = $80 borrow power -> max borrow with HF >= 1.2 is 66.66 ZRAX.
         lending
             .deposit_collateral(DepositCollateralRequest {
                 user: "borrower_u".to_string(),
@@ -4583,11 +4583,11 @@ mod tests {
             })
             .await
             .unwrap();
-        // Borrowing 67 NUSA pushes HF < 1.2 (must fail); 66 NUSA keeps HF >= 1.2 (succeeds).
+        // Borrowing 67 ZRAX pushes HF < 1.2 (must fail); 66 ZRAX keeps HF >= 1.2 (succeeds).
         assert!(lending
             .borrow(BorrowRequest {
                 user: "borrower_u".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (67 * nusa_whole).to_string(),
             })
             .await
@@ -4595,7 +4595,7 @@ mod tests {
         lending
             .borrow(BorrowRequest {
                 user: "borrower_u".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (66 * nusa_whole).to_string(),
             })
             .await
@@ -4617,7 +4617,7 @@ mod tests {
         assert!(lending
             .borrow(BorrowRequest {
                 user: "borrower_w".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (1501 * nusa_whole).to_string(),
             })
             .await
@@ -4625,7 +4625,7 @@ mod tests {
         lending
             .borrow(BorrowRequest {
                 user: "borrower_w".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (1000 * nusa_whole).to_string(),
             })
             .await
@@ -4663,18 +4663,18 @@ mod tests {
             .is_err());
         assert!(lending
             .create_pool(CreatePoolRequest {
-                asset: "nusa".to_string(),
+                asset: "zrax".to_string(),
                 collateral_factor: 0.75,
                 operator: Some(test_op()),
             })
             .await
             .is_err());
 
-        // C3-1 & C3-3: supply 100 NUSA, borrower deposits 100 NUSA collateral.
+        // C3-1 & C3-3: supply 100 ZRAX, borrower deposits 100 ZRAX collateral.
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (100 * whole).to_string(),
             })
             .await
@@ -4682,25 +4682,25 @@ mod tests {
         lending
             .deposit_collateral(DepositCollateralRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (100 * whole).to_string(),
             })
             .await
             .unwrap();
-        // Borrowing 62.6 NUSA pushes HF below 1.2 -> must be rejected.
+        // Borrowing 62.6 ZRAX pushes HF below 1.2 -> must be rejected.
         assert!(lending
             .borrow(BorrowRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "62600000000000".to_string(),
             })
             .await
             .is_err());
-        // Borrow just at threshold (62.49999 NUSA).
+        // Borrow just at threshold (62.49999 ZRAX).
         lending
             .borrow(BorrowRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: "62499990000000".to_string(),
             })
             .await
@@ -4714,7 +4714,7 @@ mod tests {
             .liquidate(LiquidateRequest {
                 liquidator: "borrower".to_string(),
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
             })
             .await
             .unwrap_err();
@@ -4726,7 +4726,7 @@ mod tests {
             .liquidate(LiquidateRequest {
                 liquidator: "broke_liq".to_string(),
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
             })
             .await
             .is_err());
@@ -4742,7 +4742,7 @@ mod tests {
         lending
             .supply(SupplyRequest {
                 user: "supplier".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (100 * whole).to_string(),
             })
             .await
@@ -4750,7 +4750,7 @@ mod tests {
         lending
             .deposit_collateral(DepositCollateralRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (100 * whole).to_string(),
             })
             .await
@@ -4758,27 +4758,27 @@ mod tests {
         lending
             .borrow(BorrowRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (50 * whole).to_string(),
             })
             .await
             .unwrap();
 
-        // Withdrawing 30 NUSA drops collateral to 70 (70*0.75/50 = 1.05 < 1.2) -> rejected.
+        // Withdrawing 30 ZRAX drops collateral to 70 (70*0.75/50 = 1.05 < 1.2) -> rejected.
         assert!(lending
             .withdraw_collateral(WithdrawCollateralRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (30 * whole).to_string(),
             })
             .await
             .is_err());
 
-        // Repay full debt, then withdraw 100 NUSA collateral -> succeeds.
+        // Repay full debt, then withdraw 100 ZRAX collateral -> succeeds.
         lending
             .repay(RepayRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (50 * whole).to_string(),
             })
             .await
@@ -4786,7 +4786,7 @@ mod tests {
         let pos = lending
             .withdraw_collateral(WithdrawCollateralRequest {
                 user: "borrower".to_string(),
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 amount: (100 * whole).to_string(),
             })
             .await
@@ -4807,7 +4807,7 @@ mod tests {
         lending
             .supply(SupplyRequest {
                 user: "supplier".into(),
-                asset: "NUSA".into(),
+                asset: "ZRAX".into(),
                 amount: (500 * whole).to_string(),
             })
             .await
@@ -4815,7 +4815,7 @@ mod tests {
         lending
             .deposit_collateral(DepositCollateralRequest {
                 user: "borrower".into(),
-                asset: "NUSA".into(),
+                asset: "ZRAX".into(),
                 amount: (100 * whole).to_string(),
             })
             .await
@@ -4824,7 +4824,7 @@ mod tests {
         lending
             .borrow(BorrowRequest {
                 user: "borrower".into(),
-                asset: "NUSA".into(),
+                asset: "ZRAX".into(),
                 amount: (60 * whole).to_string(),
             })
             .await
@@ -4835,7 +4835,7 @@ mod tests {
         assert!(lending
             .borrow(BorrowRequest {
                 user: "borrower".into(),
-                asset: "NUSA".into(),
+                asset: "ZRAX".into(),
                 amount: whole.to_string(),
             })
             .await
@@ -4843,7 +4843,7 @@ mod tests {
         assert!(lending
             .supply(SupplyRequest {
                 user: "supplier".into(),
-                asset: "NUSA".into(),
+                asset: "ZRAX".into(),
                 amount: whole.to_string(),
             })
             .await
@@ -4851,7 +4851,7 @@ mod tests {
         lending
             .repay(RepayRequest {
                 user: "borrower".into(),
-                asset: "NUSA".into(),
+                asset: "ZRAX".into(),
                 amount: (10 * whole).to_string(),
             })
             .await
@@ -4860,7 +4860,7 @@ mod tests {
         lending
             .withdraw(WithdrawRequest {
                 user: "supplier".into(),
-                asset: "NUSA".into(),
+                asset: "ZRAX".into(),
                 amount: (10 * whole).to_string(),
             })
             .await
@@ -4868,7 +4868,7 @@ mod tests {
 
         lending.unpause(Some(&test_op())).await.unwrap();
 
-        // Bad debt, cross-asset: collateral DEMO crashes vs NUSA debt.
+        // Bad debt, cross-asset: collateral DEMO crashes vs ZRAX debt.
         let (state2, lending2) = setup().await;
         state2.set_balance("supplier", 10_000 * whole).await;
         state2.set_balance("liquidator", 10_000 * whole).await;
@@ -4895,7 +4895,7 @@ mod tests {
         let now = crate::core::module_log::deterministic_now_secs();
         let seed = |demo_price: f64| {
             json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
                 "DEMO":{"nusa1oracle":{"price_usd":demo_price,"timestamp":now},"nusa1oracle2":{"price_usd":demo_price,"timestamp":now},"nusa1oracle3":{"price_usd":demo_price,"timestamp":now}}
             }})
         };
@@ -4903,12 +4903,12 @@ mod tests {
         lending2
             .supply(SupplyRequest {
                 user: "supplier".into(),
-                asset: "NUSA".into(),
+                asset: "ZRAX".into(),
                 amount: (1_000 * whole).to_string(),
             })
             .await
             .unwrap();
-        // 100 DEMO @ $2 = $200 collateral, power $150; borrow 100 NUSA.
+        // 100 DEMO @ $2 = $200 collateral, power $150; borrow 100 ZRAX.
         lending2
             .deposit_collateral(DepositCollateralRequest {
                 user: "borrower".into(),
@@ -4920,7 +4920,7 @@ mod tests {
         lending2
             .borrow(BorrowRequest {
                 user: "borrower".into(),
-                asset: "NUSA".into(),
+                asset: "ZRAX".into(),
                 amount: (100 * whole).to_string(),
             })
             .await
@@ -4931,19 +4931,19 @@ mod tests {
             .liquidate(LiquidateRequest {
                 liquidator: "liquidator".into(),
                 user: "borrower".into(),
-                asset: "NUSA".into(),
+                asset: "ZRAX".into(),
             })
             .await
             .unwrap();
         // Collateral exhausted, remainder written off as bad debt:
-        // repay capped at $50/1.05 = 47.61 NUSA, bad debt ~52.38.
+        // repay capped at $50/1.05 = 47.61 ZRAX, bad debt ~52.38.
         assert!(!liq.partial);
         assert_eq!(liq.debt_remaining, "0");
         let bad: u128 = liq.bad_debt_recorded.parse().unwrap();
         assert!(bad > 50 * whole && bad < 55 * whole, "bad {}", bad);
         let repaid: u128 = liq.debt_repaid.parse().unwrap();
         assert_eq!(repaid + bad, 100 * whole);
-        let pool = lending2.get_pool("NUSA").await.unwrap();
+        let pool = lending2.get_pool("ZRAX").await.unwrap();
         assert_eq!(pool.bad_debt, liq.bad_debt_recorded);
         // Bad debt + pause survive snapshot/restore.
         lending2.pause(Some(&test_op())).await.unwrap();
@@ -4951,13 +4951,13 @@ mod tests {
         let lending3 = LendingProtocol::new(state2.clone());
         lending3.restore(snap).await.unwrap();
         assert!(lending3.is_paused().await);
-        assert_eq!(lending3.get_pool("NUSA").await.unwrap().bad_debt, pool.bad_debt);
+        assert_eq!(lending3.get_pool("ZRAX").await.unwrap().bad_debt, pool.bad_debt);
     }
 
     #[test]
     fn batch57_accrual_is_time_based_not_block_based() {
         let mk = |last_time: i64| PoolData {
-            asset: "NUSA".into(),
+            asset: "ZRAX".into(),
             total_supplied: 100_000_000,
             total_borrowed: 50_000_000,
             total_supply_shares: 100_000_000,

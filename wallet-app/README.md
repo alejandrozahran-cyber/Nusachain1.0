@@ -1,6 +1,6 @@
-# Nusa Chain CLI wallet (phase 6: BIP39 mnemonic + encrypted keyfiles)
+# Zarax CLI wallet (phase 6: BIP39 mnemonic + encrypted keyfiles)
 
-Minimal, working wallet for the private Nusa Chain dev node.
+Minimal, working wallet for the private Zarax dev node.
 **Zero dependencies** — Node.js ≥ 18 built-ins only (`node:crypto` for
 Ed25519; BLAKE3 and bech32 are implemented in `lib.mjs` because
 Node/OpenSSL ship BLAKE2, not BLAKE3, and the chain derives addresses
@@ -61,7 +61,7 @@ never broadcast, and `swap()` was a stub. Use this CLI instead.
   PBKDF2-HMAC-SHA512(mnemonic, `"mnemonic"` + optional passphrase,
   2048) → SLIP-0010 Ed25519 hardened derivation along
   `m/44'/1313376900'/account'/0'` (account default 0, `--account N`).
-  Coin type `1313376900'` is the Nusa chain_id used as a private,
+  Coin type `1313376900'` is the Zarax chain_id used as a private,
   **unregistered** SLIP-44 coin type — other wallets will not derive
   this address from the same mnemonic unless they implement this exact
   path. The optional BIP39 passphrase (env

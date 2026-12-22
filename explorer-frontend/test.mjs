@@ -65,7 +65,7 @@ test("formatNusaUnits formats 12-decimal and 6-decimal BigInt values without pre
   assert.equal(formatNusaUnits("1000000000000"), "1");
   assert.equal(formatNusaUnits("50000000000000"), "50");
   assert.equal(formatNusaUnits("12500000000000"), "12.5");
-  // 19,000,000 NUSA exceeds JS Number.MAX_SAFE_INTEGER in base units (1.9e19)
+  // 19,000,000 ZRAX exceeds JS Number.MAX_SAFE_INTEGER in base units (1.9e19)
   assert.equal(formatNusaUnits("19000000000000000000"), "19,000,000");
   assert.equal(formatNusaUnits("1234567", 6, 2), "1.23");
 });
@@ -99,7 +99,7 @@ test("classifyTxBadge maps native txs and L1 module routes cleanly", () => {
   assert.equal(classifyTxBadge({ kind: "module_op", path: "/dex/swap" }).label, "DEX Swap");
   assert.equal(classifyTxBadge({ kind: "module_op", path: "/staking/delegate" }).label, "Stake");
   assert.equal(classifyTxBadge({ kind: "module_op", path: "/wasm/deploy" }).label, "Wasm Deploy");
-  assert.equal(classifyTxBadge({ kind: "module_op", path: "/stablecoin/mint" }).label, "NUSD Mint");
+  assert.equal(classifyTxBadge({ kind: "module_op", path: "/stablecoin/mint" }).label, "ZRAXD Mint");
   assert.equal(classifyTxBadge({ kind: "module_op", path: "/bridge/unlock" }).label, "Bridge");
 });
 

@@ -1,27 +1,27 @@
-# NusaChain web3 client
+# Zarax web3 client
 
-Zero-dependency Node.js (>= 18) client for the NusaChain JSON-RPC
+Zero-dependency Node.js (>= 18) client for the Zarax JSON-RPC
 surface, revived 2026-12-20 from the quarantined legacy scripts
 (`archive/README.md` §4). The old scripts (axios/ethers/web3, no signing,
 stale methods like `nusa_tokenInfo`, a fake `deploy-contract`) are gone;
 this is a single ESM library, `index.mjs`, using only Node built-ins and
 `fetch`. Native Ed25519 signing reuses `../wallet-app/lib.mjs`.
 
-**Native transfers only.** NusaChain has no EVM. There is no contract
+**Native transfers only.** Zarax has no EVM. There is no contract
 deployment or contract call support, no `eth_sendTransaction`, and no
 unlocked accounts (`eth_accounts` is always `[]`). `eth_call`,
 `eth_getStorageAt` and `eth_createAccessList` surface the node's honest
-JSON-RPC error (`-32000`, "NusaChain has no EVM: ...").
+JSON-RPC error (`-32000`, "Zarax has no EVM: ...").
 
 ## Units
 
 | Unit | Meaning |
 |---|---|
-| native base unit | smallest on-chain unit; **1 NUSA = 10^12** |
-| wei (eth adapter) | native base units × 10^6, so 1 NUSA = 10^18 wei |
+| native base unit | smallest on-chain unit; **1 ZRAX = 10^12** |
+| wei (eth adapter) | native base units × 10^6, so 1 ZRAX = 10^18 wei |
 
 Amounts in this library are `BigInt` native base units unless a name
-says `Wei` or `Nusa`. Helpers: `parseNusa("1.5") -> 1500000000000n`,
+says `Wei` or `Zarax`. Helpers: `parseNusa("1.5") -> 1500000000000n`,
 `formatNusa(1500000000000n) -> "1.5"`, `nativeToWei`, `weiToNative`
 (throws below native precision, like the node).
 

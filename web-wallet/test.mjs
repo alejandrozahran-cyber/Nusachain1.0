@@ -14,7 +14,7 @@ import {
   ETH_LOCAL_SIGNING_DISABLED_REASON,
   NO_INJECTED_WALLET_REASON,
   UBI_CLAIM_DISABLED_REASON,
-  addNusaChainToInjectedWallet,
+  addZaraxToInjectedWallet,
   assertEthChainIdMatches,
   balanceStateFromSettled,
   buildAddEthereumChainParams,
@@ -100,7 +100,7 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
     const webKp = await webCryptoMod.keypairFromSeed(seed);
 
     const pathStr = "/dex/swap";
-    const body = JSON.stringify({ pool_id: "NUSA-USDC", trader: cliKp.address, token_in: "NUSA", amount_in: 1000, min_amount_out: 1 });
+    const body = JSON.stringify({ pool_id: "ZRAX-USDC", trader: cliKp.address, token_in: "ZRAX", amount_in: 1000, min_amount_out: 1 });
     const nonce = 987654321;
     const timestamp = 1765612000;
     const chainId = 1313376900;
@@ -282,7 +282,7 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
 });
 
 describe("web-wallet honesty: chain-id verification, balance errors, UBI proof", () => {
-  it("parses eth_chainId hex/decimal and only accepts known Nusa chain ids", () => {
+  it("parses eth_chainId hex/decimal and only accepts known Zarax chain ids", () => {
     assert.equal(MAINNET_CHAIN_ID, 1313376900);
     assert.equal(TESTNET_CHAIN_ID, 1313376901);
     // Node returns hex quantity (src/rpc/server.rs eth_chainId).
@@ -348,8 +348,8 @@ describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendT
       buildAddEthereumChainParams({ chainId: 1313376900, rpcUrl: "https://rpc.example.org/" }),
       [{
         chainId: "0x4e488a84",
-        chainName: "Nusa Chain Mainnet",
-        nativeCurrency: { name: "NUSA", symbol: "NUSA", decimals: 18 },
+        chainName: "Zarax Mainnet",
+        nativeCurrency: { name: "ZRAX", symbol: "ZRAX", decimals: 18 },
         rpcUrls: ["https://rpc.example.org"],
       }],
     );
@@ -361,8 +361,8 @@ describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendT
       }),
       [{
         chainId: "0x4e488a85",
-        chainName: "Nusa Chain Testnet",
-        nativeCurrency: { name: "NUSA", symbol: "NUSA", decimals: 18 },
+        chainName: "Zarax Testnet",
+        nativeCurrency: { name: "ZRAX", symbol: "ZRAX", decimals: 18 },
         rpcUrls: ["http://127.0.0.1:8545"],
         blockExplorerUrls: ["https://explorer.example.org"],
       }],
@@ -373,17 +373,17 @@ describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendT
     assert.throws(() => buildAddEthereumChainParams({ chainId: 1313376900, rpcUrl: "/rpc" }), /RPC URL wajib/);
     assert.throws(() => buildAddEthereumChainParams({ chainId: 1313376900, rpcUrl: "http://evil.example.com" }), /RPC URL wajib/);
     // Unknown chains are never offered to an external wallet.
-    assert.throws(() => buildAddEthereumChainParams({ chainId: 1, rpcUrl: "https://rpc.example.org" }), /bukan jaringan Nusa/);
+    assert.throws(() => buildAddEthereumChainParams({ chainId: 1, rpcUrl: "https://rpc.example.org" }), /bukan jaringan Zarax/);
   });
 
   it("adds the chain via the injected wallet, or errors honestly without one", async () => {
     const calls = [];
     const provider = { request: async (req) => { calls.push(req); return null; } };
     const params = buildAddEthereumChainParams({ chainId: 1313376901, rpcUrl: "https://rpc.example.org" });
-    assert.equal(await addNusaChainToInjectedWallet(provider, params), "0x4e488a85");
+    assert.equal(await addZaraxToInjectedWallet(provider, params), "0x4e488a85");
     assert.deepEqual(calls, [{ method: "wallet_addEthereumChain", params }]);
 
-    await assert.rejects(() => addNusaChainToInjectedWallet(undefined, params), /window\.ethereum kosong/);
+    await assert.rejects(() => addZaraxToInjectedWallet(undefined, params), /window\.ethereum kosong/);
     await assert.rejects(() => sendEthViaInjectedWallet(null, { expectedChainId: 1313376900, txParams: {} }), /window\.ethereum kosong/);
     assert.match(NO_INJECTED_WALLET_REASON, /MetaMask, Trust Wallet, atau Rabby/);
     assert.match(ETH_LOCAL_SIGNING_DISABLED_REASON, /secp256k1/);
@@ -391,7 +391,7 @@ describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendT
 
   it("parses eth_getBalance wei exactly and rejects garbage instead of showing zero", () => {
     assert.equal(parseEthBalanceWei("0x0"), 0n);
-    assert.equal(parseEthBalanceWei("0xde0b6b3a7640000"), 1_000_000_000_000_000_000n); // 1 NUSA
+    assert.equal(parseEthBalanceWei("0xde0b6b3a7640000"), 1_000_000_000_000_000_000n); // 1 ZRAX
     assert.equal(formatEthBalanceWei(1_000_000_000_000_000_000n), "1");
     assert.equal(formatEthBalanceWei(1_500_000_000_000_000_000n), "1.5");
     assert.equal(formatEthBalanceWei(0n), "0");
@@ -420,7 +420,7 @@ describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendT
       value: "0x14d1120d7b160000", // 1.5 * 10^18 wei
       gas: "0x5208", // 21000, node ETH_TRANSFER_GAS
     });
-    // Smallest native unit (10^-12 NUSA) scales to exactly 10^6 wei.
+    // Smallest native unit (10^-12 ZRAX) scales to exactly 10^6 wei.
     assert.equal(
       buildEthSendTransactionParams({ from, to, amountNusa: "0.000000000001" }).value,
       hexQuantity(1_000_000n),
@@ -437,7 +437,7 @@ describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendT
       to: "0x000000000000000000000000000000000000dead",
       amountNusa: "2",
     });
-    // Injected wallet on Ethereum mainnet (0x1) vs expected Nusa mainnet.
+    // Injected wallet on Ethereum mainnet (0x1) vs expected Zarax mainnet.
     const wrongChainCalls = [];
     const wrongChain = {
       request: async (req) => { wrongChainCalls.push(req.method); return req.method === "eth_chainId" ? "0x1" : "0xhash"; },
@@ -550,12 +550,12 @@ describe("batch 49 swap quote + chain-change safety", () => {
     assert.throws(() => minAmountOut(1n, 5000));
   });
   it("quote only matches exact pair/direction/amount while fresh", () => {
-    const q = { pair: "NUSA-NUSD", from: "NUSA", to: "NUSD", amountInUnits: 100n, outUnits: 90n, at: 1000 };
-    assert.equal(quoteMatches(q, { pair: "NUSA-NUSD", from: "NUSA", to: "NUSD", amountInUnits: 100n, now: 2000 }), true);
-    assert.equal(quoteMatches(q, { pair: "NUSA-NUSD", from: "NUSA", to: "NUSD", amountInUnits: 101n, now: 2000 }), false);
-    assert.equal(quoteMatches(q, { pair: "NUSD-USDC", from: "NUSA", to: "NUSD", amountInUnits: 100n, now: 2000 }), false);
-    assert.equal(quoteMatches(q, { pair: "NUSA-NUSD", from: "NUSA", to: "NUSD", amountInUnits: 100n, now: 1000 + 30001 }), false);
-    assert.equal(quoteMatches(null, { pair: "NUSA-NUSD", from: "NUSA", to: "NUSD", amountInUnits: 100n }), false);
+    const q = { pair: "ZRAX-ZRAXD", from: "ZRAX", to: "ZRAXD", amountInUnits: 100n, outUnits: 90n, at: 1000 };
+    assert.equal(quoteMatches(q, { pair: "ZRAX-ZRAXD", from: "ZRAX", to: "ZRAXD", amountInUnits: 100n, now: 2000 }), true);
+    assert.equal(quoteMatches(q, { pair: "ZRAX-ZRAXD", from: "ZRAX", to: "ZRAXD", amountInUnits: 101n, now: 2000 }), false);
+    assert.equal(quoteMatches(q, { pair: "ZRAXD-USDC", from: "ZRAX", to: "ZRAXD", amountInUnits: 100n, now: 2000 }), false);
+    assert.equal(quoteMatches(q, { pair: "ZRAX-ZRAXD", from: "ZRAX", to: "ZRAXD", amountInUnits: 100n, now: 1000 + 30001 }), false);
+    assert.equal(quoteMatches(null, { pair: "ZRAX-ZRAXD", from: "ZRAX", to: "ZRAXD", amountInUnits: 100n }), false);
   });
   it("chain change stays pending until confirmed; re-verify does not clear it", () => {
     const pending = chainChangePending(MAINNET_CHAIN_ID, TESTNET_CHAIN_ID, null);

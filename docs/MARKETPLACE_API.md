@@ -1,4 +1,4 @@
-# NUSA Chain - NFT Marketplace API Documentation
+# Zarax - NFT Marketplace API Documentation
 
 ## Overview
 Full-featured NFT marketplace with buying, selling, auctions, royalties, and fee distribution.
@@ -69,7 +69,7 @@ List an NFT for fixed-price sale.
   "nft_id": "nft_CoolArts_1767612633",
   "seller": "nusa1alice",
   "price": 1000,
-  "currency": "NUSA"
+  "currency": "ZRAX"
 }
 ```
 
@@ -79,7 +79,7 @@ List an NFT for fixed-price sale.
   "success": true,
   "nft_id": "nft_CoolArts_1767612633",
   "price": "1000",
-  "currency": "NUSA",
+  "currency": "ZRAX",
   "message": "NFT listed successfully"
 }
 ```
@@ -122,9 +122,9 @@ Purchase an NFT from a listing.
 ```
 
 **Fee Distribution:**
-- **Seller:** 87.5% (875 NUSA)
-- **Creator Royalty:** 10% (100 NUSA)
-- **Marketplace Fee:** 2.5% (25 NUSA)
+- **Seller:** 87.5% (875 ZRAX)
+- **Creator Royalty:** 10% (100 ZRAX)
+- **Marketplace Fee:** 2.5% (25 ZRAX)
 
 ---
 
@@ -141,7 +141,7 @@ Retrieve all active NFT listings.
       "nft_id": "nft_CoolArts_1767612633",
       "seller": "nusa1alice",
       "price": "1000",
-      "currency": "NUSA"
+      "currency": "ZRAX"
     }
   ],
   "count": 1
@@ -297,12 +297,12 @@ curl http://localhost:8545/marketplace/nft/nft_CoolArts_1767612633
 
 ### Fixed-Price Sales
 ```
-Sale Price: 1000 NUSA
+Sale Price: 1000 ZRAX
 
 Breakdown:
-├─ Seller Receives:    875 NUSA (87.5%)
-├─ Creator Royalty:    100 NUSA (10%)
-└─ Marketplace Fee:     25 NUSA (2.5%)
+├─ Seller Receives:    875 ZRAX (87.5%)
+├─ Creator Royalty:    100 ZRAX (10%)
+└─ Marketplace Fee:     25 ZRAX (2.5%)
 ```
 
 ### Auctions
@@ -327,7 +327,7 @@ POST /marketplace/mint
 POST /marketplace/list
 {
   "price": 5000,
-  "currency": "NUSA"
+  "currency": "ZRAX"
 }
 
 # Collector buys
@@ -424,7 +424,7 @@ await fetch('http://localhost:8545/marketplace/list', {
     nft_id: token_id,
     seller: 'nusa1alice',
     price: 1000,
-    currency: 'NUSA'
+    currency: 'ZRAX'
   })
 });
 
@@ -538,4 +538,4 @@ Implemented features:
 
 ---
 
-**Built for the NUSA Chain ecosystem** 🚀
+**Built for the Zarax ecosystem** 🚀

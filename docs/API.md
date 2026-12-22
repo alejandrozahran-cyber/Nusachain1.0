@@ -1,6 +1,6 @@
 > **SUPERSEDED (20 Dec 2026, strengthened):** The claims below do not reflect the current code and must not be quoted as current state (this includes production-ready/mainnet, 50K TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, and test pass-rate claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`); CHANGES-*.md phase records win on engineering history. Note: a shielded pool now exists but is gated OFF by default (`NUSA_ENABLE_EXPERIMENTAL_ZK=true`); legacy `/privacy/*` endpoints were removed (batch 6; they 404), and `/zkvm/compress` is batch proof compression (2-5 v1 executions into one aggregate STARK, verified via `/zkvm/compress/verify`), not block compression. The zkVM is a custom Winterfell STARK VM, not RISC-V/EVM. Kept for history only.
 
-# NUSA Chain API Documentation
+# Zarax API Documentation
 
 ## L1 Node API (Port 8080)
 
@@ -22,7 +22,7 @@ Request:
 {
   "amount": "100000",
   "from_chain": "Ethereum",
-  "to_chain": "NUSA"
+  "to_chain": "ZRAX"
 }
 ```
 
@@ -30,7 +30,7 @@ Response:
 ```json
 {
   "from_chain": "Ethereum",
-  "to_chain": "NUSA",
+  "to_chain": "ZRAX",
   "amount": "100000",
   "base_fee": "3000",
   "percentage_fee": "100",
@@ -47,7 +47,7 @@ Request:
   "tx_id": "bridge_tx_001",
   "from_chain": "Ethereum",
   "from_address": "0xSourceWallet",
-  "to_chain": "NUSA",
+  "to_chain": "ZRAX",
   "to_address": "nusa1destination",
   "amount": "100000",
   "token": "USDT"
@@ -60,7 +60,7 @@ Response:
   "success": true,
   "tx_id": "bridge_tx_001",
   "from_chain": "Ethereum",
-  "to_chain": "NUSA",
+  "to_chain": "ZRAX",
   "amount": "100000",
   "status": "Locked",
   "fee": "3100"
@@ -74,7 +74,7 @@ Request:
 ```json
 {
   "tx_id": "bridge_tx_001",
-  "to_chain": "NUSA",
+  "to_chain": "ZRAX",
   "to_address": "nusa1destination",
   "amount": "100000",
   "signatures": ["sig_validator_1", "sig_validator_2"]
@@ -126,7 +126,7 @@ Response:
 {
   "id": "bridge_tx_001",
   "from_chain": "Ethereum",
-  "to_chain": "NUSA",
+  "to_chain": "ZRAX",
   "from_address": "0xSourceWallet",
   "to_address": "nusa1destination",
   "amount": "100000",
@@ -147,7 +147,7 @@ Response:
   {
     "id": "bridge_tx_001",
     "from_chain": "Ethereum",
-    "to_chain": "NUSA",
+    "to_chain": "ZRAX",
     "from_address": "0xSourceWallet",
     "to_address": "nusa1destination",
     "amount": "100000",
@@ -176,7 +176,7 @@ Response:
     "Polygon",
     "BSC",
     "Avalanche",
-    "NUSA"
+    "ZRAX"
   ],
   "locked_assets": {},
   "validators_count": 3
@@ -562,12 +562,12 @@ Response:
 }
 ```
 
-### Stablecoin (NUSD)
+### Stablecoin (ZRAXD)
 
 **Base URL:** `http://localhost:8545`
 
 #### POST /stablecoin/mint
-Mint NUSD by depositing NUSA (150% collateralization).
+Mint ZRAXD by depositing ZRAX (150% collateralization).
 
 Request:
 ```json
@@ -591,7 +591,7 @@ Response:
 ```
 
 #### POST /stablecoin/burn
-Burn NUSD to redeem NUSA collateral.
+Burn ZRAXD to redeem ZRAX collateral.
 
 Request:
 ```json
@@ -614,7 +614,7 @@ Response:
 ```
 
 #### POST /stablecoin/rebalance
-Rebalance NUSD supply to maintain peg.
+Rebalance ZRAXD supply to maintain peg.
 
 Request:
 ```json
@@ -631,7 +631,7 @@ Response:
   "previous_price": 1.0,
   "current_price": 1.02,
   "action_taken": "Supply expansion",
-  "supply_change": "+1000 NUSD"
+  "supply_change": "+1000 ZRAXD"
 }
 ```
 

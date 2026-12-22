@@ -2,7 +2,7 @@
 // Features: NFT Items, Play-to-Earn, Tournaments, Guilds, Staking, Lootboxes
 //
 // Phase 2 (persistence + real balance effects):
-// - All amounts are native NUSA base units (1 NUSA = 1_000_000_000_000 units).
+// - All amounts are native ZRAX base units (1 ZRAX = 1_000_000_000_000 units).
 // - Value-moving methods are async and follow validate -> transfer ->
 //   mutate, serialized by an internal value lock; a failed transfer
 //   leaves GameFi state unchanged. Nothing is minted from air:
@@ -118,24 +118,24 @@ pub fn upgrade_escrow(game_id: &str) -> String {
 }
 
 /// Batch 25 conservative mint cost in native base units
-/// (1 NUSA = 1_000_000_000_000). Parameter table, pending GameFi
+/// (1 ZRAX = 1_000_000_000_000). Parameter table, pending GameFi
 /// rules decision: Common 1, Uncommon 2, Rare 5, Epic 10,
-/// Legendary 25, Mythic 100 NUSA. Paid by the authorized caller
+/// Legendary 25, Mythic 100 ZRAX. Paid by the authorized caller
 /// (developer/operator), never silently debited from the recipient.
 pub fn mint_cost(rarity: &Rarity) -> u128 {
-    const NUSA: u128 = 1_000_000_000_000;
+    const ZRAX: u128 = 1_000_000_000_000;
     match rarity {
-        Rarity::Common => NUSA,
-        Rarity::Uncommon => 2 * NUSA,
-        Rarity::Rare => 5 * NUSA,
-        Rarity::Epic => 10 * NUSA,
-        Rarity::Legendary => 25 * NUSA,
-        Rarity::Mythic => 100 * NUSA,
+        Rarity::Common => ZRAX,
+        Rarity::Uncommon => 2 * ZRAX,
+        Rarity::Rare => 5 * ZRAX,
+        Rarity::Epic => 10 * ZRAX,
+        Rarity::Legendary => 25 * ZRAX,
+        Rarity::Mythic => 100 * ZRAX,
     }
 }
 
-/// Batch 25 upgrade cost: 0.001 NUSA per experience point granted
-/// (500 XP = one level = 0.5 NUSA), paid by the NFT owner.
+/// Batch 25 upgrade cost: 0.001 ZRAX per experience point granted
+/// (500 XP = one level = 0.5 ZRAX), paid by the NFT owner.
 pub const UPGRADE_COST_PER_XP: u128 = 1_000_000_000;
 /// Batch 25 cap on XP granted per upgrade call (stat-overflow and
 /// cost-overflow guard).
@@ -1538,7 +1538,7 @@ impl GameFiService {
             / (100 * 365 * 24)
     }
 
-    /// Stake native NUSA: debits player -> `system:gamefi:stake:{pool_id}`.
+    /// Stake native ZRAX: debits player -> `system:gamefi:stake:{pool_id}`.
     /// Settles elapsed rewards into `pending_rewards` before increasing stake
     /// so accrued rewards are never silently wiped.
     pub async fn stake(
@@ -3766,7 +3766,7 @@ mod tests {
             )
             .await
             .is_err());
-        // Developer without the 100 NUSA cost mints nothing.
+        // Developer without the 100 ZRAX cost mints nothing.
         assert!(svc
             .mint_game_nft(
                 game_id.clone(),

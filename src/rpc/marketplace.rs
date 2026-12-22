@@ -7,9 +7,9 @@ use tokio::sync::RwLock;
 
 use crate::core::state::WorldState;
 
-/// Native NUSA account collecting the 2.5% marketplace fee.
+/// Native ZRAX account collecting the 2.5% marketplace fee.
 pub const MARKETPLACE_FEE_ACCOUNT: &str = "system:marketplace:fees";
-/// Native NUSA account holding escrowed auction bids. At any time its
+/// Native ZRAX account holding escrowed auction bids. At any time its
 /// balance should cover the sum of `current_bid` over active auctions
 /// that have a highest bidder.
 pub const MARKETPLACE_ESCROW_ACCOUNT: &str = "system:marketplace:escrow";
@@ -99,9 +99,9 @@ pub struct PlaceBidRequest {
     pub bid_amount: u128,
 }
 
-/// NFT marketplace with real native-NUSA balance effects (phase 2).
+/// NFT marketplace with real native-ZRAX balance effects (phase 2).
 ///
-/// All amounts are NUSA base units (1 NUSA = 1_000_000_000_000).
+/// All amounts are ZRAX base units (1 ZRAX = 1_000_000_000_000).
 /// Money movement goes through `WorldState::transfer_balance`, which is
 /// atomic per transfer (Postgres transaction / in-memory lock) and
 /// checks funds. Multi-leg operations (buy = seller leg + fee leg,
@@ -477,7 +477,7 @@ impl NFTMarketplace {
                         listing.seller, listing.nft_id
                     ));
                 }
-                if listing.price == 0 || !listing.currency.eq_ignore_ascii_case("NUSA") {
+                if listing.price == 0 || !listing.currency.eq_ignore_ascii_case("ZRAX") {
                     return Err(format!(
                         "marketplace snapshot active listing {} has invalid price/currency",
                         listing.nft_id
@@ -636,13 +636,13 @@ impl NFTMarketplace {
         if auctions.get(&req.nft_id).map(|a| a.active).unwrap_or(false) {
             return Err("NFT is in an active auction".to_string());
         }
-        // Batch 31: settlement is native NUSA only. A listing
+        // Batch 31: settlement is native ZRAX only. A listing
         // priced in another currency used to be accepted and
-        // then settled in NUSA anyway (currency ignored) —
+        // then settled in ZRAX anyway (currency ignored) —
         // reject it at list time instead of mispricing.
-        if !req.currency.eq_ignore_ascii_case("NUSA") {
+        if !req.currency.eq_ignore_ascii_case("ZRAX") {
             return Err(format!(
-                "Unsupported listing currency {}: marketplace settles in native NUSA only",
+                "Unsupported listing currency {}: marketplace settles in native ZRAX only",
                 req.currency
             ));
         }
@@ -670,7 +670,7 @@ impl NFTMarketplace {
         }))
     }
 
-    /// Buy NFT from listing, paying in native NUSA base units.
+    /// Buy NFT from listing, paying in native ZRAX base units.
     ///
     /// The buyer actually pays: `price - fee` to the seller and the
     /// 2.5% fee to `system:marketplace:fees`. `req.payment` is the
@@ -680,7 +680,7 @@ impl NFTMarketplace {
     /// the listing stays active, ownership stays with the seller.
     /// Batch 31: creator royalty (`royalty_percentage`, max
     /// 50%) is deducted from seller proceeds and paid to the
-    /// creator; currency must be NUSA; self-buy (wash) is
+    /// creator; currency must be ZRAX; self-buy (wash) is
     /// rejected.
     pub async fn buy_nft(&self, req: BuyNFTRequest) -> Result<serde_json::Value, String> {
         let mut listings = self.listings.write().await;
@@ -701,9 +701,9 @@ impl NFTMarketplace {
             // strand them. End/cancel the auction first.
             return Err("NFT is in an active auction".to_string());
         }
-        if !listing.currency.eq_ignore_ascii_case("NUSA") {
+        if !listing.currency.eq_ignore_ascii_case("ZRAX") {
             return Err(format!(
-                "Unsupported listing currency {}: marketplace settles in native NUSA only",
+                "Unsupported listing currency {}: marketplace settles in native ZRAX only",
                 listing.currency
             ));
         }
@@ -866,7 +866,7 @@ impl NFTMarketplace {
         }))
     }
 
-    /// Place bid on auction. The bid is escrowed in native NUSA:
+    /// Place bid on auction. The bid is escrowed in native ZRAX:
     /// bidder -> `system:marketplace:escrow` for the full bid amount,
     /// then the previous highest bidder is refunded from escrow. If
     /// escrowing fails (insufficient balance) nothing changes. If the
@@ -1237,7 +1237,7 @@ impl NFTMarketplace {
 mod tests {
     use super::*;
 
-    const NUSA: u128 = 1_000_000_000_000;
+    const ZRAX: u128 = 1_000_000_000_000;
 
     async fn setup() -> (Arc<WorldState>, NFTMarketplace, String) {
         let state = Arc::new(WorldState::new_in_memory());
@@ -1292,14 +1292,14 @@ mod tests {
             .unwrap();
         let nft_id = minted["token_id"].as_str().unwrap().to_string();
         // Creator transfers ownership to seller via a primary
-        // sale at 1 NUSA, then seller relists at 10 NUSA.
-        state.set_balance("seller", 20 * NUSA).await;
-        state.set_balance("buyer", 20 * NUSA).await;
+        // sale at 1 ZRAX, then seller relists at 10 ZRAX.
+        state.set_balance("seller", 20 * ZRAX).await;
+        state.set_balance("buyer", 20 * ZRAX).await;
         market
             .list_nft(ListNFTRequest {
                 nft_id: nft_id.clone(),
                 seller: "creator".into(),
-                price: NUSA,
+                price: ZRAX,
                 currency: "USD".into(),
             })
             .await
@@ -1308,8 +1308,8 @@ mod tests {
             .list_nft(ListNFTRequest {
                 nft_id: nft_id.clone(),
                 seller: "creator".into(),
-                price: NUSA,
-                currency: "NUSA".into(),
+                price: ZRAX,
+                currency: "ZRAX".into(),
             })
             .await
             .unwrap();
@@ -1318,7 +1318,7 @@ mod tests {
             .buy_nft(BuyNFTRequest {
                 nft_id: nft_id.clone(),
                 buyer: "creator".into(),
-                payment: NUSA,
+                payment: ZRAX,
             })
             .await
             .is_err());
@@ -1326,7 +1326,7 @@ mod tests {
             .buy_nft(BuyNFTRequest {
                 nft_id: nft_id.clone(),
                 buyer: "seller".into(),
-                payment: NUSA,
+                payment: ZRAX,
             })
             .await
             .unwrap();
@@ -1335,8 +1335,8 @@ mod tests {
             .list_nft(ListNFTRequest {
                 nft_id: nft_id.clone(),
                 seller: "seller".into(),
-                price: 10 * NUSA,
-                currency: "nusa".into(),
+                price: 10 * ZRAX,
+                currency: "zrax".into(),
             })
             .await
             .unwrap();
@@ -1344,20 +1344,20 @@ mod tests {
             .buy_nft(BuyNFTRequest {
                 nft_id: nft_id.clone(),
                 buyer: "buyer".into(),
-                payment: 10 * NUSA,
+                payment: 10 * ZRAX,
             })
             .await
             .unwrap();
-        // 10% royalty = 1 NUSA to creator, 2.5% fee, seller rest.
-        assert_eq!(res["breakdown"]["royalty_to_creator"], json!(NUSA.to_string()));
+        // 10% royalty = 1 ZRAX to creator, 2.5% fee, seller rest.
+        assert_eq!(res["breakdown"]["royalty_to_creator"], json!(ZRAX.to_string()));
         assert_eq!(
             balance(&state, "creator").await,
-            creator_after_primary + NUSA
+            creator_after_primary + ZRAX
         );
-        assert_eq!(balance(&state, "buyer").await, 10 * NUSA);
+        assert_eq!(balance(&state, "buyer").await, 10 * ZRAX);
         assert_eq!(
             balance(&state, "seller").await,
-            19 * NUSA + 10 * NUSA - NUSA - NUSA / 4
+            19 * ZRAX + 10 * ZRAX - ZRAX - ZRAX / 4
         );
     }
 
@@ -1373,14 +1373,14 @@ mod tests {
     #[tokio::test]
     async fn buy_nft_moves_real_balances() {
         let (state, market, nft_id) = setup().await;
-        state.set_balance("buyer", 10 * NUSA).await;
-        state.set_balance("seller", 1 * NUSA).await;
+        state.set_balance("buyer", 10 * ZRAX).await;
+        state.set_balance("seller", 1 * ZRAX).await;
         market
             .list_nft(ListNFTRequest {
                 nft_id: nft_id.clone(),
                 seller: "seller".into(),
-                price: 4 * NUSA,
-                currency: "NUSA".into(),
+                price: 4 * ZRAX,
+                currency: "ZRAX".into(),
             })
             .await
             .unwrap();
@@ -1390,17 +1390,17 @@ mod tests {
             .buy_nft(BuyNFTRequest {
                 nft_id: nft_id.clone(),
                 buyer: "buyer".into(),
-                payment: 5 * NUSA,
+                payment: 5 * ZRAX,
             })
             .await
             .unwrap();
-        assert_eq!(res["breakdown"]["marketplace_fee"], json!("100000000000")); // 2.5% of 4 NUSA
-        assert_eq!(balance(&state, "buyer").await, 6 * NUSA);
+        assert_eq!(res["breakdown"]["marketplace_fee"], json!("100000000000")); // 2.5% of 4 ZRAX
+        assert_eq!(balance(&state, "buyer").await, 6 * ZRAX);
         assert_eq!(
             balance(&state, "seller").await,
-            1 * NUSA + 4 * NUSA - NUSA / 10
+            1 * ZRAX + 4 * ZRAX - ZRAX / 10
         );
-        assert_eq!(balance(&state, MARKETPLACE_FEE_ACCOUNT).await, NUSA / 10);
+        assert_eq!(balance(&state, MARKETPLACE_FEE_ACCOUNT).await, ZRAX / 10);
         assert_eq!(
             market.get_nft(nft_id.clone()).await.unwrap()["owner"],
             json!("buyer")
@@ -1411,23 +1411,23 @@ mod tests {
             .buy_nft(BuyNFTRequest {
                 nft_id,
                 buyer: "buyer".into(),
-                payment: 4 * NUSA,
+                payment: 4 * ZRAX,
             })
             .await
             .is_err());
-        assert_eq!(balance(&state, "buyer").await, 6 * NUSA);
+        assert_eq!(balance(&state, "buyer").await, 6 * ZRAX);
     }
 
     #[tokio::test]
     async fn buy_nft_insufficient_funds_changes_nothing() {
         let (state, market, nft_id) = setup().await;
-        state.set_balance("buyer", 1 * NUSA).await; // price is 4 NUSA
+        state.set_balance("buyer", 1 * ZRAX).await; // price is 4 ZRAX
         market
             .list_nft(ListNFTRequest {
                 nft_id: nft_id.clone(),
                 seller: "seller".into(),
-                price: 4 * NUSA,
-                currency: "NUSA".into(),
+                price: 4 * ZRAX,
+                currency: "ZRAX".into(),
             })
             .await
             .unwrap();
@@ -1437,11 +1437,11 @@ mod tests {
             .buy_nft(BuyNFTRequest {
                 nft_id: nft_id.clone(),
                 buyer: "buyer".into(),
-                payment: 4 * NUSA,
+                payment: 4 * ZRAX,
             })
             .await
             .is_err());
-        assert_eq!(balance(&state, "buyer").await, 1 * NUSA);
+        assert_eq!(balance(&state, "buyer").await, 1 * ZRAX);
         assert_eq!(balance(&state, "seller").await, 0);
         assert_eq!(balance(&state, MARKETPLACE_FEE_ACCOUNT).await, 0);
         assert_eq!(
@@ -1458,8 +1458,8 @@ mod tests {
             .list_nft(ListNFTRequest {
                 nft_id,
                 seller: "not-the-owner".into(),
-                price: NUSA,
-                currency: "NUSA".into(),
+                price: ZRAX,
+                currency: "ZRAX".into(),
             })
             .await
             .is_err());
@@ -1468,64 +1468,64 @@ mod tests {
     #[tokio::test]
     async fn auction_escrows_refunds_and_pays_out() {
         let (state, market, nft_id) = setup().await;
-        state.set_balance("alice", 10 * NUSA).await;
-        state.set_balance("bob", 10 * NUSA).await;
+        state.set_balance("alice", 10 * ZRAX).await;
+        state.set_balance("bob", 10 * ZRAX).await;
         market
             .create_auction(CreateAuctionRequest {
                 nft_id: nft_id.clone(),
                 seller: "seller".into(),
-                starting_bid: NUSA,
+                starting_bid: ZRAX,
                 duration: 3600,
             })
             .await
             .unwrap();
 
-        // Alice bids 2 NUSA: escrowed immediately.
+        // Alice bids 2 ZRAX: escrowed immediately.
         market
             .place_bid(PlaceBidRequest {
                 nft_id: nft_id.clone(),
                 bidder: "alice".into(),
-                bid_amount: 2 * NUSA,
+                bid_amount: 2 * ZRAX,
             })
             .await
             .unwrap();
-        assert_eq!(balance(&state, "alice").await, 8 * NUSA);
-        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 2 * NUSA);
+        assert_eq!(balance(&state, "alice").await, 8 * ZRAX);
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 2 * ZRAX);
 
-        // Bob outbids with 3 NUSA: alice refunded in full from escrow.
+        // Bob outbids with 3 ZRAX: alice refunded in full from escrow.
         market
             .place_bid(PlaceBidRequest {
                 nft_id: nft_id.clone(),
                 bidder: "bob".into(),
-                bid_amount: 3 * NUSA,
+                bid_amount: 3 * ZRAX,
             })
             .await
             .unwrap();
-        assert_eq!(balance(&state, "alice").await, 10 * NUSA);
-        assert_eq!(balance(&state, "bob").await, 7 * NUSA);
-        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 3 * NUSA);
+        assert_eq!(balance(&state, "alice").await, 10 * ZRAX);
+        assert_eq!(balance(&state, "bob").await, 7 * ZRAX);
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 3 * ZRAX);
 
         // A bid the bidder cannot cover fails and changes nothing.
-        state.set_balance("carol", 1 * NUSA).await;
+        state.set_balance("carol", 1 * ZRAX).await;
         assert!(market
             .place_bid(PlaceBidRequest {
                 nft_id: nft_id.clone(),
                 bidder: "carol".into(),
-                bid_amount: 4 * NUSA,
+                bid_amount: 4 * ZRAX,
             })
             .await
             .is_err());
-        assert_eq!(balance(&state, "carol").await, 1 * NUSA);
-        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 3 * NUSA);
+        assert_eq!(balance(&state, "carol").await, 1 * ZRAX);
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 3 * ZRAX);
 
         // Fast-forward auction end_time past now, then end as seller:
         // seller gets 3 - 2.5% from escrow, fee to fee account, NFT to bob, escrow drained.
         let mut snap = market.snapshot().await;
         snap["auctions"][&nft_id]["end_time"] = json!("1");
         market.restore(snap).await.unwrap();
-        let fee = 3 * NUSA * 25 / 1000;
+        let fee = 3 * ZRAX * 25 / 1000;
         market.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
-        assert_eq!(balance(&state, "seller").await, 3 * NUSA - fee);
+        assert_eq!(balance(&state, "seller").await, 3 * ZRAX - fee);
         assert_eq!(balance(&state, MARKETPLACE_FEE_ACCOUNT).await, fee);
         assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 0);
         assert_eq!(market.get_nft(nft_id).await.unwrap()["owner"], json!("bob"));
@@ -1539,7 +1539,7 @@ mod tests {
             .create_auction(CreateAuctionRequest {
                 nft_id: nft_id.clone(),
                 seller: "seller".into(),
-                starting_bid: NUSA,
+                starting_bid: ZRAX,
                 duration: 3600,
             })
             .await
@@ -1559,12 +1559,12 @@ mod tests {
     #[tokio::test]
     async fn snapshot_restore_round_trip() {
         let (state, market, nft_id) = setup().await;
-        state.set_balance("alice", 10 * NUSA).await;
+        state.set_balance("alice", 10 * ZRAX).await;
         market
             .create_auction(CreateAuctionRequest {
                 nft_id: nft_id.clone(),
                 seller: "seller".into(),
-                starting_bid: NUSA,
+                starting_bid: ZRAX,
                 duration: 3600,
             })
             .await
@@ -1573,7 +1573,7 @@ mod tests {
             .place_bid(PlaceBidRequest {
                 nft_id: nft_id.clone(),
                 bidder: "alice".into(),
-                bid_amount: 2 * NUSA,
+                bid_amount: 2 * ZRAX,
             })
             .await
             .unwrap();
@@ -1596,8 +1596,8 @@ mod tests {
             .list_nft(ListNFTRequest {
                 nft_id: nft2.clone(),
                 seller: "seller".into(),
-                price: 5 * NUSA,
-                currency: "NUSA".into(),
+                price: 5 * ZRAX,
+                currency: "ZRAX".into(),
             })
             .await
             .unwrap();
@@ -1631,13 +1631,13 @@ mod tests {
     #[tokio::test]
     async fn c3_7_auction_time_and_caller_enforcement() {
         let (state, market, nft_id) = setup().await;
-        state.set_balance("alice", 10 * NUSA).await;
-        state.set_balance("bob", 10 * NUSA).await;
+        state.set_balance("alice", 10 * ZRAX).await;
+        state.set_balance("bob", 10 * ZRAX).await;
         market
             .create_auction(CreateAuctionRequest {
                 nft_id: nft_id.clone(),
                 seller: "seller".into(),
-                starting_bid: NUSA,
+                starting_bid: ZRAX,
                 duration: 3600,
             })
             .await
@@ -1646,7 +1646,7 @@ mod tests {
             .place_bid(PlaceBidRequest {
                 nft_id: nft_id.clone(),
                 bidder: "alice".into(),
-                bid_amount: 2 * NUSA,
+                bid_amount: 2 * ZRAX,
             })
             .await
             .unwrap();
@@ -1666,7 +1666,7 @@ mod tests {
             .place_bid(PlaceBidRequest {
                 nft_id: nft_id.clone(),
                 bidder: "bob".into(),
-                bid_amount: 3 * NUSA,
+                bid_amount: 3 * ZRAX,
             })
             .await
             .is_err());
@@ -1705,16 +1705,16 @@ mod tests {
     #[tokio::test]
     async fn batch55_cancel_listing_auction_and_duration_bounds() {
         let (state, market, nft_id) = setup().await;
-        state.set_balance("bidder", 10 * NUSA).await;
+        state.set_balance("bidder", 10 * ZRAX).await;
         // Zero price / zero starting bid / duration out of bounds.
         assert!(market.list_nft(ListNFTRequest {
             nft_id: nft_id.clone(), seller: "seller".into(),
-            price: 0, currency: "NUSA".into(),
+            price: 0, currency: "ZRAX".into(),
         }).await.is_err());
         for bad_duration in [0u128, 59, MAX_AUCTION_DURATION_SECS + 1, u128::MAX] {
             assert!(market.create_auction(CreateAuctionRequest {
                 nft_id: nft_id.clone(), seller: "seller".into(),
-                starting_bid: NUSA, duration: bad_duration,
+                starting_bid: ZRAX, duration: bad_duration,
             }).await.is_err(), "duration {bad_duration} must reject");
         }
         assert!(market.create_auction(CreateAuctionRequest {
@@ -1724,7 +1724,7 @@ mod tests {
         // List, stranger cannot cancel, seller can; then auction.
         market.list_nft(ListNFTRequest {
             nft_id: nft_id.clone(), seller: "seller".into(),
-            price: 4 * NUSA, currency: "NUSA".into(),
+            price: 4 * ZRAX, currency: "ZRAX".into(),
         }).await.unwrap();
         assert!(market.cancel_listing(CancelMarketplaceRequest {
             nft_id: nft_id.clone(), seller: "mallory".into(),
@@ -1735,21 +1735,21 @@ mod tests {
         // Auction with a bid: cancel refunds escrow in full.
         market.create_auction(CreateAuctionRequest {
             nft_id: nft_id.clone(), seller: "seller".into(),
-            starting_bid: NUSA, duration: 3600,
+            starting_bid: ZRAX, duration: 3600,
         }).await.unwrap();
         market.place_bid(PlaceBidRequest {
             nft_id: nft_id.clone(), bidder: "bidder".into(),
-            bid_amount: 2 * NUSA,
+            bid_amount: 2 * ZRAX,
         }).await.unwrap();
-        assert_eq!(balance(&state, "bidder").await, 8 * NUSA);
+        assert_eq!(balance(&state, "bidder").await, 8 * ZRAX);
         assert!(market.cancel_auction(CancelMarketplaceRequest {
             nft_id: nft_id.clone(), seller: "mallory".into(),
         }).await.is_err());
         let res = market.cancel_auction(CancelMarketplaceRequest {
             nft_id: nft_id.clone(), seller: "seller".into(),
         }).await.unwrap();
-        assert_eq!(res["refunded_amount"], json!((2 * NUSA).to_string()));
-        assert_eq!(balance(&state, "bidder").await, 10 * NUSA);
+        assert_eq!(res["refunded_amount"], json!((2 * ZRAX).to_string()));
+        assert_eq!(balance(&state, "bidder").await, 10 * ZRAX);
         assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 0);
         // Double cancel rejected; NFT can be listed again.
         assert!(market.cancel_auction(CancelMarketplaceRequest {
@@ -1757,7 +1757,7 @@ mod tests {
         }).await.is_err());
         market.list_nft(ListNFTRequest {
             nft_id: nft_id.clone(), seller: "seller".into(),
-            price: NUSA, currency: "NUSA".into(),
+            price: ZRAX, currency: "ZRAX".into(),
         }).await.unwrap();
     }
 
@@ -1766,7 +1766,7 @@ mod tests {
         let (_state, market, nft_id) = setup().await;
         market.list_nft(ListNFTRequest {
             nft_id: nft_id.clone(), seller: "seller".into(),
-            price: NUSA, currency: "NUSA".into(),
+            price: ZRAX, currency: "ZRAX".into(),
         }).await.unwrap();
         let snap = market.snapshot().await;
         // Listing seller no longer owner.
@@ -1796,12 +1796,12 @@ mod tests {
     #[tokio::test]
     async fn batch65_restore_rejects_phantom_escrow_bids() {
         let (state, market, nft_id) = setup().await;
-        state.set_balance("alice", 10 * NUSA).await;
+        state.set_balance("alice", 10 * ZRAX).await;
         market
             .create_auction(CreateAuctionRequest {
                 nft_id: nft_id.clone(),
                 seller: "seller".into(),
-                starting_bid: NUSA,
+                starting_bid: ZRAX,
                 duration: 3600,
             })
             .await
@@ -1810,15 +1810,15 @@ mod tests {
             .place_bid(PlaceBidRequest {
                 nft_id: nft_id.clone(),
                 bidder: "alice".into(),
-                bid_amount: 2 * NUSA,
+                bid_amount: 2 * ZRAX,
             })
             .await
             .unwrap();
-        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 2 * NUSA);
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 2 * ZRAX);
         let snap = market.snapshot().await;
         // Phantom inflated highest bid above escrow balance.
         let mut bad = snap.clone();
-        bad["auctions"][&nft_id]["current_bid"] = json!((3 * NUSA).to_string());
+        bad["auctions"][&nft_id]["current_bid"] = json!((3 * ZRAX).to_string());
         let err = market.restore(bad).await.unwrap_err();
         assert!(err.contains("phantom bids"), "unexpected: {err}");
         assert_eq!(market.snapshot().await, snap, "live state untouched");
@@ -1834,7 +1834,7 @@ mod tests {
         assert_eq!(market.snapshot().await, snap);
         // Escrow funded again: valid snapshot restores and the
         // auction still settles out of escrow.
-        state.set_balance(MARKETPLACE_ESCROW_ACCOUNT, 2 * NUSA).await;
+        state.set_balance(MARKETPLACE_ESCROW_ACCOUNT, 2 * ZRAX).await;
         let mut expired = snap.clone();
         expired["auctions"][&nft_id]["end_time"] = json!("1");
         market.restore(expired).await.unwrap();
@@ -1848,8 +1848,8 @@ mod tests {
             .list_nft(ListNFTRequest {
                 nft_id: nft2,
                 seller: "seller".into(),
-                price: 5 * NUSA,
-                currency: "NUSA".into(),
+                price: 5 * ZRAX,
+                currency: "ZRAX".into(),
             })
             .await
             .unwrap();

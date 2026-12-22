@@ -1,5 +1,5 @@
 //! Phase 5/6 price oracle: signed median price feed, multi-asset
-//! (phase 6: NUSA + token symbols, deviation rejection + slash
+//! (phase 6: ZRAX + token symbols, deviation rejection + slash
 //! evidence, per-asset staleness).
 //!
 //! Model:
@@ -7,18 +7,18 @@
 //!   dev-only — in production an empty list means nobody is an
 //!   oracle, fail closed)
 //!   submit observations via `POST /oracle/price`
-//!   `{"oracle":"nusa1...","asset":"NUSA","price_usd":1.25,"timestamp":123}`.
+//!   `{"oracle":"nusa1...","asset":"ZRAX","price_usd":1.25,"timestamp":123}`.
 //!   The signed-request envelope binds signer == `oracle`
 //!   (`actor_for_path`), admission checks the oracle role (403), and
 //!   this handler re-checks membership deterministically at execution.
 //!   `price_usd` accepts a JSON number or a decimal string. Phase 6:
-//!   `asset` may be `NUSA` or any token symbol (`DEMO`, ...); symbols
+//!   `asset` may be `ZRAX` or any token symbol (`DEMO`, ...); symbols
 //!   are normalized to upper case. Price semantics: USD per *whole*
 //!   unit of the asset; consumers value base-unit amounts as
 //!   `amount / 10^decimals * price_usd` with the asset's own
-//!   TokenRegistry decimals (phase 7; native NUSA is 12 by
+//!   TokenRegistry decimals (phase 7; native ZRAX is 12 by
 //!   definition).
-//!   Sanity bounds: NUSA $0.01..=$100 (phase 5), other assets
+//!   Sanity bounds: ZRAX $0.01..=$100 (phase 5), other assets
 //!   $1e-8..=$1e9.
 //! - State is one snapshot (module `"oracle"`):
 //!   `{"v":1,"submissions":{"<ASSET>":{"<oracle>":{"price_usd":..,"timestamp":..}}},
@@ -84,7 +84,7 @@
 //!   All validators must share the setting or state hashes diverge.
 //!
 //! `GET /oracle/price` returns
-//! `{"asset":"NUSA","price_usd":<median|null>,"submissions":<fresh count>,
+//! `{"asset":"ZRAX","price_usd":<median|null>,"submissions":<fresh count>,
 //!   "stale":<bool>,"source":"oracle:median"|"env:..."|null,
 //!   "observations":[{"oracle":..,"price_usd":..,"timestamp":..,"fresh":bool}]}`.
 
@@ -98,7 +98,7 @@ use crate::core::auth;
 use crate::core::module_log::deterministic_now_secs;
 
 /// Sanity bounds for a submitted/seeded price (same as the old
-/// stablecoin guard): $0.01..=$100 per NUSA.
+/// stablecoin guard): $0.01..=$100 per ZRAX.
 pub const MIN_PRICE_USD: f64 = 0.01;
 pub const MAX_PRICE_USD: f64 = 100.0;
 
@@ -137,15 +137,15 @@ pub fn resolve_crash_band_pct(raw: Option<&str>, max_deviation_pct: f64) -> f64 
 }
 
 pub fn stale_window_secs() -> i64 {
-    stale_window_secs_for("NUSA")
+    stale_window_secs_for("ZRAX")
 }
 
 /// Phase 6 per-asset staleness: `ORACLE_STALE_SECS_<ASSET>` overrides
 /// the global `ORACLE_STALE_SECS` (default 300) for that asset. Must be
 /// identical on all validators.
 pub fn stale_window_secs_for(asset: &str) -> i64 {
-    let asset = normalize_asset(asset).unwrap_or_else(|_| "NUSA".to_string());
-    if asset != "NUSA" {
+    let asset = normalize_asset(asset).unwrap_or_else(|_| "ZRAX".to_string());
+    if asset != "ZRAX" {
         if let Ok(raw) = std::env::var(format!("ORACLE_STALE_SECS_{}", asset)) {
             return resolve_stale_window_secs(Some(&raw));
         }
@@ -243,11 +243,11 @@ pub fn deviation_pct(price: f64, median: f64) -> f64 {
 }
 
 fn validate_price(price: f64) -> Result<f64, String> {
-    validate_price_for("NUSA", price)
+    validate_price_for("ZRAX", price)
 }
 
 fn validate_price_for(asset: &str, price: f64) -> Result<f64, String> {
-    let (min, max) = if asset == "NUSA" {
+    let (min, max) = if asset == "ZRAX" {
         (MIN_PRICE_USD, MAX_PRICE_USD)
     } else {
         (1e-8, 1e9)
@@ -341,7 +341,7 @@ pub struct SubmitPriceRequest {
 }
 
 fn default_asset() -> String {
-    "NUSA".to_string()
+    "ZRAX".to_string()
 }
 
 #[derive(Debug, Clone)]
@@ -434,7 +434,7 @@ impl OracleService {
             .and_then(|x| x.as_object())
             .ok_or("oracle snapshot missing 'submissions'")?;
         // Batch 68 restore invariants: asset keys that normalize
-        // to the same symbol ("NUSA" vs "0xTOKEN_NUSA" vs "nusa")
+        // to the same symbol ("ZRAX" vs "0xTOKEN_ZRAX" vs "zrax")
         // must not silently overwrite each other, oracle keys
         // must be plausible submitter addresses, and snapshot
         // size is capped (a tampered snapshot must not install
@@ -782,13 +782,13 @@ impl OracleService {
         )
     }
 
-    /// Effective NUSA/USD price (phase 5 API, unchanged semantics).
+    /// Effective ZRAX/USD price (phase 5 API, unchanged semantics).
     pub async fn nusa_price_usd(&self) -> Result<(f64, &'static str), String> {
-        self.asset_price_usd("NUSA").await
+        self.asset_price_usd("ZRAX").await
     }
 
     /// Phase 6: effective USD price for any asset: median of fresh
-    /// oracle submissions for that asset, else (NUSA only) the
+    /// oracle submissions for that asset, else (ZRAX only) the
     /// explicit dev seed, else an error — fail safely, no
     /// caller-price fallback, no cross-asset substitution.
     /// Returns `(price, source)`.
@@ -812,7 +812,7 @@ impl OracleService {
         // submitters only — submissions are keyed by oracle, so one
         // oracle resubmitting cannot inflate the count; stale
         // submissions were filtered out above and never count.
-        if asset == "NUSA" {
+        if asset == "ZRAX" {
             match Self::env_seed_price() {
                 Some(Ok(price)) => return Ok((price, "env:NUSA_PRICE_USD (dev seed)")),
                 Some(Err(e)) => return Err(e),
@@ -840,12 +840,12 @@ impl OracleService {
         out
     }
 
-    /// `GET /oracle/price` view: phase 5 NUSA shape at top level plus
+    /// `GET /oracle/price` view: phase 5 ZRAX shape at top level plus
     /// phase 6 `assets` map with the same shape per asset and
     /// `deviations` count. Coordinator may add `?asset=SYM` routing to
     /// [`OracleService::price_view_asset`].
     pub async fn price_view(&self) -> serde_json::Value {
-        let mut view = self.price_view_asset("NUSA").await;
+        let mut view = self.price_view_asset("ZRAX").await;
         let mut assets = serde_json::Map::new();
         for asset in self.assets().await {
             assets.insert(asset.clone(), self.price_view_asset(&asset).await);
@@ -860,7 +860,7 @@ impl OracleService {
         view
     }
 
-    /// Per-asset price view (same shape as the phase 5 NUSA view).
+    /// Per-asset price view (same shape as the phase 5 ZRAX view).
     pub async fn price_view_asset(&self, asset: &str) -> serde_json::Value {
         let asset = normalize_asset(asset).unwrap_or_else(|_| asset.to_uppercase());
         let observations = self.fresh_observations(&asset).await;
@@ -873,7 +873,7 @@ impl OracleService {
         let quorum_met = fresh_prices.len() >= quorum;
         let (price, source): (Option<f64>, Option<&str>) = match median(&fresh_prices) {
             Some(p) if quorum_met => (Some(p), Some("oracle:median")),
-            _ if asset == "NUSA" => match Self::env_seed_price() {
+            _ if asset == "ZRAX" => match Self::env_seed_price() {
                 Some(Ok(p)) => (Some(p), Some("env:NUSA_PRICE_USD (dev seed)")),
                 _ => (None, None),
             },
@@ -940,7 +940,7 @@ mod tests {
         let now = deterministic_now_secs();
         // Seed state directly (role check needs env; covered by auth tests).
         oracle
-            .restore(json!({"v":1,"submissions":{"NUSA":{
+            .restore(json!({"v":1,"submissions":{"ZRAX":{
                 "nusa1a":{"price_usd":1.0,"timestamp":now},
                 "nusa1b":{"price_usd":3.0,"timestamp":now},
                 "nusa1d":{"price_usd":2.0,"timestamp":now},
@@ -967,7 +967,7 @@ mod tests {
         // All stale -> error, no fallback (env seed off by default).
         let stale = OracleService::new();
         stale
-            .restore(json!({"v":1,"submissions":{"NUSA":{
+            .restore(json!({"v":1,"submissions":{"ZRAX":{
                 "nusa1a":{"price_usd":1.0,"timestamp":now-100_000}
             }}}))
             .await
@@ -984,7 +984,7 @@ mod tests {
         let now = deterministic_now_secs();
         oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{
+                "ZRAX":{
                     "nusa1a":{"price_usd":1.0,"timestamp":now},
                     "nusa1b":{"price_usd":1.0,"timestamp":now},
                     "nusa1c":{"price_usd":1.0,"timestamp":now}
@@ -1157,7 +1157,7 @@ mod tests {
     async fn batch25_quorum_three_distinct_fresh_submitters() {
         let now = deterministic_now_secs();
         let one = OracleService::new();
-        one.restore(json!({"v":1,"submissions":{"NUSA":{
+        one.restore(json!({"v":1,"submissions":{"ZRAX":{
             "nusa1a":{"price_usd":1.0,"timestamp":now}
         }}})).await.unwrap();
         let err = one.nusa_price_usd().await.unwrap_err();
@@ -1166,7 +1166,7 @@ mod tests {
         assert_eq!(one.price_view().await["quorum_met"], false);
 
         let two_fresh_one_stale = OracleService::new();
-        two_fresh_one_stale.restore(json!({"v":1,"submissions":{"NUSA":{
+        two_fresh_one_stale.restore(json!({"v":1,"submissions":{"ZRAX":{
             "nusa1a":{"price_usd":1.0,"timestamp":now},
             "nusa1b":{"price_usd":1.1,"timestamp":now},
             "nusa1c":{"price_usd":1.2,"timestamp":now-100_000}
@@ -1174,7 +1174,7 @@ mod tests {
         assert!(two_fresh_one_stale.nusa_price_usd().await.is_err());
 
         let three = OracleService::new();
-        three.restore(json!({"v":1,"submissions":{"NUSA":{
+        three.restore(json!({"v":1,"submissions":{"ZRAX":{
             "nusa1a":{"price_usd":1.0,"timestamp":now},
             "nusa1b":{"price_usd":3.0,"timestamp":now},
             "nusa1c":{"price_usd":2.0,"timestamp":now}
@@ -1203,22 +1203,22 @@ mod tests {
         // Alias keys normalizing to the same asset must not
         // silently overwrite each other.
         let alias = serde_json::json!({"v": 1, "submissions": {
-            "NUSA": {"nusa1ora": {"price_usd": 1.0, "timestamp": 100}},
-            "0xTOKEN_NUSA": {"nusa1orb": {"price_usd": 2.0, "timestamp": 100}}
+            "ZRAX": {"nusa1ora": {"price_usd": 1.0, "timestamp": 100}},
+            "0xTOKEN_ZRAX": {"nusa1orb": {"price_usd": 2.0, "timestamp": 100}}
         }});
         assert!(oracle.restore(alias).await.is_err());
         // Invalid oracle key / negative timestamp.
         let bad_key = serde_json::json!({"v": 1, "submissions": {
-            "NUSA": {"system:treasury": {"price_usd": 1.0, "timestamp": 100}}
+            "ZRAX": {"system:treasury": {"price_usd": 1.0, "timestamp": 100}}
         }});
         assert!(oracle.restore(bad_key).await.is_err());
         let bad_ts = serde_json::json!({"v": 1, "submissions": {
-            "NUSA": {"nusa1ora": {"price_usd": 1.0, "timestamp": -5}}
+            "ZRAX": {"nusa1ora": {"price_usd": 1.0, "timestamp": -5}}
         }});
         assert!(oracle.restore(bad_ts).await.is_err());
         // Forged evidence_id (not the deterministic hash).
         let forged = serde_json::json!({"v": 1, "submissions": {}, "deviations": [{
-            "evidence_id": "0xdeadbeef", "oracle": "nusa1ora", "asset": "NUSA",
+            "evidence_id": "0xdeadbeef", "oracle": "nusa1ora", "asset": "ZRAX",
             "submitted_price_usd": 50.0, "median_price_usd": 1.0,
             "deviation_pct": 4900.0, "max_deviation_pct": 10.0,
             "observations": 2, "timestamp": 100, "judged_at": 100
@@ -1226,13 +1226,13 @@ mod tests {
         assert!(oracle.restore(forged).await.is_err());
         // Pending key/entry mismatch.
         let mismatch = serde_json::json!({"v": 1, "submissions": {}, "pending_deviations": {
-            "NUSA": {"nusa1ora": {"oracle": "nusa1orb", "asset": "NUSA",
+            "ZRAX": {"nusa1ora": {"oracle": "nusa1orb", "asset": "ZRAX",
                 "price_usd": 50.0, "timestamp": 100, "evidence_id": "0xabc"}}
         }});
         assert!(oracle.restore(mismatch).await.is_err());
         // Valid snapshot still restores.
         let good = serde_json::json!({"v": 1, "submissions": {
-            "NUSA": {"nusa1ora": {"price_usd": 1.0, "timestamp": 100}}
+            "ZRAX": {"nusa1ora": {"price_usd": 1.0, "timestamp": 100}}
         }});
         oracle.restore(good).await.unwrap();
     }

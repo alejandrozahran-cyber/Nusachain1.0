@@ -4,7 +4,7 @@ import "testing"
 
 func TestFastSyncFailsClosedWithoutFetcher(t *testing.T) {
 	pool := NewLightClientPool()
-	pool.RegisterClient("c1", "addr", MobileWallet, "NUSA")
+	pool.RegisterClient("c1", "addr", MobileWallet, "ZRAX")
 	pool.CreateCheckpoint(10, "hash", "root", nil, 0, 0)
 	pool.RegisterSyncServer("s1", "127.0.0.1", 100, 100)
 	if _, err := pool.FastSync("c1", 10); err == nil {
@@ -26,7 +26,7 @@ func TestFastSyncFailsClosedWithoutFetcher(t *testing.T) {
 // Batch 50: a short/empty header response must not mark synced.
 func TestFastSyncRejectsShortHeaderResponse(t *testing.T) {
 	pool := NewLightClientPool()
-	pool.RegisterClient("c1", "addr", MobileWallet, "NUSA")
+	pool.RegisterClient("c1", "addr", MobileWallet, "ZRAX")
 	pool.CreateCheckpoint(10, "hash", "root", nil, 0, 0)
 	pool.RegisterSyncServer("s1", "127.0.0.1", 100, 100)
 	pool.HeaderFetcher = func(from, to uint64) ([][]byte, error) {

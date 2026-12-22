@@ -434,7 +434,7 @@ func (al *AdoptionLayer) PayIoTDevice(deviceID string, amount uint64) error {
 
 	device.Balance += amount
 
-	fmt.Printf("💰 IoT payment: %d NUSA → %s (balance: %d)\n",
+	fmt.Printf("💰 IoT payment: %d ZRAX → %s (balance: %d)\n",
 		amount/1e8, deviceID, device.Balance/1e8)
 
 	return nil
@@ -485,7 +485,7 @@ func (al *AdoptionLayer) ProcessPayment(
 	al.PaymentRails.TotalVolume += amount
 	al.PaymentRails.TotalTransactions++
 
-	fmt.Printf("💳 Payment processed: %d NUSA → %s (fee: %d, net: %d)\n",
+	fmt.Printf("💳 Payment processed: %d ZRAX → %s (fee: %d, net: %d)\n",
 		amount/1e8, merchant.BusinessName, fee/1e8, netAmount/1e8)
 
 	return nil
@@ -510,7 +510,7 @@ func (al *AdoptionLayer) CreatePaymentChannel(
 
 	al.PaymentRails.Channels[channelID] = channel
 
-	fmt.Printf("🔄 Payment channel created: %s (%s, capacity: %d NUSA)\n",
+	fmt.Printf("🔄 Payment channel created: %s (%s, capacity: %d ZRAX)\n",
 		channelID, channelType, capacity/1e8)
 
 	return channel, nil

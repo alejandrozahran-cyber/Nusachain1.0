@@ -2,7 +2,7 @@
 // Supports: Optimistic Rollups, ZK Rollups, Sovereign Rollups
 //
 // Phase 2 + Layer-2 VM Integration:
-// - All amounts are native NUSA base units (1 NUSA = 1_000_000_000_000 units).
+// - All amounts are native ZRAX base units (1 ZRAX = 1_000_000_000_000 units).
 // - `bridge_deposit` debits the user into the per-rollup escrow account
 //   `system:rollup:{rollup_id}`, records the deposit, and credits the user's
 //   isolated Layer-2 balance (`l2_states[rollup_id]`).

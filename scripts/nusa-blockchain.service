@@ -1,11 +1,11 @@
-# Systemd service file untuk NUSA Blockchain
+# Systemd service file untuk ZRAX Blockchain
 # Install: sudo cp nusa-blockchain.service /etc/systemd/system/
 # Enable: sudo systemctl enable nusa-blockchain
 # Start: sudo systemctl start nusa-blockchain
 # Status: sudo systemctl status nusa-blockchain
 
 [Unit]
-Description=NUSA Chain Blockchain Node
+Description=Zarax Blockchain Node
 Documentation=https://docs.nusachain.com
 After=network.target
 

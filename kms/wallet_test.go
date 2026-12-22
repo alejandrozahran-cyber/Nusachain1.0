@@ -68,7 +68,7 @@ func TestSignVerifyRoundtripAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg := []byte("transfer 5 NUSA")
+	msg := []byte("transfer 5 ZRAX")
 	sig := wallet.Sign(msg)
 	if len(sig) != 64 {
 		t.Fatalf("signature is %d bytes, want 64", len(sig))
@@ -76,7 +76,7 @@ func TestSignVerifyRoundtripAndTamper(t *testing.T) {
 	if !Verify(wallet.PublicKey(), msg, sig) {
 		t.Fatal("valid signature rejected")
 	}
-	if Verify(wallet.PublicKey(), []byte("transfer 5000 NUSA"), sig) {
+	if Verify(wallet.PublicKey(), []byte("transfer 5000 ZRAX"), sig) {
 		t.Error("tampered message verified")
 	}
 	tampered := append([]byte{}, sig...)

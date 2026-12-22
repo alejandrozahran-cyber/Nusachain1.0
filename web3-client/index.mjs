@@ -1,10 +1,10 @@
-// NusaChain web3 client — zero dependencies (Node >= 18 built-ins only).
+// Zarax web3 client — zero dependencies (Node >= 18 built-ins only).
 //
 // Revived 2026-12-20 from the quarantined legacy scripts (archive/README.md
 // §4). This is a real client for the node's actual JSON-RPC surface
 // (src/rpc/server.rs), not a generic Ethereum client:
 //
-//   * Native transfers only. NusaChain has no EVM: eth_call,
+//   * Native transfers only. Zarax has no EVM: eth_call,
 //     eth_getStorageAt and eth_createAccessList return the node's honest
 //     JSON-RPC error, and there is no contract deployment, no
 //     eth_sendTransaction and no unlocked-account signing.
@@ -19,10 +19,10 @@
 //          (HMAC-SHA256 from node:crypto) and BigInt curve arithmetic.
 //          That arithmetic is NOT constant-time; treat this like other
 //          pure-JS signers and only run it on a machine you trust.
-//   * Units: 1 NUSA = 10^12 native base units. The eth_* adapter scales
+//   * Units: 1 ZRAX = 10^12 native base units. The eth_* adapter scales
 //     native base units by 10^6 into an 18-decimal "wei" representation
-//     (1 NUSA = 10^18 wei). Amounts in this library are BigInt native
-//     base units unless a name says Wei or Nusa explicitly.
+//     (1 ZRAX = 10^18 wei). Amounts in this library are BigInt native
+//     base units unless a name says Wei or Zarax explicitly.
 import crypto from "node:crypto";
 import {
   DEFAULT_CHAIN_ID,
@@ -144,20 +144,20 @@ export function weiToNative(wei) {
   return w / WEI_PER_NATIVE_BASE_UNIT;
 }
 
-/** Parse a decimal NUSA string ("1.5") into native base units (BigInt). */
+/** Parse a decimal ZRAX string ("1.5") into native base units (BigInt). */
 export function parseNusa(text) {
   if (typeof text !== "string" || !/^\d+(\.\d+)?$/.test(text.trim())) {
-    throw new TypeError(`NUSA amount must be a decimal string like "1.5", got ${JSON.stringify(text)}`);
+    throw new TypeError(`ZRAX amount must be a decimal string like "1.5", got ${JSON.stringify(text)}`);
   }
   const [whole, frac = ""] = text.trim().split(".");
   if (frac.length > 12) {
-    throw new RangeError("NUSA amount has more than 12 decimal places (below 1 native base unit)");
+    throw new RangeError("ZRAX amount has more than 12 decimal places (below 1 native base unit)");
   }
   return BigInt(whole) * NATIVE_BASE_UNITS_PER_NUSA +
     BigInt(frac.padEnd(12, "0") || "0");
 }
 
-/** Format native base units as a decimal NUSA string ("1.5"). */
+/** Format native base units as a decimal ZRAX string ("1.5"). */
 export function formatNusa(native) {
   const v = toBigInt(native, "native amount");
   const whole = v / NATIVE_BASE_UNITS_PER_NUSA;
@@ -700,7 +700,7 @@ export class NusaClient {
   }
   /**
    * No EVM: this always throws the node's RpcError (-32000,
-   * "NusaChain has no EVM: ..."). Kept so callers get the honest error
+   * "Zarax has no EVM: ..."). Kept so callers get the honest error
    * from the node instead of a client-side invention.
    */
   async ethCall(tx = {}, blockTag = "latest") {

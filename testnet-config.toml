@@ -1,10 +1,10 @@
-# NUSA Chain Testnet Configuration
+# Zarax Testnet Configuration
 # Version: 1.0
 # Launch Date: January 2026
 
 [network]
 chain_id = 20260106
-network_name = "NUSA Testnet v1.0"
+network_name = "ZRAX Testnet v1.0"
 mode = "testnet"
 genesis_time = "2026-01-10T00:00:00Z"
 
@@ -14,7 +14,7 @@ block_time_ms = 2000
 validator_set_size = 5
 min_stake_amount = 1000  # Lower barrier for testnet validators
 byzantine_threshold = 0.67  # 67% for BFT
-block_reward = 50  # NUSA per block
+block_reward = 50  # ZRAX per block
 halving_interval = 190000  # Blocks until reward halves
 
 [genesis]
@@ -56,14 +56,14 @@ description = "Faucet pool"
 [tokenomics]
 max_supply = 19000000  # Fixed maximum supply
 initial_supply = 950000  # Genesis allocation (5%)
-block_reward_initial = 50  # NUSA per block
+block_reward_initial = 50  # ZRAX per block
 halving_interval = 190000  # Blocks
 mining_tax_percentage = 2  # Goes to UBI pool
 burn_rate = 1  # 1% of fees burned
 
 [ubi]
 enabled = true
-daily_amount_per_person = 5  # NUSA
+daily_amount_per_person = 5  # ZRAX
 verification_required = true
 verification_methods = ["worldid", "gitcoin", "manual"]  # Testnet: allow manual
 pool_address = "nusa1testubipoolxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
@@ -91,10 +91,10 @@ connection_timeout_seconds = 10
 
 [faucet]
 enabled = true
-amount_per_request = 100  # Test NUSA
+amount_per_request = 100  # Test ZRAX
 cooldown_seconds = 3600  # 1 hour
 max_requests_per_day = 500
-max_per_address = 1000  # Total testnet NUSA per address
+max_per_address = 1000  # Total testnet ZRAX per address
 source_address = "nusa1testfaucetxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
 [monitoring]

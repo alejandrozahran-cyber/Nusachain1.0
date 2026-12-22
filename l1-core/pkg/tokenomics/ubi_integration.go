@@ -73,7 +73,7 @@ func (ui *UBIIntegration) FundUBIPool() error {
 		ui.TotalUBIBudget += totalFunding // Pool grows over time
 		ui.RemainingBudget += totalFunding
 
-		fmt.Printf("🌱 UBI pool funded sustainably: +%d NUSA (Mining: %d, Fees: %d, Contracts: %d)\n",
+		fmt.Printf("🌱 UBI pool funded sustainably: +%d ZRAX (Mining: %d, Fees: %d, Contracts: %d)\n",
 			totalFunding/1e8, miningTaxContribution/1e8, feeContribution/1e8, contractFeeContribution/1e8)
 	}
 
@@ -92,7 +92,7 @@ func (ui *UBIIntegration) UpdateAfterDistribution(distributedAmount uint64) {
 	// Update velocity (UBI recipients typically spend quickly)
 	ui.TokenomicsEngine.VelocityTracker.TokenVelocity *= ui.UBIVelocityBoost
 
-	fmt.Printf("📊 Tokenomics updated: +%d NUSA to circulation (UBI impact)\n", distributedAmount/1e8)
+	fmt.Printf("📊 Tokenomics updated: +%d ZRAX to circulation (UBI impact)\n", distributedAmount/1e8)
 }
 
 // Calculate UBI sustainability

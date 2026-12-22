@@ -502,8 +502,8 @@ func (ubi *UBISystem) CompleteSpotCheck(
 
 	if passed {
 		human.SpotChecksPassed++
-		// Reward: +5 NUSA bonus for cooperation
-		fmt.Printf("✅ Spot check passed! +5 NUSA bonus\n")
+		// Reward: +5 ZRAX bonus for cooperation
+		fmt.Printf("✅ Spot check passed! +5 ZRAX bonus\n")
 		fmt.Printf("   Trust level increased\n")
 		return nil
 	}
@@ -529,11 +529,11 @@ func (ubi *UBISystem) CompleteSpotCheck(
 func (ubi *UBISystem) CalculateGraduatedUBI(human *HumanProfile) uint64 {
 	// Base amounts per tier
 	tierAmounts := map[int]uint64{
-		1: 5 * 1e8,  // 5 NUSA (new users)
-		2: 7 * 1e8,  // 7 NUSA (good behavior)
-		3: 10 * 1e8, // 10 NUSA (trusted)
-		4: 15 * 1e8, // 15 NUSA (excellent)
-		5: 20 * 1e8, // 20 NUSA (best citizens)
+		1: 5 * 1e8,  // 5 ZRAX (new users)
+		2: 7 * 1e8,  // 7 ZRAX (good behavior)
+		3: 10 * 1e8, // 10 ZRAX (trusted)
+		4: 15 * 1e8, // 15 ZRAX (excellent)
+		5: 20 * 1e8, // 20 ZRAX (best citizens)
 	}
 
 	baseAmount := tierAmounts[human.UBITier]
@@ -541,27 +541,27 @@ func (ubi *UBISystem) CalculateGraduatedUBI(human *HumanProfile) uint64 {
 	// Bonuses
 	bonuses := uint64(0)
 
-	// Education completed: +1 NUSA
+	// Education completed: +1 ZRAX
 	if human.EducationCompleted {
 		bonuses += 1 * 1e8
 	}
 
-	// Regular transactions (not claim-only): +2 NUSA
+	// Regular transactions (not claim-only): +2 ZRAX
 	if human.TransactionCount > 50 {
 		bonuses += 2 * 1e8
 	}
 
-	// Long streak (365+ days): +5 NUSA
+	// Long streak (365+ days): +5 ZRAX
 	if human.ClaimStreak >= 365 {
 		bonuses += 5 * 1e8
 	}
 
-	// Spot checks passed: +3 NUSA
+	// Spot checks passed: +3 ZRAX
 	if human.SpotChecksPassed >= 3 {
 		bonuses += 3 * 1e8
 	}
 
-	// Helped report fraud: +3 NUSA (tracked separately)
+	// Helped report fraud: +3 ZRAX (tracked separately)
 
 	return baseAmount + bonuses
 }
@@ -613,7 +613,7 @@ func (ubi *UBISystem) UpgradeUserTier(humanID string) error {
 		human.DailyUBIAmount = ubi.CalculateGraduatedUBI(human)
 
 		fmt.Printf("🎉 Tier upgraded! %s now at Tier %d\n", humanID[:16], human.UBITier)
-		fmt.Printf("   New daily UBI: %.2f NUSA\n", float64(human.DailyUBIAmount)/1e8)
+		fmt.Printf("   New daily UBI: %.2f ZRAX\n", float64(human.DailyUBIAmount)/1e8)
 		return nil
 	}
 

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; base-uri 'self'; form-action 'self';" />
-  <title>Nusa Chain Web Wallet &amp; dApp Portal</title>
+  <title>Zarax Web Wallet &amp; dApp Portal</title>
   <link rel="icon" type="image/svg+xml" href="assets/nusa.svg" />
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -13,9 +13,9 @@
     <!-- Top Header & Live RPC Status -->
     <header class="topbar">
       <div class="brand">
-        <img src="assets/nusa.svg" alt="NUSA" class="coin-icon coin-icon-lg" />
+        <img src="assets/nusa.svg" alt="ZRAX" class="coin-icon coin-icon-lg" />
         <div>
-          <h1 class="brand-title chrome-text">NUSA WALLET &amp; dApp PORTAL</h1>
+          <h1 class="brand-title chrome-text">ZRAX WALLET &amp; dApp PORTAL</h1>
           <div class="brand-sub">Non-Custodial Browser Keystore · Cyber Rose &amp; Iced Chrome</div>
         </div>
       </div>
@@ -66,7 +66,7 @@
       <button type="button" class="tab-btn active" data-tab="wallet">Wallet &amp; UBI</button>
       <button type="button" class="tab-btn" data-tab="swap">DEX Swap</button>
       <button type="button" class="tab-btn" data-tab="staking">Staking &amp; Validator</button>
-      <button type="button" class="tab-btn" data-tab="vault">NUSD Vault</button>
+      <button type="button" class="tab-btn" data-tab="vault">ZRAXD Vault</button>
     </nav>
 
     <!-- TAB 1: WALLET & UBI -->
@@ -75,8 +75,8 @@
         <article class="card card-rose balance-card">
           <div class="balance-head">
             <div class="balance-asset">
-              <img src="assets/nusa.svg" alt="NUSA" class="coin-icon" />
-              <span>NUSA</span>
+              <img src="assets/nusa.svg" alt="ZRAX" class="coin-icon" />
+              <span>ZRAX</span>
             </div>
             <span class="balance-tag">Native · 12 dec</span>
           </div>
@@ -87,13 +87,13 @@
         <article class="card balance-card">
           <div class="balance-head">
             <div class="balance-asset">
-              <img src="assets/nusd.svg" alt="NUSD" class="coin-icon" />
-              <span>NUSD</span>
+              <img src="assets/nusd.svg" alt="ZRAXD" class="coin-icon" />
+              <span>ZRAXD</span>
             </div>
             <span class="balance-tag">Stablecoin · 12 dec</span>
           </div>
           <div class="balance-value chrome-text" id="balNusd">—</div>
-          <div class="balance-raw mono">Token: 0xTOKEN_NUSD</div>
+          <div class="balance-raw mono">Token: 0xTOKEN_ZRAXD</div>
         </article>
 
         <article class="card balance-card">
@@ -110,9 +110,9 @@
       </div>
 
       <div class="grid-2">
-        <!-- Send NUSA -->
+        <!-- Send ZRAX -->
         <article class="card">
-          <h2>Send NUSA (NusaTxV1)</h2>
+          <h2>Send ZRAX (NusaTxV1)</h2>
           <p class="muted">Signed directly in browser via Ed25519 + BLAKE3 and broadcast via <code class="mono">nusa_sendRawTx</code>.</p>
           <form id="sendTxForm">
             <div class="field">
@@ -121,7 +121,7 @@
             </div>
             <div class="row">
               <div class="field">
-                <label for="sendAmount">Amount (NUSA)</label>
+                <label for="sendAmount">Amount (ZRAX)</label>
                 <input type="text" id="sendAmount" placeholder="10.5" required />
               </div>
               <div class="field">
@@ -133,7 +133,7 @@
               <label for="sendMemo">Memo (optional)</label>
               <input type="text" id="sendMemo" placeholder="Payment reference" />
             </div>
-            <button type="submit" class="btn btn-primary" id="sendTxSubmit">Sign &amp; Send NUSA</button>
+            <button type="submit" class="btn btn-primary" id="sendTxSubmit">Sign &amp; Send ZRAX</button>
           </form>
           <div class="notice hidden" id="sendTxResult"></div>
         </article>
@@ -173,19 +173,19 @@
       <article class="card">
         <h2>Ethereum Wallet (MetaMask / Trust / Rabby)</h2>
         <p class="muted" id="ethWalletStatus">Injected wallet belum terdeteksi — Add Network &amp; kirim Ethereum butuh MetaMask/Trust/Rabby.</p>
-        <p class="muted"><strong>Kirim gaya-Ethereum dari keystore lokal dinonaktifkan:</strong> keystore browser ini Ed25519, sedangkan tx v3 Ethereum membutuhkan tanda tangan secp256k1 yang tidak dimiliki wallet ini. Injected wallet yang menandatangani <code class="mono">eth_sendTransaction</code>; atau kirim NUSA native (NusaTxV1) dari form di atas.</p>
+        <p class="muted"><strong>Kirim gaya-Ethereum dari keystore lokal dinonaktifkan:</strong> keystore browser ini Ed25519, sedangkan tx v3 Ethereum membutuhkan tanda tangan secp256k1 yang tidak dimiliki wallet ini. Injected wallet yang menandatangani <code class="mono">eth_sendTransaction</code>; atau kirim ZRAX native (NusaTxV1) dari form di atas.</p>
         <div class="grid-2">
           <div>
             <h3>Add Network (EIP-3085)</h3>
             <div class="field">
-              <label for="ethNetworkSelect">Jaringan Nusa</label>
+              <label for="ethNetworkSelect">Jaringan Zarax</label>
               <select id="ethNetworkSelect">
-                <option value="1313376900" selected>Nusa Chain Mainnet (chain ID 1313376900 / 0x4e488a84)</option>
-                <option value="1313376901">Nusa Chain Testnet (chain ID 1313376901 / 0x4e488a85)</option>
+                <option value="1313376900" selected>Zarax Mainnet (chain ID 1313376900 / 0x4e488a84)</option>
+                <option value="1313376901">Zarax Testnet (chain ID 1313376901 / 0x4e488a85)</option>
               </select>
             </div>
             <div class="field">
-              <label for="ethRpcUrlInput">RPC URL node Nusa (isi manual — tidak ada RPC publik bawaan yang diklaim live)</label>
+              <label for="ethRpcUrlInput">RPC URL node Zarax (isi manual — tidak ada RPC publik bawaan yang diklaim live)</label>
               <input type="text" id="ethRpcUrlInput" placeholder="https://rpc.node-kamu.example (placeholder, ganti dengan RPC kamu)" autocomplete="off" spellcheck="false" />
             </div>
             <div class="row">
@@ -213,7 +213,7 @@
                 <input type="text" id="ethSendTo" placeholder="0x… atau nusa1…" required />
               </div>
               <div class="field">
-                <label for="ethSendAmount">Jumlah (NUSA)</label>
+                <label for="ethSendAmount">Jumlah (ZRAX)</label>
                 <input type="text" id="ethSendAmount" placeholder="1.5" inputmode="decimal" required />
               </div>
               <button type="submit" class="btn btn-primary" id="ethSendSubmit">Kirim via Injected Wallet</button>
@@ -234,20 +234,20 @@
           </div>
 
           <div class="pair-pills" id="pairSelector">
-            <button type="button" class="pair-pill active" data-pair="NUSA-NUSD">
-              <img src="assets/nusa.svg" alt="NUSA" class="coin-icon coin-icon-sm" />
-              <img src="assets/nusd.svg" alt="NUSD" class="coin-icon coin-icon-sm" />
-              <span>NUSA / NUSD</span>
+            <button type="button" class="pair-pill active" data-pair="ZRAX-ZRAXD">
+              <img src="assets/nusa.svg" alt="ZRAX" class="coin-icon coin-icon-sm" />
+              <img src="assets/nusd.svg" alt="ZRAXD" class="coin-icon coin-icon-sm" />
+              <span>ZRAX / ZRAXD</span>
             </button>
-            <button type="button" class="pair-pill" data-pair="NUSA-USDC">
-              <img src="assets/nusa.svg" alt="NUSA" class="coin-icon coin-icon-sm" />
+            <button type="button" class="pair-pill" data-pair="ZRAX-USDC">
+              <img src="assets/nusa.svg" alt="ZRAX" class="coin-icon coin-icon-sm" />
               <span class="coin-icon coin-icon-sm usdc-badge">$</span>
-              <span>NUSA / USDC</span>
+              <span>ZRAX / USDC</span>
             </button>
-            <button type="button" class="pair-pill" data-pair="NUSD-USDC">
-              <img src="assets/nusd.svg" alt="NUSD" class="coin-icon coin-icon-sm" />
+            <button type="button" class="pair-pill" data-pair="ZRAXD-USDC">
+              <img src="assets/nusd.svg" alt="ZRAXD" class="coin-icon coin-icon-sm" />
               <span class="coin-icon coin-icon-sm usdc-badge">$</span>
-              <span>NUSD / USDC</span>
+              <span>ZRAXD / USDC</span>
             </button>
           </div>
 
@@ -259,7 +259,7 @@
             <div class="row mt-sm">
               <img src="assets/nusa.svg" alt="" class="coin-icon" id="swapFromIcon" />
               <span class="coin-icon usdc-badge hidden" id="swapFromUsdc">$</span>
-              <strong id="swapFromSymbol">NUSA</strong>
+              <strong id="swapFromSymbol">ZRAX</strong>
               <input type="text" id="swapAmountIn" placeholder="0.0" inputmode="decimal" />
             </div>
           </div>
@@ -276,7 +276,7 @@
             <div class="row mt-sm">
               <img src="assets/nusd.svg" alt="" class="coin-icon" id="swapToIcon" />
               <span class="coin-icon usdc-badge hidden" id="swapToUsdc">$</span>
-              <strong id="swapToSymbol">NUSD</strong>
+              <strong id="swapToSymbol">ZRAXD</strong>
               <input type="text" id="swapAmountOut" readonly placeholder="0.0" />
             </div>
           </div>
@@ -339,7 +339,7 @@
         <article class="card card-rose">
           <div class="between">
             <div class="row">
-              <img src="assets/nusa.svg" alt="NUSA" class="coin-icon coin-icon-sm" />
+              <img src="assets/nusa.svg" alt="ZRAX" class="coin-icon coin-icon-sm" />
               <h2>Validator Staking &amp; Operator</h2>
             </div>
           </div>
@@ -351,11 +351,11 @@
               <input type="text" id="stakeValidatorAddr" placeholder="nusa1…" required />
             </div>
             <div class="field">
-              <label for="stakeAmountNusa">Stake / Unstake Amount (NUSA)</label>
+              <label for="stakeAmountNusa">Stake / Unstake Amount (ZRAX)</label>
               <input type="text" id="stakeAmountNusa" placeholder="1000" required />
             </div>
             <div class="row">
-              <button type="submit" class="btn btn-primary">Delegate / Stake NUSA</button>
+              <button type="submit" class="btn btn-primary">Delegate / Stake ZRAX</button>
               <button type="button" class="btn btn-chrome" id="unstakeBtn">Unstake</button>
             </div>
           </form>
@@ -375,14 +375,14 @@
       </div>
     </section>
 
-    <!-- TAB 4: NUSD VAULT -->
+    <!-- TAB 4: ZRAXD VAULT -->
     <section id="tab-vault" class="tab-panel hidden">
       <div class="grid-2">
         <article class="card card-rose">
           <div class="between">
             <div class="row">
-              <img src="assets/nusd.svg" alt="NUSD" class="coin-icon" />
-              <h2>NUSD Collateral Vault</h2>
+              <img src="assets/nusd.svg" alt="ZRAXD" class="coin-icon" />
+              <h2>ZRAXD Collateral Vault</h2>
             </div>
             <span class="balance-tag" id="vaultRatioBadge">Target CR: 150%</span>
           </div>
@@ -391,7 +391,7 @@
             <div class="field">
               <label for="vaultAsset">Collateral Asset</label>
               <select id="vaultAsset">
-                <option value="NUSA">NUSA (Primary · 150% Collateral Ratio)</option>
+                <option value="ZRAX">ZRAX (Primary · 150% Collateral Ratio)</option>
                 <option value="USDC">USDC (Secondary · 110% Collateral Ratio)</option>
               </select>
             </div>
@@ -405,20 +405,20 @@
                 <span class="mono" id="vaultPriceLabel">$1.00</span>
               </div>
               <div class="between">
-                <span class="muted">Estimated NUSD Minted</span>
-                <strong class="mono" id="vaultEstMintLabel">0 NUSD</strong>
+                <span class="muted">Estimated ZRAXD Minted</span>
+                <strong class="mono" id="vaultEstMintLabel">0 ZRAXD</strong>
               </div>
             </div>
-            <button type="submit" class="btn btn-primary">Deposit Collateral &amp; Mint NUSD</button>
+            <button type="submit" class="btn btn-primary">Deposit Collateral &amp; Mint ZRAXD</button>
           </form>
 
           <div class="divider"></div>
           <form id="vaultBurnForm">
             <div class="field">
-              <label for="vaultBurnAmount">Repay &amp; Burn NUSD</label>
+              <label for="vaultBurnAmount">Repay &amp; Burn ZRAXD</label>
               <input type="text" id="vaultBurnAmount" placeholder="50" inputmode="decimal" required />
             </div>
-            <button type="submit" class="btn btn-chrome">Burn NUSD &amp; Withdraw Collateral</button>
+            <button type="submit" class="btn btn-chrome">Burn ZRAXD &amp; Withdraw Collateral</button>
           </form>
           <div class="notice hidden" id="vaultResult"></div>
         </article>
@@ -431,7 +431,7 @@
               <strong class="mono" id="posCollateral">-</strong>
             </div>
             <div class="between">
-              <span class="muted">NUSD Debt Minted</span>
+              <span class="muted">ZRAXD Debt Minted</span>
               <strong class="mono" id="posDebt">-</strong>
             </div>
             <div class="between">
@@ -458,11 +458,11 @@
           <h3>Protocol Stats</h3>
           <div class="quote-box">
             <div class="between">
-              <span class="muted">Total NUSD Supply</span>
+              <span class="muted">Total ZRAXD Supply</span>
               <span class="mono" id="vaultTotalSupply">-</span>
             </div>
             <div class="between">
-              <span class="muted">NUSD Market Price</span>
+              <span class="muted">ZRAXD Market Price</span>
               <span class="mono" id="vaultMarketPrice">$1.00</span>
             </div>
             <div class="between">
@@ -572,9 +572,9 @@
 
       <!-- RPC / UBI Settings panel -->
       <div id="modalRpcPane" class="hidden">
-        <p class="muted"><strong>Belum ada RPC publik/mainnet/testnet Nusa yang live.</strong> Default adalah node lokal Anda sendiri (<code class="mono">http://127.0.0.1:8545</code>). Isi endpoint <code class="mono">https://</code> hanya jika itu node Anda sendiri / yang Anda percaya. Permitted endpoints: same-origin relative paths (<code class="mono">/rpc</code>), loopback/LAN (<code class="mono">127.0.0.1</code> / <code class="mono">localhost</code>), or public <code class="mono">https://</code> endpoints you enter yourself.</p>
+        <p class="muted"><strong>Belum ada RPC publik/mainnet/testnet Zarax yang live.</strong> Default adalah node lokal Anda sendiri (<code class="mono">http://127.0.0.1:8545</code>). Isi endpoint <code class="mono">https://</code> hanya jika itu node Anda sendiri / yang Anda percaya. Permitted endpoints: same-origin relative paths (<code class="mono">/rpc</code>), loopback/LAN (<code class="mono">127.0.0.1</code> / <code class="mono">localhost</code>), or public <code class="mono">https://</code> endpoints you enter yourself.</p>
         <div class="field">
-          <label for="rpcUrlInput">Nusa L1 Node RPC URL</label>
+          <label for="rpcUrlInput">Zarax L1 Node RPC URL</label>
           <input type="text" id="rpcUrlInput" value="http://127.0.0.1:8545" />
         </div>
         <div class="field">

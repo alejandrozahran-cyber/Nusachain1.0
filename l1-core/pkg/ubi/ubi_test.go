@@ -102,8 +102,8 @@ func TestUBIDailyClaim(t *testing.T) {
 		t.Fatalf("Claim failed: %v", err)
 	}
 
-	// New users start at Tier 1 = 5 NUSA base (graduated UBI system)
-	expectedAmount := uint64(5 * 1e8) // 5 NUSA for tier 1
+	// New users start at Tier 1 = 5 ZRAX base (graduated UBI system)
+	expectedAmount := uint64(5 * 1e8) // 5 ZRAX for tier 1
 	if amount < expectedAmount {
 		t.Errorf("Amount mismatch: got %d, want at least %d (tier 1 base)", amount, expectedAmount)
 	}

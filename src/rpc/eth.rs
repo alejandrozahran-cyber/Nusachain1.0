@@ -3,10 +3,10 @@
 //! This is a translation layer only: balances/sequences/txs/blocks
 //! come from the existing WorldState, submissions go through the
 //! same mempool admission as native txs, and execution is the
-//! existing executor. Native base units (1 NUSA = 10^12) are scaled
+//! existing executor. Native base units (1 ZRAX = 10^12) are scaled
 //! by 10^6 into the wei representation EVM wallets display with 18
-//! decimals (1 NUSA = 10^18 wei-equivalent), so the NUSA amount a
-//! wallet shows is the NUSA amount on chain. Batch 73 wired
+//! decimals (1 ZRAX = 10^18 wei-equivalent), so the ZRAX amount a
+//! wallet shows is the ZRAX amount on chain. Batch 73 wired
 //! the EVM (`vm::evm`, WASM kept alongside) into replicated
 //! state: eth_call / eth_estimateGas simulate against latest
 //! state, deployments and contract calls execute through the
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn scaling_and_quantities() {
-        // 1 NUSA native (10^12) displays as 10^18 wei.
+        // 1 ZRAX native (10^12) displays as 10^18 wei.
         assert_eq!(
             native_to_wei(1_000_000_000_000).unwrap(),
             1_000_000_000_000_000_000

@@ -316,12 +316,12 @@ def main():
          "to": ADDR["bob"], "amount": 2000})
     check("op token/transfer via val2", True, "submitted")
     op(ports[2], "alice", "/dex/pool/create",
-       {"token_a": "NUSA", "token_b": "DEMO"}, "dex/pool/create")
+       {"token_a": "ZRAX", "token_b": "DEMO"}, "dex/pool/create")
     op(ports[1], "alice", "/dex/liquidity/add",
-       {"pool_id": "NUSA-DEMO", "provider": ADDR["alice"],
+       {"pool_id": "ZRAX-DEMO", "provider": ADDR["alice"],
         "amount_a": 2000000000000, "amount_b": 1000}, "dex/liquidity/add")
     swap = op(ports[0], "bob", "/dex/swap",
-       {"pool_id": "NUSA-DEMO", "trader": ADDR["bob"], "token_in": "DEMO",
+       {"pool_id": "ZRAX-DEMO", "trader": ADDR["bob"], "token_in": "DEMO",
         "amount_in": 100, "min_amount_out": 0}, "dex/swap")
     mint = op(ports[2], "alice", "/marketplace/mint",
        {"collection": "art", "name": "Piece", "description": "d",
@@ -331,7 +331,7 @@ def main():
     check("marketplace deterministic nft id", nft_id == "nft_art_0", nft_id)
     op(ports[0], "alice", "/marketplace/list",
        {"nft_id": nft_id, "seller": ADDR["alice"], "price": 1000000000000,
-        "currency": "NUSA"}, "marketplace/list")
+        "currency": "ZRAX"}, "marketplace/list")
     op(ports[1], "bob", "/marketplace/buy",
        {"nft_id": nft_id, "buyer": ADDR["bob"], "payment": 1000000000000},
        "marketplace/buy")
@@ -348,22 +348,22 @@ def main():
 
     # Generic path: remaining replicated modules, same log.
     op(ports[2], "alice", "/lending/pool/create",
-       {"asset": "NUSA", "collateral_factor": 0.75}, "lending/pool/create")
+       {"asset": "ZRAX", "collateral_factor": 0.75}, "lending/pool/create")
     op(ports[0], "alice", "/lending/supply",
-       {"user": ADDR["alice"], "asset": "NUSA", "amount": "500000000000"},
+       {"user": ADDR["alice"], "asset": "ZRAX", "amount": "500000000000"},
        "lending/supply")
     # Batch 25: median needs >=3 distinct fresh submitters.
     for signer in ("alice", "bob", "val1"):
         op(ports[0], signer, "/oracle/price",
-           {"oracle": ADDR[signer], "asset": "NUSA", "price_usd": 1.0},
+           {"oracle": ADDR[signer], "asset": "ZRAX", "price_usd": 1.0},
            f"oracle/price quorum {signer}")
     op(ports[1], "alice", "/stablecoin/mint",
        {"user": ADDR["alice"], "nusa_amount": "1000000000000", "nusa_price": 1.0},
        "stablecoin/mint")
     op(ports[2], "alice", "/bridge/lock",
-       {"tx_id": "p4-bridge-1", "from_chain": "NUSA",
+       {"tx_id": "p4-bridge-1", "from_chain": "ZRAX",
         "from_address": ADDR["alice"], "to_chain": "Ethereum",
-        "to_address": "0xabc", "amount": "100000000000", "token": "NUSA"},
+        "to_address": "0xabc", "amount": "100000000000", "token": "ZRAX"},
        "bridge/lock")
     op(ports[0], "alice", "/rollups/deploy",
        {"name": "r1", "rollup_type": "optimistic", "operator": ADDR["alice"]},

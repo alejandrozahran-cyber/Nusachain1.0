@@ -8,7 +8,7 @@ import (
 )
 
 // Universal Basic Income (UBI) System
-// 5 NUSA per verified human per day (sustainable model)
+// 5 ZRAX per verified human per day (sustainable model)
 // Sybil-resistant with Proof-of-Personhood
 
 type UBISystem struct {
@@ -101,7 +101,7 @@ type HumanProfile struct {
 
 	// Income verification (untuk target masyarakat miskin)
 	IncomeVerification *IncomeVerification
-	PriorityBenefit    uint64 // Bonus NUSA untuk yang miskin
+	PriorityBenefit    uint64 // Bonus ZRAX untuk yang miskin
 
 	// Community access point (untuk yang tidak punya HP)
 	RegisteredVia string // "smartphone", "community_access_point", "sms"
@@ -148,7 +148,7 @@ type CommunityAccessPoint struct {
 	VerifiedBy    string  // Address yang verify
 	DailyLimit    int     // Max 50 orang/hari
 	ActiveHumans  int     // Berapa orang terdaftar disini
-	TotalClaimed  uint64  // Total NUSA yang di-claim
+	TotalClaimed  uint64  // Total ZRAX yang di-claim
 	Commission    uint64  // 1% dari total claimed
 	Rating        float64 // Rating dari warga (1-5)
 	CreatedAt     time.Time
@@ -164,7 +164,7 @@ type CommunityAmbassador struct {
 	Role            string // "RT", "RW", "Kader PKK", "Guru", "Tokoh Agama"
 	Village         string // Kelurahan/desa
 	Kecamatan       string
-	Trained         bool // Sudah training NUSA?
+	Trained         bool // Sudah training ZRAX?
 	TrainingDate    time.Time
 	Certificate     string  // Certificate ID
 	ActiveMembers   int     // Berapa orang yang dibantu
@@ -321,7 +321,7 @@ type DistributionRecord struct {
 func NewUBISystem() *UBISystem {
 	ubi := &UBISystem{
 		VerifiedHumans:      make(map[string]*HumanProfile),
-		DailyDistribution:   5 * 1e8, // 5 NUSA per person (funded by 2% mining tax)
+		DailyDistribution:   5 * 1e8, // 5 ZRAX per person (funded by 2% mining tax)
 		TotalDistributed:    0,
 		DistributionHistory: make([]DistributionRecord, 0),
 
@@ -329,7 +329,7 @@ func NewUBISystem() *UBISystem {
 		BiometricVerifier: NewBiometricVerifier(),
 
 		UBIPool:          0,                // model pool starts empty; Rust UBI pool is authoritative
-		DailyPoolLimit:   1_000_000 * 1e8,  // Max 1M NUSA per day
+		DailyPoolLimit:   1_000_000 * 1e8,  // Max 1M ZRAX per day
 		EmergencyReserve: 10_000_000 * 1e8, // 10M emergency reserve
 
 		// Financial inclusion
@@ -532,7 +532,7 @@ func (ubi *UBISystem) RegisterHuman(
 
 		// Graduated UBI (start at tier 1)
 		UBITier:         1,
-		DailyUBIAmount:  5 * 1e8, // 5 NUSA for new users
+		DailyUBIAmount:  5 * 1e8, // 5 ZRAX for new users
 		TierUpgradeDate: time.Now(),
 
 		CreatedAt: time.Now(),
@@ -598,7 +598,7 @@ func (ubi *UBISystem) ClaimDailyUBI(humanID string, address string) (uint64, str
 	// 9. PRIORITY BONUS untuk masyarakat miskin
 	if profile.PriorityBenefit > 0 {
 		amount += profile.PriorityBenefit
-		fmt.Printf("💰 Priority bonus: +%d NUSA (kategori: %s)\n",
+		fmt.Printf("💰 Priority bonus: +%d ZRAX (kategori: %s)\n",
 			profile.PriorityBenefit/1e8,
 			profile.IncomeVerification.IncomeCategory)
 	}
@@ -648,7 +648,7 @@ func (ubi *UBISystem) ClaimDailyUBI(humanID string, address string) (uint64, str
 		ubi.UpgradeUserTier(humanID) // Will upgrade if eligible
 	}
 
-	fmt.Printf("💰 UBI claimed: %.2f NUSA by %s (streak: %d days, tier: %d)\n",
+	fmt.Printf("💰 UBI claimed: %.2f ZRAX by %s (streak: %d days, tier: %d)\n",
 		float64(amount)/1e8, humanID[:16], profile.ClaimStreak, profile.UBITier)
 
 	return amount, txHash, nil

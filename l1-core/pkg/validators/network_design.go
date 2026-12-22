@@ -165,7 +165,7 @@ func NewValidatorNetwork() *ValidatorNetwork {
 		WaitingQueue: make([]string, 0),
 
 		MaxValidators:       100,           // Top 100 by stake
-		MinStake:            100_000 * 1e8, // 100K NUSA
+		MinStake:            100_000 * 1e8, // 100K ZRAX
 		PermissionlessEntry: true,
 
 		HardwareRequirements: &HardwareSpec{
@@ -265,7 +265,7 @@ func (vn *ValidatorNetwork) RegisterValidator(
 	// 5.Add to waiting queue or active set
 	vn.updateValidatorSet()
 
-	fmt.Printf("✅ Validator registered: %s (stake: %d NUSA)\n", name, stake/1e8)
+	fmt.Printf("✅ Validator registered: %s (stake: %d ZRAX)\n", name, stake/1e8)
 
 	// 6.Initialize reputation
 	vn.ReputationSystem.initializeReputation(address)
@@ -367,7 +367,7 @@ func (vn *ValidatorNetwork) RecordBlockProduction(validator string, blockTime fl
 	// Update reputation
 	vn.ReputationSystem.updateReputation(validator, "block_produced", 1)
 
-	fmt.Printf("⛏️ Block produced by %s (time: %.2fs, reward: %d NUSA)\n",
+	fmt.Printf("⛏️ Block produced by %s (time: %.2fs, reward: %d ZRAX)\n",
 		val.Name, blockTime, reward/1e8)
 }
 
@@ -446,7 +446,7 @@ func (vn *ValidatorNetwork) Delegate(delegator, validator string, amount uint64)
 	// Update validator set (may change ranking)
 	vn.updateValidatorSet()
 
-	fmt.Printf("🤝 Delegated: %d NUSA from %s to %s (total: %d)\n",
+	fmt.Printf("🤝 Delegated: %d ZRAX from %s to %s (total: %d)\n",
 		amount/1e8, delegator, val.Name, val.TotalStake/1e8)
 
 	return nil
@@ -454,7 +454,7 @@ func (vn *ValidatorNetwork) Delegate(delegator, validator string, amount uint64)
 
 // Calculate block reward with bonuses
 func (ie *IncentiveEngine) calculateBlockReward(val *ValidatorNode) uint64 {
-	baseReward := uint64(10 * 1e8) // 10 NUSA base
+	baseReward := uint64(10 * 1e8) // 10 ZRAX base
 
 	totalReward := float64(baseReward)
 

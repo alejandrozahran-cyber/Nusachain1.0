@@ -67,7 +67,7 @@ impl BlockProducer {
             epoch_blocks: crate::core::module_log::resolve_epoch_blocks(
                 std::env::var("EPOCH_BLOCKS").ok().as_deref(),
             ),
-            // Batch 22: same resolution (default 1000 NUSA,
+            // Batch 22: same resolution (default 1000 ZRAX,
             // production floor) as ConsensusConfig.
             min_validator_stake: crate::consensus::p2p::resolve_min_validator_stake(
                 std::env::var("MIN_VALIDATOR_STAKE").ok().as_deref(),

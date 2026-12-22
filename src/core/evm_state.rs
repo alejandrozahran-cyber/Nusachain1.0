@@ -1169,7 +1169,7 @@ mod tests {
             [0u8; 20],
             pairing_addr,
             U256::ZERO,
-            input,
+            input.clone(),
             500_000,
             MAINNET_CHAIN_ID,
         )
@@ -1177,7 +1177,11 @@ mod tests {
         .unwrap();
         assert_eq!(sim.status, EvmStatus::Success);
         assert_eq!(sim.return_data[31], 1);
-        assert_eq!(sim.gas_used, 45_000 + 2 * 34_000);
+        // Batch 75: gas_used includes intrinsic gas.
+        assert_eq!(
+            sim.gas_used,
+            crate::vm::evm::intrinsic_gas(&input, false) + 45_000 + 2 * 34_000
+        );
     }
 
     #[tokio::test]

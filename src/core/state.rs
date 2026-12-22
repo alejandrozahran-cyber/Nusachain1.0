@@ -64,10 +64,10 @@ pub fn genesis_block_hash() -> String {
     format!("0x{:x}", hasher.finalize())
 }
 
-// ===== Canonical NUSA Chain Tokenomics & Sustainable UBI Constants =====
+// ===== Canonical Zarax Tokenomics & Sustainable UBI Constants =====
 pub const NUSA_DECIMALS: u8 = 12;
 pub const NUSA_UNIT: u128 = 1_000_000_000_000;
-/// Hard cap decided by Zahran on 21 Dec 2026: total NUSA supply
+/// Hard cap decided by Zahran on 21 Dec 2026: total ZRAX supply
 /// stays 19,000,000 (the floated 5,000,000 cap and 1,000,000
 /// Satoshi-wallet burn were NOT adopted). Enforced on every native
 /// mint path via `total_minted <= MAX_SUPPLY` (gate 4).
@@ -102,7 +102,7 @@ pub const VESTING_MONTH_SECS: i64 = 30 * 86_400;
 /// Batch 71 — emission retune option A, LOCKED by Founder
 /// Zahran (22 Dec 2026): BFT validators are the ONLY emission
 /// path; the PoW miner is disabled fail-closed (see
-/// `consensus::miner`). Initial reward 5 NUSA, halving every
+/// `consensus::miner`). Initial reward 5 ZRAX, halving every
 /// 1,600,000 blocks, canonical block time 12s (production
 /// floor in `consensus::p2p`). Era 0 emits 5 x 1.6M = 8M;
 /// the geometric series sums to exactly the 16M public
@@ -114,7 +114,7 @@ pub const HALVING_INTERVAL_BLOCKS: u64 = 1_600_000;
 /// one era = 1.6M x 12s = 222.2 days (~0.61 years).
 pub const BLOCK_TIME_SECS: i64 = 12;
 /// Emission scheme identifier, bound into the consensus
-/// `config_hash`: a pre-batch-71 node (50 NUSA / 190k era /
+/// `config_hash`: a pre-batch-71 node (50 ZRAX / 190k era /
 /// PoW miner mint path) computes a different hash and is
 /// rejected at handshake, fail-closed.
 pub const EMISSION_SCHEME: &str = "bft-only-v1:reward-5-halving-1600000-blocktime-12s";
@@ -132,7 +132,7 @@ pub const LAST_EMISSION_HEIGHT: u64 = EMISSION_ERAS * HALVING_INTERVAL_BLOCKS;
 /// `floor(era_ideal)` (see `block_reward_for_height`), which
 /// leaves 24 base units of the 16M bucket unscheduled; they
 /// are paid on the final emission block so scheduled public
-/// emission totals EXACTLY 16,000,000 NUSA, no more, no less.
+/// emission totals EXACTLY 16,000,000 ZRAX, no more, no less.
 pub const FINAL_EMISSION_SWEEP_UNITS: u128 = 24;
 pub const DEFLATION_THRESHOLD_SUPPLY: u128 = 9_500_000 * NUSA_UNIT;
 pub const BLOCK_REWARD_UBI_PCT: u128 = 2;
@@ -141,13 +141,13 @@ pub const TX_FEE_BURN_PCT_DEFLATION: u128 = 50;
 pub const CONTRACT_DEPLOY_UBI_PCT: u128 = 1;
 /// Batch 72 — dynamic UBI (Founder direction 22 Dec 2026):
 /// the daily claim is an equal split of the pool across
-/// operator-verified claimants, capped at 5 NUSA. The amount
+/// operator-verified claimants, capped at 5 ZRAX. The amount
 /// is fixed at the first successful claim of each UTC day
 /// (`pool_balance / verified_count`, floored, capped) so every
 /// claimant that day receives exactly the same amount; more
 /// verified claimants => a smaller share, never new minting
 /// (claims debit the pool escrow only, cap 19M untouched).
-/// Below the 0.01 NUSA floor a claim is refused rather than
+/// Below the 0.01 ZRAX floor a claim is refused rather than
 /// paying dust. Operator-manual verification remains the
 /// default admission path (batch 23); a real provider
 /// (World ID/Gitcoin) is still a Founder decision.
@@ -201,7 +201,7 @@ pub const EVM_STATE_KEY: &str = "evm-state-v1";
 /// diverging. (Batch 73's EVM was never bound; this also
 /// separates pre-73 nodes.)
 pub const EVM_SCHEME: &str =
-    "evm-v2:pairing-eip197-blake2f-cancun-gas-sstore-refunds-kzg-bls-fail-closed";
+    "evm-v3:zarax-zrax-zraxd-identity-pairing-eip197-blake2f-cancun-gas-sstore-refunds-warm-cold-eip2929-intrinsic-gas-kzg-bls-fail-closed";
 pub const LOCAL_ONLY_MODULE_STATE_KEYS: &[&str] = &[WASM_STORAGE_STATE_KEY];
 
 /// Batch 23: UBI self-verification is OFF by default. A claimant
@@ -260,7 +260,7 @@ pub fn pct_of(amount: u128, pct: u128) -> u128 {
 }
 
 /// Deterministic halving schedule (batch 71, option A):
-/// 5 NUSA for heights 1..=1,600,000, halving every
+/// 5 ZRAX for heights 1..=1,600,000, halving every
 /// 1,600,000 blocks, 0 at height 0 and after
 /// `LAST_EMISSION_HEIGHT`.
 ///
@@ -272,11 +272,11 @@ pub fn pct_of(amount: u128, pct: u128) -> u128 {
 /// `floor((t+1)*INITIAL/2^era) - floor(t*INITIAL/2^era)`
 /// (t = 0-based index inside the era), so:
 /// - eras 0..=12 pay the constant `INITIAL >> era` exactly
-///   (5, 2.5, 1.25, ... NUSA);
+///   (5, 2.5, 1.25, ... ZRAX);
 /// - later eras pay floor/ceil of the ideal per-block
 ///   reward, differing by at most 1 base unit, and each era
 ///   total is exactly `floor(1,600,000*INITIAL/2^era)`;
-/// - era totals sum to 16M NUSA minus 24 base units, paid
+/// - era totals sum to 16M ZRAX minus 24 base units, paid
 ///   as `FINAL_EMISSION_SWEEP_UNITS` on the last emission
 ///   block. Scheduled total == PUBLIC_EMISSION_ALLOCATION
 ///   exactly; the MAX_SUPPLY cap therefore never truncates
@@ -314,12 +314,12 @@ pub fn public_emission_era_total(era: u64) -> u128 {
 }
 
 /// Total scheduled public emission (base units): exactly
-/// `PUBLIC_EMISSION_ALLOCATION` (16,000,000 NUSA).
+/// `PUBLIC_EMISSION_ALLOCATION` (16,000,000 ZRAX).
 pub fn scheduled_public_emission_total() -> u128 {
     (0..EMISSION_ERAS).map(public_emission_era_total).sum()
 }
 
-/// Block reward capped so `total_minted` never exceeds `MAX_SUPPLY` (19,000,000 NUSA).
+/// Block reward capped so `total_minted` never exceeds `MAX_SUPPLY` (19,000,000 ZRAX).
 pub fn capped_block_reward(height: u64, total_minted: u128) -> u128 {
     block_reward_for_height(height).min(MAX_SUPPLY.saturating_sub(total_minted))
 }
@@ -331,8 +331,8 @@ pub fn split_block_reward(reward: u128) -> (u128, u128) {
 }
 
 /// Split transaction gas fee:
-/// - Before 50% supply (`< 9,500,000 NUSA` minted): `(70% validator, 30% UBI, 0% burn)`
-/// - At/after 50% supply (`>= 9,500,000 NUSA` minted): `(20% validator, 30% UBI, 50% burn)`
+/// - Before 50% supply (`< 9,500,000 ZRAX` minted): `(70% validator, 30% UBI, 0% burn)`
+/// - At/after 50% supply (`>= 9,500,000 ZRAX` minted): `(20% validator, 30% UBI, 50% burn)`
 pub fn split_tx_fee(fee: u128, total_minted: u128) -> (u128, u128, u128) {
     let ubi = pct_of(fee, TX_FEE_UBI_PCT);
     if total_minted >= DEFLATION_THRESHOLD_SUPPLY {
@@ -6087,7 +6087,7 @@ impl WorldState {
         }))
     }
 
-    /// Claim 5 NUSA from `system:ubi-pool` (1 claim per 24h per verified account, never overdrawing pool).
+    /// Claim 5 ZRAX from `system:ubi-pool` (1 claim per 24h per verified account, never overdrawing pool).
     pub async fn ubi_claim(
         &self,
         address: &str,
@@ -6169,7 +6169,7 @@ impl WorldState {
         // day from replicated state only (pool balance and
         // verified count), so all claimants that day are paid
         // identically and validators agree. More verified
-        // claimants => smaller share; the 5 NUSA cap and the
+        // claimants => smaller share; the 5 ZRAX cap and the
         // 0.01 floor bound it. A refused (below-floor) day
         // stores nothing, so a later pool top-up can still
         // open the day.
@@ -11361,7 +11361,7 @@ mod phase2_tests {
     async fn module_state_round_trip_in_memory() {
         let state = WorldState::new_in_memory();
         assert!(state.load_module_state("dex").await.unwrap().is_none());
-        let v = serde_json::json!({"v": 1, "pools": {"NUSA-NUSD": {"reserve_a": 10000}}});
+        let v = serde_json::json!({"v": 1, "pools": {"ZRAX-ZRAXD": {"reserve_a": 10000}}});
         state.save_module_state("dex", &v).await.unwrap();
         assert_eq!(state.load_module_state("dex").await.unwrap(), Some(v));
         // overwrite
@@ -12477,7 +12477,7 @@ mod phase6_state_tests {
         assert_eq!(NUSA_UNIT, 1_000_000_000_000);
         assert_eq!(MAX_SUPPLY, 19_000_000 * NUSA_UNIT);
 
-        // Batch 71 halving schedule (option A): 5 NUSA era 0,
+        // Batch 71 halving schedule (option A): 5 ZRAX era 0,
         // halving every 1,600,000 blocks: 5 -> 2.5 -> 1.25.
         assert_eq!(INITIAL_BLOCK_REWARD, 5 * NUSA_UNIT);
         assert_eq!(HALVING_INTERVAL_BLOCKS, 1_600_000);
@@ -12626,7 +12626,7 @@ mod phase6_state_tests {
             Some(31 * NUSA_UNIT / 10)
         );
 
-        // 1% of 100 NUSA deploy fee goes to UBI pool
+        // 1% of 100 ZRAX deploy fee goes to UBI pool
         let (ubi_cut, treasury_cut) = state.apply_contract_deploy_fee("nusa1deployer", 100 * NUSA_UNIT).await.unwrap();
         assert_eq!(ubi_cut, 1 * NUSA_UNIT);
         assert_eq!(treasury_cut, 99 * NUSA_UNIT);
@@ -12664,14 +12664,14 @@ mod phase6_state_tests {
             .await
             .is_err());
 
-        // Pool empty (< 5 NUSA): claim rejected safely, pool stays 0.
+        // Pool empty (< 5 ZRAX): claim rejected safely, pool stays 0.
         assert!(state
             .ubi_claim("nusa1alice", None, None, 1_700_000_010, 1)
             .await
             .is_err());
         assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(0));
 
-        // Fund pool with 7 NUSA: first claim succeeds with 5 NUSA, 2 NUSA remains.
+        // Fund pool with 7 ZRAX: first claim succeeds with 5 ZRAX, 2 ZRAX remains.
         state.add_balance(UBI_POOL_ACCOUNT, 7 * NUSA_UNIT).await.unwrap();
         let res = state
             .ubi_claim("nusa1alice", None, None, 1_700_000_100, 2)
@@ -12809,7 +12809,7 @@ mod phase6_state_tests {
 
         let state = WorldState::new_in_memory();
         state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
-        // 4 verified claimants, pool 8 NUSA => 2 each that day.
+        // 4 verified claimants, pool 8 ZRAX => 2 each that day.
         for (addr, proof) in [
             ("nusa1a", "op-a"), ("nusa1b", "op-b"),
             ("nusa1c", "op-c"), ("nusa1d", "op-d"),
@@ -12921,7 +12921,7 @@ mod gate4_supply_tests {
 
     #[test]
     fn hard_cap_decision_is_exactly_19m_nusa_in_base_units() {
-        // Zahran, 21 Dec 2026: cap stays 19,000,000 NUSA (not 5M).
+        // Zahran, 21 Dec 2026: cap stays 19,000,000 ZRAX (not 5M).
         assert_eq!(NUSA_UNIT, 10u128.pow(12));
         assert_eq!(MAX_SUPPLY, 19_000_000 * NUSA_UNIT);
         assert_eq!(MAX_SUPPLY, 19_000_000_000_000_000_000u128);
@@ -13022,7 +13022,7 @@ mod gate4_supply_tests {
         // Faucet mint counted too.
         state.mint_with_cap("nusa1bob", 5 * NUSA_UNIT, "faucet").await.unwrap();
 
-        // Alice pays a 10 NUSA fee (debited, credited nowhere yet).
+        // Alice pays a 10 ZRAX fee (debited, credited nowhere yet).
         state.apply_nusa_tx("nusa1alice", "nusa1bob", 0, 0, 10 * NUSA_UNIT).await.unwrap();
         // Block economics: +50 reward minted; fee split 20/30/50 burn.
         let r = state.apply_block_economics(1, 1_700_000_000, "nusa1val", 10 * NUSA_UNIT).await.unwrap();

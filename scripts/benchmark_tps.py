@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import acceptance_phase4 as h
 
 ROOT = h.ROOT
-NUSA = 1_000_000_000_000
+ZRAX = 1_000_000_000_000
 SENDER_POOL = 200
 
 

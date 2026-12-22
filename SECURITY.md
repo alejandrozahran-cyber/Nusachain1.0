@@ -2,7 +2,7 @@
 
 ## 🔒 Supported Versions
 
-Nusa Chain is **pre-mainnet**: no live mainnet, public testnet OFF,
+Zarax is **pre-mainnet**: no live mainnet, public testnet OFF,
 and **no external security audit yet** (internal audits only). Do not
 deploy with real value. Only the current `main` branch receives
 fixes; there is no supported release line yet.

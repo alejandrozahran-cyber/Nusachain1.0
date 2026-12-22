@@ -13,7 +13,7 @@ use crate::core::{Block, Mempool, TransactionExecutor, WorldState};
 const DEFAULT_DIFFICULTY_BITS: u32 = 16;
 // Batch 71: PoW mining is DISABLED fail-closed by Founder
 // Zahran's decision — BFT validators are the only emission
-// path (5 NUSA, halving every 1,600,000 blocks, 12s). The
+// path (5 ZRAX, halving every 1,600,000 blocks, 12s). The
 // miner code below is retained as documented history (not
 // silently deleted), but every entry point that could mint,
 // credit a reward, distribute a pool payout or produce a
@@ -460,7 +460,7 @@ impl Miner {
         Ok(())
     }
 
-    /// Canonical BFT schedule reference only (5 NUSA,
+    /// Canonical BFT schedule reference only (5 ZRAX,
     /// halving every 1,600,000 blocks): the miner cannot
     /// claim this reward since batch 71.
     fn calculate_block_reward(&self, block_number: u128) -> u128 {
@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(leading_zero_bits("not-hex"), 0);
     }
 
-    /// Batch 71: canonical BFT schedule reference (5 NUSA,
+    /// Batch 71: canonical BFT schedule reference (5 ZRAX,
     /// halving every 1,600,000 blocks) — the miner cannot
     /// claim it, reward_ops are always zero.
     #[test]
@@ -752,15 +752,15 @@ impl MiningPool {
         // Pool fee
         let pool_fee = (total_reward * self.fee_percent as u128) / 100;
         let distributable = total_reward - pool_fee;
-        // Whole-NUSA display only (native asset is 12 decimals by
+        // Whole-ZRAX display only (native asset is 12 decimals by
         // definition; amounts themselves stay in base units).
         let whole = |base: u128| {
             base / 10u128.pow(crate::rpc::token::NATIVE_DECIMALS as u32)
         };
         println!("💰 Distributing pool reward:");
-        println!("   Total: {} NUSA", whole(total_reward));
-        println!("   Pool fee ({}%): {} NUSA", self.fee_percent, whole(pool_fee));
-        println!("   Distributable: {} NUSA", whole(distributable));
+        println!("   Total: {} ZRAX", whole(total_reward));
+        println!("   Pool fee ({}%): {} ZRAX", self.fee_percent, whole(pool_fee));
+        println!("   Distributable: {} ZRAX", whole(distributable));
 
         let result = async {
             let mut credited: u128 = 0;
@@ -771,7 +771,7 @@ impl MiningPool {
                     format!("Failed to pay {}: {}", miner, e)
                 })?;
                 credited += miner_reward;
-                println!("   💸 {} NUSA → {}", whole(miner_reward), miner);
+                println!("   💸 {} ZRAX → {}", whole(miner_reward), miner);
             }
             if pool_fee > 0 {
                 state

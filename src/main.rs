@@ -90,7 +90,7 @@ async fn async_main() {
 
     println!("╔═══════════════════════════════════════════════════════════╗");
     println!("║                                                           ║");
-    println!("║       🌌 NUSA CHAIN - PRODUCTION BLOCKCHAIN 🌌             ║");
+    println!("║       🌌 ZRAX CHAIN - PRODUCTION BLOCKCHAIN 🌌             ║");
     println!("║                                                           ║");
     println!("╚═══════════════════════════════════════════════════════════╝");
     println!();
@@ -102,7 +102,7 @@ async fn async_main() {
 
     // Genesis allocations for real (bech32) accounts, configured via env:
     //   GENESIS_ALLOCATIONS="nusa1...=1000000000000000,nusa1...=500000000000000"
-    // Amounts are in base units (1 NUSA = 1_000_000_000_000 units).
+    // Amounts are in base units (1 ZRAX = 1_000_000_000_000 units).
     // Applied via apply_genesis_allocation: counted in total_minted
     // under MAX_SUPPLY exactly once (restart = no-op, never re-mint
     // or reset an existing balance; over-cap spec refuses startup). For local dev without a genesis account,
@@ -174,9 +174,9 @@ async fn async_main() {
         )
         .await;
     println!("✅ Genesis vesting accounts created");
-    println!("   💰 Dev Fund: 2,000,000 NUSA (multisig + vesting)");
-    println!("   👤 Founder: 1,000,000 NUSA (multisig + vesting)");
-    println!("   🌐 Public emission: 16,000,000 NUSA via BFT validator block rewards (5 NUSA, halving every 1,600,000 blocks, 12s; cap 19,000,000; PoW mining disabled)");
+    println!("   💰 Dev Fund: 2,000,000 ZRAX (multisig + vesting)");
+    println!("   👤 Founder: 1,000,000 ZRAX (multisig + vesting)");
+    println!("   🌐 Public emission: 16,000,000 ZRAX via BFT validator block rewards (5 ZRAX, halving every 1,600,000 blocks, 12s; cap 19,000,000; PoW mining disabled)");
 
     // 🌍 Initialize Sustainable UBI Pool (no pre-allocation, funded by block-reward share)
     println!("🌍 Creating Sustainable UBI Pool account...");
@@ -191,7 +191,7 @@ async fn async_main() {
     
     println!("✅ Sustainable UBI Pool created");
     println!("   🌱 Funding: 2% of BFT block rewards + 30% of transaction fees");
-    println!("   👤 Distribution: 5 NUSA/verified person/day");
+    println!("   👤 Distribution: 5 ZRAX/verified person/day");
     println!("   ♻️  Model: Self-sustaining, no pre-mine needed");
 
     let mempool = Arc::new(Mempool::new(10_000));
@@ -295,11 +295,11 @@ async fn async_main() {
         }
     }
 
-    println!("🚀 NUSA Chain RPC Server starting...");
+    println!("🚀 Zarax RPC Server starting...");
     println!("📡 JSON-RPC: http://127.0.0.1:8545 (default; RPC_BIND/RPC_PORT to override)");
     println!("🏥 Health: http://127.0.0.1:8545/health");
     println!("📊 Metrics: http://0.0.0.0:8545/metrics");
-    println!("✅ NUSA Node Ready - Production Mode!");
+    println!("✅ ZRAX Node Ready - Production Mode!");
     println!();
 
     server.run().await;

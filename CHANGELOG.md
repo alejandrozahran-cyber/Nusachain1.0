@@ -1,14 +1,14 @@
 # Changelog
 
-All notable changes to NUSA Chain. 
+All notable changes to Zarax. 
 
 ## [Unreleased]
 
 ### Batch 72 (22 Dec 2026) — see CHANGES-BATCH72-22DES.md
-- Dynamic UBI equal daily split: amount fixed at first claim of UTC day as min(5, pool/verified) NUSA, floor 0.01, operator-manual verification default, scheme bound into config hash, restore invariants updated. EVM direction (Founder correction, not WASM-only): stage-1 bytecode interpreter core `src/vm/evm.rs` (256-bit stack, memory, storage trait, gas metering, jump validation) tested with hand-assembled bytecode, NOT yet wired into consensus/state/eth_call (honest errors remain); WASM keeps running. Min validator stake 1,000 NUSA recorded default/production floor. 801 passed / 0 failed / 15 ignored
+- Dynamic UBI equal daily split: amount fixed at first claim of UTC day as min(5, pool/verified) ZRAX, floor 0.01, operator-manual verification default, scheme bound into config hash, restore invariants updated. EVM direction (Founder correction, not WASM-only): stage-1 bytecode interpreter core `src/vm/evm.rs` (256-bit stack, memory, storage trait, gas metering, jump validation) tested with hand-assembled bytecode, NOT yet wired into consensus/state/eth_call (honest errors remain); WASM keeps running. Min validator stake 1,000 ZRAX recorded default/production floor. 801 passed / 0 failed / 15 ignored
 
 ### Batch 71 (22 Dec 2026) — see CHANGES-BATCH71-22DES.md
-- BFT only: PoW miner disabled fail-closed by Founder decision (`MINING_MODE`/`MINING_POOL_ENABLED` refuse startup in every environment; miner/pool reward entry points refuse, crafted ops cannot mint; RPC mining mode hard-off; dev faucet forced off in production/mainnet/testnet; miner code retained as documented history). Emission retune option A: reward 5 NUSA, halving every 1,600,000 blocks, canonical 12s block time (production floor 12s); era 0 = 8M, schedule totals exactly 16,000,000 to the base unit (floored-cumulative era emission + 24-unit final sweep at height 100,800,000), cap never truncates a scheduled reward; 98/2 reward split and fee splits unchanged; emission scheme bound into config hash. TOKENOMICS/README/WHITEPAPER/MINING banners/.env/validator-kit/explorer synced. 787 passed / 0 failed / 15 ignored (miner tests 9 -> 6, refusal tests replace mining-works tests); explorer 12/12
+- BFT only: PoW miner disabled fail-closed by Founder decision (`MINING_MODE`/`MINING_POOL_ENABLED` refuse startup in every environment; miner/pool reward entry points refuse, crafted ops cannot mint; RPC mining mode hard-off; dev faucet forced off in production/mainnet/testnet; miner code retained as documented history). Emission retune option A: reward 5 ZRAX, halving every 1,600,000 blocks, canonical 12s block time (production floor 12s); era 0 = 8M, schedule totals exactly 16,000,000 to the base unit (floored-cumulative era emission + 24-unit final sweep at height 100,800,000), cap never truncates a scheduled reward; 98/2 reward split and fee splits unchanged; emission scheme bound into config hash. TOKENOMICS/README/WHITEPAPER/MINING banners/.env/validator-kit/explorer synced. 787 passed / 0 failed / 15 ignored (miner tests 9 -> 6, refusal tests replace mining-works tests); explorer 12/12
 
 ### Batch 70 (22 Dec 2026) — see CHANGES-BATCH70-22DES.md
 - Rollup restore escrow coverage (`restore_checked` on boot + rollback/state-sync: recorded deposits <= actual L1 escrow) and L2-balances == recorded-deposits equality; completes the escrow-vs-ledger restore sweep. 790 passed / 0 failed / 15 ignored
@@ -50,13 +50,13 @@ All notable changes to NUSA Chain.
 - Honest state unchanged: public testnet OFF, no external audit yet, gates 1–2 in-process only, measured finalized TPS ~149 (50k figure is an in-memory micro-benchmark only)
 
 ### Batches 10–21 (21 Dec 2026) — see CHANGES-BATCH*.md
-- Gates: fraud-proof adversarial tests (batch 10), supply invariant + snapshot MAC + contract registry persistence (11), gates 1–2 in-process harness (12), hard cap decided 19,000,000 NUSA and enforced on all native mint paths, ERC-20-like approve/allowance/transferFrom (14), ERC-721-like NFT approvals (15), WASM host storage (16), collateral-backed stablecoin rebalance (17), WAT contract auditor NUSA101-113 (18), WASM deploy/execute as replicated module ops (19), stake-weighted epoch execution + governance determinism in-process (20), honest-claims + dead-code sweep (21)
+- Gates: fraud-proof adversarial tests (batch 10), supply invariant + snapshot MAC + contract registry persistence (11), gates 1–2 in-process harness (12), hard cap decided 19,000,000 ZRAX and enforced on all native mint paths, ERC-20-like approve/allowance/transferFrom (14), ERC-721-like NFT approvals (15), WASM host storage (16), collateral-backed stablecoin rebalance (17), WAT contract auditor NUSA101-113 (18), WASM deploy/execute as replicated module ops (19), stake-weighted epoch execution + governance determinism in-process (20), honest-claims + dead-code sweep (21)
 - Explorer real indexer + web wallet Add Network (batch 10); public testnet remains OFF, no external audit yet, multi-machine gates unproven
 
 ### Phase 6 (12 Dec 2026) — see CHANGES-PHASE6.md
 - Single-Postgres-transaction atomic block apply (crash-mid-apply proven), zkVM v2 branch/loop/memory (winterfell STARK) + local proving CLI
 - Fixed-denomination shielded pool (commitments/nullifiers, unlinkability only, demo-grade hash), stake-weighted BFT quorum + unsuspend
-- Oracle v2 multi-asset + deviation slashing, committee-attested bridge (not a trustless light client; one-way EVM→Nusa, seeds on one relayer host), NUSD real TokenRegistry token, lootbox price charged
+- Oracle v2 multi-asset + deviation slashing, committee-attested bridge (not a trustless light client; one-way EVM→Zarax, seeds on one relayer host), ZRAXD real TokenRegistry token, lootbox price charged
 - BIP39 mnemonic wallet (private derivation path); PQ wallet not done (FIPS 204 vs pre-standard Dilithium2 incompatibility documented)
 
 ### Phase 5 (12 Dec 2026) — see CHANGES-PHASE5.md

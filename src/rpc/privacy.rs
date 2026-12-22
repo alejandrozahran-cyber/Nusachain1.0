@@ -1,4 +1,4 @@
-// NUSA privacy module: the shielded pool only.
+// ZRAX privacy module: the shielded pool only.
 //
 // The legacy `PrivacyService` surface (`/privacy/tx/*`,
 // `/privacy/contract/*`, `/privacy/keys/viewing`, `/privacy/stats`)
@@ -115,7 +115,7 @@ use std::collections::BTreeSet;
 
 pub const SHIELDED_TREE_DEPTH: usize = 10;
 pub const SHIELDED_CAPACITY: usize = 1 << SHIELDED_TREE_DEPTH; // 1024
-/// 1 NUSA in base units (1 NUSA = 1_000_000_000_000 units, the
+/// 1 ZRAX in base units (1 ZRAX = 1_000_000_000_000 units, the
 /// chain-wide convention).
 pub const DEFAULT_SHIELDED_DENOMINATION: u128 = 1_000_000_000_000;
 pub const SHIELDED_ESCROW_ACCOUNT: &str = "system:shielded-pool";
@@ -130,7 +130,7 @@ const OUTPUT_K: u64 = 2_654_435_761;
 const OUTPUT_K_INDEX: u64 = 1_000_003;
 
 /// Denomination from env `SHIELDED_DENOMINATION_BASE_UNITS`
-/// (positive integer base units), default 1 NUSA. Must be identical
+/// (positive integer base units), default 1 ZRAX. Must be identical
 /// on all validators.
 pub fn resolve_denomination(raw: Option<&str>) -> u128 {
     raw.and_then(|v| v.trim().parse::<u128>().ok())

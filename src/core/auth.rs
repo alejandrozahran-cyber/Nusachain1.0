@@ -887,10 +887,10 @@ pub fn require_oracle(oracle: Option<&str>) -> Result<String, String> {
 /// Length-prefixed string framing eliminates `:` delimiter collisions,
 /// and binding `chain_id`, `action` (`"mint"` vs `"unlock"`), + `tx_id`
 /// prevents cross-chain and cross-action signature replay. Batch 23
-/// (v3) also binds `from_address` — the WNUSA holder debited by an
+/// (v3) also binds `from_address` — the WZRAX holder debited by an
 /// unlock — so threshold signatures collected for one holder cannot
 /// be replayed with `from_address` swapped to another holder
-/// (burning their WNUSA to unlock native to `recipient`). Mint /
+/// (burning their WZRAX to unlock native to `recipient`). Mint /
 /// external-deposit claims debit no holder and sign the empty
 /// string. v2 signatures no longer verify; committee co-signers
 /// must re-sign under v3 (pre-mainnet, testnet off).

@@ -9,26 +9,26 @@
 #### 1. **Mining Reward Distribution** (`src/consensus/miner.rs`)
 ```rust
 // Before: 100% to miner
-Miner gets: 50 NUSA per block
+Miner gets: 50 ZRAX per block
 
 // After: 98% to miner, 2% to UBI pool
-Miner gets: 49 NUSA (98%)
-UBI pool gets: 1 NUSA (2%)
+Miner gets: 49 ZRAX (98%)
+UBI pool gets: 1 ZRAX (2%)
 ```
 
 #### 2. **UBI Pool Initialization** (`src/main.rs`)
 ```rust
-// Before: 50M NUSA pre-allocated (broken!)
+// Before: 50M ZRAX pre-allocated (broken!)
 
-// After: 0 NUSA initial, funded sustainably
+// After: 0 ZRAX initial, funded sustainably
 UBI Pool: 0 → grows from mining tax + tx fees
 ```
 
 #### 3. **Daily UBI Amount** (`l1-core/pkg/ubi/ubi.go`)
 ```go
-// Before: 10 NUSA per person per day
+// Before: 10 ZRAX per person per day
 
-// After: 5 NUSA per person per day
+// After: 5 ZRAX per person per day
 More sustainable, longer runway
 ```
 
@@ -48,15 +48,15 @@ More sustainable, longer runway
 
 ### Supply Breakdown
 ```
-Total Max Supply: 19,000,000 NUSA
+Total Max Supply: 19,000,000 ZRAX
 
-├─ Development Fund: 950,000 NUSA (5%)
+├─ Development Fund: 950,000 ZRAX (5%)
 │
-└─ Mineable Supply: 18,050,000 NUSA (95%)
+└─ Mineable Supply: 18,050,000 ZRAX (95%)
     │
-    ├─ Direct to Miners: 17,689,000 NUSA (98%)
+    ├─ Direct to Miners: 17,689,000 ZRAX (98%)
     │
-    └─ UBI Pool Funding: 361,000 NUSA (2%)
+    └─ UBI Pool Funding: 361,000 ZRAX (2%)
         └─ Accumulated over the whole emission (ends height 836,000; NOT 30 years)
         └─ Replenished by tx fees
 ```
@@ -66,43 +66,43 @@ Total Max Supply: 19,000,000 NUSA
 **Year 1-5 (Accumulation Phase)**
 ```
 Daily Income:
-  Mining tax: 720 blocks × 50 NUSA × 2% = 720 NUSA
-  Tx fees (30%): ~30 NUSA
-  Total: ~750 NUSA/day
+  Mining tax: 720 blocks × 50 ZRAX × 2% = 720 ZRAX
+  Tx fees (30%): ~30 ZRAX
+  Total: ~750 ZRAX/day
 
 Daily Expense:
-  100 users × 5 NUSA = 500 NUSA
+  100 users × 5 ZRAX = 500 ZRAX
 
-Net: +250 NUSA/day
-5-year total: 456,250 NUSA accumulated
+Net: +250 ZRAX/day
+5-year total: 456,250 ZRAX accumulated
 ```
 
 **Year 5-10 (Growth Phase)**
 ```
 Daily Income:
-  Mining tax: ~500 NUSA (halving effect)
-  Tx fees: ~200 NUSA (adoption growing)
-  Total: ~700 NUSA/day
+  Mining tax: ~500 ZRAX (halving effect)
+  Tx fees: ~200 ZRAX (adoption growing)
+  Total: ~700 ZRAX/day
 
 Daily Expense:
-  500 users × 5 NUSA = 2,500 NUSA
+  500 users × 5 ZRAX = 2,500 ZRAX
 
-Net: -1,800 NUSA/day (covered by reserves)
+Net: -1,800 ZRAX/day (covered by reserves)
 ```
 
 **Year 10+ (Equilibrium)**
 ```
 Daily Income:
-  Mining tax: ~200 NUSA (multiple halvings)
-  Tx fees: ~3,000 NUSA (mass adoption!)
-  DeFi revenue: ~500 NUSA
-  Total: ~3,700 NUSA/day
+  Mining tax: ~200 ZRAX (multiple halvings)
+  Tx fees: ~3,000 ZRAX (mass adoption!)
+  DeFi revenue: ~500 ZRAX
+  Total: ~3,700 ZRAX/day
 
 Daily Expense:
-  10,000 users × 5 NUSA = 50,000 NUSA
+  10,000 users × 5 ZRAX = 50,000 ZRAX
   
-Adjustments: DAO governance reduces UBI to 3 NUSA/day
-New expense: 10,000 × 3 = 30,000 NUSA
+Adjustments: DAO governance reduces UBI to 3 ZRAX/day
+New expense: 10,000 × 3 = 30,000 ZRAX
 Net: Balanced
 ```
 
@@ -128,7 +128,7 @@ Net: Balanced
 ### 4. **Social Good**
 - ✅ UBI for verified humans
 - ✅ Sybil-resistant (WorldID/Gitcoin)
-- ✅ Daily claims (5 NUSA)
+- ✅ Daily claims (5 ZRAX)
 
 ### 5. **Governance-Adjustable**
 - ✅ DAO can change UBI amount
@@ -142,7 +142,7 @@ Net: Balanced
 ### Files Updated:
 - ✅ `src/consensus/miner.rs` - Mining tax implementation
 - ✅ `src/main.rs` - UBI pool initialization
-- ✅ `l1-core/pkg/ubi/ubi.go` - 5 NUSA distribution
+- ✅ `l1-core/pkg/ubi/ubi.go` - 5 ZRAX distribution
 - ✅ `l1-core/pkg/tokenomics/ubi_integration.go` - Sustainable funding
 - ✅ `README.md` - UBI description updated
 - ✅ `TOKENOMICS.md` - Complete economic model
@@ -160,8 +160,8 @@ Net: Balanced
 
 | Metric | Old UBI | New Sustainable UBI |
 |--------|---------|-------------------|
-| Pre-allocation | 50M NUSA ❌ | 0 NUSA ✅ |
-| Daily amount | 10 NUSA | 5 NUSA |
+| Pre-allocation | 50M ZRAX ❌ | 0 ZRAX ✅ |
+| Daily amount | 10 ZRAX | 5 ZRAX |
 | Funding | One-time | Perpetual ✅ |
 | Supply conflict | YES ❌ | NO ✅ |
 | Miner impact | N/A | -2% (minimal) |
@@ -195,7 +195,7 @@ Net: Balanced
 
 ## ✨ Result
 
-**NUSA Chain now has:**
+**Zarax now has:**
 1. ✅ Fair mining (Bitcoin-style)
 2. ✅ Sustainable UBI (revolutionary!)
 3. ✅ 19M supply (no conflicts)

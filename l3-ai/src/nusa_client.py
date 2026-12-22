@@ -1,4 +1,4 @@
-"""NUSA Chain Layer-3 Python Client (Ed25519 + BLAKE3 + Signed HTTP RPC)."""
+"""Zarax Layer-3 Python Client (Ed25519 + BLAKE3 + Signed HTTP RPC)."""
 
 from __future__ import annotations
 
@@ -371,7 +371,7 @@ class SignedNativeTx:
 
 
 class NusaKeypair:
-    """Ed25519 keypair + BLAKE3 Bech32 address derivation for NUSA Chain."""
+    """Ed25519 keypair + BLAKE3 Bech32 address derivation for Zarax."""
 
     def __init__(self, signing_key: Any, raw_seed: Optional[bytes] = None):
         _require_crypto()
@@ -526,7 +526,7 @@ class NusaKeypair:
 
 
 class NusaClient:
-    """HTTP + JSON-RPC client for NUSA Layer-1 Node & Layer-2 Rollups."""
+    """HTTP + JSON-RPC client for ZRAX Layer-1 Node & Layer-2 Rollups."""
 
     def __init__(
         self,
@@ -851,6 +851,6 @@ class NusaClient:
         }
         return self.post_signed("/dex/swap", payload, dry_run=dry_run)
 
-    def get_oracle_price(self, asset: str = "NUSA") -> Dict[str, Any]:
+    def get_oracle_price(self, asset: str = "ZRAX") -> Dict[str, Any]:
         safe_asset = sanitize_path_segment(asset, "asset")
         return dict(self.get_json(f"/oracle/price?asset={safe_asset}"))

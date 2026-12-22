@@ -76,8 +76,8 @@
 //! ## Environment
 //!
 //! - `GOVERNANCE_MIN_PROPOSER_BALANCE`: anti-spam minimum proposer
-//!   balance in base units (1 NUSA = 1_000_000_000_000 units).
-//!   Default 1 NUSA (lowered from the old hardcoded 100 NUSA so a
+//!   balance in base units (1 ZRAX = 1_000_000_000_000 units).
+//!   Default 1 ZRAX (lowered from the old hardcoded 100 ZRAX so a
 //!   faucet-funded dev account can propose). The proposer must also
 //!   cover the escrow `amount` itself.
 //! - `GOVERNANCE_QUORUM`: minimum total votes (for + against) required
@@ -97,9 +97,9 @@ use crate::core::WorldState;
 /// execution/refund. Not a `nusa1...` address; see module docs.
 pub const GOVERNANCE_TREASURY: &str = "system:governance:treasury";
 
-/// 1 NUSA in base units.
+/// 1 ZRAX in base units.
 const UNITS_PER_NUSA: u128 = 1_000_000_000_000;
-/// Default anti-spam proposer minimum: 1 NUSA.
+/// Default anti-spam proposer minimum: 1 ZRAX.
 const DEFAULT_MIN_PROPOSER_BALANCE: u128 = UNITS_PER_NUSA;
 /// Default quorum: at least one vote cast (dev). Production
 /// floor is higher — see `resolve_quorum`.
@@ -109,7 +109,7 @@ const DEFAULT_QUORUM: i64 = 1;
 /// network; 3 is an interim safe default, final governance
 /// parameters remain the Director's decision.
 pub const PRODUCTION_MIN_QUORUM: i64 = 3;
-/// Batch 30: default minimum voter balance (1 NUSA). Voting
+/// Batch 30: default minimum voter balance (1 ZRAX). Voting
 /// used to be free for any fresh account, so Sybil votes cost
 /// nothing; now each voting account must hold real balance,
 /// making vote count cost linear in locked-up funds. This is
@@ -307,7 +307,7 @@ fn quorum() -> Result<i64, String> {
     )
 }
 
-/// Batch 30: resolve minimum voter balance. Default 1 NUSA
+/// Batch 30: resolve minimum voter balance. Default 1 ZRAX
 /// everywhere; explicit `0` is a dev-only opt-out and is
 /// clamped back to the default in production.
 pub fn resolve_min_voter_balance(
@@ -317,7 +317,7 @@ pub fn resolve_min_voter_balance(
     let parsed = match raw {
         Some(v) => v.trim().parse::<u128>().map_err(|_| {
             "Invalid GOVERNANCE_MIN_VOTER_BALANCE: expected base units \
-             (1 NUSA = 1000000000000)"
+             (1 ZRAX = 1000000000000)"
                 .to_string()
         })?,
         None => DEFAULT_MIN_VOTER_BALANCE,
@@ -542,13 +542,13 @@ impl GovernanceRpc {
             ));
         }
 
-        // Anti-spam minimum (env-configurable, default 1 NUSA) plus the
+        // Anti-spam minimum (env-configurable, default 1 ZRAX) plus the
         // proposer must actually cover the escrow amount.
         let min_balance = min_proposer_balance()?;
         let balance = self.state.try_get_balance(&req.proposer).await?.unwrap_or(0);
         if balance < min_balance {
             return Err(format!(
-                "Proposer must have at least {} units ({} NUSA) to create proposals; \
+                "Proposer must have at least {} units ({} ZRAX) to create proposals; \
                  balance is {} units",
                 min_balance,
                 min_balance / UNITS_PER_NUSA,
@@ -664,7 +664,7 @@ impl GovernanceRpc {
             let balance = self.state.try_get_balance(&req.voter).await?.unwrap_or(0);
             if balance < min_voter {
                 return Err(format!(
-                    "Voter must hold at least {} units ({} NUSA) to vote;                      balance is {} units",
+                    "Voter must hold at least {} units ({} ZRAX) to vote;                      balance is {} units",
                     min_voter,
                     min_voter / UNITS_PER_NUSA,
                     balance
@@ -1189,7 +1189,7 @@ mod tests {
         assert_eq!(resolve_quorum(Some("1"), false).unwrap(), 1);
         assert!(resolve_quorum(Some("-1"), false).is_err());
         assert!(resolve_quorum(Some("x"), true).is_err());
-        // Min voter balance: default 1 NUSA, dev 0 opt-out,
+        // Min voter balance: default 1 ZRAX, dev 0 opt-out,
         // production clamps 0 back up.
         assert_eq!(resolve_min_voter_balance(None, false).unwrap(), UNITS_PER_NUSA);
         assert_eq!(resolve_min_voter_balance(Some("0"), false).unwrap(), 0);
@@ -1235,7 +1235,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("must hold at least"), "{err}");
-        // Dust balance below 1 NUSA: rejected.
+        // Dust balance below 1 ZRAX: rejected.
         state
             .create_account("nusa1sybildust".to_string(), UNITS_PER_NUSA - 1)
             .await;

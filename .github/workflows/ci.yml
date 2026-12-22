@@ -1,4 +1,4 @@
-name: Nusa Chain CI
+name: Zarax CI
 
 # Batch 26 hardening: least-privilege token for every job (CI only
 # reads the repo; nothing here pushes, releases, or comments).

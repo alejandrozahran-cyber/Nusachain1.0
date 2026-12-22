@@ -1,4 +1,4 @@
-"""NUSA Chain Layer-3 AI Trading Bot (Connected to L1 DEX/Oracle & L2 Rollups)."""
+"""Zarax Layer-3 AI Trading Bot (Connected to L1 DEX/Oracle & L2 Rollups)."""
 
 from __future__ import annotations
 
@@ -136,7 +136,7 @@ class AITradingBot:
         res_b = int(pool_data.get("reserve_b", 0))
         if res_a <= 0 or res_b <= 0:
             return None
-        default_decimals = {"NUSA": 12, "NUSD": 12, "USDC": 6, "USDT": 6}
+        default_decimals = {"ZRAX": 12, "ZRAXD": 12, "USDC": 6, "USDT": 6}
         if "decimals_a" in pool_data and "decimals_b" in pool_data:
             dec_a = int(pool_data["decimals_a"])
             dec_b = int(pool_data["decimals_b"])
@@ -198,7 +198,7 @@ class AITradingBot:
 
         oracle_price: Optional[float] = None
         try:
-            oracle_resp = self.client.get_oracle_price("NUSA")
+            oracle_resp = self.client.get_oracle_price("ZRAX")
             raw_oracle = oracle_resp.get("price_usd")
             if raw_oracle is not None:
                 oracle_price = float(raw_oracle)
@@ -246,7 +246,7 @@ class AITradingBot:
         if spot_price is None or not math.isfinite(spot_price) or spot_price <= 0:
             raise RuntimeError("oracle circuit breaker: pool reserves must be positive")
 
-        token_a = str(pool_data.get("token_a") or "NUSA").upper()
+        token_a = str(pool_data.get("token_a") or "ZRAX").upper()
         token_b = str(pool_data.get("token_b") or "USDC").upper()
 
         def _fetch_usd(asset: str) -> float:
@@ -281,7 +281,7 @@ class AITradingBot:
         mode: str = "dex",
         pool_id: Optional[str] = None,
         rollup_id: Optional[str] = None,
-        token_in: str = "NUSA",
+        token_in: str = "ZRAX",
         amount_in: int = 0,
         to_address: Optional[str] = None,
         data: bytes = b"",
@@ -539,26 +539,26 @@ class TradingLoop:
     def _pool_tokens(snapshot: Dict[str, Any]) -> Tuple[str, Optional[str], int]:
         """(base, quote, quote_decimals) for the selected pool.
 
-        Base is NUSA (the tracked position); quote is the other
+        Base is ZRAX (the tracked position); quote is the other
         side of the pool. Returns quote=None when the selected
-        pool does not contain NUSA at all — trading it would book
-        a NUSA position from a non-NUSA swap. With no pool in the
+        pool does not contain ZRAX at all — trading it would book
+        a ZRAX position from a non-ZRAX swap. With no pool in the
         snapshot (unit tests / oracle-only), defaults to the
-        canonical NUSA/USDC pair (USDC = 6 decimals).
+        canonical ZRAX/USDC pair (USDC = 6 decimals).
         """
         pool = snapshot.get("selected_pool")
         if not isinstance(pool, dict) or not pool.get("token_a"):
-            return "NUSA", "USDC", 6
+            return "ZRAX", "USDC", 6
         token_a = str(pool.get("token_a") or "").upper()
         token_b = str(pool.get("token_b") or "").upper()
-        default_decimals = {"NUSA": 12, "NUSD": 12, "USDC": 6, "USDT": 6}
-        if token_a == "NUSA" and token_b:
+        default_decimals = {"ZRAX": 12, "ZRAXD": 12, "USDC": 6, "USDT": 6}
+        if token_a == "ZRAX" and token_b:
             dec = int(pool.get("decimals_b", default_decimals.get(token_b, 12)))
-            return "NUSA", token_b, dec
-        if token_b == "NUSA" and token_a:
+            return "ZRAX", token_b, dec
+        if token_b == "ZRAX" and token_a:
             dec = int(pool.get("decimals_a", default_decimals.get(token_a, 12)))
-            return "NUSA", token_a, dec
-        return "NUSA", None, 6
+            return "ZRAX", token_a, dec
+        return "ZRAX", None, 6
 
     @staticmethod
     def _confirmed_fill(
@@ -653,13 +653,13 @@ class TradingLoop:
             self._log({"event": "iteration", **result, "ts": int(self.clock())})
             return result
 
-        # Batch 26 direction + receipt rules. Position is NUSA
+        # Batch 26 direction + receipt rules. Position is ZRAX
         # (base, 12 decimals) priced in the pool quote token
         # (e.g. USDC, 6 decimals):
         # - BUY spends the QUOTE token: token_in=quote,
-        #   token_out=NUSA. (Previously BUY also sent token_in=NUSA,
-        #   i.e. it sold NUSA while booking a long position.)
-        # - SELL spends NUSA: token_in=NUSA, token_out=quote.
+        #   token_out=ZRAX. (Previously BUY also sent token_in=ZRAX,
+        #   i.e. it sold ZRAX while booking a long position.)
+        # - SELL spends ZRAX: token_in=ZRAX, token_out=quote.
         # - Position/PnL change ONLY after a receipt confirms the
         #   swap: live trades require receipt token_out matching
         #   the expected direction and amount_out > 0 (BUY position
@@ -681,7 +681,7 @@ class TradingLoop:
                 result["action"] = "rejected_max_position"
                 self._log({"event": "iteration", **result, "ts": int(self.clock())})
                 return result
-            # Quote amount that buys ~target_base NUSA at spot.
+            # Quote amount that buys ~target_base ZRAX at spot.
             amount_in = max(
                 1,
                 math.ceil(
@@ -788,7 +788,7 @@ bot = AITradingBot(nusa_client)
 trading_loop = TradingLoop(bot)
 
 if FastAPI is not None:
-    app = FastAPI(title="NUSA AI Trading", version="0.3.0")
+    app = FastAPI(title="ZRAX AI Trading", version="0.3.0")
     app.add_middleware(ApiKeyAuthMiddleware, api_key_env="L3_API_KEY")
     app.add_middleware(MaxBodySizeMiddleware, max_bytes=MAX_BODY_BYTES)
 

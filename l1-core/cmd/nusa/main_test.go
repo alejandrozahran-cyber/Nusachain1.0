@@ -74,7 +74,7 @@ func TestRequireEventAuth(t *testing.T) {
 		{"no token", nil, http.StatusUnauthorized},
 		{"wrong token", map[string]string{"Authorization": "Bearer nope"}, http.StatusUnauthorized},
 		{"bearer ok", map[string]string{"Authorization": "Bearer s3cret-token"}, http.StatusOK},
-		{"header ok", map[string]string{"X-Nusa-Event-Token": "s3cret-token"}, http.StatusOK},
+		{"header ok", map[string]string{"X-Zarax-Event-Token": "s3cret-token"}, http.StatusOK},
 	}
 	for _, tc := range cases {
 		req := httptest.NewRequest(http.MethodPost, "/v1/events/block_produced", nil)

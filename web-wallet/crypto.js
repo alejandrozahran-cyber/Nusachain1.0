@@ -1,4 +1,4 @@
-// Nusa Chain Zero-Dependency Browser & Node Cryptographic Module
+// Zarax Zero-Dependency Browser & Node Cryptographic Module
 //
 // Mirrors src/core/nusa_tx.rs, src/core/auth.rs, and wallet-app/lib.mjs:
 //   - BLAKE3 unkeyed 256-bit hash -> Bech32 "nusa1..." address derivation

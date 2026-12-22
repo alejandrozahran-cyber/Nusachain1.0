@@ -4,7 +4,7 @@
 
 ## 🎯 Overview
 
-NUSA Blockchain sekarang mendukung parallel execution dengan BlockSTM untuk meningkatkan throughput dan performance. Implementasi ini memungkinkan eksekusi transaksi secara paralel dengan deteksi konflik otomatis.
+ZRAX Blockchain sekarang mendukung parallel execution dengan BlockSTM untuk meningkatkan throughput dan performance. Implementasi ini memungkinkan eksekusi transaksi secara paralel dengan deteksi konflik otomatis.
 
 ## 🚀 Features
 

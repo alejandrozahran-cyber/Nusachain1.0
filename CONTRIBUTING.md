@@ -1,4 +1,4 @@
-# Contributing to NUSA Chain
+# Contributing to Zarax
 
 Thank you for contributing!  🎉
 

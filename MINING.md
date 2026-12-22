@@ -1,23 +1,23 @@
-> **SUPERSEDED (20 Dec 2026):** The claims below do not reflect the current code and must not be quoted as current state (this includes any production-ready/mainnet, high-TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, mining-pool, or quantum-resistant end-to-end claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only. **Batch 71 (22 Dec 2026): PoW mining is DISABLED fail-closed by Founder decision — BFT validators are the only emission path (5 NUSA, halving every 1,600,000 blocks, 12s); `MINING_MODE=true` refuses node startup. Nothing below can be run.** See `TOKENOMICS.md`.
+> **SUPERSEDED (20 Dec 2026):** The claims below do not reflect the current code and must not be quoted as current state (this includes any production-ready/mainnet, high-TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, mining-pool, or quantum-resistant end-to-end claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only. **Batch 71 (22 Dec 2026): PoW mining is DISABLED fail-closed by Founder decision — BFT validators are the only emission path (5 ZRAX, halving every 1,600,000 blocks, 12s); `MINING_MODE=true` refuses node startup. Nothing below can be run.** See `TOKENOMICS.md`.
 
-# ⛏️ NUSA CHAIN - MINING GUIDE
+# ⛏️ ZRAX CHAIN - MINING GUIDE
 
 ## 🚀 Open Source, Decentralized, Mineable!
 
-NUSA Chain sekarang **bisa ditambang kayak Bitcoin**! Zero modal needed - siapa aja bisa jalanin node dan mine NUSA!
+Zarax sekarang **bisa ditambang kayak Bitcoin**! Zero modal needed - siapa aja bisa jalanin node dan mine ZRAX!
 
 ---
 
 ## 💎 MINING ECONOMICS
 
 ### Block Reward
-- **Initial Reward:** 50 NUSA per block
+- **Initial Reward:** 50 ZRAX per block
 - **Block Time:** ~2 minutes (target)
 - **Halving:** Every 190,000 blocks (~264 hari @120s design / ~26,4 hari @12s code default (batch 26 correction))
 - **Halving Schedule:**
-  - Block 1-190,000: 50 NUSA
-  - Block 190,001-380,000: 25 NUSA
-  - Block 380,001-570,000: 12.5 NUSA
+  - Block 1-190,000: 50 ZRAX
+  - Block 190,001-380,000: 25 ZRAX
+  - Block 380,001-570,000: 12.5 ZRAX
   - ... (continues until max supply)
 
 ### Difficulty Adjustment
@@ -26,7 +26,7 @@ NUSA Chain sekarang **bisa ditambang kayak Bitcoin**! Zero modal needed - siapa 
 - **Algorithm:** Dynamic adjustment based on network hashrate
 
 ### Total Supply (with Mining)
-- **Max Supply:** 19,000,000 NUSA
+- **Max Supply:** 19,000,000 ZRAX
 - **Mining Period:** emission ends at height 836,000 — ~3.2 years @120s design / ~116 days @12s code default (batch 26 correction; NOT ~30 years)
 - **After Mining:** Transaction fees only
 
@@ -52,7 +52,7 @@ MINER_ADDRESS=your_nusa_address_here \
 
 **Environment Variables:**
 - `MINING_MODE=true` - Enable mining
-- `MINER_ADDRESS` - Your NUSA address (get reward here)
+- `MINER_ADDRESS` - Your ZRAX address (get reward here)
 - `MINING_THREADS=4` - Number of CPU threads (default: all cores)
 
 ### 2. Docker Mining
@@ -101,23 +101,23 @@ cargo run --bin nusa-pool-server
 - **RAM:** 2GB
 - **Disk:** 20GB SSD
 - **Network:** 1 Mbps
-- **Expected:** 0.5-1 block/day (~25-50 NUSA/day awal)
+- **Expected:** 0.5-1 block/day (~25-50 ZRAX/day awal)
 
 ### Recommended (Competitive)
 - **CPU:** 8+ cores (AMD Ryzen 7 / Intel i7)
 - **RAM:** 8GB
 - **Disk:** 100GB NVMe SSD
 - **Network:** 10 Mbps
-- **Expected:** 10-20 blocks/day (~500-1000 NUSA/day awal)
+- **Expected:** 10-20 blocks/day (~500-1000 ZRAX/day awal)
 
 ### Pro Mining Rig
 - **CPU:** 32+ cores (AMD Threadripper / Xeon)
 - **RAM:** 32GB
 - **Disk:** 500GB NVMe RAID
 - **Network:** 100 Mbps
-- **Expected:** 100+ blocks/day (~5000+ NUSA/day awal)
+- **Expected:** 100+ blocks/day (~5000+ ZRAX/day awal)
 
-**Note:** NUSA mining is CPU-based (SHA-256), no GPU needed!
+**Note:** ZRAX mining is CPU-based (SHA-256), no GPU needed!
 
 ---
 
@@ -129,10 +129,10 @@ cargo run --bin nusa-pool-server
 - Your share: 0.0001%
 - Blocks per day: 720 (1 block/2min)
 - Your blocks/day: ~0.072
-- Revenue: ~3.6 NUSA/day
+- Revenue: ~3.6 ZRAX/day
 
 ### At Different Prices
-| NUSA Price | Daily Revenue | Monthly Revenue | Hardware ROI |
+| ZRAX Price | Daily Revenue | Monthly Revenue | Hardware ROI |
 |------------|---------------|-----------------|--------------|
 | $0.10 | $0.36 | $10.80 | 46 months |
 | $1.00 | $3.60 | $108 | 4.6 months |
@@ -202,12 +202,12 @@ DATA_DIR=/mnt/ramdisk/nusa ./nusa-node
 1. **pool.nusa.network** (0% fee, beta)
    - URL: `http://pool.nusa.network:3333`
    - Payout: Every 10 blocks
-   - Min withdrawal: 1 NUSA
+   - Min withdrawal: 1 ZRAX
 
 2. **Community Pool** (2% fee)
    - URL: `http://community.nusa.io:3333`
    - Payout: Daily
-   - Min withdrawal: 5 NUSA
+   - Min withdrawal: 5 ZRAX
 
 ### Run Your Own Pool
 ```bash
@@ -220,7 +220,7 @@ listen = "0.0.0.0:3333"
 pool_address = "your_pool_address"
 fee_percent = 2
 payout_interval = 100  # blocks
-min_payout = 1  # NUSA
+min_payout = 1  # ZRAX
 EOF
 
 # Start pool
@@ -228,9 +228,9 @@ nusa-pool --config pool.toml
 ```
 
 **Pool Revenue:**
-- 2% fee on 100 blocks/day = 100 NUSA/day
-- At $1/NUSA = $100/day = $3,000/month
-- At $10/NUSA = $1,000/day = $30,000/month
+- 2% fee on 100 blocks/day = 100 ZRAX/day
+- At $1/ZRAX = $100/day = $3,000/month
+- At $10/ZRAX = $1,000/day = $30,000/month
 
 ---
 
@@ -259,7 +259,7 @@ http://localhost:3001
 # Metrics available:
 - Current hashrate
 - Blocks mined (24h)
-- Mining revenue (NUSA)
+- Mining revenue (ZRAX)
 - Network difficulty
 - Pool shares submitted
 ```
@@ -315,7 +315,7 @@ sudo iptables -A INPUT -p tcp --dport 8545 -m limit --limit 100/s -j ACCEPT
 
 ## 💰 WITHDRAWAL & SELLING
 
-### 1. Move NUSA from Miner to Exchange
+### 1. Move ZRAX from Miner to Exchange
 ```bash
 # Check balance
 curl http://localhost:8545/balance/your_address
@@ -341,7 +341,7 @@ curl http://localhost:8545/balance/your_address
 
 **Keep records:**
 - Date & time of each block mined
-- NUSA price at time of mining
+- ZRAX price at time of mining
 - Total mined value in local currency
 - Sale transactions for capital gains
 
@@ -407,7 +407,7 @@ A: ~100W for typical CPU. At $0.12/kWh = $0.012/hour = $8.64/month
 A: At height 836,000 when the 19M cap is reached (~3.2 years @120s design / ~116 days @12s code default; batch 26 correction). Then validators earn transaction fees only.
 
 **Q: Can I mine multiple coins simultaneously?**
-A: Yes! NUSA uses different algorithm, no conflict with Bitcoin/Ethereum mining.
+A: Yes! ZRAX uses different algorithm, no conflict with Bitcoin/Ethereum mining.
 
 ---
 
@@ -432,7 +432,7 @@ curl -sSL https://get.nusa.network/mine.sh | bash
 
 ---
 
-**Made with ❤️ by NUSA Chain Community**
+**Made with ❤️ by Zarax Community**
 
 Support: mining@nusa.network  
 Docs: https://docs.nusa.network/mining

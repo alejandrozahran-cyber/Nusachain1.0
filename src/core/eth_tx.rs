@@ -470,7 +470,7 @@ mod tests {
             NusaTxV1::bech32_to_eth_address(&tx.to).unwrap(),
             "0x3535353535353535353535353535353535353535"
         );
-        // Same raw signed for chain 1 must be rejected on NusaChain.
+        // Same raw signed for chain 1 must be rejected on Zarax.
         assert!(decode_eth_transfer(&raw, MAINNET_CHAIN_ID)
             .unwrap_err()
             .contains("Invalid chain_id"));

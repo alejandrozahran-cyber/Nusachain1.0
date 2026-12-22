@@ -104,7 +104,7 @@ func (ubi *UBISystem) VerifyIncome(
 		addressDisplay = addressDisplay[:16]
 	}
 
-	fmt.Printf("✅ Income verified: %s (kategori: %s, bonus: +%d NUSA/hari)\n",
+	fmt.Printf("✅ Income verified: %s (kategori: %s, bonus: +%d ZRAX/hari)\n",
 		addressDisplay, category, profile.PriorityBenefit/1e8)
 
 	return nil
@@ -138,7 +138,7 @@ func (ubi *UBISystem) LinkGovernmentProgram(
 	// Recalculate priority benefit
 	profile.PriorityBenefit = ubi.CalculatePriorityBonus(profile)
 
-	fmt.Printf("✅ Government programs linked: PKH=%v, BPJS_KIS=%v (bonus: +%d NUSA)\n",
+	fmt.Printf("✅ Government programs linked: PKH=%v, BPJS_KIS=%v (bonus: +%d ZRAX)\n",
 		pkhRecipient, bpjsKIS, profile.PriorityBenefit/1e8)
 
 	return nil
@@ -156,32 +156,32 @@ func (ubi *UBISystem) CalculatePriorityBonus(profile *HumanProfile) uint64 {
 	// Bonus berdasarkan kategori
 	switch income.IncomeCategory {
 	case "miskin":
-		bonus += 5 * 1e8 // +5 NUSA
+		bonus += 5 * 1e8 // +5 ZRAX
 	case "rentan_miskin":
-		bonus += 3 * 1e8 // +3 NUSA
+		bonus += 3 * 1e8 // +3 ZRAX
 	case "menengah_bawah":
-		bonus += 1 * 1e8 // +1 NUSA
+		bonus += 1 * 1e8 // +1 ZRAX
 	}
 
 	// Bonus program pemerintah
 	if income.PKH_Recipient {
-		bonus += 2 * 1e8 // +2 NUSA (penerima PKH)
+		bonus += 2 * 1e8 // +2 ZRAX (penerima PKH)
 	}
 	if income.BPJS_KIS {
-		bonus += 1 * 1e8 // +1 NUSA (fakir miskin)
+		bonus += 1 * 1e8 // +1 ZRAX (fakir miskin)
 	}
 	if income.BantuanPangan {
-		bonus += 1 * 1e8 // +1 NUSA
+		bonus += 1 * 1e8 // +1 ZRAX
 	}
 
 	// Bonus keluarga besar
 	if income.FamilyMembers >= 5 {
-		bonus += 1 * 1e8 // +1 NUSA (tanggungan banyak)
+		bonus += 1 * 1e8 // +1 ZRAX (tanggungan banyak)
 	}
 
 	// Bonus tidak punya rumah
 	if income.HouseOwnership == "rented" || income.HouseOwnership == "homeless" {
-		bonus += 1 * 1e8 // +1 NUSA
+		bonus += 1 * 1e8 // +1 ZRAX
 	}
 
 	return bonus
@@ -344,7 +344,7 @@ func (ubi *UBISystem) BatchClaimForCommunity(
 	ap.Commission += totalClaimed / 100 // 1% commission
 	ap.LastActive = time.Now()
 
-	fmt.Printf("✅ Batch claim completed: %d claims, total %d NUSA (commission: +%d NUSA)\n",
+	fmt.Printf("✅ Batch claim completed: %d claims, total %d ZRAX (commission: +%d ZRAX)\n",
 		len(results), totalClaimed/1e8, (totalClaimed/100)/1e8)
 
 	return results, nil
@@ -460,7 +460,7 @@ func (ubi *UBISystem) AssignAmbassadorToHuman(
 // PayAmbassadorCommission - Bayar commission untuk ambassador
 func (ubi *UBISystem) PayAmbassadorCommission(
 	ambassadorID string,
-	totalHelped uint64, // Total NUSA yang di-claim oleh warga yang dibantu
+	totalHelped uint64, // Total ZRAX yang di-claim oleh warga yang dibantu
 ) uint64 {
 	ambassador, exists := ubi.Ambassadors[ambassadorID]
 	if !exists {
@@ -473,7 +473,7 @@ func (ubi *UBISystem) PayAmbassadorCommission(
 	ambassador.TotalCommission += commission
 	ambassador.LastActive = time.Now()
 
-	fmt.Printf("💰 Commission paid: %s received %d NUSA (1%% of %d NUSA)\n",
+	fmt.Printf("💰 Commission paid: %s received %d ZRAX (1%% of %d ZRAX)\n",
 		ambassador.Name, commission/1e8, totalHelped/1e8)
 
 	return commission
@@ -573,16 +573,16 @@ func (ubi *UBISystem) ProcessSMSClaim(
 	// No SMS provider is configured in this package; the confirmation
 	// text is built for the caller to deliver, never claimed as sent.
 	smsMessage := fmt.Sprintf(
-		"✅ Claim sukses! %d NUSA masuk ke wallet Anda. "+
-			"Saldo: %d NUSA (~Rp %d). "+
+		"✅ Claim sukses! %d ZRAX masuk ke wallet Anda. "+
+			"Saldo: %d ZRAX (~Rp %d). "+
 			"Tarik tunai: datang ke warung UBI terdekat.",
 		amount/1e8,
 		profile.TotalClaimed/1e8,
-		(profile.TotalClaimed/1e8)*1000, // Asumsi 1 NUSA = Rp 1000
+		(profile.TotalClaimed/1e8)*1000, // Asumsi 1 ZRAX = Rp 1000
 	)
 	_ = smsMessage // caller delivers; no provider configured here
 
-	fmt.Printf("📲 SMS claim: %s claimed %d NUSA (balance: %d NUSA)\n",
+	fmt.Printf("📲 SMS claim: %s claimed %d ZRAX (balance: %d ZRAX)\n",
 		phoneNumber, amount/1e8, profile.TotalClaimed/1e8)
 
 	return amount, txHash, nil

@@ -28,7 +28,7 @@ type StoredFile struct {
 	Replicas    []string // Node addresses storing this file
 	Pinned      bool     // Permanent storage
 	AccessCount uint64
-	StorageCost uint64 // NUSA cost per GB per year
+	StorageCost uint64 // ZRAX cost per GB per year
 }
 
 type StorageNode struct {
@@ -86,7 +86,7 @@ func (ds *DistributedStorage) UploadFile(
 		return "", fmt.Errorf("insufficient storage nodes available")
 	}
 
-	// Calculate storage cost (0.1 NUSA per GB per year)
+	// Calculate storage cost (0.1 ZRAX per GB per year)
 	fileSizeGB := float64(len(content)) / (1024 * 1024 * 1024)
 	storageCost := uint64(fileSizeGB * 0.1 * 1e8) // Convert to smallest unit
 
@@ -115,7 +115,7 @@ func (ds *DistributedStorage) UploadFile(
 		}
 	}
 
-	fmt.Printf("📦 File uploaded: %s (%d bytes) on %d nodes | Cost: %d NUSA/year\n",
+	fmt.Printf("📦 File uploaded: %s (%d bytes) on %d nodes | Cost: %d ZRAX/year\n",
 		cid, len(content), len(selectedNodes), storageCost)
 
 	return cid, nil

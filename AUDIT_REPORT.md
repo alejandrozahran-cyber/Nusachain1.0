@@ -1,6 +1,6 @@
 > **SUPERSEDED (20 Dec 2026):** The claims below do not reflect the current code and must not be quoted as current state (this includes any production-ready/mainnet, high-TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, mining-pool, or quantum-resistant end-to-end claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only.
 
-# 🔍 NUSA CHAIN - COMPREHENSIVE AUDIT REPORT
+# 🔍 ZRAX CHAIN - COMPREHENSIVE AUDIT REPORT
 
 **Date:** 5 Januari 2026  
 **Audited By:** AI Technical Auditor  
@@ -40,12 +40,12 @@
 // src/main.rs lines 48-68
 state.create_account(
     "0xUBI_POOL_000000000000000000000000000000".to_string(),
-    50_000_000_000_000_000, // 50M NUSA ✅
+    50_000_000_000_000_000, // 50M ZRAX ✅
 ).await;
 
 state.create_account(
     "0xUBI_TREASURY_0000000000000000000000000".to_string(),
-    10_000_000_000_000_000, // 10M NUSA ✅
+    10_000_000_000_000_000, // 10M ZRAX ✅
 ).await;
 ```
 
@@ -363,7 +363,7 @@ type UBISystem struct {
    - Recommendation: Integrate Twilio or Vonage
 
 4. **Monitoring Dashboards** - Grafana configured but no custom dashboards
-   - Recommendation: Create NUSA-specific dashboards
+   - Recommendation: Create ZRAX-specific dashboards
 
 ---
 
@@ -419,7 +419,7 @@ type UBISystem struct {
 
 ## ✅ 8. CONCLUSION
 
-### **NUSA Chain is 90% Production Ready!**
+### **Zarax is 90% Production Ready!**
 
 **What Works:**
 - ✅ Full blockchain with consensus
@@ -474,7 +474,7 @@ type UBISystem struct {
 
 ```
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-   NUSA CHAIN - TECHNICAL AUDIT SCORE
+   ZRAX CHAIN - TECHNICAL AUDIT SCORE
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
    Integration:          █████████▌ 95%

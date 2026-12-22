@@ -1,14 +1,14 @@
-# Nusa Chain Cross-Chain EVM Bridge Relayer Kit
+# Zarax Cross-Chain EVM Bridge Relayer Kit
 
-Zero-dependency Node.js (>= 18) relayer service for bridging verified canonical assets (`USDC`, `USDT`, `WETH`) from EVM chains to Nusa Chain.
+Zero-dependency Node.js (>= 18) relayer service for bridging verified canonical assets (`USDC`, `USDT`, `WETH`) from EVM chains to Zarax.
 
 ## Architecture
 
 1. Polls finalized EVM blocks via `eth_blockNumber` + `eth_getLogs` (with `EVM_CONFIRMATIONS` safety lag).
 2. Fetches every block's `stateRoot`/`receiptsRoot` via `eth_getBlockByNumber` and builds a continuous v2 `ExternalHeader` chain (`nusa-ext-header:v2`) from `checkpoint+1` to the event block (empty blocks carry the empty events root), signed by authorized committee Ed25519 keys. The Rust verifier requires this continuity and rejects proofs reaching more than 1024 blocks past the checkpoint — rotate the trusted checkpoint (validators + relayer env) before that; the relayer pauses with the candidate height/hash instead of skipping deposits.
 3. Builds the SHA-256 Merkle inclusion proof over asset-bound `ExternalLockEvent` leaves (`nusa-ext-lock:v2`).
-4. Signs both the bridge threshold claim (`nusa-bridge-claim:v3` (binds `from_address`; empty for mint/deposit), chain-qualified `claim_id = {externalChainId}:{txHash}:{logIndex}`) and the Nusa RPC envelope (`x-nusa-*`), submitting to `POST /bridge/deposit`.
-5. On the Nusa Chain side, `Withdraw` (`POST /bridge/withdraw`) is subject to `MAX_DAILY_BRIDGE_OUTFLOW` (default `1,000,000` whole tokens per asset per UTC day) and `MAX_CHECKPOINT_AGE_BLOCKS` (`1024`).
+4. Signs both the bridge threshold claim (`nusa-bridge-claim:v3` (binds `from_address`; empty for mint/deposit), chain-qualified `claim_id = {externalChainId}:{txHash}:{logIndex}`) and the Zarax RPC envelope (`x-nusa-*`), submitting to `POST /bridge/deposit`.
+5. On the Zarax side, `Withdraw` (`POST /bridge/withdraw`) is subject to `MAX_DAILY_BRIDGE_OUTFLOW` (default `1,000,000` whole tokens per asset per UTC day) and `MAX_CHECKPOINT_AGE_BLOCKS` (`1024`).
 
 ## Configuration
 
@@ -19,15 +19,15 @@ Zero-dependency Node.js (>= 18) relayer service for bridging verified canonical 
 | `EVM_BRIDGE_CONTRACTS` | Comma-separated `<0xContract>=<SYMBOL>` pairs (e.g. `0x...=USDC,0x...=WETH`) | *(empty)* |
 | `EVM_CONFIRMATIONS` | Finality lag in EVM blocks before relaying | `6` |
 | `EVM_START_BLOCK` | Starting EVM block height | `1` |
-| `BRIDGE_EXTERNAL_CHAIN_ID` | External chain id matching `BRIDGE_EXTERNAL_CHAIN_ID` on Nusa node | `eth-sepolia` |
+| `BRIDGE_EXTERNAL_CHAIN_ID` | External chain id matching `BRIDGE_EXTERNAL_CHAIN_ID` on Zarax node | `eth-sepolia` |
 | `BRIDGE_EXTERNAL_CHECKPOINT_HASH` | Trusted checkpoint header hash (`0x...`) | *(sha256 genesis)* |
 | `BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT` | Trusted checkpoint height; `EVM_START_BLOCK` must be height+1 on first run | `0` |
 | `RELAYER_STATE_PATH` | Atomic restart state (next block, header cache, seen ids, nonce); dry-run never writes it | `relayer-state.json` |
-| `RELAYER_FETCH_TIMEOUT_MS` | EVM/Nusa fetch timeout (1000–60000) | `10000` |
+| `RELAYER_FETCH_TIMEOUT_MS` | EVM/Zarax fetch timeout (1000–60000) | `10000` |
 | `RELAYER_SCAN_WINDOW` | Max blocks scanned per poll (1–1024) | `256` |
-| `NUSA_RPC_URL` | Nusa node RPC URL | `http://127.0.0.1:8545` |
-| `NUSA_CHAIN_ID` | Target Nusa Chain ID | `1313376900` |
-| `RPC_API_KEY` | Optional Nusa node `x-api-key` | *(empty)* |
+| `NUSA_RPC_URL` | Zarax node RPC URL | `http://127.0.0.1:8545` |
+| `NUSA_CHAIN_ID` | Target Zarax ID | `1313376900` |
+| `RPC_API_KEY` | Optional Zarax node `x-api-key` | *(empty)* |
 | `OPERATOR_SEED_HEX` | 32-byte Ed25519 seed of submitting operator (`OPERATOR_ADDRESSES`) | *(required)* |
 | `COMMITTEE_SEEDS_HEX` | Comma-separated 32-byte Ed25519 seeds of the bridge committee (committee-attested bridge, not a trustless light client; seeds currently on one host) | *(required)* |
 | `CLAIM_COSIGNER_SEEDS_HEX` | Optional comma-separated co-signer seeds (defaults to `COMMITTEE_SEEDS_HEX`) | *(committee)* |
@@ -50,4 +50,4 @@ COMMITTEE_SEEDS_HEX=... \
 node bridge-relayer/relayer.mjs
 ```
 
-Set `DRY_RUN=false` only after validating checkpoint height/hash (`BRIDGE_EXTERNAL_*`) on the Nusa validators. An `already processed` claim response is treated as an idempotent skip (crash-safe resubmission), not a fatal error.
+Set `DRY_RUN=false` only after validating checkpoint height/hash (`BRIDGE_EXTERNAL_*`) on the Zarax validators. An `already processed` claim response is treated as an idempotent skip (crash-safe resubmission), not a fatal error.

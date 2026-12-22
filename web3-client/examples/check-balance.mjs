@@ -22,7 +22,7 @@ try {
   ]);
   console.log(`account:  ${toNusaAddress(address)}`);
   console.log(`          ${toEthAddress(address)}`);
-  console.log(`balance:  ${formatNusa(native)} NUSA (${native} native base units, ${wei} wei)`);
+  console.log(`balance:  ${formatNusa(native)} ZRAX (${native} native base units, ${wei} wei)`);
   console.log(`sequence: ${sequence}`);
 } catch (err) {
   console.error(`error: ${err.message}`);

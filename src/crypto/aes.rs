@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn password_roundtrip() {
         let aes = AES256::new("super_secret_password");
-        let plaintext = b"Hello, NUSA Chain!";
+        let plaintext = b"Hello, Zarax!";
         let blob = aes.encrypt(plaintext).unwrap();
         assert_ne!(&blob[HEADER_LEN..], plaintext);
         assert_eq!(aes.decrypt(&blob).unwrap(), plaintext);
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn tampered_ciphertext_and_header_are_rejected() {
         let aes = AES256::from_key([3u8; 32]);
-        let blob = aes.encrypt(b"transfer 10 NUSA").unwrap();
+        let blob = aes.encrypt(b"transfer 10 ZRAX").unwrap();
         // Flip a ciphertext byte.
         let mut bad = blob.clone();
         bad[HEADER_LEN] ^= 0x01;

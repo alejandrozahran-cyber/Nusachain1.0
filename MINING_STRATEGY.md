@@ -1,6 +1,6 @@
-> **SUPERSEDED (20 Dec 2026):** The claims below do not reflect the current code and must not be quoted as current state (this includes any production-ready/mainnet, high-TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, mining-pool, or quantum-resistant end-to-end claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only. **Batch 71 (22 Dec 2026): PoW mining is DISABLED fail-closed by Founder decision — BFT validators are the only emission path (5 NUSA, halving every 1,600,000 blocks, 12s); `MINING_MODE=true` refuses node startup. Nothing below can be run.** See `TOKENOMICS.md`.
+> **SUPERSEDED (20 Dec 2026):** The claims below do not reflect the current code and must not be quoted as current state (this includes any production-ready/mainnet, high-TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, mining-pool, or quantum-resistant end-to-end claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only. **Batch 71 (22 Dec 2026): PoW mining is DISABLED fail-closed by Founder decision — BFT validators are the only emission path (5 ZRAX, halving every 1,600,000 blocks, 12s); `MINING_MODE=true` refuses node startup. Nothing below can be run.** See `TOKENOMICS.md`.
 
-# 🎯 NUSA CHAIN - MINING-BASED BLOCKCHAIN (PERFECT FOR ZERO CAPITAL!)
+# 🎯 ZRAX CHAIN - MINING-BASED BLOCKCHAIN (PERFECT FOR ZERO CAPITAL!)
 
 ## ✅ WHAT CHANGED
 
@@ -53,7 +53,7 @@ Kamu sekarang punya blockchain yang **bisa ditambang kayak Bitcoin** - perfect u
    Hashes computed: 287,451
    Time: 4.2s
    Hashrate: 68,440 H/s
-   💰 Mining reward: 50 NUSA
+   💰 Mining reward: 50 ZRAX
    💸 Sent to: nusa1your_address
 ```
 
@@ -67,9 +67,9 @@ Kamu sekarang punya blockchain yang **bisa ditambang kayak Bitcoin** - perfect u
 - Share-based accounting
 
 **Pool Revenue Example:**
-- 100 blocks/day × 50 NUSA = 5,000 NUSA/day
-- Pool fee (2%) = 100 NUSA/day
-- If NUSA = $1 → $100/day = $3,000/month passive income!
+- 100 blocks/day × 50 ZRAX = 5,000 ZRAX/day
+- Pool fee (2%) = 100 ZRAX/day
+- If ZRAX = $1 → $100/day = $3,000/month passive income!
 
 ### 3. Block Structure Updates
 **File:** `src/core/block.rs`
@@ -98,39 +98,39 @@ Kamu sekarang punya blockchain yang **bisa ditambang kayak Bitcoin** - perfect u
 ## 💰 ECONOMICS
 
 ### Token Supply
-- **Max Supply:** 19,000,000 NUSA
-- **Initial Block Reward:** 50 NUSA
+- **Max Supply:** 19,000,000 ZRAX
+- **Initial Block Reward:** 50 ZRAX
 - **Block Time:** ~2 minutes
 - **Blocks/Day:** 720
-- **Daily Emission:** 36,000 NUSA initially
+- **Daily Emission:** 36,000 ZRAX initially
 
 ### Halving Schedule
 | Blocks | Reward | Duration | Total Mined |
 |--------|--------|----------|-------------|
-| 1 - 190K | 50 NUSA | ~264 days @120s design / ~26.4 days @12s code default (batch 26 correction) | 9.5M NUSA |
-| 190K - 380K | 25 NUSA | ~264 days @120s design / ~26.4 days @12s code default (batch 26 correction) | 14.25M NUSA |
-| 380K - 570K | 12.5 NUSA | ~264 days @120s design / ~26.4 days @12s code default (batch 26 correction) | 16.625M NUSA |
+| 1 - 190K | 50 ZRAX | ~264 days @120s design / ~26.4 days @12s code default (batch 26 correction) | 9.5M ZRAX |
+| 190K - 380K | 25 ZRAX | ~264 days @120s design / ~26.4 days @12s code default (batch 26 correction) | 14.25M ZRAX |
+| 380K - 570K | 12.5 ZRAX | ~264 days @120s design / ~26.4 days @12s code default (batch 26 correction) | 16.625M ZRAX |
 | ... | ... | ... | ... |
-| 760,001–836,000 (cap truncates era 4) | 3.125 NUSA | ~76,000 blocks | 18.05M block rewards + 950k dev = 19M cap |
+| 760,001–836,000 (cap truncates era 4) | 3.125 ZRAX | ~76,000 blocks | 18.05M block rewards + 950k dev = 19M cap |
 
 ### Value Projection
-**Scenario 1: NUSA = $0.10**
-- Daily revenue (1% network): ~3.6 NUSA = $0.36
+**Scenario 1: ZRAX = $0.10**
+- Daily revenue (1% network): ~3.6 ZRAX = $0.36
 - Monthly: $10.80
 - Yearly: $129.60
 
-**Scenario 2: NUSA = $1**
-- Daily revenue (1% network): ~3.6 NUSA = $3.60
+**Scenario 2: ZRAX = $1**
+- Daily revenue (1% network): ~3.6 ZRAX = $3.60
 - Monthly: $108
 - Yearly: $1,296
 
-**Scenario 3: NUSA = $10**
-- Daily revenue (1% network): ~3.6 NUSA = $36
+**Scenario 3: ZRAX = $10**
+- Daily revenue (1% network): ~3.6 ZRAX = $36
 - Monthly: $1,080
 - Yearly: $12,960
 
-**Scenario 4: NUSA = $100 (if successful)**
-- Daily revenue (1% network): ~3.6 NUSA = $360
+**Scenario 4: ZRAX = $100 (if successful)**
+- Daily revenue (1% network): ~3.6 ZRAX = $360
 - Monthly: $10,800
 - Yearly: $129,600
 
@@ -168,7 +168,7 @@ docker run -e MINING_MODE=true \
 ### Early Miner Advantage
 **First 1,000 miners:**
 - Low difficulty (4-6 leading zeros)
-- High block reward (50 NUSA)
+- High block reward (50 ZRAX)
 - 2x bonus for first month
 - "Genesis Miner" NFT badge
 
@@ -177,7 +177,7 @@ docker run -e MINING_MODE=true \
 - Network: 100 miners initially
 - Your share: ~1%
 - Blocks/day: ~7
-- Revenue: ~350 NUSA/day
+- Revenue: ~350 ZRAX/day
 
 **ROI:** INFINITE (no capital invested!)
 
@@ -360,14 +360,14 @@ docker run -e MINING_MODE=true \
 ## 📞 MARKETING COPY
 
 ### Reddit Post Title:
-**"[ANN] NUSA Chain - Mineable blockchain with 19M supply - Fair launch, no presale, just mine!"**
+**"[ANN] Zarax - Mineable blockchain with 19M supply - Fair launch, no presale, just mine!"**
 
 ### Tweet:
-**"⛏️ NUSA Chain is LIVE!**
+**"⛏️ Zarax is LIVE!**
 
 **✅ Mineable like Bitcoin**
 **✅ 19M max supply**
-**✅ 50 NUSA/block (halving every 190K)**
+**✅ 50 ZRAX/block (halving every 190K)**
 **✅ Fair launch - no presale**
 **✅ Open source**
 
@@ -382,7 +382,7 @@ docker run -e MINING_MODE=true \
 
 1. The problem with ICOs/presales
 2. Bitcoin's fair launch model
-3. Why NUSA brings this back
+3. Why ZRAX brings this back
 4. How to start mining
 5. Economic model explained
 6. Vision for the future

@@ -44,7 +44,7 @@ class FakeBot:
     def effective_max_trade_amount(self):
         return 500_000
 
-    def execute_trade(self, mode="dex", token_in="NUSA", amount_in=0, dry_run=None):
+    def execute_trade(self, mode="dex", token_in="ZRAX", amount_in=0, dry_run=None):
         self.trades.append(
             {"mode": mode, "token_in": token_in, "amount_in": amount_in,
              "dry_run": dry_run}
@@ -52,11 +52,11 @@ class FakeBot:
         # Receipt shape mirrors AITradingBot.execute_trade records:
         # dry-run carries no amount_out (simulated fill), live
         # carries token_out + amount_out from the DEX receipt.
-        token_out = "NUSA" if token_in == "USDC" else "USDC"
+        token_out = "ZRAX" if token_in == "USDC" else "USDC"
         if dry_run:
             return {"dry_run": True, "token_in": token_in,
                     "token_out": token_out, "receipt": {"dry_run": True}}
-        amount_out = 400_000 if token_out == "NUSA" else 900_000
+        amount_out = 400_000 if token_out == "ZRAX" else 900_000
         return {"dry_run": False, "token_in": token_in,
                 "token_out": token_out, "amount_out": str(amount_out),
                 "receipt": {"success": True, "token_out": token_out,
@@ -139,7 +139,7 @@ class TestTradingLoop(unittest.TestCase):
         bot.signal = "HOLD"
         # price 0 is treated as missing for PnL; use a tiny positive price
         # with a large position instead.
-        loop.position_amount = 10**12  # 1 NUSA
+        loop.position_amount = 10**12  # 1 ZRAX
         loop.position_entry_price = 2.0
         bot.price = 1.0  # unrealized -1.0 quote > 0.5 limit
         result = loop.run_once()
@@ -173,7 +173,7 @@ if __name__ == "__main__":
 
 
 class TestTradingDirectionAndReceipt(unittest.TestCase):
-    """Batch 26: BUY spends quote, SELL spends NUSA, position only
+    """Batch 26: BUY spends quote, SELL spends ZRAX, position only
     moves on a confirmed receipt."""
 
     def setUp(self):
@@ -191,13 +191,13 @@ class TestTradingDirectionAndReceipt(unittest.TestCase):
         buy = loop.run_once()
         self.assertEqual(buy["action"], "buy")
         self.assertEqual(bot.trades[0]["token_in"], "USDC")
-        self.assertEqual(buy["token_out"], "NUSA")
+        self.assertEqual(buy["token_out"], "ZRAX")
         self.assertTrue(buy["simulated"])  # dry-run fill
         bot.signal = "SELL"
         bot.price = 3.0
         sell = loop.run_once()
         self.assertEqual(sell["action"], "sell")
-        self.assertEqual(bot.trades[1]["token_in"], "NUSA")
+        self.assertEqual(bot.trades[1]["token_in"], "ZRAX")
         self.assertEqual(sell["token_out"], "USDC")
 
     def test_live_position_grows_by_receipt_amount_out_not_request(self):
@@ -207,7 +207,7 @@ class TestTradingDirectionAndReceipt(unittest.TestCase):
         result = loop.run_once()
         self.assertEqual(result["action"], "buy")
         self.assertFalse(result["simulated"])
-        # FakeBot live receipt amount_out=400_000 NUSA base units.
+        # FakeBot live receipt amount_out=400_000 ZRAX base units.
         self.assertEqual(loop.position_amount, 400_000)
         self.assertEqual(result["amount_out"], 400_000)
 

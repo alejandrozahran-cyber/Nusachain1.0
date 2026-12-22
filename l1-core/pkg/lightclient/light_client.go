@@ -25,7 +25,7 @@ type LightClient struct {
 	SyncedBlock    uint64
 	LastSyncTime   time.Time
 	DataUsage      uint64 // Bytes
-	ConnectedChain string // NUSA, ETH, BTC, etc
+	ConnectedChain string // ZRAX, ETH, BTC, etc
 	Type           ClientType
 }
 

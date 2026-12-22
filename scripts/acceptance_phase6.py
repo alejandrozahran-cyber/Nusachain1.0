@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Phase 6 acceptance: atomic apply crash test, zkVM v2, shielded pool,
-weighted staking, oracle v2 + slash, bridge light client, NUSD token,
+weighted staking, oracle v2 + slash, bridge light client, ZRAXD token,
 lootbox charged, BIP39 wallet. Reuses phase 4 harness. 3 validators,
 separate DBs + a crash-test single node. Local sandbox only."""
 import hashlib, json, os, subprocess, sys, tempfile, time
@@ -11,7 +11,7 @@ from acceptance_phase5 import ed25519_sign, claim_sigs
 ROOT, BIN = h.ROOT, h.BIN
 check, http, signed_op = h.check, h.http, h.signed_op
 ADDR, KEYS = h.ADDR, h.KEYS
-NUSA = 1_000_000_000_000
+ZRAX = 1_000_000_000_000
 
 def sha256_hex(material):
     return "0x" + hashlib.sha256(material.encode()).hexdigest()
@@ -71,15 +71,15 @@ def main():
     # --- Weighted staking setup: 60/20/20 in epoch 0 ---
     for i, amt in ((1, 60), (2, 20), (3, 20)):
         op(ports[i-1], f"val{i}", "/validator/stake",
-           {"validator": ADDR[f"val{i}"], "amount": amt * NUSA}, f"stake val{i} {amt}")
+           {"validator": ADDR[f"val{i}"], "amount": amt * ZRAX}, f"stake val{i} {amt}")
 
     # --- Oracle v2 multi-asset ---
     op(ports[0], "alice", "/oracle/price",
-       {"oracle": ADDR["alice"], "asset": "NUSA", "price_usd": 1.20}, "oracle NUSA alice")
+       {"oracle": ADDR["alice"], "asset": "ZRAX", "price_usd": 1.20}, "oracle ZRAX alice")
     op(ports[1], "bob", "/oracle/price",
-       {"oracle": ADDR["bob"], "asset": "NUSA", "price_usd": 1.30}, "oracle NUSA bob")
+       {"oracle": ADDR["bob"], "asset": "ZRAX", "price_usd": 1.30}, "oracle ZRAX bob")
     op(ports[2], "val3", "/oracle/price",
-       {"oracle": ADDR["val3"], "asset": "NUSA", "price_usd": 1.25}, "oracle NUSA val3 (quorum)")
+       {"oracle": ADDR["val3"], "asset": "ZRAX", "price_usd": 1.25}, "oracle ZRAX val3 (quorum)")
     op(ports[0], "alice", "/oracle/price",
        {"oracle": ADDR["alice"], "asset": "DEMO", "price_usd": 2.0}, "oracle DEMO alice")
     op(ports[1], "bob", "/oracle/price",
@@ -99,12 +99,12 @@ def main():
        {"token_address": "0xTOKEN_DEMO", "from": ADDR["alice"],
         "to": ADDR["bob"], "amount": 2000}, "token/transfer")
     op(ports[2], "alice", "/lending/pool/create",
-       {"asset": "NUSA", "collateral_factor": 0.75}, "lending/pool/create")
+       {"asset": "ZRAX", "collateral_factor": 0.75}, "lending/pool/create")
     op(ports[0], "alice", "/lending/supply",
-       {"user": ADDR["alice"], "asset": "NUSA", "amount": str(2 * NUSA)}, "lending/supply")
+       {"user": ADDR["alice"], "asset": "ZRAX", "amount": str(2 * ZRAX)}, "lending/supply")
     # DEMO units are raw; valuation = amount/1e12 * $2. Deposit 1e12 DEMO
     # units is impossible (supply 5000) — instead verify missing-price
-    # failure path + NUSA collateral borrow still oracle-priced, and
+    # failure path + ZRAX collateral borrow still oracle-priced, and
     # token-collateral deposit debits DEMO.
     op(ports[2], "alice", "/lending/pool/create",
        {"asset": "DEMO", "collateral_factor": 0.75}, "lending/pool/create DEMO")
@@ -117,18 +117,18 @@ def main():
     check("bob DEMO debited 1000 by collateral deposit",
           "1000" in json.dumps(bob_demo_after), f"{bob_demo_before} -> {bob_demo_after}")
     op(ports[1], "bob", "/lending/collateral/deposit",
-       {"user": ADDR["bob"], "asset": "NUSA", "amount": str(2 * NUSA)},
-       "lending collateral NUSA")
+       {"user": ADDR["bob"], "asset": "ZRAX", "amount": str(2 * ZRAX)},
+       "lending collateral ZRAX")
     op(ports[2], "bob", "/lending/borrow",
-       {"user": ADDR["bob"], "asset": "NUSA", "amount": str(NUSA // 2)},
+       {"user": ADDR["bob"], "asset": "ZRAX", "amount": str(ZRAX // 2)},
        "lending borrow oracle-priced")
 
-    # --- Stablecoin: NUSD is a real token ---
+    # --- Stablecoin: ZRAXD is a real token ---
     _, mint, _, _, _ = op(ports[1], "alice", "/stablecoin/mint",
-       {"user": ADDR["alice"], "nusa_amount": str(NUSA)}, "stablecoin/mint")
+       {"user": ADDR["alice"], "nusa_amount": str(ZRAX)}, "stablecoin/mint")
     h.wait_converged(ports, h.latest(ports[1])["height"], timeout=60)
-    nusd = h.token_balance(ports[2], "0xTOKEN_NUSD", ADDR["alice"])
-    check("NUSD token balance visible in TokenRegistry",
+    nusd = h.token_balance(ports[2], "0xTOKEN_ZRAXD", ADDR["alice"])
+    check("ZRAXD token balance visible in TokenRegistry",
           isinstance(nusd, dict) and int(nusd.get("balance") or 0) > 0,
           f"mint={json.dumps(mint)[:160]} nusd={nusd}")
 
@@ -159,11 +159,11 @@ def main():
     op(ports[2], "alice", "/shielded/withdraw", wd,
        f"shielded/withdraw (local prove {prove_ms}ms, proof {wd.get('proof_size')}B)")
     h.wait_converged(ports, h.latest(ports[2])["height"], timeout=60)
-    check("shielded withdraw credited bob exactly 1 NUSA",
-          h.balance(ports[1], ADDR["bob"]) - bob_before == NUSA,
+    check("shielded withdraw credited bob exactly 1 ZRAX",
+          h.balance(ports[1], ADDR["bob"]) - bob_before == ZRAX,
           f"bob {bob_before} -> {h.balance(ports[1], ADDR['bob'])}")
-    check("shielded deposit debited alice exactly 1 NUSA",
-          alice_before - h.balance(ports[0], ADDR["alice"]) >= NUSA,
+    check("shielded deposit debited alice exactly 1 ZRAX",
+          alice_before - h.balance(ports[0], ADDR["alice"]) >= ZRAX,
           f"alice {alice_before} -> {h.balance(ports[0], ADDR['alice'])}")
     dep2 = json.loads(subprocess.run(
         [os.path.join(BIN, "zkvm_prove"), "shielded-deposit",
@@ -202,13 +202,13 @@ def main():
 
     # --- Bridge light client ---
     op(ports[2], "alice", "/bridge/lock",
-       {"tx_id": "p6-bridge-1", "from_chain": "NUSA", "from_address": ADDR["alice"],
+       {"tx_id": "p6-bridge-1", "from_chain": "ZRAX", "from_address": ADDR["alice"],
         "to_chain": "Ethereum", "to_address": ADDR["bob"],
-        "amount": "100000000000", "token": "NUSA"}, "bridge/lock")
+        "amount": "100000000000", "token": "ZRAX"}, "bridge/lock")
     claim = {"claim_id": "p6-claim-1", "recipient": ADDR["bob"],
-             "amount": "100000000000", "source_chain": "NUSA"}
+             "amount": "100000000000", "source_chain": "ZRAX"}
     dummy = {"event_id": "dummy", "recipient": ADDR["alice"],
-             "amount": "1", "source_chain": "NUSA"}
+             "amount": "1", "source_chain": "ZRAX"}
     def leaf(e):
         return sha256_hex(f"nusa-ext-leaf:v1\nnusa-ext-lock:v1:{ext_chain}:"
                           f"{e['event_id']}:{e['recipient']}:{e['amount']}:{e['source_chain']}")
@@ -223,12 +223,12 @@ def main():
         header["signatures"].append(s)
     lc = {"headers": [header], "event": claim_event,
           "merkle_proof": [{"hash": leaf(dummy), "side": "right"}], "event_height": 11}
-    sigs = claim_sigs(claim["claim_id"], ADDR["bob"], claim["amount"], "NUSA",
+    sigs = claim_sigs(claim["claim_id"], ADDR["bob"], claim["amount"], "ZRAX",
                       ["alice", "bob"])
     mint_body = {"tx_id": "p6-bridge-1", "to_chain": "Ethereum",
                  "to_address": ADDR["bob"], "amount": claim["amount"],
                  "operator": ADDR["alice"], "claim_id": claim["claim_id"],
-                 "source_chain": "NUSA", "signatures": sigs}
+                 "source_chain": "ZRAX", "signatures": sigs}
     op(ports[0], "alice", "/bridge/mint", mint_body,
        "bridge mint without light-client proof rejected", expect_ok=False)
     bad_lc = json.loads(json.dumps(lc))
@@ -274,8 +274,8 @@ def main():
     code, status, _ = http(ports[0], "GET", "/p2p/status")
     weights = status.get("validator_weights") or {}
     check("epoch weights 60/20/20 exposed",
-          weights.get(ADDR["val1"]) == str(60 * NUSA)
-          and weights.get(ADDR["val2"]) == str(20 * NUSA),
+          weights.get(ADDR["val1"]) == str(60 * ZRAX)
+          and weights.get(ADDR["val2"]) == str(20 * ZRAX),
           str(status)[:300])
     h.wait_converged(ports, h.latest(ports[0])["height"], timeout=60)
     nodes[0].terminate(); nodes[0].wait(timeout=10)
@@ -303,7 +303,7 @@ def main():
 
     # --- Oracle deviation + slash ---
     code, resp, hdrs, raw, signed = signed_op(ports[2], "val3", "/oracle/price",
-        {"oracle": ADDR["val3"], "asset": "NUSA", "price_usd": 2.0,
+        {"oracle": ADDR["val3"], "asset": "ZRAX", "price_usd": 2.0,
          "timestamp": int(time.time())})
     check("deviant oracle submission rejected",
           isinstance(resp, dict) and bool(resp.get("error")),
@@ -325,7 +325,7 @@ def main():
             "evidence": {**evidence, "envelope": envelope}},
            "slash-oracle deviant val3")
         check("oracle slashed 50% stake",
-              slash.get("remaining_stake") == str(10 * NUSA),
+              slash.get("remaining_stake") == str(10 * ZRAX),
               json.dumps(slash)[:220])
 
     # --- Wallet BIP39: create -> import fresh -> same address ---

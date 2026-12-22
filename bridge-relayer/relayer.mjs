@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Nusa Chain Cross-Chain EVM Bridge Relayer (Zero-Dependency Node >= 18 ESM)
+// Zarax Cross-Chain EVM Bridge Relayer (Zero-Dependency Node >= 18 ESM)
 //
 // Polls an EVM JSON-RPC endpoint for finalized Deposit/Lock logs on
 // configured bridge contracts, constructs a committee-signed
 // v2 ExternalHeader chain (with EVM state_root & receipts_root),
 // builds the Merkle inclusion proof + threshold bridge-claim co-signatures,
-// and submits to POST /bridge/deposit on Nusa Chain.
+// and submits to POST /bridge/deposit on Zarax.
 //
 // Safe by default: DRY_RUN=true unless explicitly set DRY_RUN=false.
 
@@ -619,10 +619,10 @@ export async function pollOnce(cfg, state) {
           // Idempotent skip: the claim landed in a previous run
           // (e.g. crash before persisting seen). Not an error and
           // must not wedge the poll loop forever (batch 51).
-          console.log(`[relayer] ${txId} already processed on Nusa; skipping`);
+          console.log(`[relayer] ${txId} already processed on Zarax; skipping`);
           skippedProcessed++;
         } else if (!resp.ok || !resJson?.success) {
-          throw new Error(`Nusa /bridge/deposit failed (${resp.status}): ${errText}`);
+          throw new Error(`Zarax /bridge/deposit failed (${resp.status}): ${errText}`);
         } else {
           console.log(`[relayer] Submitted ${txId} (claim=${resJson.claim_id}, height=${resJson.external_height})`);
         }

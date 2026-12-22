@@ -45,7 +45,7 @@ fn verify_sequential(raw_txs: &[String]) -> Result<Vec<NusaTxV1>, String> {
 
 #[tokio::main]
 async fn main() {
-    println!("=== NUSA Chain High-TPS Benchmark ===");
+    println!("=== Zarax High-TPS Benchmark ===");
     println!("Config: rayon_threads={}", rayon::current_num_threads());
 
     for count in [1_000usize, 2_500usize] {

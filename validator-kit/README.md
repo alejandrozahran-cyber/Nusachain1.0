@@ -1,6 +1,6 @@
-# Nusa Chain External Validator Kit
+# Zarax External Validator Kit
 
-Operator kit for running an external Nusa Chain BFT validator node in production.
+Operator kit for running an external Zarax BFT validator node in production.
 This profile intentionally excludes dev services (`faucet`, `l3-ai`, public Postgres ports, and `TRUSTED_RPC`) and enables permissionless Top-N validator rotation, auto-liveness tracking, P2P Peer Exchange (PEX), sentry isolation, and fast state-sync snapshots.
 
 ## 1. Prerequisites
@@ -63,8 +63,8 @@ For high-value validators, keep your validator off the public P2P mesh:
 
 ## 5. Staking, Top-N Rotation & Unjailing
 
-- Every `EPOCH_BLOCKS` (default `100`), the network selects up to `MAX_ACTIVE_VALIDATORS` (default `50`) non-jailed, non-suspended validators with `stake >= MIN_VALIDATOR_STAKE` (default `1000000000000000` base units = 1000 NUSA; production networks clamp lower values up to the default), ordered by `(stake DESC, address ASC)`. The static `VALIDATORS` set is merged with qualifying stakers and is only replaced once at least 4 stakers qualify and there are at least as many stakers as static validators, so a single staker cannot take over the set. Effective voting weight is capped at 1/3 of total effective weight, so no single validator can finalize alone when the set has more than one member.
-- Consensus minimum block time: `NUSA_MIN_BLOCK_TIME_SECS` (canonical `12`, production floor `12` — batch 71 Founder-locked; env cannot lower it in production). A block timestamp must be at least parent + this value; this bounds emission (era-0 reward 5 NUSA/block, halving every 1,600,000 blocks, BFT validators only — PoW mining disabled, `MINING_MODE` refuses startup). Changing it changes the consensus config hash, so all peers must agree before genesis/public testnet.
+- Every `EPOCH_BLOCKS` (default `100`), the network selects up to `MAX_ACTIVE_VALIDATORS` (default `50`) non-jailed, non-suspended validators with `stake >= MIN_VALIDATOR_STAKE` (default `1000000000000000` base units = 1000 ZRAX; production networks clamp lower values up to the default), ordered by `(stake DESC, address ASC)`. The static `VALIDATORS` set is merged with qualifying stakers and is only replaced once at least 4 stakers qualify and there are at least as many stakers as static validators, so a single staker cannot take over the set. Effective voting weight is capped at 1/3 of total effective weight, so no single validator can finalize alone when the set has more than one member.
+- Consensus minimum block time: `NUSA_MIN_BLOCK_TIME_SECS` (canonical `12`, production floor `12` — batch 71 Founder-locked; env cannot lower it in production). A block timestamp must be at least parent + this value; this bounds emission (era-0 reward 5 ZRAX/block, halving every 1,600,000 blocks, BFT validators only — PoW mining disabled, `MINING_MODE` refuses startup). Changing it changes the consensus config hash, so all peers must agree before genesis/public testnet.
 - Peers exchange a consensus config hash in the P2P hello handshake (epoch, min stake, max validators, min block time, block limits, governance quorum, executor mode, UBI operator-verify, static validator set, chain/genesis). Mismatched peers are rejected at connect time; compare `config_hash` in `GET /p2p/status` when a peer will not connect.
 - Stake using signed `POST /validator/stake` (see `src/bin/sign_module_request.rs` or `wallet-app/`).
 - If your validator misses more than `LIVENESS_MAX_MISSED_PCT` (`50%`) of blocks within `LIVENESS_WINDOW_BLOCKS` (`100`), it is automatically marked `jailed = true` without slashing stake and removed from quorum on the next epoch.

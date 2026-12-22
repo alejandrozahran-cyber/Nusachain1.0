@@ -37,7 +37,7 @@
 //! nothing for apply, crash-safe). Pending module ops/receipts
 //! persist in Postgres and recovered ops are re-gossiped. Validator
 //! set = static VALIDATORS merged with staked >= MIN_VALIDATOR_STAKE
-//! (batch 22 default 1000 NUSA = 1_000_000_000_000_000 units;
+//! (batch 22 default 1000 ZRAX = 1_000_000_000_000_000 units;
 //! static set is only replaced once >= 4 stakers and at least as
 //! many stakers as static validators qualify), suspended excluded,
 //! taking effect at EPOCH_BLOCKS boundaries (default 100).
@@ -117,9 +117,9 @@ pub const SNAPSHOT_CHUNK_BYTES: usize = 512 * 1024;
 pub const MAX_SNAPSHOT_CHUNKS: usize = 64;
 pub const FAST_SYNC_LAG_THRESHOLD: u64 = 50;
 /// Batch 71: canonical block time LOCKED by Founder Zahran
-/// at 12s with the option-A emission retune (5 NUSA reward,
+/// at 12s with the option-A emission retune (5 ZRAX reward,
 /// halving every 1,600,000 blocks; era = 222.2 days). Bounds
-/// emission to <= 7,200 blocks/day (<= 36,000 NUSA/day in
+/// emission to <= 7,200 blocks/day (<= 36,000 ZRAX/day in
 /// era 0) while keeping per-block capacity (2,500 txs) far
 /// above the measured ~149 finalized TPS.
 pub const DEFAULT_MIN_BLOCK_TIME_SECS: i64 = crate::core::state::BLOCK_TIME_SECS;
@@ -131,7 +131,7 @@ pub const DEFAULT_MIN_BLOCK_TIME_SECS: i64 = crate::core::state::BLOCK_TIME_SECS
 /// may override lower, including in tests. Raising it in
 /// production is a config-hash change (all peers agree).
 pub const PRODUCTION_MIN_BLOCK_TIME_FLOOR_SECS: i64 = 12;
-/// Batch 22: default minimum validator stake, 1000 NUSA in base
+/// Batch 22: default minimum validator stake, 1000 ZRAX in base
 /// units (matches validator-kit). Env `MIN_VALIDATOR_STAKE`
 /// overrides in dev; production clamps below-default values up.
 pub const DEFAULT_MIN_VALIDATOR_STAKE: u128 = 1_000_000_000_000_000;
@@ -179,7 +179,7 @@ pub fn resolve_min_block_time_secs(raw: Option<&str>, production: bool) -> i64 {
     }
 }
 
-/// Resolve `MIN_VALIDATOR_STAKE`: default 1000 NUSA; production
+/// Resolve `MIN_VALIDATOR_STAKE`: default 1000 ZRAX; production
 /// clamps below-default values up to the default.
 pub fn resolve_min_validator_stake(raw: Option<&str>, production: bool) -> u128 {
     let v = raw
@@ -408,7 +408,7 @@ pub struct ConsensusConfig {
     pub epoch_blocks: u64,
     /// Phase 5: minimum locked stake (base units) to join the
     /// active set at an epoch boundary. Env MIN_VALIDATOR_STAKE,
-    /// batch-22 default 1000 NUSA (production floor = default).
+    /// batch-22 default 1000 ZRAX (production floor = default).
     pub min_validator_stake: u128,
     /// Batch 22: consensus minimum block time in seconds. A
     /// proposal/block timestamp must be >= parent + this, and an
@@ -666,7 +666,7 @@ impl ConsensusConfig {
             ubi_require_operator_verify
         ));
         // Batch 72: dynamic UBI scheme bound into the hash; a
-        // pre-72 node (fixed 5 NUSA claim) is rejected at
+        // pre-72 node (fixed 5 ZRAX claim) is rejected at
         // handshake instead of paying a different amount.
         material.push_str(&format!(
             "ubi_scheme={}\n",
@@ -734,7 +734,7 @@ impl ConsensusConfig {
         // Batch 71: emission scheme is consensus identity —
         // initial reward, halving interval, era count/final
         // sweep, reward/fee UBI splits and the disabled PoW
-        // miner. A pre-batch-71 peer (50 NUSA / 190k era /
+        // miner. A pre-batch-71 peer (50 ZRAX / 190k era /
         // miner mint path) computes a different hash and is
         // rejected at handshake instead of diverging supply.
         material.push_str(&format!(
@@ -3968,7 +3968,7 @@ pub fn select_top_n_validators(
     // at least as many eligible stakers as (non-excluded) static
     // validators. Below that threshold static + stakers merge
     // (static first, env order; then stakers, stake order), so a
-    // single staker — even at the raised 1000 NUSA minimum — can
+    // single staker — even at the raised 1000 ZRAX minimum — can
     // never discard the static set and finalize alone. With no
     // static set, eligible stakers are the set (dev/bootstrap).
     let static_live: Vec<String> = static_genesis
@@ -4675,7 +4675,7 @@ mod wave2_p0_regression_tests {
         assert_eq!(resolve_min_block_time_secs(Some("junk"), true), 12);
         // A block 1s after its parent is rejected at the default;
         // exactly parent+12 is the earliest valid timestamp, so
-        // era-0 emission is bounded to 5 NUSA per >=12s.
+        // era-0 emission is bounded to 5 ZRAX per >=12s.
         let tip = 1_700_000_000;
         assert!(validate_proposal_timestamp(tip + 1, tip, tip + 1, 12).is_err());
         assert!(validate_proposal_timestamp(tip + 11, tip, tip + 11, 12).is_err());
@@ -4688,7 +4688,7 @@ mod wave2_p0_regression_tests {
     #[test]
     fn batch22_min_validator_stake_default_and_production_floor() {
         assert_eq!(resolve_min_validator_stake(None, false), 1_000_000_000_000_000);
-        // 1 NUSA in production is clamped up to 1000 NUSA.
+        // 1 ZRAX in production is clamped up to 1000 ZRAX.
         assert_eq!(
             resolve_min_validator_stake(Some("1000000000000"), true),
             1_000_000_000_000_000
@@ -4703,7 +4703,7 @@ mod wave2_p0_regression_tests {
             "nusa1static_b".to_string(),
             "nusa1static_c".to_string(),
         ];
-        // Attacker stakes exactly the new minimum (1000 NUSA).
+        // Attacker stakes exactly the new minimum (1000 ZRAX).
         let stakes = vec![stake_row("nusa1attacker", DEFAULT_MIN_VALIDATOR_STAKE)];
         let (set, weights, _) =
             select_top_n_validators(&stakes, &static_set, DEFAULT_MIN_VALIDATOR_STAKE, 50);
@@ -4716,7 +4716,7 @@ mod wave2_p0_regression_tests {
         // though static validators only carry base weight.
         let total: u128 = weights.values().sum();
         assert!(weights["nusa1attacker"] * 3 <= total);
-        // 1 NUSA staker is not even eligible at the new default.
+        // 1 ZRAX staker is not even eligible at the new default.
         let stakes = vec![stake_row("nusa1attacker", 1_000_000_000_000)];
         let (set, _, _) =
             select_top_n_validators(&stakes, &static_set, DEFAULT_MIN_VALIDATOR_STAKE, 50);

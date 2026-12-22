@@ -99,7 +99,7 @@ type VelocityTracker struct {
 
 func NewTokenomicsEngine() *TokenomicsEngine {
 	return &TokenomicsEngine{
-		TotalSupply:       1_000_000_000 * 1e8,  // 1 billion NUSA
+		TotalSupply:       1_000_000_000 * 1e8,  // 1 billion ZRAX
 		CirculatingSupply: 300_000_000 * 1e8,    // 30% initial circulation
 		MaxSupply:         10_000_000_000 * 1e8, // 10 billion cap
 		InitialPrice:      2.5,
@@ -118,10 +118,10 @@ func NewTokenomicsEngine() *TokenomicsEngine {
 
 		VelocityTracker: NewVelocityTracker(),
 
-		UBIPool:            50_000_000 * 1e8,  // 50M NUSA for UBI
-		DailyUBIPerPerson:  10 * 1e8,          // 10 NUSA per verified human
+		UBIPool:            50_000_000 * 1e8,  // 50M ZRAX for UBI
+		DailyUBIPerPerson:  10 * 1e8,          // 10 ZRAX per verified human
 		UBIAllocatedSupply: 500_000_000 * 1e8, // 500M total (5% of max supply)
-		UBIMaxDailyUsers:   100_000,           // Max 100k daily claimers = 1M NUSA/day
+		UBIMaxDailyUsers:   100_000,           // Max 100k daily claimers = 1M ZRAX/day
 
 		Treasury: 100_000_000 * 1e8, // 10% treasury
 	}
@@ -134,7 +134,7 @@ func NewSupplySchedule() *SupplySchedule {
 				Name:          "Genesis Phase",
 				StartBlock:    0,
 				EndBlock:      10_512_000, // ~2 years
-				BlockReward:   10 * 1e8,   // 10 NUSA per block
+				BlockReward:   10 * 1e8,   // 10 ZRAX per block
 				InflationRate: 0.05,
 				Description:   "Initial high rewards for network bootstrapping",
 			},
@@ -142,7 +142,7 @@ func NewSupplySchedule() *SupplySchedule {
 				Name:          "Growth Phase",
 				StartBlock:    10_512_000,
 				EndBlock:      21_024_000, // Years 2-4
-				BlockReward:   5 * 1e8,    // 5 NUSA per block (50% reduction)
+				BlockReward:   5 * 1e8,    // 5 ZRAX per block (50% reduction)
 				InflationRate: 0.03,
 				Description:   "Moderate rewards for sustained growth",
 			},
@@ -150,7 +150,7 @@ func NewSupplySchedule() *SupplySchedule {
 				Name:          "Maturity Phase",
 				StartBlock:    21_024_000,
 				EndBlock:      52_560_000, // Years 4-10
-				BlockReward:   2.5 * 1e8,  // 2.5 NUSA per block
+				BlockReward:   2.5 * 1e8,  // 2.5 ZRAX per block
 				InflationRate: 0.02,
 				Description:   "Low inflation, mature network",
 			},
@@ -158,7 +158,7 @@ func NewSupplySchedule() *SupplySchedule {
 				Name:          "Steady State",
 				StartBlock:    52_560_000,
 				EndBlock:      math.MaxUint64,
-				BlockReward:   1 * 1e8, // 1 NUSA per block
+				BlockReward:   1 * 1e8, // 1 ZRAX per block
 				InflationRate: 0.01,
 				Description:   "Minimal inflation, fee-driven security",
 			},
@@ -172,7 +172,7 @@ func NewStakingPool() *StakingPool {
 	return &StakingPool{
 		TotalStaked:     0,
 		StakingRatio:    0,
-		MinStake:        1000 * 1e8,          // 1000 NUSA minimum
+		MinStake:        1000 * 1e8,          // 1000 ZRAX minimum
 		UnbondingPeriod: 21 * 24 * time.Hour, // 21 days
 
 		BaseAPY:            0.08, // 8% base APY
@@ -277,7 +277,7 @@ func (te *TokenomicsEngine) Stake(validator string, amount uint64) error {
 	// Adjust APY based on staking ratio
 	te.adjustStakingAPY()
 
-	fmt.Printf("🔒 Staked: %d NUSA by %s (total staked: %d, ratio: %.1f%%)\n",
+	fmt.Printf("🔒 Staked: %d ZRAX by %s (total staked: %d, ratio: %.1f%%)\n",
 		amount/1e8, validator, te.StakingPool.TotalStaked/1e8, te.StakingPool.StakingRatio*100)
 
 	return nil
@@ -336,7 +336,7 @@ func (te *TokenomicsEngine) Burn(amount uint64, reason string) {
 	te.TotalBurned += amount
 	te.TotalSupply -= amount
 
-	fmt.Printf("🔥 Burned: %d NUSA (reason: %s) | Total burned: %d\n",
+	fmt.Printf("🔥 Burned: %d ZRAX (reason: %s) | Total burned: %d\n",
 		amount/1e8, reason, te.TotalBurned/1e8)
 }
 

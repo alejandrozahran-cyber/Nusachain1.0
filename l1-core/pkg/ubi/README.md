@@ -1,4 +1,4 @@
-# NUSA Chain - UBI System Implementation
+# Zarax - UBI System Implementation
 
 ## Files
 

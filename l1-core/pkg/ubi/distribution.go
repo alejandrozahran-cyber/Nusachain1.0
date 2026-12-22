@@ -62,9 +62,9 @@ func NewDistributionEngine(ubiSystem *UBISystem) *DistributionEngine {
 		ScheduleInterval: 24 * time.Hour,
 		IsRunning:        false,
 
-		DailyLimit:   1_000_000 * 1e8,   // 1M NUSA/day max
-		MonthlyLimit: 30_000_000 * 1e8,  // 30M NUSA/month max
-		YearlyLimit:  360_000_000 * 1e8, // 360M NUSA/year max
+		DailyLimit:   1_000_000 * 1e8,   // 1M ZRAX/day max
+		MonthlyLimit: 30_000_000 * 1e8,  // 30M ZRAX/month max
+		YearlyLimit:  360_000_000 * 1e8, // 360M ZRAX/year max
 
 		CurrentDayTotal:   0,
 		CurrentMonthTotal: 0,
@@ -238,7 +238,7 @@ func (de *DistributionEngine) ProcessClaim(humanID, address string) (uint64, str
 	monthKey := time.Now().Format("2006-01")
 	de.Stats.ClaimsByMonth[monthKey]++
 
-	fmt.Printf("💰 UBI processed: %d NUSA to %s (day total: %d/%d)\n",
+	fmt.Printf("💰 UBI processed: %d ZRAX to %s (day total: %d/%d)\n",
 		amount/1e8, humanID[:16], de.CurrentDayTotal/1e8, de.DailyLimit/1e8)
 
 	return amount, txHash, nil
@@ -249,7 +249,7 @@ func (de *DistributionEngine) resetDailyCounters() {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
-	fmt.Printf("🔄 Daily reset: distributed %d NUSA today\n", de.CurrentDayTotal/1e8)
+	fmt.Printf("🔄 Daily reset: distributed %d ZRAX today\n", de.CurrentDayTotal/1e8)
 
 	de.CurrentDayTotal = 0
 }
@@ -259,7 +259,7 @@ func (de *DistributionEngine) resetMonthlyCounters() {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
-	fmt.Printf("🔄 Monthly reset: distributed %d NUSA this month\n", de.CurrentMonthTotal/1e8)
+	fmt.Printf("🔄 Monthly reset: distributed %d ZRAX this month\n", de.CurrentMonthTotal/1e8)
 
 	de.CurrentMonthTotal = 0
 }
@@ -287,9 +287,9 @@ func (de *DistributionEngine) checkPoolHealth() {
 	pool := de.UBISystem.UBIPool
 
 	if pool < 5_000_000*1e8 {
-		fmt.Printf("⚠️ UBI pool critically low: %d NUSA remaining\n", pool/1e8)
+		fmt.Printf("⚠️ UBI pool critically low: %d ZRAX remaining\n", pool/1e8)
 	} else if pool < 10_000_000*1e8 {
-		fmt.Printf("⚡ UBI pool low: %d NUSA remaining\n", pool/1e8)
+		fmt.Printf("⚡ UBI pool low: %d ZRAX remaining\n", pool/1e8)
 	}
 }
 
@@ -298,7 +298,7 @@ func (de *DistributionEngine) refillPool() {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
-	fmt.Printf("💵 Refilling UBI pool: +%d NUSA from %s\n",
+	fmt.Printf("💵 Refilling UBI pool: +%d ZRAX from %s\n",
 		de.RefillAmount/1e8, de.RefillSource)
 
 	de.UBISystem.UBIPool += de.RefillAmount
@@ -309,7 +309,7 @@ func (de *DistributionEngine) logPoolStatus() {
 	pool := de.UBISystem.UBIPool
 	percentage := float64(pool) / float64(50_000_000*1e8) * 100
 
-	fmt.Printf("📊 UBI Pool: %d NUSA (%.1f%% of capacity)\n",
+	fmt.Printf("📊 UBI Pool: %d ZRAX (%.1f%% of capacity)\n",
 		pool/1e8, percentage)
 }
 

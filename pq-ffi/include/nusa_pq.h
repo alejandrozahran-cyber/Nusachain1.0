@@ -1,5 +1,5 @@
 /*
- * nusa_pq.h — C ABI for Nusachain1.0 pq-ffi (libnusa_pq).
+ * nusa_pq.h — C ABI for Zarax1.0 pq-ffi (libnusa_pq).
  *
  * Detached signatures: Ed25519, Dilithium2/3/5 and
  * SPHINCS+-SHA2-{128,192,256}{f,s}-simple.

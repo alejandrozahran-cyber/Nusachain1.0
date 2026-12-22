@@ -1098,7 +1098,7 @@ pub fn unsuspend_cooldown_blocks() -> u64 {
 }
 
 /// Minimum locked stake to (re)join the active set / unsuspend.
-/// Env `MIN_VALIDATOR_STAKE`, batch-22 default 1000 NUSA
+/// Env `MIN_VALIDATOR_STAKE`, batch-22 default 1000 ZRAX
 /// (1_000_000_000_000_000 base units, production floor = default)
 /// — same env, default and floor as
 /// `ConsensusConfig::min_validator_stake`
@@ -1580,7 +1580,7 @@ fn normalize_oracle_asset(asset: &str) -> String {
 /// original submission envelope):
 ///
 /// ```json
-/// {"evidence_id":"0x..","oracle":"nusa1..","asset":"NUSA",
+/// {"evidence_id":"0x..","oracle":"nusa1..","asset":"ZRAX",
 ///  "submitted_price_usd":3.0,"median_price_usd":2.0,
 ///  "deviation_pct":50.0,"max_deviation_pct":10.0,
 ///  "observations":2,"timestamp":123,"judged_at":124,
@@ -1601,7 +1601,7 @@ fn normalize_oracle_asset(asset: &str) -> String {
 ///    because the signature covers its hash; a re-serialized body
 ///    object cannot be verified and is rejected.
 /// 3. Body binding: body `oracle` == validator, body `asset`
-///    (normalized, default NUSA) == evidence asset, body
+///    (normalized, default ZRAX) == evidence asset, body
 ///    `price_usd` == evidence submitted price (exact f64 bits),
 ///    and body `timestamp` present and == evidence timestamp
 ///    (a submission that omitted `timestamp` was judged against
@@ -1763,7 +1763,7 @@ async fn verify_oracle_slash_evidence(
         body_json
             .get("asset")
             .and_then(|v| v.as_str())
-            .unwrap_or("NUSA"),
+            .unwrap_or("ZRAX"),
     );
     if body_asset != asset {
         return Err(format!(
@@ -3861,7 +3861,7 @@ mod tests {
         // Original deviant submission: price 3.0 vs median 2.0.
         let submit_body = serde_json::json!({
             "oracle": validator,
-            "asset": "NUSA",
+            "asset": "ZRAX",
             "price_usd": 3.0,
             "timestamp": 1000,
         })
@@ -3877,7 +3877,7 @@ mod tests {
         .into_iter()
         .collect();
         let material = format!(
-            "nusa-oracle-deviation:v1:{}:NUSA:{:016x}:{:016x}:1000",
+            "nusa-oracle-deviation:v1:{}:ZRAX:{:016x}:{:016x}:1000",
             validator,
             3.0f64.to_bits(),
             2.0f64.to_bits()
@@ -3886,7 +3886,7 @@ mod tests {
         let evidence = serde_json::json!({
             "evidence_id": evidence_id,
             "oracle": validator,
-            "asset": "NUSA",
+            "asset": "ZRAX",
             "submitted_price_usd": 3.0,
             "median_price_usd": 2.0,
             "deviation_pct": 50.0,
@@ -3958,7 +3958,7 @@ mod tests {
         let mut tampered = evidence.clone();
         tampered["envelope"]["body"] = serde_json::json!(
             serde_json::json!({
-                "oracle": validator, "asset": "NUSA",
+                "oracle": validator, "asset": "ZRAX",
                 "price_usd": 2.05, "timestamp": 1000,
             })
             .to_string()

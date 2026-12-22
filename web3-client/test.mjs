@@ -28,7 +28,7 @@ assert.equal(formatNusa(1500000000000n), "1.5");
 assert.equal(formatNusa(1000000000000n), "1");
 assert.equal(formatNusa(1n), "0.000000000001");
 assert.equal(formatNusa(0n), "0");
-assert.equal(nativeToWei(1000000000000n), 1000000000000000000n); // 1 NUSA = 10^18 wei
+assert.equal(nativeToWei(1000000000000n), 1000000000000000000n); // 1 ZRAX = 10^18 wei
 assert.equal(weiToNative(1000000000000000000n), 1000000000000n);
 assert.throws(() => weiToNative(999999n), /below native precision/);
 assert.equal(toHexQuantity(0n), "0x0");
@@ -73,7 +73,7 @@ assert.equal(toEthAddress(acct1.nusaAddress), acct1.ethAddress.toLowerCase());
 assert.equal(checksumEthAddress(acct1.ethAddress.toLowerCase()), acct1.ethAddress);
 
 // EIP-155 example: key 0x4646..46, nonce 9, 20 gwei, 21000 gas,
-// to 0x3535..35, value 1 ether (= 1 NUSA = 10^12 native), chain id 1.
+// to 0x3535..35, value 1 ether (= 1 ZRAX = 10^12 native), chain id 1.
 const eip155 = buildEthTransferTx("0x" + "46".repeat(32), {
   to: "0x3535353535353535353535353535353535353535",
   amountNative: 1000000000000n,
@@ -136,11 +136,11 @@ function mockNode(handlers) {
   return { requests, fetchImpl };
 }
 
-const BALANCE_NATIVE = 1500000000000n; // 1.5 NUSA
+const BALANCE_NATIVE = 1500000000000n; // 1.5 ZRAX
 const baseHandlers = {
   eth_chainId: () => toHexQuantity(DEFAULT_CHAIN_ID),
   net_version: () => String(DEFAULT_CHAIN_ID),
-  web3_clientVersion: () => "NusaChain/1.0.0",
+  web3_clientVersion: () => "Zarax/1.0.0",
   net_listening: () => true,
   eth_syncing: () => false,
   eth_accounts: () => [],
@@ -156,7 +156,7 @@ const baseHandlers = {
   eth_getBlockByNumber: () => ({ number: "0x2a", transactions: [] }),
   eth_getBlockByHash: () => null,
   eth_call: () => ({ error: { code: -32000, message:
-    "NusaChain has no EVM: eth_call / contract interactions are not supported, native NUSA transfers only" } }),
+    "Zarax has no EVM: eth_call / contract interactions are not supported, native ZRAX transfers only" } }),
   nusa_getBalance: () => BALANCE_NATIVE.toString(),
   nusa_getSequence: () => "7",
   nusa_getMempoolSize: () => "3",
@@ -173,7 +173,7 @@ const baseHandlers = {
   const client = new NusaClient({ fetchImpl });
   assert.equal(await client.getChainId(), DEFAULT_CHAIN_ID);
   assert.equal(await client.netVersion(), DEFAULT_CHAIN_ID);
-  assert.equal(await client.clientVersion(), "NusaChain/1.0.0");
+  assert.equal(await client.clientVersion(), "Zarax/1.0.0");
   assert.equal(await client.netListening(), true);
   assert.equal(await client.syncing(), false);
   assert.deepEqual(await client.accounts(), []);

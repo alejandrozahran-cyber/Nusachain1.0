@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* https: ws://127.0.0.1:* ws://localhost:* wss:; object-src 'none'; base-uri 'self'; form-action 'none';" />
   <meta name="theme-color" content="#09090B" />
-  <title>NUSA SCAN — Nusa Chain Block Explorer</title>
+  <title>ZRAX SCAN — Zarax Block Explorer</title>
   <link rel="icon" type="image/svg+xml" href="assets/nusa.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -20,11 +20,11 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-left">
-        <button type="button" class="brand" id="brandHomeBtn" aria-label="NUSA SCAN Overview">
-          <img src="assets/nusa.svg" alt="NUSA" class="brand-logo" />
+        <button type="button" class="brand" id="brandHomeBtn" aria-label="ZRAX SCAN Overview">
+          <img src="assets/nusa.svg" alt="ZRAX" class="brand-logo" />
           <div class="brand-text">
-            <span class="brand-title">NUSA SCAN</span>
-            <span class="brand-subtitle">Nusa Chain Explorer</span>
+            <span class="brand-title">ZRAX SCAN</span>
+            <span class="brand-subtitle">Zarax Explorer</span>
           </div>
         </button>
 
@@ -74,8 +74,8 @@
     <section class="hero-search" aria-label="Universal blockchain search">
       <div class="hero-header">
         <div>
-          <p class="eyebrow">NUSA L1 · BFT FINALITY · ZERO-GAS UBI &amp; DEFI</p>
-          <h1>Explore the Nusa Chain Ledger</h1>
+          <p class="eyebrow">ZRAX L1 · BFT FINALITY · ZERO-GAS UBI &amp; DEFI</p>
+          <h1>Explore the Zarax Ledger</h1>
         </div>
         <div class="hero-meta mono" id="heroSyncMeta">Syncing tip…</div>
       </div>
@@ -142,7 +142,7 @@
             <span class="kpi-label">Circulating / Max Supply</span>
             <span class="pill pill-chrome mono" id="kpiMintedPct">—%</span>
           </div>
-          <div class="kpi-value mono skeleton" id="kpiSupply">— / 19M NUSA</div>
+          <div class="kpi-value mono skeleton" id="kpiSupply">— / 19M ZRAX</div>
           <div class="progress-track" aria-label="Minted supply progress">
             <div class="progress-fill progress-rose-emerald" id="supplyProgressBar"></div>
           </div>
@@ -159,7 +159,7 @@
             <span class="kpi-label">UBI Pool &amp; Validators</span>
             <span class="pill pill-cyan mono" id="kpiValidatorCount">— Active</span>
           </div>
-          <div class="kpi-value mono skeleton" id="kpiUbiBalance">— NUSA</div>
+          <div class="kpi-value mono skeleton" id="kpiUbiBalance">— ZRAX</div>
           <div class="kpi-sub">
             <span>Account: <code class="clickable-inline" id="kpiUbiPoolAddr">system:ubi-pool</code></span>
             <span class="sep">·</span>
@@ -276,7 +276,7 @@
             <button type="button" class="filter-chip" data-tx-filter="ubi">UBI Claim</button>
             <button type="button" class="filter-chip" data-tx-filter="dex">DEX Swap</button>
             <button type="button" class="filter-chip" data-tx-filter="stake">Stake</button>
-            <button type="button" class="filter-chip" data-tx-filter="nusd">NUSD Mint</button>
+            <button type="button" class="filter-chip" data-tx-filter="nusd">ZRAXD Mint</button>
             <button type="button" class="filter-chip" data-tx-filter="wasm">Wasm Deploy</button>
           </div>
         </div>
@@ -358,13 +358,13 @@
         <article class="glass-card">
           <div class="section-header">
             <div>
-              <h2>NUSA Supply &amp; Deflation Model</h2>
-              <p class="section-sub">Fixed 19,000,000 NUSA hard cap · 12 decimals (10^12 base units)</p>
+              <h2>ZRAX Supply &amp; Deflation Model</h2>
+              <p class="section-sub">Fixed 19,000,000 ZRAX hard cap · 12 decimals (10^12 base units)</p>
             </div>
             <span class="pill pill-emerald" id="tokDeflationBadge">Mode deflasi: —</span>
           </div>
           <dl class="metric-list" id="tokenomicsSupplyList">
-            <div class="metric-row"><dt>Max Supply</dt><dd class="mono" id="tokMaxSupply">19,000,000 NUSA</dd></div>
+            <div class="metric-row"><dt>Max Supply</dt><dd class="mono" id="tokMaxSupply">19,000,000 ZRAX</dd></div>
             <div class="metric-row"><dt>Total Minted</dt><dd class="mono" id="tokTotalMinted">—</dd></div>
             <div class="metric-row"><dt>Total Burned (Permanent)</dt><dd class="mono" id="tokTotalBurned">—</dd></div>
             <div class="metric-row"><dt>Total Supply (Minted − Burned)</dt><dd class="mono" id="tokTotalSupply">—</dd></div>
@@ -380,7 +380,7 @@
             <div class="section-header">
               <div>
                 <h2>Genesis Dev Fund Vesting</h2>
-                <p class="section-sub">Dev 2,000,000 + Founder 1,000,000 NUSA genesis · 6-mo cliff + 24 monthly releases · multisig release</p>
+                <p class="section-sub">Dev 2,000,000 + Founder 1,000,000 ZRAX genesis · 6-mo cliff + 24 monthly releases · multisig release</p>
               </div>
               <button type="button" class="btn-ghost-sm mono" id="inspectDevFundBtn">system:dev-fund</button>
             </div>
@@ -438,7 +438,7 @@
         <div class="section-header">
           <div>
             <h2>Deterministic Emission &amp; Halving Schedule</h2>
-            <p class="section-sub">BFT validators only (PoW mining disabled) · 5 NUSA halving every 1,600,000 blocks @12s · 98% Block Proposer / 2% UBI Pool · Emission totals exactly 16,000,000 NUSA under the 19,000,000 cap</p>
+            <p class="section-sub">BFT validators only (PoW mining disabled) · 5 ZRAX halving every 1,600,000 blocks @12s · 98% Block Proposer / 2% UBI Pool · Emission totals exactly 16,000,000 ZRAX under the 19,000,000 cap</p>
           </div>
           <span class="pill pill-rose mono" id="tokCurrentEpochPill">Epoch —</span>
         </div>
@@ -463,7 +463,7 @@
 
   <footer class="footer">
     <div class="footer-inner">
-      <span>NUSA SCAN · Read-only stateless Explorer over Nusa Chain L1 RPC</span>
+      <span>ZRAX SCAN · Read-only stateless Explorer over Zarax L1 RPC</span>
       <span class="mono" id="footerEndpointDisplay">API: auto</span>
     </div>
   </footer>

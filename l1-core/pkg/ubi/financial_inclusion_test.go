@@ -49,14 +49,14 @@ func TestIncomeVerification(t *testing.T) {
 		t.Errorf("Expected category 'miskin', got '%s'", profile.IncomeVerification.IncomeCategory)
 	}
 
-	// Priority bonus untuk miskin: +5 NUSA (kategori) +1 (keluarga besar) +1 (ngontrak) = +7 NUSA
+	// Priority bonus untuk miskin: +5 ZRAX (kategori) +1 (keluarga besar) +1 (ngontrak) = +7 ZRAX
 	expectedBonus := uint64(7 * 1e8)
 	if profile.PriorityBenefit != expectedBonus {
-		t.Errorf("Expected bonus %d NUSA, got %d NUSA",
+		t.Errorf("Expected bonus %d ZRAX, got %d ZRAX",
 			expectedBonus/1e8, profile.PriorityBenefit/1e8)
 	}
 
-	t.Logf("✅ Income verified: kategori miskin, bonus +%d NUSA", profile.PriorityBenefit/1e8)
+	t.Logf("✅ Income verified: kategori miskin, bonus +%d ZRAX", profile.PriorityBenefit/1e8)
 
 	// Test 2: Link dengan program pemerintah (PKH + BPJS KIS)
 	err = ubi.LinkGovernmentProgram(
@@ -71,14 +71,14 @@ func TestIncomeVerification(t *testing.T) {
 		t.Fatalf("Government program link failed: %v", err)
 	}
 
-	// Bonus update: +5 (miskin) +2 (PKH) +1 (BPJS KIS) +1 (bantuan pangan) +1 (keluarga besar) +1 (ngontrak) = +11 NUSA
+	// Bonus update: +5 (miskin) +2 (PKH) +1 (BPJS KIS) +1 (bantuan pangan) +1 (keluarga besar) +1 (ngontrak) = +11 ZRAX
 	expectedBonus = uint64(11 * 1e8)
 	if profile.PriorityBenefit != expectedBonus {
-		t.Errorf("Expected bonus %d NUSA, got %d NUSA",
+		t.Errorf("Expected bonus %d ZRAX, got %d ZRAX",
 			expectedBonus/1e8, profile.PriorityBenefit/1e8)
 	}
 
-	t.Logf("✅ Government programs linked: PKH + BPJS KIS, total bonus +%d NUSA", profile.PriorityBenefit/1e8)
+	t.Logf("✅ Government programs linked: PKH + BPJS KIS, total bonus +%d ZRAX", profile.PriorityBenefit/1e8)
 
 	// Test 3: Claim dengan priority bonus
 	amount, _, err := ubi.ClaimDailyUBI(profile.ID, profile.Address)
@@ -86,13 +86,13 @@ func TestIncomeVerification(t *testing.T) {
 		t.Fatalf("Claim failed: %v", err)
 	}
 
-	// Expected: 5 NUSA (tier 1) + 11 NUSA (priority bonus) = 16 NUSA minimum
+	// Expected: 5 ZRAX (tier 1) + 11 ZRAX (priority bonus) = 16 ZRAX minimum
 	minExpected := uint64(16 * 1e8)
 	if amount < minExpected {
-		t.Errorf("Expected at least %d NUSA, got %d NUSA", minExpected/1e8, amount/1e8)
+		t.Errorf("Expected at least %d ZRAX, got %d ZRAX", minExpected/1e8, amount/1e8)
 	}
 
-	t.Logf("✅ Priority UBI claimed: %d NUSA (base + bonus + streak)", amount/1e8)
+	t.Logf("✅ Priority UBI claimed: %d ZRAX (base + bonus + streak)", amount/1e8)
 
 	// Test 4: Block high income (> Rp 10jt)
 	profile2, err := ubi.RegisterHuman(
@@ -229,7 +229,7 @@ func TestCommunityAccessPoint(t *testing.T) {
 		t.Errorf("Expected commission %d, got %d", expectedCommission, ap.Commission)
 	}
 
-	t.Logf("✅ Batch claim: %d claims, total %d NUSA, commission +%d NUSA",
+	t.Logf("✅ Batch claim: %d claims, total %d ZRAX, commission +%d ZRAX",
 		successCount, totalAmount/1e8, ap.Commission/1e8)
 }
 
@@ -301,15 +301,15 @@ func TestCommunityAmbassador(t *testing.T) {
 	t.Logf("✅ Ambassador assigned to warga")
 
 	// Test 4: Pay commission
-	totalHelped := uint64(100 * 1e8) // 100 NUSA claimed by warga
+	totalHelped := uint64(100 * 1e8) // 100 ZRAX claimed by warga
 	commission := ubi.PayAmbassadorCommission(ambassador.ID, totalHelped)
 
-	expectedCommission := uint64(1 * 1e8) // 1% of 100 = 1 NUSA
+	expectedCommission := uint64(1 * 1e8) // 1% of 100 = 1 ZRAX
 	if commission != expectedCommission {
 		t.Errorf("Expected commission %d, got %d", expectedCommission, commission)
 	}
 
-	t.Logf("✅ Commission paid: %d NUSA (1%% of %d NUSA)", commission/1e8, totalHelped/1e8)
+	t.Logf("✅ Commission paid: %d ZRAX (1%% of %d ZRAX)", commission/1e8, totalHelped/1e8)
 }
 
 // Test SMS claims untuk feature phones
@@ -359,7 +359,7 @@ func TestSMSClaim(t *testing.T) {
 		t.Error("TxHash should not be empty")
 	}
 
-	t.Logf("✅ SMS claim successful: %d NUSA (tx: %s)", amount/1e8, txHash[:16])
+	t.Logf("✅ SMS claim successful: %d ZRAX (tx: %s)", amount/1e8, txHash[:16])
 
 	// Test 3: Duplicate claim same day (should fail)
 	_, _, err = ubi.ProcessSMSClaim("081234567890", profile.ID, "1234")
@@ -387,7 +387,7 @@ func TestSMSClaim(t *testing.T) {
 		t.Errorf("Expected balance %d, got %d", profile.TotalClaimed, balance)
 	}
 
-	t.Logf("✅ SMS balance check: %d NUSA", balance/1e8)
+	t.Logf("✅ SMS balance check: %d ZRAX", balance/1e8)
 }
 
 // Test complete flow: Masyarakat miskin tanpa HP
@@ -460,7 +460,7 @@ func TestCompleteFlowPoorWithoutPhone(t *testing.T) {
 
 	// Step 5: Link dengan PKH (Bu Siti penerima PKH)
 	ubi.LinkGovernmentProgram(profile.ID, "DTKS001", true, true, true, false)
-	t.Logf("✅ Step 5: Linked to PKH + BPJS KIS (bonus: +%d NUSA)", profile.PriorityBenefit/1e8)
+	t.Logf("✅ Step 5: Linked to PKH + BPJS KIS (bonus: +%d ZRAX)", profile.PriorityBenefit/1e8)
 
 	// Step 6: Assign ambassador
 	ubi.AssignAmbassadorToHuman(ambassador.ID, profile.ID)
@@ -475,7 +475,7 @@ func TestCompleteFlowPoorWithoutPhone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SMS claim day 1 failed: %v", err)
 	}
-	t.Logf("✅ Step 8: Day 1 claim = %d NUSA (base 5 + priority bonus %d)",
+	t.Logf("✅ Step 8: Day 1 claim = %d ZRAX (base 5 + priority bonus %d)",
 		amount1/1e8, profile.PriorityBenefit/1e8)
 
 	// Step 9: Next day claim via warung (Bu Siti datang ke warung)
@@ -489,7 +489,7 @@ func TestCompleteFlowPoorWithoutPhone(t *testing.T) {
 	)
 
 	if len(results) > 0 && results[0].Success {
-		t.Logf("✅ Step 9: Day 2 claim via warung = %d NUSA", results[0].Amount/1e8)
+		t.Logf("✅ Step 9: Day 2 claim via warung = %d ZRAX", results[0].Amount/1e8)
 	}
 
 	// Step 10: Check stats
@@ -498,8 +498,8 @@ func TestCompleteFlowPoorWithoutPhone(t *testing.T) {
 	accessPointCommission := ap.Commission
 
 	t.Log("\n📊 RESULTS:")
-	t.Logf("   Bu Siti claimed: %d NUSA (~Rp %dK)", totalClaimed/1e8, (totalClaimed/1e8)*1000/1000)
-	t.Logf("   RT commission: %d NUSA", ambassadorCommission/1e8)
-	t.Logf("   Warung commission: %d NUSA", accessPointCommission/1e8)
+	t.Logf("   Bu Siti claimed: %d ZRAX (~Rp %dK)", totalClaimed/1e8, (totalClaimed/1e8)*1000/1000)
+	t.Logf("   RT commission: %d ZRAX", ambassadorCommission/1e8)
+	t.Logf("   Warung commission: %d ZRAX", accessPointCommission/1e8)
 	t.Log("   ✅ FINANCIAL INCLUSION SUCCESS!")
 }

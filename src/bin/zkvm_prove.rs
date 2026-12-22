@@ -1,4 +1,4 @@
-//! Local proving CLI for the Nusa zkVM (phase 6).
+//! Local proving CLI for the Zarax zkVM (phase 6).
 //!
 //! Proving happens entirely in this process: the private witness /
 //! shielded secret never leaves the machine. Output is JSON ready to

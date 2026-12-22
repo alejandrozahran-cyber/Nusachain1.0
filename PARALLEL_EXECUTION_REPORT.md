@@ -6,7 +6,7 @@
 
 **Status**: ✅ **100% Complete**
 
-Parallel execution dengan BlockSTM telah berhasil diintegrasikan ke dalam NUSA blockchain. Implementasi mencakup:
+Parallel execution dengan BlockSTM telah berhasil diintegrasikan ke dalam ZRAX blockchain. Implementasi mencakup:
 - BlockSTM dengan optimistic parallel execution
 - Conflict detection dan automatic retry
 - Multiple execution modes dengan auto-selection

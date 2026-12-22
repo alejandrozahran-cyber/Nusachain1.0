@@ -228,7 +228,7 @@ impl RpcServer {
             oracle.clone(),
         );
         // Phase 6: stablecoin shares the node's TokenRegistry so
-        // NUSD is the real token, plus the shared oracle.
+        // ZRAXD is the real token, plus the shared oracle.
         let stablecoin = Stablecoin::with_deps(
             state.clone(),
             token_registry.clone(),
@@ -276,8 +276,8 @@ impl RpcServer {
             eprintln!("🛑 Refusing FAUCET_ENABLED=true in production/mainnet/testnet or multi-validator consensus mode; forcing faucet OFF (BFT emission only, batch 71)");
             faucet_enabled = false;
         }
-        // Default cap: 10 NUSA (1 NUSA = 1_000_000_000_000 units).
-        // Batch 47: cap at 1_000 NUSA even in dev; the supply
+        // Default cap: 10 ZRAX (1 ZRAX = 1_000_000_000_000 units).
+        // Batch 47: cap at 1_000 ZRAX even in dev; the supply
         // invariant already bounds total mint, this bounds a
         // single claim from a typo'd env.
         let faucet_max_amount = std::env::var("FAUCET_MAX_AMOUNT")
@@ -441,8 +441,8 @@ impl RpcServer {
             "polygon" | "matic" => Chain::Polygon,
             "bsc" | "binance" | "binance smart chain" => Chain::BSC,
             "avalanche" | "avax" => Chain::Avalanche,
-            "nusa" => Chain::NUSA,
-            _ => Chain::NUSA,
+            "zarax" | "nusa" => Chain::ZRAX,
+            _ => Chain::ZRAX,
         }
     }
 
@@ -704,7 +704,7 @@ impl RpcServer {
         match req.method.as_str() {
             "eth_chainId" => (json!(hex_quantity(self.chain_id as u128)), None),
             "net_version" => (json!(self.chain_id.to_string()), None),
-            "web3_clientVersion" => (json!("NusaChain/1.0.0"), None),
+            "web3_clientVersion" => (json!("Zarax/1.0.0"), None),
             "net_listening" => (json!(true), None),
             "eth_syncing" => (json!(false), None),
             "eth_accounts" => (json!([]), None),
@@ -820,9 +820,9 @@ impl RpcServer {
                         if outcome.status == crate::vm::evm::EvmStatus::Success =>
                     {
                         (
-                            json!(hex_quantity(
-                                ETH_TRANSFER_GAS + outcome.gas_used as u128
-                            )),
+                            // Batch 75: gas_used already
+                            // includes intrinsic gas.
+                            json!(hex_quantity(outcome.gas_used as u128)),
                             None,
                         )
                     }
@@ -3898,7 +3898,7 @@ impl RpcServer {
                 }
             });
 
-        // Operator-only: bootstrap the global NUSA-USDC / NUSD-USDC pools.
+        // Operator-only: bootstrap the global ZRAX-USDC / ZRAXD-USDC pools.
         let dex_bootstrap_pools = self.dex.clone();
         let dex_bootstrap = warp::path!("dex" / "pool" / "bootstrap")
             .and(warp::post())
@@ -5240,7 +5240,7 @@ impl RpcServer {
                 let server = server_oracle_get.clone();
                 async move {
                     // Phase 6: ?asset=SYM returns that asset's view;
-                    // no param keeps the phase 5 NUSA + assets map.
+                    // no param keeps the phase 5 ZRAX + assets map.
                     let view = match params.get("asset") {
                         Some(asset) if !asset.trim().is_empty() => {
                             server.oracle.price_view_asset(asset).await
@@ -6492,7 +6492,7 @@ fn max_body_bytes_cap(max_bytes: usize) -> usize {
 async fn handle_get_root() -> Result<impl warp::Reply, warp::Rejection> {
     Ok(warp::reply::json(&serde_json::json!({
         "jsonrpc": "2.0",
-        "result": "NUSA Chain JSON-RPC Server",
+        "result": "Zarax JSON-RPC Server",
         "version": "1.0.0"
     })))
 }
@@ -7021,7 +7021,7 @@ mod wave1_p0_regression_tests {
         server
             .lending
             .create_pool(LendingCreatePoolRequest {
-                asset: "NUSA".to_string(),
+                asset: "ZRAX".to_string(),
                 collateral_factor: 0.75,
                 operator: Some(op11),
             })
@@ -7390,7 +7390,7 @@ mod eth_wallet_tests {
         let server = RpcServer::new_with_state(state.clone(), mempool.clone(), producer);
         let sender_eth = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
         let sender = NusaTxV1::eth_address_to_bech32(sender_eth).unwrap();
-        // 2 NUSA in native base units.
+        // 2 ZRAX in native base units.
         state.create_account(sender.clone(), 2_000_000_000_000).await;
 
         let resp = rpc(&server, &state, "eth_chainId", json!([])).await;
@@ -7410,7 +7410,7 @@ mod eth_wallet_tests {
         let resp = rpc(&server, &state, "eth_call", json!([{"to": sender_eth, "data": "0x1234"}, "latest"])).await;
         assert_eq!(resp.result, json!("0x"));
 
-        // Send 0.5 NUSA via EIP-1559 raw tx.
+        // Send 0.5 ZRAX via EIP-1559 raw tx.
         let (tx, raw) = signed_raw(2, 0, 500_000_000_000);
         let resp = rpc(&server, &state, "eth_sendRawTransaction", json!([raw.clone()])).await;
         assert!(resp.error.is_none(), "{:?}", resp.error);

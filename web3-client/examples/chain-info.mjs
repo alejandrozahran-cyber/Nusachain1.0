@@ -21,7 +21,7 @@ try {
   console.log(`client:      ${clientVersion}`);
   console.log(`chain id:    ${chainId} (net_version ${netVersion})`);
   console.log(`block:       ${blockNumber}`);
-  console.log(`gas price:   ${gasPrice} wei (covers the fixed ${formatNusa(WALLET_FIXED_FEE_NATIVE)} NUSA wallet-transfer fee at 21000 gas)`);
+  console.log(`gas price:   ${gasPrice} wei (covers the fixed ${formatNusa(WALLET_FIXED_FEE_NATIVE)} ZRAX wallet-transfer fee at 21000 gas)`);
   console.log(`mempool:     ${mempool} tx`);
   console.log(`latest:      ${latest ? `#${latest.height} ${latest.hash} (${latest.tx_count} tx)` : "none"}`);
 } catch (err) {

@@ -1,4 +1,4 @@
-# Nusa Chain External Validator Node Kit (Production / Mainnet Profile)
+# Zarax External Validator Node Kit (Production / Mainnet Profile)
 # Runs an isolated BFT validator + local PostgreSQL without dev faucet or L3 services.
 #
 # Quickstart:

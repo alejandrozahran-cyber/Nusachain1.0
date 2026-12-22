@@ -1,4 +1,4 @@
-// NUSA Stablecoin (NUSD) RPC Wrapper
+// ZRAX Stablecoin (ZRAXD) RPC Wrapper
 // REST API for algorithmic USD-pegged stablecoin
 //
 // Balance effects: mint debits collateral into escrow
@@ -9,7 +9,7 @@
 // transfer leaves positions/reserves unchanged (multi-leg failures
 // roll back completed legs).
 //
-// Phase 6 NUSD is a real TokenRegistry ERC20 (`0xTOKEN_NUSD`,
+// Phase 6 ZRAXD is a real TokenRegistry ERC20 (`0xTOKEN_ZRAXD`,
 // observable/transferable via /token/*). The registry has fixed
 // total supply and no mint/burn, so the token is created once with
 // total supply = MAX_TOTAL_SUPPLY held by the reserve holder
@@ -17,20 +17,20 @@
 // burn = user -> reserve, rebalance expansion = reserve ->
 // `system:stablecoin:rebalance`, contraction = back. Circulating
 // supply = cap - reserve balance; the internal `nusd_supply` ledger
-// must track it. If a user transfers NUSD away they cannot burn
+// must track it. If a user transfers ZRAXD away they cannot burn
 // (debt stays) until they hold it again. Legacy phase <=5 positions
 // are migrated on first use: when the token is freshly created,
 // each position holder is credited their `nusd_minted` from reserve.
-// If someone pre-created a `NUSD` token not held by the reserve,
+// If someone pre-created a `ZRAXD` token not held by the reserve,
 // mint fails honestly (reserve insufficient) — do not pre-create it.
 // Coordinator wiring: construct with `Stablecoin::with_deps(state,
-// shared_token_registry, oracle)` so NUSD balances are the node's
+// shared_token_registry, oracle)` so ZRAXD balances are the node's
 // shared registry (server.rs currently uses `with_oracle`, which
-// gives the stablecoin a private registry — NUSD would not show in
+// gives the stablecoin a private registry — ZRAXD would not show in
 // /token/balance until rewired).
 //
 // Phase 6/7 multi-asset collateral: mint accepts `collateral_asset`
-// (default "NUSA") + `collateral_amount` (default `nusa_amount`);
+// (default "ZRAX") + `collateral_amount` (default `nusa_amount`);
 // token collateral is valued at its oracle price using each token's
 // dynamic `decimals` metadata from `TokenRegistry`.
 // One collateral asset per position: minting with a different asset
@@ -43,7 +43,7 @@
 // (`OracleService::nusa_price_usd` / `asset_price_usd`);
 // caller-supplied `nusa_price` and `market_price` are IGNORED (kept
 // optional in request shapes for compatibility) with no fallback to
-// them. Rebalance pulls the fresh NUSA/USD (and optional NUSD/USD)
+// them. Rebalance pulls the fresh ZRAX/USD (and optional ZRAXD/USD)
 // oracle median directly, rejects missing/stale feeds, and adjusts
 // supply and collateral ratio around the $1.00 ± $0.01 peg. Pause/
 // unpause/rebalance are operator-only (phase 5 roles).
@@ -53,7 +53,7 @@
 // when underwater, collateral value < debt). When seized collateral
 // cannot cover the remaining debt, the shortfall is written off as
 // recorded `bad_debt` (protocol + per-position ledger, snapshot
-// persisted) — NUSD supply only falls by NUSD actually repaid/
+// persisted) — ZRAXD supply only falls by ZRAXD actually repaid/
 // recovered, so unbacked supply stays visible instead of vanishing
 // from the books. Health decisions use fixed-point bps
 // (`health_bps`), f64 remains display-only. Pause blocks mint +
@@ -68,8 +68,8 @@
 // Before any leg, circulating supply (cap - reserve balance) must
 // equal the internal ledger exactly, else rebalance fails closed.
 // Contraction burns only what the rebalance account holds, back to
-// the reserve; user balances are never touched. NUSD is separate
-// from native NUSA: no native mint path is involved (19M cap intact).
+// the reserve; user balances are never touched. ZRAXD is separate
+// from native ZRAX: no native mint path is involved (19M cap intact).
 
 use crate::core::auth;
 use crate::core::WorldState;
@@ -83,14 +83,14 @@ use tokio::sync::RwLock;
 
 const ESCROW_ACCOUNT: &str = "system:stablecoin:collateral";
 const LIQUIDATED_ACCOUNT: &str = "system:stablecoin:liquidated";
-/// Phase 6: NUSD TokenRegistry symbol/address and reserve holder.
-pub const NUSD_SYMBOL: &str = "NUSD";
-pub const NUSD_TOKEN_ADDRESS: &str = "0xTOKEN_NUSD";
+/// Phase 6: ZRAXD TokenRegistry symbol/address and reserve holder.
+pub const NUSD_SYMBOL: &str = "ZRAXD";
+pub const NUSD_TOKEN_ADDRESS: &str = "0xTOKEN_ZRAXD";
 pub const NUSD_RESERVE: &str = "system:stablecoin:nusd_reserve";
 const REBALANCE_ACCOUNT: &str = "system:stablecoin:rebalance";
 
 fn is_native(asset: &str) -> bool {
-    asset.eq_ignore_ascii_case("NUSA")
+    asset.eq_ignore_ascii_case("ZRAX")
 }
 
 /// Collateral escrow holder for an asset (native account or token holder).
@@ -129,9 +129,9 @@ pub struct StablecoinStats {
     pub nusd_supply: String,
     pub collateral_ratio_percent: String,
     pub peg_deviation: String,
-    /// Phase 6: TokenRegistry address of NUSD (`0xTOKEN_NUSD`).
+    /// Phase 6: TokenRegistry address of ZRAXD (`0xTOKEN_ZRAXD`).
     pub nusd_token_address: String,
-    /// Batch 25: cumulative NUSD debt written off as bad debt
+    /// Batch 25: cumulative ZRAXD debt written off as bad debt
     /// (still circulating, explicitly unbacked until covered).
     pub bad_debt: String,
     pub paused: bool,
@@ -144,11 +144,11 @@ pub struct UserPosition {
     pub nusd_minted: String,
     pub collateral_ratio: f64,
     pub health_status: String, // "safe", "warning", "liquidatable"
-    /// Phase 6: collateral asset of the position ("NUSA" or token symbol).
+    /// Phase 6: collateral asset of the position ("ZRAX" or token symbol).
     pub collateral_asset: String,
     /// Phase 6: collateral amount in that asset's base units.
     pub collateral_amount: String,
-    /// Phase 6: user's actual NUSD TokenRegistry balance.
+    /// Phase 6: user's actual ZRAXD TokenRegistry balance.
     pub nusd_balance: String,
     /// Batch 25: fixed-point health, collateral/debt in bps
     /// (12000 = 120%). Decision-grade; `collateral_ratio` is display.
@@ -163,7 +163,7 @@ pub struct UserPosition {
 pub struct MintRequest {
     pub user: String,
     pub nusa_amount: String,
-    /// Phase 6: collateral asset symbol (default "NUSA"). When a
+    /// Phase 6: collateral asset symbol (default "ZRAX"). When a
     /// token symbol, `collateral_amount` (or `nusa_amount` if absent)
     /// is the token base-unit amount debited from the user.
     #[serde(default)]
@@ -218,7 +218,7 @@ pub struct MintResponse {
     /// Phase 6: collateral asset/amount actually debited.
     pub collateral_asset: String,
     pub collateral_deposited: String,
-    /// Phase 6: NUSD token address + user's NUSD balance after mint.
+    /// Phase 6: ZRAXD token address + user's ZRAXD balance after mint.
     pub nusd_token_address: String,
     pub nusd_balance: String,
 }
@@ -248,7 +248,7 @@ pub struct RebalanceResponse {
     pub action_taken: String,
     pub supply_change: String,
     pub collateral_ratio: f64,
-    /// Effective NUSA price (oracle median).
+    /// Effective ZRAX price (oracle median).
     pub price_used: f64,
     pub price_source: String,
 }
@@ -264,9 +264,9 @@ struct StablecoinData {
     nusa_reserves: u128,
     nusd_supply: u128,
     paused: bool,          // Emergency pause (mint/rebalance only, batch 25)
-    /// Batch 25: cumulative written-off bad debt (NUSD base units).
+    /// Batch 25: cumulative written-off bad debt (ZRAXD base units).
     bad_debt: u128,
-    max_supply_cap: u128,  // Maximum NUSD supply
+    max_supply_cap: u128,  // Maximum ZRAXD supply
     last_rebalance: u64,   // Timestamp for cooldown
 }
 
@@ -278,7 +278,7 @@ struct Position {
     last_action: u64, // Timestamp for cooldown
     /// Phase 6: single collateral asset per position.
     collateral_asset: String,
-    /// Phase 6: collateral base units (mirrors nusa_deposited for NUSA).
+    /// Phase 6: collateral base units (mirrors nusa_deposited for ZRAX).
     collateral_amount: u128,
     /// Batch 25: cumulative bad debt written off from this position.
     bad_debt: u128,
@@ -286,10 +286,10 @@ struct Position {
 
 // ===== Safety Constants =====
 
-const MIN_COLLATERAL: u128 = 100; // Minimum 100 NUSA
-const MIN_MINT: u128 = 10; // Minimum 10 NUSD
-const MAX_MINT_PER_USER: u128 = 1_000_000_000_000_000_000; // 1M NUSD per user, in base units (1 NUSD = 1e12 units, same as NUSA)
-const MAX_TOTAL_SUPPLY: u128 = 100_000_000_000_000_000_000; // 100M NUSD total cap, in base units
+const MIN_COLLATERAL: u128 = 100; // Minimum 100 ZRAX
+const MIN_MINT: u128 = 10; // Minimum 10 ZRAXD
+const MAX_MINT_PER_USER: u128 = 1_000_000_000_000_000_000; // 1M ZRAXD per user, in base units (1 ZRAXD = 1e12 units, same as ZRAX)
+const MAX_TOTAL_SUPPLY: u128 = 100_000_000_000_000_000_000; // 100M ZRAXD total cap, in base units
 const MIN_PRICE: f64 = 0.01; // Minimum $0.01 (sanity check)
 const MAX_PRICE: f64 = 100.0; // Maximum $100 (sanity check)
 const REBALANCE_COOLDOWN: u64 = 60; // 60 seconds between rebalances
@@ -298,9 +298,9 @@ const BASE_COLLATERAL_RATIO: f64 = 1.50;
 const MAX_COLLATERAL_RATIO: f64 = 2.50;
 const CR_ADJUST_STEP: f64 = 0.05;
 /// Secondary collateral: bridged USDC is a (near-)pegged asset, so it
-/// mints NUSD at a lower, SEPARATE ratio than volatile NUSA (110% vs the
-/// dynamic >= 150% NUSA ratio) with its own liquidation threshold (105%).
-/// Rebalance never moves these; they are always capped by the NUSA ratio.
+/// mints ZRAXD at a lower, SEPARATE ratio than volatile ZRAX (110% vs the
+/// dynamic >= 150% ZRAX ratio) with its own liquidation threshold (105%).
+/// Rebalance never moves these; they are always capped by the ZRAX ratio.
 pub const USDC_COLLATERAL_ASSET: &str = "USDC";
 pub const USDC_COLLATERAL_RATIO: f64 = 1.10;
 pub const USDC_LIQUIDATION_THRESHOLD: f64 = 1.05;
@@ -317,7 +317,7 @@ fn is_usdc_collateral(asset: &str) -> bool {
     asset.eq_ignore_ascii_case(USDC_COLLATERAL_ASSET)
 }
 
-/// Mint collateral ratio for `asset` given the live NUSA ratio.
+/// Mint collateral ratio for `asset` given the live ZRAX ratio.
 fn mint_ratio_for(asset: &str, nusa_ratio: f64) -> f64 {
     if is_usdc_collateral(asset) {
         USDC_COLLATERAL_RATIO.min(nusa_ratio)
@@ -361,7 +361,7 @@ impl Stablecoin {
     }
 
     /// Phase 6: shared TokenRegistry (coordinator wiring in
-    /// server.rs) so NUSD is the node's real token.
+    /// server.rs) so ZRAXD is the node's real token.
     pub fn with_deps(
         state: Arc<WorldState>,
         tokens: TokenRegistry,
@@ -514,7 +514,7 @@ impl Stablecoin {
                     collateral_asset: p
                         .get("collateral_asset")
                         .and_then(|x| x.as_str())
-                        .unwrap_or("NUSA")
+                        .unwrap_or("ZRAX")
                         .to_string(),
                     collateral_amount: match p.get("collateral_amount") {
                         Some(v) => parse_u128_value(v)?,
@@ -540,7 +540,7 @@ impl Stablecoin {
         // is touched. Internal: supply ledger coherence
         // (total == nusd_supply <= fixed cap), protocol params in
         // the ranges the live paths maintain (a snapshot ratio
-        // below the base would mint unbacked NUSD per collateral;
+        // below the base would mint unbacked ZRAXD per collateral;
         // a raised cap would mint past the token reserve),
         // positions keyed by their user with normalized collateral
         // asset, native/non-native collateral mirrors exact, no
@@ -650,9 +650,9 @@ impl Stablecoin {
         // before stablecoin; account balances final/rolled back):
         // native escrow must cover reserves, each token-collateral
         // escrow holder must cover that asset's collateral, and
-        // when the NUSD token exists its circulating supply must
+        // when the ZRAXD token exists its circulating supply must
         // equal the ledger exactly (same invariant rebalance
-        // enforces). NUSD token absent = legacy pre-token
+        // enforces). ZRAXD token absent = legacy pre-token
         // snapshot: the designed migration on first use credits
         // positions from a freshly created reserve, so only the
         // internal bounds above apply.
@@ -693,7 +693,7 @@ impl Stablecoin {
             let decimals = self.tokens.token_decimals(NUSD_SYMBOL).await?;
             if decimals != crate::rpc::token::DEFAULT_DECIMALS {
                 return Err(format!(
-                    "stablecoin restore: NUSD decimals {} != canonical {}",
+                    "stablecoin restore: ZRAXD decimals {} != canonical {}",
                     decimals,
                     crate::rpc::token::DEFAULT_DECIMALS
                 ));
@@ -708,20 +708,20 @@ impl Stablecoin {
                 })
                 .and_then(|t| t["total_supply"].as_str())
                 .and_then(|s| s.parse::<u128>().ok())
-                .ok_or("stablecoin restore: NUSD supply not found")?;
+                .ok_or("stablecoin restore: ZRAXD supply not found")?;
             if supply != MAX_TOTAL_SUPPLY {
                 return Err(format!(
-                    "stablecoin restore: NUSD total supply {} != cap {} (counterfeit rejected)",
+                    "stablecoin restore: ZRAXD total supply {} != cap {} (counterfeit rejected)",
                     supply, MAX_TOTAL_SUPPLY
                 ));
             }
             let reserve_bal = self.nusd_balance(NUSD_RESERVE).await;
             let circulating = MAX_TOTAL_SUPPLY.checked_sub(reserve_bal).ok_or(
-                "stablecoin restore: NUSD reserve balance exceeds total cap",
+                "stablecoin restore: ZRAXD reserve balance exceeds total cap",
             )?;
             if circulating != data.nusd_supply {
                 return Err(format!(
-                    "stablecoin snapshot supply ledger {} != NUSD circulating {} (phantom supply rejected)",
+                    "stablecoin snapshot supply ledger {} != ZRAXD circulating {} (phantom supply rejected)",
                     data.nusd_supply, circulating
                 ));
             }
@@ -780,7 +780,7 @@ impl Stablecoin {
         Ok(())
     }
 
-    /// Effective NUSA price from the oracle median (phase 5).
+    /// Effective ZRAX price from the oracle median (phase 5).
     /// Caller-supplied prices are never used; no fresh oracle price
     /// is an error, not a fallback.
     async fn effective_price(&self) -> Result<(f64, &'static str), String> {
@@ -792,7 +792,7 @@ impl Stablecoin {
         self.oracle.asset_price_usd(asset).await
     }
 
-    /// Phase 6: ensure the NUSD TokenRegistry token exists, creating
+    /// Phase 6: ensure the ZRAXD TokenRegistry token exists, creating
     /// it (cap supply to the reserve holder) and migrating legacy
     /// position balances on first creation. `positions` is the
     /// caller's locked position map (migration credits each holder
@@ -836,8 +836,8 @@ impl Stablecoin {
         Ok(quot)
     }
 
-    /// Initialize `0xTOKEN_NUSD` at boot/genesis so no user can front-run
-    /// the reserved NUSD token symbol.
+    /// Initialize `0xTOKEN_ZRAXD` at boot/genesis so no user can front-run
+    /// the reserved ZRAXD token symbol.
     pub async fn ensure_nusd_initialized(&self) -> Result<(), String> {
         let positions = self.positions.read().await;
         let _ = self.ensure_nusd_token(&positions).await?;
@@ -854,14 +854,14 @@ impl Stablecoin {
         self.tokens
             .create_system_token(CreateTokenRequest {
                 creator: Some(NUSD_RESERVE.to_string()),
-                name: "Nusa USD".to_string(),
+                name: "Zarax USD".to_string(),
                 symbol: NUSD_SYMBOL.to_string(),
                 total_supply: MAX_TOTAL_SUPPLY,
                 token_type: "ERC20".to_string(),
                 decimals: Some(crate::rpc::token::DEFAULT_DECIMALS),
             })
             .await
-            .map_err(|e| format!("creating NUSD token failed: {}", e))?;
+            .map_err(|e| format!("creating ZRAXD token failed: {}", e))?;
         // Migrate legacy ledger balances into real token balances.
         let mut holders: Vec<(&String, u128)> = positions
             .iter()
@@ -873,12 +873,12 @@ impl Stablecoin {
             self.tokens
                 .transfer_asset(NUSD_SYMBOL, NUSD_RESERVE, user, amount)
                 .await
-                .map_err(|e| format!("NUSD legacy migration for {} failed: {}", user, e))?;
+                .map_err(|e| format!("ZRAXD legacy migration for {} failed: {}", user, e))?;
         }
         Ok(true)
     }
 
-    /// Phase 6: actual NUSD token balance of a holder (0 if the token
+    /// Phase 6: actual ZRAXD token balance of a holder (0 if the token
     /// does not exist yet).
     pub async fn nusd_balance(&self, holder: &str) -> u128 {
         self.tokens
@@ -925,11 +925,11 @@ impl Stablecoin {
         Ok(())
     }
 
-    // ===== Mint NUSD =====
+    // ===== Mint ZRAXD =====
 
-    /// Mint NUSD against collateral (native NUSA or, phase 6, a
+    /// Mint ZRAXD against collateral (native ZRAX or, phase 6, a
     /// token asset valued at its oracle price): debits collateral
-    /// into escrow and transfers real NUSD reserve -> user before
+    /// into escrow and transfers real ZRAXD reserve -> user before
     /// any ledger mutation; failures roll back completed legs and
     /// leave position/reserves unchanged. Price is the oracle median
     /// for the collateral asset (module doc).
@@ -938,7 +938,7 @@ impl Stablecoin {
             return Err("System is PAUSED - Operations disabled".to_string());
         }
         let asset = crate::rpc::oracle::normalize_asset(
-            req.collateral_asset.as_deref().unwrap_or("NUSA"),
+            req.collateral_asset.as_deref().unwrap_or("ZRAX"),
         )?;
         let amount_str = req
             .collateral_amount
@@ -974,13 +974,13 @@ impl Stablecoin {
         );
         if nusd_to_mint < MIN_MINT {
             return Err(format!(
-                "Would mint {} NUSD, minimum is {} NUSD. Deposit more collateral.",
+                "Would mint {} ZRAXD, minimum is {} ZRAXD. Deposit more collateral.",
                 nusd_to_mint, MIN_MINT
             ));
         }
         if data.nusd_supply.checked_add(nusd_to_mint).map_or(true, |t| t > data.max_supply_cap) {
             return Err(format!(
-                "Supply cap reached: {} / {} NUSD",
+                "Supply cap reached: {} / {} ZRAXD",
                 data.nusd_supply, data.max_supply_cap
             ));
         }
@@ -1000,7 +1000,7 @@ impl Stablecoin {
         Self::check_cooldown(last_action, ACTION_COOLDOWN)?;
         if existing_minted.checked_add(nusd_to_mint).map_or(true, |t| t > MAX_MINT_PER_USER) {
             return Err(format!(
-                "Max mint per user exceeded: {} NUSD",
+                "Max mint per user exceeded: {} ZRAXD",
                 MAX_MINT_PER_USER
             ));
         }
@@ -1016,9 +1016,9 @@ impl Stablecoin {
             data.nusa_reserves
         };
 
-        // Ensure real NUSD token (migrates legacy balances once),
-        // debit collateral, then pay NUSD reserve -> user. Roll back
-        // the collateral leg if the NUSD leg fails.
+        // Ensure real ZRAXD token (migrates legacy balances once),
+        // debit collateral, then pay ZRAXD reserve -> user. Roll back
+        // the collateral leg if the ZRAXD leg fails.
         self.ensure_nusd_token(&positions).await?;
         let escrow = collateral_escrow(&asset);
         self.move_collateral(&asset, &req.user, &escrow, collateral_amount)
@@ -1033,7 +1033,7 @@ impl Stablecoin {
                 .move_collateral(&asset, &escrow, &req.user, collateral_amount)
                 .await;
             return Err(format!(
-                "NUSD mint transfer failed (reserve insufficient?): {}",
+                "ZRAXD mint transfer failed (reserve insufficient?): {}",
                 e
             ));
         }
@@ -1077,10 +1077,10 @@ impl Stablecoin {
         })
     }
 
-    // ===== Burn NUSD =====
+    // ===== Burn ZRAXD =====
 
-    /// Burn NUSD and reclaim collateral in the position's asset
-    /// (phase 6): transfers real NUSD user -> reserve (fails if the
+    /// Burn ZRAXD and reclaim collateral in the position's asset
+    /// (phase 6): transfers real ZRAXD user -> reserve (fails if the
     /// user no longer holds it), then pays collateral out of escrow;
     /// failures roll back and leave position/reserves unchanged.
     /// Price is the oracle median for the collateral asset.
@@ -1091,7 +1091,7 @@ impl Stablecoin {
         let nusd_amount = req
             .nusd_amount
             .parse::<u128>()
-            .map_err(|_| "Invalid NUSD amount".to_string())?;
+            .map_err(|_| "Invalid ZRAXD amount".to_string())?;
         if nusd_amount == 0 {
             return Err("Amount must be greater than zero".to_string());
         }
@@ -1113,7 +1113,7 @@ impl Stablecoin {
         };
         Self::check_cooldown(last_action, ACTION_COOLDOWN)?;
         if nusd_amount > minted {
-            return Err("Cannot burn more NUSD than minted".to_string());
+            return Err("Cannot burn more ZRAXD than minted".to_string());
         }
         let (price, price_source) = self.asset_price(&asset).await?;
         let coll_dec = self.tokens.asset_decimals_or_default(&asset).await;
@@ -1149,18 +1149,18 @@ impl Stablecoin {
             return Err("Insufficient reserves".to_string());
         }
 
-        // Real NUSD leg first (user must actually hold the NUSD).
+        // Real ZRAXD leg first (user must actually hold the ZRAXD).
         self.ensure_nusd_token(&positions).await?;
         self.tokens
             .transfer_asset(NUSD_SYMBOL, &req.user, NUSD_RESERVE, nusd_amount)
             .await
             .map_err(|e| {
                 format!(
-                    "NUSD burn transfer failed (insufficient NUSD balance?): {}",
+                    "ZRAXD burn transfer failed (insufficient ZRAXD balance?): {}",
                     e
                 )
             })?;
-        // Collateral payout; roll the NUSD leg back on failure.
+        // Collateral payout; roll the ZRAXD leg back on failure.
         let escrow = collateral_escrow(&asset);
         if let Err(e) = self
             .move_collateral(&asset, &escrow, &req.user, collateral_to_return)
@@ -1216,7 +1216,7 @@ impl Stablecoin {
     /// Rebalance supply and collateral ratio toward the $1.00 ± $0.01 peg
     /// (operator-only), driven strictly by the live `OracleService` median
     /// feeds (caller-supplied `market_price` / `nusa_price` are ignored).
-    /// Fails automatically if the NUSA/USD oracle feed (or any active
+    /// Fails automatically if the ZRAX/USD oracle feed (or any active
     /// collateral asset feed) is missing or stale.
     pub async fn rebalance(&self, req: RebalanceRequest) -> Result<RebalanceResponse, String> {
         auth::require_operator(req.operator.as_deref())?;
@@ -1224,7 +1224,7 @@ impl Stablecoin {
             return Err("System is PAUSED - Operations disabled".to_string());
         }
 
-        // Mandatory fresh oracle NUSA/USD price (rejects empty/stale oracle).
+        // Mandatory fresh oracle ZRAX/USD price (rejects empty/stale oracle).
         let (nusa_price, price_source) = self.effective_price().await?;
         Self::validate_price(nusa_price)?;
 
@@ -1234,19 +1234,19 @@ impl Stablecoin {
         Self::check_cooldown(data.last_rebalance, REBALANCE_COOLDOWN)?;
 
         // Exact supply accounting invariant (batch 17): circulating
-        // NUSD (cap - reserve token balance) must equal the internal
+        // ZRAXD (cap - reserve token balance) must equal the internal
         // ledger before any rebalance leg moves. Drift (tampered or
         // legacy-inconsistent state) fails closed with no mutation;
-        // expansion can therefore never mint unbacked NUSD against a
+        // expansion can therefore never mint unbacked ZRAXD against a
         // reserve that does not actually hold it.
         self.ensure_nusd_token(&positions).await?;
         let reserve_bal = self.nusd_balance(NUSD_RESERVE).await;
         let circulating = MAX_TOTAL_SUPPLY.checked_sub(reserve_bal).ok_or_else(|| {
-            "NUSD reserve balance exceeds total cap; rebalance refused".to_string()
+            "ZRAXD reserve balance exceeds total cap; rebalance refused".to_string()
         })?;
         if circulating != data.nusd_supply {
             return Err(format!(
-                "NUSD supply accounting mismatch: ledger {} != circulating {} (cap - reserve); rebalance refused",
+                "ZRAXD supply accounting mismatch: ledger {} != circulating {} (cap - reserve); rebalance refused",
                 data.nusd_supply, circulating
             ));
         }
@@ -1285,10 +1285,10 @@ impl Stablecoin {
             return Err("Invalid collateral valuation from oracle".to_string());
         }
 
-        // Determine oracle-driven NUSD peg price:
-        // 1) Direct fresh NUSD/USD oracle feed if available;
+        // Determine oracle-driven ZRAXD peg price:
+        // 1) Direct fresh ZRAXD/USD oracle feed if available;
         // 2) Otherwise implied peg derived from active oracle-valued collateral
-        //    backing circulating NUSD at the base 150% collateral ratio.
+        //    backing circulating ZRAXD at the base 150% collateral ratio.
         let effective_nusd_price = match self.oracle.asset_price_usd(NUSD_SYMBOL).await {
             Ok((p, _)) => {
                 Self::validate_price(p)?;
@@ -1356,23 +1356,23 @@ impl Stablecoin {
             Action::Expand(amount) => {
                 data.nusd_supply
                     .checked_add(*amount)
-                    .ok_or("NUSD supply overflow on expansion")?;
+                    .ok_or("ZRAXD supply overflow on expansion")?;
                 data.total_supply
                     .checked_add(*amount)
-                    .ok_or("NUSD total supply overflow on expansion")?;
+                    .ok_or("ZRAXD total supply overflow on expansion")?;
             }
             Action::Contract(amount) => {
                 data.nusd_supply
                     .checked_sub(*amount)
-                    .ok_or("NUSD supply underflow on contraction")?;
+                    .ok_or("ZRAXD supply underflow on contraction")?;
                 data.total_supply
                     .checked_sub(*amount)
-                    .ok_or("NUSD total supply underflow on contraction")?;
+                    .ok_or("ZRAXD total supply underflow on contraction")?;
             }
             _ => {}
         }
 
-        // Real NUSD leg before ledger mutation (phase 6). The token
+        // Real ZRAXD leg before ledger mutation (phase 6). The token
         // was ensured above for the accounting invariant.
         match &action {
             Action::Expand(amount) if *amount > 0 => {
@@ -1403,33 +1403,33 @@ impl Stablecoin {
                 data.nusd_supply = data
                     .nusd_supply
                     .checked_add(amount)
-                    .ok_or("NUSD supply overflow on expansion")?;
+                    .ok_or("ZRAXD supply overflow on expansion")?;
                 data.total_supply = data
                     .total_supply
                     .checked_add(amount)
-                    .ok_or("NUSD total supply overflow on expansion")?;
-                ("Supply expansion", format!("+{} NUSD", amount))
+                    .ok_or("ZRAXD total supply overflow on expansion")?;
+                ("Supply expansion", format!("+{} ZRAXD", amount))
             }
             Action::Contract(amount) => {
                 data.nusd_supply = data
                     .nusd_supply
                     .checked_sub(amount)
-                    .ok_or("NUSD supply underflow on contraction")?;
+                    .ok_or("ZRAXD supply underflow on contraction")?;
                 data.total_supply = data
                     .total_supply
                     .checked_sub(amount)
-                    .ok_or("NUSD total supply underflow on contraction")?;
+                    .ok_or("ZRAXD total supply underflow on contraction")?;
                 if amount > 0 {
-                    ("Supply contraction", format!("-{} NUSD", amount))
+                    ("Supply contraction", format!("-{} ZRAXD", amount))
                 } else {
-                    ("Collateral ratio tightened", "0 NUSD".to_string())
+                    ("Collateral ratio tightened", "0 ZRAXD".to_string())
                 }
             }
             Action::ExpandBlocked => (
                 "Expansion blocked: no excess collateral",
-                "0 NUSD".to_string(),
+                "0 ZRAXD".to_string(),
             ),
-            Action::None => ("No action needed", "0 NUSD".to_string()),
+            Action::None => ("No action needed", "0 ZRAXD".to_string()),
         };
 
         Ok(RebalanceResponse {
@@ -1555,7 +1555,7 @@ impl Stablecoin {
     /// Liquidate an unhealthy position (batch 25 partial):
     /// close factor 50% of debt (full when underwater), seize
     /// proportional collateral worth repaid + 5% bonus into
-    /// `system:stablecoin:liquidated`. NUSD is recovered user ->
+    /// `system:stablecoin:liquidated`. ZRAXD is recovered user ->
     /// reserve up to the repay target; if recovery falls short and
     /// collateral is fully seized, the shortfall plus any uncovered
     /// remainder is recorded as bad debt (supply only falls by the
@@ -1602,7 +1602,7 @@ impl Stablecoin {
         let fully_seized = seize >= collateral;
         if recovered == 0 && !fully_seized {
             return Err(
-                "No NUSD recoverable from user for partial liquidation; use liquidate_with_liquidator"
+                "No ZRAXD recoverable from user for partial liquidation; use liquidate_with_liquidator"
                     .to_string(),
             );
         }
@@ -1630,7 +1630,7 @@ impl Stablecoin {
             self.tokens
                 .transfer_asset(NUSD_SYMBOL, user, NUSD_RESERVE, recovered)
                 .await
-                .map_err(|e| format!("Liquidation NUSD recovery failed: {}", e))?;
+                .map_err(|e| format!("Liquidation ZRAXD recovery failed: {}", e))?;
         }
         let escrow = collateral_escrow(&asset);
         if let Err(e) = self
@@ -1690,7 +1690,7 @@ impl Stablecoin {
         }))
     }
 
-    /// Liquidate where an external `liquidator` repays NUSD to
+    /// Liquidate where an external `liquidator` repays ZRAXD to
     /// `NUSD_RESERVE` and receives seized collateral (batch 25
     /// partial: close factor 50%, full when underwater; repay capped
     /// so seize value = repaid + 5% fits collateral, uncovered
@@ -1746,7 +1746,7 @@ impl Stablecoin {
             self.tokens
                 .transfer_asset(NUSD_SYMBOL, liq, NUSD_RESERVE, repay)
                 .await
-                .map_err(|e| format!("Liquidator NUSD repayment failed: {}", e))?;
+                .map_err(|e| format!("Liquidator ZRAXD repayment failed: {}", e))?;
         }
         let escrow = collateral_escrow(&asset);
         if let Err(e) = self.move_collateral(&asset, &escrow, liq, seize).await {
@@ -1977,7 +1977,7 @@ mod tests {
     async fn seed_oracle(coin: &Stablecoin, price: f64) {
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
-            .restore(json!({"v":1,"submissions":{"NUSA":{"nusa1oracle":{"price_usd":price,"timestamp":now},"nusa1oracle2":{"price_usd":price,"timestamp":now},"nusa1oracle3":{"price_usd":price,"timestamp":now}}}}))
+            .restore(json!({"v":1,"submissions":{"ZRAX":{"nusa1oracle":{"price_usd":price,"timestamp":now},"nusa1oracle2":{"price_usd":price,"timestamp":now},"nusa1oracle3":{"price_usd":price,"timestamp":now}}}}))
             .await
             .unwrap();
     }
@@ -2015,7 +2015,7 @@ mod tests {
             .unwrap();
         assert_eq!(minted.price_used, 2.0);
         assert_eq!(minted.price_source, "oracle:median");
-        // 1500 * 2 / 1.5 = 2000 NUSD units.
+        // 1500 * 2 / 1.5 = 2000 ZRAXD units.
         assert_eq!(minted.nusd_minted, "2000");
     }
 
@@ -2026,7 +2026,7 @@ mod tests {
         seed_oracle(&coin, 1.0).await;
         state.set_balance("alice", 10_000).await;
 
-        // Mint against 1_500 NUSA collateral: alice -> escrow.
+        // Mint against 1_500 ZRAX collateral: alice -> escrow.
         let minted = coin
             .mint(MintRequest {
                 user: "alice".to_string(),
@@ -2135,7 +2135,7 @@ mod tests {
 
     /// Batch 64: phantom stablecoin snapshots rejected with live
     /// state untouched — collateral above escrow, supply ledger
-    /// above NUSD circulating, debt without collateral, lowered
+    /// above ZRAXD circulating, debt without collateral, lowered
     /// collateral ratio / raised cap, reserves incoherent with
     /// positions. Valid snapshot restores (incl. bad_debt field).
     #[tokio::test]
@@ -2175,7 +2175,7 @@ mod tests {
         bad["positions"]["alice"]["nusa_deposited"] = json!("0");
         bad["data"]["nusa_reserves"] = json!("0");
         assert!(coin.restore(bad).await.is_err());
-        // Lowered collateral ratio would mint unbacked NUSD.
+        // Lowered collateral ratio would mint unbacked ZRAXD.
         let mut bad = snap.clone();
         bad["data"]["collateral_ratio"] = json!(0.1);
         assert!(coin.restore(bad).await.is_err());
@@ -2189,7 +2189,7 @@ mod tests {
         assert!(coin.restore(bad).await.is_err());
         // Non-normalized collateral asset (escrow holder mismatch).
         let mut bad = snap.clone();
-        bad["positions"]["alice"]["collateral_asset"] = json!("nusa");
+        bad["positions"]["alice"]["collateral_asset"] = json!("zrax");
         assert!(coin.restore(bad).await.is_err());
 
         assert_eq!(coin.snapshot().await, before, "live state untouched");
@@ -2207,8 +2207,8 @@ mod tests {
         }
     }
 
-    /// Phase 6: mint/burn move real NUSD TokenRegistry balances;
-    /// NUSD transferred away cannot be burned until held again.
+    /// Phase 6: mint/burn move real ZRAXD TokenRegistry balances;
+    /// ZRAXD transferred away cannot be burned until held again.
     #[tokio::test]
     async fn nusd_is_real_token_balance() {
         let state = Arc::new(WorldState::new_in_memory());
@@ -2218,7 +2218,7 @@ mod tests {
 
         let minted = coin.mint(mint_req("alice", "1500")).await.unwrap();
         assert_eq!(minted.nusd_minted, "1000");
-        assert_eq!(minted.nusd_token_address, "0xTOKEN_NUSD");
+        assert_eq!(minted.nusd_token_address, "0xTOKEN_ZRAXD");
         assert_eq!(minted.nusd_balance, "1000");
         assert_eq!(coin.nusd_balance("alice").await, 1000);
         assert_eq!(
@@ -2226,9 +2226,9 @@ mod tests {
             MAX_TOTAL_SUPPLY - 1000
         );
 
-        // Transfer NUSD away: burn now fails, debt/collateral intact.
+        // Transfer ZRAXD away: burn now fails, debt/collateral intact.
         coin.tokens
-            .transfer_asset("NUSD", "alice", "bob", 1000)
+            .transfer_asset("ZRAXD", "alice", "bob", 1000)
             .await
             .unwrap();
         let mut snap = coin.snapshot().await;
@@ -2242,12 +2242,12 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(err.contains("NUSD"), "unexpected: {}", err);
+        assert!(err.contains("ZRAXD"), "unexpected: {}", err);
         assert_eq!(state.get_balance("alice").await, Some(8_500));
 
         // Bob returns it: burn succeeds, reserve is made whole.
         coin.tokens
-            .transfer_asset("NUSD", "bob", "alice", 1000)
+            .transfer_asset("ZRAXD", "bob", "alice", 1000)
             .await
             .unwrap();
         let burned = coin
@@ -2269,7 +2269,7 @@ mod tests {
     async fn token_collateral_mint_and_burn() {
         let state = Arc::new(WorldState::new_in_memory());
         let coin = Stablecoin::new(state.clone());
-        seed_oracle(&coin, 1.0).await; // NUSA only
+        seed_oracle(&coin, 1.0).await; // ZRAX only
         coin.tokens
             .create_token(CreateTokenRequest {
                 creator: Some("alice".to_string()),
@@ -2292,11 +2292,11 @@ mod tests {
         let err = coin.mint(req("3000")).await.unwrap_err();
         assert!(err.contains("DEMO"), "unexpected: {}", err);
 
-        // DEMO $2: 3000 DEMO -> 3000*2/1.5 = 4000 NUSD.
+        // DEMO $2: 3000 DEMO -> 3000*2/1.5 = 4000 ZRAXD.
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
                 "DEMO":{"nusa1oracle":{"price_usd":2.0,"timestamp":now},"nusa1oracle2":{"price_usd":2.0,"timestamp":now},"nusa1oracle3":{"price_usd":2.0,"timestamp":now}}
             }}))
             .await
@@ -2320,7 +2320,7 @@ mod tests {
             3_000
         );
 
-        // Burn all: DEMO returned, NUSD back to reserve.
+        // Burn all: DEMO returned, ZRAXD back to reserve.
         let mut snap = coin.snapshot().await;
         snap["positions"]["alice"]["last_action"] = json!(0);
         coin.restore(snap).await.unwrap();
@@ -2375,7 +2375,7 @@ mod tests {
         // 2) Stale oracle -> must also fail without touching state.
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
-            .restore(json!({"v":1,"submissions":{"NUSA":{"nusa1oracle":{"price_usd":1.5,"timestamp":now - 100_000},"nusa1oracle2":{"price_usd":1.5,"timestamp":now - 100_000},"nusa1oracle3":{"price_usd":1.5,"timestamp":now - 100_000}}}}))
+            .restore(json!({"v":1,"submissions":{"ZRAX":{"nusa1oracle":{"price_usd":1.5,"timestamp":now - 100_000},"nusa1oracle2":{"price_usd":1.5,"timestamp":now - 100_000},"nusa1oracle3":{"price_usd":1.5,"timestamp":now - 100_000}}}}))
             .await
             .unwrap();
         let err = coin
@@ -2398,7 +2398,7 @@ mod tests {
         let whole: u128 = 1_000_000_000_000;
         state.set_balance("alice", 10_000 * whole).await;
 
-        // Seed NUSA = $1.00 and mint 1000 NUSD against 1500 NUSA collateral.
+        // Seed ZRAX = $1.00 and mint 1000 ZRAXD against 1500 ZRAX collateral.
         seed_oracle(&coin, 1.0).await;
         coin.mint(mint_req("alice", &(1500 * whole).to_string()))
             .await
@@ -2417,7 +2417,7 @@ mod tests {
         assert_eq!(r0.action_taken, "No action needed");
         assert!((r0.current_price - 1.0).abs() < 1e-6);
 
-        // NUSA appreciates to $1.50 -> implied peg > $1.01 -> expansion (+1% = 10 NUSD to rebalance acct).
+        // ZRAX appreciates to $1.50 -> implied peg > $1.01 -> expansion (+1% = 10 ZRAXD to rebalance acct).
         let mut snap = coin.snapshot().await;
         snap["data"]["last_rebalance"] = json!(0);
         coin.restore(snap).await.unwrap();
@@ -2437,15 +2437,15 @@ mod tests {
         assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, 10 * whole);
         assert_eq!(coin.get_stats().await.nusd_supply, (1010 * whole).to_string());
 
-        // Direct NUSD oracle feed < $0.99 ($0.95) -> contraction from REBALANCE_ACCOUNT + CR tightened.
+        // Direct ZRAXD oracle feed < $0.99 ($0.95) -> contraction from REBALANCE_ACCOUNT + CR tightened.
         let mut snap = coin.snapshot().await;
         snap["data"]["last_rebalance"] = json!(0);
         coin.restore(snap).await.unwrap();
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
-                "NUSD":{"nusa1oracle":{"price_usd":0.95,"timestamp":now},"nusa1oracle2":{"price_usd":0.95,"timestamp":now},"nusa1oracle3":{"price_usd":0.95,"timestamp":now}}
+                "ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "ZRAXD":{"nusa1oracle":{"price_usd":0.95,"timestamp":now},"nusa1oracle2":{"price_usd":0.95,"timestamp":now},"nusa1oracle3":{"price_usd":0.95,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -2463,7 +2463,7 @@ mod tests {
         assert!(r2.collateral_ratio > 1.5);
         assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, 0);
 
-        // With REBALANCE_ACCOUNT empty and NUSD still < $0.99 -> safe CR tightening only (no user burn).
+        // With REBALANCE_ACCOUNT empty and ZRAXD still < $0.99 -> safe CR tightening only (no user burn).
         let mut snap = coin.snapshot().await;
         snap["data"]["last_rebalance"] = json!(0);
         coin.restore(snap).await.unwrap();
@@ -2481,7 +2481,7 @@ mod tests {
 
     /// Batch 17 adversarial: expansion is real minting out of the
     /// reserve, so it must be backed by excess collateral at the base
-    /// 150% ratio. A peg signal alone must never create unbacked NUSD.
+    /// 150% ratio. A peg signal alone must never create unbacked ZRAXD.
     #[tokio::test]
     async fn rebalance_expansion_requires_excess_collateral() {
         let op = test_operator_address();
@@ -2513,14 +2513,14 @@ mod tests {
         }
         assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, 0);
 
-        // Direct NUSD feed screams expansion ($1.05) but collateral is
+        // Direct ZRAXD feed screams expansion ($1.05) but collateral is
         // exactly 150% of supply: zero headroom, expansion blocked —
         // and repeated calls still cannot inflate supply.
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
-                "NUSD":{"nusa1oracle":{"price_usd":1.05,"timestamp":now},"nusa1oracle2":{"price_usd":1.05,"timestamp":now},"nusa1oracle3":{"price_usd":1.05,"timestamp":now}}
+                "ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "ZRAXD":{"nusa1oracle":{"price_usd":1.05,"timestamp":now},"nusa1oracle2":{"price_usd":1.05,"timestamp":now},"nusa1oracle3":{"price_usd":1.05,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -2528,19 +2528,19 @@ mod tests {
             reset_cooldown(coin.clone()).await;
             let r = coin.rebalance(req(Some(op.clone()))).await.unwrap();
             assert_eq!(r.action_taken, "Expansion blocked: no excess collateral");
-            assert_eq!(r.supply_change, "0 NUSD");
+            assert_eq!(r.supply_change, "0 ZRAXD");
             assert_eq!(coin.get_stats().await.nusd_supply, (1000 * whole).to_string());
             assert_eq!(coin.nusd_balance(REBALANCE_ACCOUNT).await, 0);
         }
 
-        // Small collateral appreciation: headroom (~5 NUSD) is below
-        // the 1% step (10 NUSD), so expansion is capped at headroom
+        // Small collateral appreciation: headroom (~5 ZRAXD) is below
+        // the 1% step (10 ZRAXD), so expansion is capped at headroom
         // exactly, token balance and ledger move by the same amount,
         // and the next call is blocked again (ratio back at 150%).
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.005,"timestamp":now},"nusa1oracle2":{"price_usd":1.005,"timestamp":now},"nusa1oracle3":{"price_usd":1.005,"timestamp":now}},
-                "NUSD":{"nusa1oracle":{"price_usd":1.05,"timestamp":now},"nusa1oracle2":{"price_usd":1.05,"timestamp":now},"nusa1oracle3":{"price_usd":1.05,"timestamp":now}}
+                "ZRAX":{"nusa1oracle":{"price_usd":1.005,"timestamp":now},"nusa1oracle2":{"price_usd":1.005,"timestamp":now},"nusa1oracle3":{"price_usd":1.005,"timestamp":now}},
+                "ZRAXD":{"nusa1oracle":{"price_usd":1.05,"timestamp":now},"nusa1oracle2":{"price_usd":1.05,"timestamp":now},"nusa1oracle3":{"price_usd":1.05,"timestamp":now}}
             }}))
             .await
             .unwrap();
@@ -2615,14 +2615,14 @@ mod tests {
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
                 "USDC":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
                 "WETH":{"nusa1oracle":{"price_usd":3000.0,"timestamp":now},"nusa1oracle2":{"price_usd":3000.0,"timestamp":now},"nusa1oracle3":{"price_usd":3000.0,"timestamp":now}}
             }}))
             .await
             .unwrap();
 
-        // Alice deposits 110 USDC ($110) at USDC's 110% secondary CR -> mints 100 NUSD (100 * 10^12 base units).
+        // Alice deposits 110 USDC ($110) at USDC's 110% secondary CR -> mints 100 ZRAXD (100 * 10^12 base units).
         let mint_a = coin
             .mint(MintRequest {
                 user: "alice".to_string(),
@@ -2637,7 +2637,7 @@ mod tests {
         assert!((mint_a.collateral_ratio - USDC_COLLATERAL_RATIO).abs() < 1e-6);
         assert!((mint_a.health - 110.0).abs() < 1e-6);
 
-        // Bob deposits 1 WETH ($3000) at 150% CR -> mints 2000 NUSD (2000 * 10^12 base units).
+        // Bob deposits 1 WETH ($3000) at 150% CR -> mints 2000 ZRAXD (2000 * 10^12 base units).
         let mint_b = coin
             .mint(MintRequest {
                 user: "bob".to_string(),
@@ -2651,7 +2651,7 @@ mod tests {
         assert_eq!(mint_b.nusd_minted, (2000 * nusd_whole).to_string());
         assert!((mint_b.health - 150.0).abs() < 1e-6);
 
-        // Burn Alice's 100 NUSD -> returns all 110 USDC (6 decimals).
+        // Burn Alice's 100 ZRAXD -> returns all 110 USDC (6 decimals).
         let mut snap = coin.snapshot().await;
         snap["positions"]["alice"]["last_action"] = json!(0);
         coin.restore(snap).await.unwrap();
@@ -2688,13 +2688,13 @@ mod tests {
         let now = crate::core::module_log::deterministic_now_secs();
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
                 "USDC":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}}
             }}))
             .await
             .unwrap();
 
-        // NUSA uses 150% CR; USDC uses separate 110% CR.
+        // ZRAX uses 150% CR; USDC uses separate 110% CR.
         let m_nusa = coin
             .mint(mint_req("nusa_user", &(150 * nusa_whole).to_string()))
             .await
@@ -2733,10 +2733,10 @@ mod tests {
             .unwrap();
         assert_eq!(partial.collateral_returned, (55 * usdc_whole).to_string());
 
-        // Remaining: 55 USDC backing 50 NUSD (110%). At $0.98 USDC -> 107.8% (warning, above 105% threshold).
+        // Remaining: 55 USDC backing 50 ZRAXD (110%). At $0.98 USDC -> 107.8% (warning, above 105% threshold).
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
                 "USDC":{"nusa1oracle":{"price_usd":0.98,"timestamp":now},"nusa1oracle2":{"price_usd":0.98,"timestamp":now},"nusa1oracle3":{"price_usd":0.98,"timestamp":now}}
             }}))
             .await
@@ -2752,14 +2752,14 @@ mod tests {
         // At $0.94 USDC -> 103.4% (< 105% USDC_LIQUIDATION_THRESHOLD) -> liquidatable.
         coin.oracle
             .restore(json!({"v":1,"submissions":{
-                "NUSA":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+                "ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
                 "USDC":{"nusa1oracle":{"price_usd":0.94,"timestamp":now},"nusa1oracle2":{"price_usd":0.94,"timestamp":now},"nusa1oracle3":{"price_usd":0.94,"timestamp":now}}
             }}))
             .await
             .unwrap();
         let pos_liq = coin.get_position("usdc_user", 0.0).await.unwrap();
         assert_eq!(pos_liq.health_status, "liquidatable");
-        // Batch 25 partial: repay 50% of 50 NUSD debt, seize
+        // Batch 25 partial: repay 50% of 50 ZRAXD debt, seize
         // proportional USDC worth 25*1.05 USD at $0.94; position
         // remains with half the debt.
         let liq = coin.liquidate("usdc_user", 0.0).await.unwrap();
@@ -2781,13 +2781,13 @@ mod tests {
         state.set_balance("alice", 10_000 * whole).await;
         state.set_balance("bob", 10_000 * whole).await;
 
-        // C3-5: NUSD cannot be front-run by user; boot init initializes it cleanly.
+        // C3-5: ZRAXD cannot be front-run by user; boot init initializes it cleanly.
         assert!(coin
             .tokens
             .create_token(CreateTokenRequest {
                 creator: Some("attacker".into()),
-                name: "Fake NUSD".into(),
-                symbol: "NUSD".into(),
+                name: "Fake ZRAXD".into(),
+                symbol: "ZRAXD".into(),
                 total_supply: 1_000,
                 token_type: "ERC20".into(),
                 decimals: None,
@@ -2795,14 +2795,14 @@ mod tests {
             .await
             .is_err());
         coin.ensure_nusd_initialized().await.unwrap();
-        assert!(coin.tokens.resolve_erc20("NUSD").await.is_ok());
+        assert!(coin.tokens.resolve_erc20("ZRAXD").await.is_ok());
 
-        // C3-4: Alice mints 100 NUSD against 150 NUSA at $1.00; Bob does the same.
+        // C3-4: Alice mints 100 ZRAXD against 150 ZRAX at $1.00; Bob does the same.
         seed_oracle(&coin, 1.0).await;
         coin.mint(mint_req("alice", &(150 * whole).to_string())).await.unwrap();
         coin.mint(mint_req("bob", &(150 * whole).to_string())).await.unwrap();
 
-        // Healthy partial burn (50% of debt) at $1.00 returns proportional 50% collateral (75 NUSA).
+        // Healthy partial burn (50% of debt) at $1.00 returns proportional 50% collateral (75 ZRAX).
         let mut snap = coin.snapshot().await;
         snap["positions"]["bob"]["last_action"] = json!(0);
         snap["positions"]["alice"]["last_action"] = json!(0);
@@ -2818,7 +2818,7 @@ mod tests {
         assert_eq!(partial.collateral_returned, (75 * whole).to_string());
 
         // Collateral price crashes 50% ($1.00 -> $0.50). Position is underwater ($75 value vs 100 debt):
-        // partial burn is rejected, while full burn frees 100% of Alice's 150 NUSA (never trapped).
+        // partial burn is rejected, while full burn frees 100% of Alice's 150 ZRAX (never trapped).
         seed_oracle(&coin, 0.5).await;
         let err = coin
             .burn(BurnRequest {
@@ -2851,7 +2851,7 @@ mod tests {
         coin.ensure_nusd_initialized().await.unwrap();
         seed_oracle(&coin, 1.0).await;
 
-        // Borrower mints 100 NUSD against 150 NUSA collateral and sends 100 NUSD to liquidator.
+        // Borrower mints 100 ZRAXD against 150 ZRAX collateral and sends 100 ZRAXD to liquidator.
         coin.mint(mint_req("borrower", &(150 * whole).to_string())).await.unwrap();
         coin.tokens
             .transfer_asset(NUSD_SYMBOL, "borrower", "liquidator", 100 * whole)
@@ -2870,7 +2870,7 @@ mod tests {
         assert_eq!(liq["debt_repaid"], json!((50 * whole).to_string()));
         assert_eq!(liq["debt_remaining"], json!((50 * whole).to_string()));
         assert_eq!(liq["bad_debt_recorded"], json!("0"));
-        // Seize worth 50*1.05 USD at $0.70 = 75 NUSA exactly.
+        // Seize worth 50*1.05 USD at $0.70 = 75 ZRAX exactly.
         assert_eq!(liq["collateral_seized"], json!((75 * whole).to_string()));
         assert_eq!(liq["collateral_moved_to"], json!("liquidator"));
         assert_eq!(coin.nusd_balance("liquidator").await, 50 * whole);
@@ -2930,7 +2930,7 @@ mod tests {
         seed_oracle(&coin, 1.0).await;
         coin.mint(mint_req("alice", &(150 * whole).to_string())).await.unwrap();
         coin.mint(mint_req("bob", &(150 * whole).to_string())).await.unwrap();
-        // Alice sends her NUSD away: system liquidation can recover 0.
+        // Alice sends her ZRAXD away: system liquidation can recover 0.
         coin.tokens
             .transfer_asset(NUSD_SYMBOL, "alice", "bob", 100 * whole)
             .await

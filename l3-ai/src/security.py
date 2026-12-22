@@ -246,7 +246,7 @@ if _HAS_PYDANTIC:
         mode: str = "dex"
         pool_id: Optional[str] = None
         rollup_id: Optional[str] = None
-        token_in: str = "NUSA"
+        token_in: str = "ZRAX"
         amount_in: int
         to_address: Optional[str] = None
         data: Optional[str] = None
@@ -379,7 +379,7 @@ else:  # pragma: no cover - host fallback without third-party pydantic
             mode: Any = "dex",
             pool_id: Any = None,
             rollup_id: Any = None,
-            token_in: Any = "NUSA",
+            token_in: Any = "ZRAX",
             amount_in: Any = 0,
             to_address: Any = None,
             data: Any = None,

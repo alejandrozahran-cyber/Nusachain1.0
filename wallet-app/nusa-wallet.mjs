@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Nusa Chain CLI wallet (phase 4, keyfile encryption phase 5,
+// Zarax CLI wallet (phase 4, keyfile encryption phase 5,
 // BIP39 mnemonic phase 6).
 // Zero dependencies, Node >= 18.
 //
@@ -352,7 +352,7 @@ async function promptMnemonic() {
   } finally { rl.close(); }
 }
 
-const HELP = `Nusa Chain CLI wallet — private key stays local, only signatures are sent.
+const HELP = `Zarax CLI wallet — private key stays local, only signatures are sent.
 Node RPC: ${RPC_URL} (env NUSA_RPC_URL), chain_id ${CHAIN_ID} (env NUSA_CHAIN_ID)
 Amounts are raw integer units, as reported by the RPC.
 Keyfiles are encrypted by default (scrypt + AES-256-GCM). Password:

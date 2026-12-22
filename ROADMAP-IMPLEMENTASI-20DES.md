@@ -1,4 +1,4 @@
-# Roadmap Implementasi Nusachain1.0 — 20 Desember 2026
+# Roadmap Implementasi Zarax1.0 — 20 Desember 2026
 
 Program multi-wave untuk menutup semua gap audit 20 Desember 2026
 (82 butir: A23 wired+tested, B17 wired sebagian, C12 kode tidak wired,
@@ -43,11 +43,11 @@ tidak boleh diputuskan sepihak.
 | # | Item | Sudah ada | Yang kurang | Ukuran | Butuh Zahran |
 |---|---|---|---|---|---|
 | 2.1 | Miner PoW: perbaiki atau matikan | Miner dasar wired (B17); cap 19M ditegakkan di jalur miner (gate 4); pajak UBI 2% kini ke `system:ubi-pool` kanonis (batch 12, sebelumnya placeholder terdampar) | Module op tidak dieksekusi di jalur miner; keputusan PoW dipertahankan/dimatikan belum diambil | M | Keputusan: PoW dipertahankan atau dimatikan dari jalur produksi |
-| 2.2 | Hard cap suplai global | **Selesai (21 Des 2026): cap diputuskan 19.000.000 NUSA** (5.000.000 + bakar 1jt ke wallet Satoshi tidak diadopsi); ditegakkan di semua jalur mint native (genesis, BFT reward, miner PoW, faucet) via invariant gate 4 `total_minted <= MAX_SUPPLY` | — | M | — |
-| 2.3 | Dev fund vesting lock | Accounting di supply summary, 950.000 NUSA di `system:dev-fund` | Lock jadwal unlock ditegakkan di transfer; alamat dev fund masih placeholder; tidak ada multisig 3-of-5 | M | Alamat dev fund nyata + jadwal vesting + pemegang kunci multisig |
-| 2.4 | UBI verifikasi nyata | Mekanis: pool, claim 5 NUSA/24 jam, cooldown (A10); proof palsu web wallet sudah dicabut Wave 1 | Verifikasi eksternal (WorldID/Gitcoin) atau default `UBI_REQUIRE_OPERATOR_VERIFY=true`; core hanya menyimpan `proof_id` | M | Pilihan provider verifikasi + kredensial API (World ID app id dsb.) atau kebijakan operator |
-| 2.5 | Bridge: `mint_wrapped` kredit nyata | Committee-attested deposit EVM→Nusa (B5/B12) | SELESAI batch 6: kredit WNUSA nyata reserve→recipient, invariant outstanding==backing fail-closed, burn sebelum unlock, simbol WNUSA reserved | S–M | — |
-| 2.6 | Bridge: vault Solidity + relayer withdraw | Relayer deposit satu arah | Kontrak vault di EVM + relayer withdraw Nusa→EVM, atau nyatakan resmi deposit-only | L | Keputusan arah bridge + chain EVM target + dana gas/kunci deployer |
+| 2.2 | Hard cap suplai global | **Selesai (21 Des 2026): cap diputuskan 19.000.000 ZRAX** (5.000.000 + bakar 1jt ke wallet Satoshi tidak diadopsi); ditegakkan di semua jalur mint native (genesis, BFT reward, miner PoW, faucet) via invariant gate 4 `total_minted <= MAX_SUPPLY` | — | M | — |
+| 2.3 | Dev fund vesting lock | Accounting di supply summary, 950.000 ZRAX di `system:dev-fund` | Lock jadwal unlock ditegakkan di transfer; alamat dev fund masih placeholder; tidak ada multisig 3-of-5 | M | Alamat dev fund nyata + jadwal vesting + pemegang kunci multisig |
+| 2.4 | UBI verifikasi nyata | Mekanis: pool, claim 5 ZRAX/24 jam, cooldown (A10); proof palsu web wallet sudah dicabut Wave 1 | Verifikasi eksternal (WorldID/Gitcoin) atau default `UBI_REQUIRE_OPERATOR_VERIFY=true`; core hanya menyimpan `proof_id` | M | Pilihan provider verifikasi + kredensial API (World ID app id dsb.) atau kebijakan operator |
+| 2.5 | Bridge: `mint_wrapped` kredit nyata | Committee-attested deposit EVM→Zarax (B5/B12) | SELESAI batch 6: kredit WZRAX nyata reserve→recipient, invariant outstanding==backing fail-closed, burn sebelum unlock, simbol WZRAX reserved | S–M | — |
+| 2.6 | Bridge: vault Solidity + relayer withdraw | Relayer deposit satu arah | Kontrak vault di EVM + relayer withdraw Zarax→EVM, atau nyatakan resmi deposit-only | L | Keputusan arah bridge + chain EVM target + dana gas/kunci deployer |
 | 2.7 | Bridge: pisah seed committee | Threshold ≥2 co-signer di kode | Semua seed relayer di satu host (env) — threshold belum desentralisasi nyata | M | Host/operator terpisah untuk tiap co-signer |
 | 2.8 | ~~L3 trading bot loop + deploy~~ SELESAI de-karantina batch 4 | Loop polling dry-run-default, kill switch, batas posisi/rugi harian, compose profile `trading`, tes mock | Live trading tetap butuh keputusan + testnet hidup | M | Apakah bot boleh kirim transaksi nyata di testnet (TRADING_LIVE_ENABLED) |
 | 2.9 | AI contract auditor nyata | SELESAI batch 6+18: Solidity rule engine NUSA000-016; **batch 18 (21 Des): parser WAT struktural nyata** (komentar `;;`/`(; ;)` bersarang, escape string, import/export/global/memory/table/start/elem/data/type, instruksi plain+folded, call graph transitif) + aturan NUSA101-113 ber-ground-truth allowlist `nusa.*` di `src/vm/wasm.rs`, corpus auditor 60 tes, confidence WAT coverage-derived cap 70, malformed/unknown WAT fail-closed `analyzed=False` | Heuristik bukan bukti; GC/rec/tag/exception partial (NUSA113); validasi tipe WASM penuh tidak dilakukan | M | — |
@@ -96,7 +96,7 @@ tidak boleh diputuskan sepihak.
 
 ## Keputusan yang menunggu Zahran (ringkas)
 
-1. ~~Nilai hard cap final (2.2)~~ — **diputuskan 21 Des 2026: 19.000.000 NUSA**, ditegakkan di semua jalur mint native.
+1. ~~Nilai hard cap final (2.2)~~ — **diputuskan 21 Des 2026: 19.000.000 ZRAX**, ditegakkan di semua jalur mint native.
 2. Miner PoW dipertahankan atau dimatikan (2.1).
 3. Alamat dev fund + vesting + multisig (2.3).
 4. Provider verifikasi UBI + kredensial, atau operator-verify default (2.4).
@@ -127,4 +127,4 @@ tidak dihapus. Testnet tetap OFF, audit eksternal belum ada.
    liveness sequencer tunggal — lihat CHANGES-BATCH10-21DES.md;
    snapshot MAC HMAC-SHA256 ditambahkan batch 11).
 4. Satu invariant suplai semua jalur mint/genesis/faucet/reward/burn —
-   cap 19.000.000 NUSA diputuskan 21 Des 2026 dan ditegakkan di semua jalur mint native (gate 4); sisa: pembuktian multi-mesin.
+   cap 19.000.000 ZRAX diputuskan 21 Des 2026 dan ditegakkan di semua jalur mint native (gate 4); sisa: pembuktian multi-mesin.

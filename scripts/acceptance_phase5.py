@@ -81,11 +81,11 @@ def main():
 
     # Batch 25: oracle median needs >=3 distinct fresh submitters.
     op(ports[0], "alice", "/oracle/price",
-       {"oracle": ADDR["alice"], "asset": "NUSA", "price_usd": 1.20}, "oracle alice 1.20")
+       {"oracle": ADDR["alice"], "asset": "ZRAX", "price_usd": 1.20}, "oracle alice 1.20")
     op(ports[1], "bob", "/oracle/price",
-       {"oracle": ADDR["bob"], "asset": "NUSA", "price_usd": 1.30}, "oracle bob 1.30")
+       {"oracle": ADDR["bob"], "asset": "ZRAX", "price_usd": 1.30}, "oracle bob 1.30")
     op(ports[2], "val1", "/oracle/price",
-       {"oracle": ADDR["val1"], "asset": "NUSA", "price_usd": 1.25}, "oracle val1 1.25 (quorum)")
+       {"oracle": ADDR["val1"], "asset": "ZRAX", "price_usd": 1.25}, "oracle val1 1.25 (quorum)")
     # Phase 7: wait for val3 to apply bob's op before reading its
     # oracle view (apply-lag race exposed by faster finalization).
     h.wait_converged(ports, h.latest(ports[2])["height"], timeout=60)
@@ -108,17 +108,17 @@ def main():
        {"token_address": "0xTOKEN_DEMO", "from": ADDR["alice"],
         "to": ADDR["bob"], "amount": 2000}, "token/transfer")
     op(ports[2], "alice", "/dex/pool/create",
-       {"token_a": "NUSA", "token_b": "DEMO"}, "dex/pool/create")
+       {"token_a": "ZRAX", "token_b": "DEMO"}, "dex/pool/create")
     op(ports[1], "alice", "/dex/liquidity/add",
-       {"pool_id": "NUSA-DEMO", "provider": ADDR["alice"],
+       {"pool_id": "ZRAX-DEMO", "provider": ADDR["alice"],
         "amount_a": 2000000000000, "amount_b": 1000}, "dex/add (token leg debited)")
     h.wait_converged(ports, h.latest(ports[1])["height"], timeout=60)
     alice_demo = h.token_balance(ports[0], "0xTOKEN_DEMO", ADDR["alice"])
     check("alice DEMO 3000-1000=2000 after add", '"2000"' in json.dumps(alice_demo),
           str(alice_demo))
     op(ports[0], "bob", "/dex/swap",
-       {"pool_id": "NUSA-DEMO", "trader": ADDR["bob"], "token_in": "DEMO",
-        "amount_in": 100, "min_amount_out": 0}, "dex/swap DEMO->NUSA")
+       {"pool_id": "ZRAX-DEMO", "trader": ADDR["bob"], "token_in": "DEMO",
+        "amount_in": 100, "min_amount_out": 0}, "dex/swap DEMO->ZRAX")
     h.wait_converged(ports, h.latest(ports[0])["height"], timeout=60)
     bob_demo = h.token_balance(ports[2], "0xTOKEN_DEMO", ADDR["bob"])
     check("bob DEMO 2000-100=1900 on val3", '"1900"' in json.dumps(bob_demo),
@@ -126,15 +126,15 @@ def main():
 
     # Oracle-priced lending + stablecoin.
     op(ports[2], "alice", "/lending/pool/create",
-       {"asset": "NUSA", "collateral_factor": 0.75}, "lending/pool/create")
+       {"asset": "ZRAX", "collateral_factor": 0.75}, "lending/pool/create")
     op(ports[0], "alice", "/lending/supply",
-       {"user": ADDR["alice"], "asset": "NUSA", "amount": "2000000000000"},
+       {"user": ADDR["alice"], "asset": "ZRAX", "amount": "2000000000000"},
        "lending/supply")
     op(ports[1], "bob", "/lending/collateral/deposit",
-       {"user": ADDR["bob"], "asset": "NUSA", "amount": "2000000000000"},
+       {"user": ADDR["bob"], "asset": "ZRAX", "amount": "2000000000000"},
        "lending/collateral")
     _, borrow, _ = op(ports[2], "bob", "/lending/borrow",
-       {"user": ADDR["bob"], "asset": "NUSA", "amount": "500000000000"},
+       {"user": ADDR["bob"], "asset": "ZRAX", "amount": "500000000000"},
        "lending/borrow (oracle-priced)")
     _, mint, _ = op(ports[1], "alice", "/stablecoin/mint",
        {"user": ADDR["alice"], "nusa_amount": "1000000000000", "nusa_price": 999.0},
@@ -146,25 +146,25 @@ def main():
 
     # Bridge: lock, single-sig mint rejected, threshold mint succeeds, replay rejected.
     op(ports[2], "alice", "/bridge/lock",
-       {"tx_id": "p5-bridge-1", "from_chain": "NUSA", "from_address": ADDR["alice"],
+       {"tx_id": "p5-bridge-1", "from_chain": "ZRAX", "from_address": ADDR["alice"],
         "to_chain": "Ethereum", "to_address": ADDR["bob"],
-        "amount": "100000000000", "token": "NUSA"}, "bridge/lock")
+        "amount": "100000000000", "token": "ZRAX"}, "bridge/lock")
     bob_before = h.balance(ports[0], ADDR["bob"])
-    one = claim_sigs("mint", "p5-bridge-1", "p5-claim-1", ADDR["bob"], "", "100000000000", "NUSA", ["alice"])
+    one = claim_sigs("mint", "p5-bridge-1", "p5-claim-1", ADDR["bob"], "", "100000000000", "ZRAX", ["alice"])
     code, resp, _ = signed_op(ports[0], "alice", "/bridge/mint",
         {"tx_id": "p5-bridge-1", "to_chain": "Ethereum", "to_address": ADDR["bob"],
          "amount": "100000000000", "operator": ADDR["alice"],
-         "claim_id": "p5-claim-1", "source_chain": "NUSA",
+         "claim_id": "p5-claim-1", "source_chain": "ZRAX",
          "signatures": one})[:3]
     check("bridge mint single-signature rejected (threshold 2)",
           isinstance(resp, dict) and bool(resp.get("error")),
           f"code={code} resp={json.dumps(resp)[:200]}")
-    two = claim_sigs("mint", "p5-bridge-1", "p5-claim-1", ADDR["bob"], "", "100000000000", "NUSA",
+    two = claim_sigs("mint", "p5-bridge-1", "p5-claim-1", ADDR["bob"], "", "100000000000", "ZRAX",
                      ["alice", "bob"])
     op(ports[1], "alice", "/bridge/mint",
        {"tx_id": "p5-bridge-1", "to_chain": "Ethereum", "to_address": ADDR["bob"],
         "amount": "100000000000", "operator": ADDR["alice"],
-        "claim_id": "p5-claim-1", "source_chain": "NUSA", "signatures": two},
+        "claim_id": "p5-claim-1", "source_chain": "ZRAX", "signatures": two},
        "bridge/mint 2-of-2 threshold")
     # Mint creates wrapped bookkeeping; burn/unlock releases native.
     unlock_sigs = claim_sigs("unlock", "p5-bridge-1", "p5-claim-unlock-1", ADDR["bob"], ADDR["bob"],
@@ -184,7 +184,7 @@ def main():
 
     # Validator stake op (replicated, core-executed).
     op(ports[0], "bob", "/validator/stake",
-       {"validator": ADDR["bob"], "amount": 2000000000000}, "validator/stake bob 2 NUSA")
+       {"validator": ADDR["bob"], "amount": 2000000000000}, "validator/stake bob 2 ZRAX")
 
     # Legacy privacy stub removed (batch 6): route is gone (404),
     # not a 501 stub. zkVM fake proof rejected (real prove/verify

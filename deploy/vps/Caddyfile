@@ -1,5 +1,5 @@
 # ==============================================================================
-# Nusa Chain Mainnet (nusa-mainnet-1) — Caddy Reverse Proxy (Ubuntu 24.04)
+# Zarax Mainnet (nusa-mainnet-1) — Caddy Reverse Proxy (Ubuntu 24.04)
 # Exposes automatic Let's Encrypt HTTPS for rpc.zahran.live -> 127.0.0.1:8545.
 #
 # Required environment variable for Caddy systemd service:
@@ -37,7 +37,7 @@ rpc.zahran.live {
 	}
 }
 
-# Optional: uncomment if hosting NUSA SCAN Explorer on explorer.zahran.live
+# Optional: uncomment if hosting ZRAX SCAN Explorer on explorer.zahran.live
 # explorer.zahran.live {
 # 	encode gzip zstd
 # 	header {

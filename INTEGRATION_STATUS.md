@@ -1,6 +1,6 @@
 > **SUPERSEDED (20 Dec 2026, strengthened):** The claims below do not reflect the current code and must not be quoted as current state (this includes production-ready/mainnet, 50K TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, and test pass-rate claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`); CHANGES-*.md phase records win on engineering history. Note: a shielded pool now exists but is gated OFF by default (`NUSA_ENABLE_EXPERIMENTAL_ZK=true`); legacy `/privacy/*` endpoints were removed (batch 6; they 404), and `/zkvm/compress` is batch proof compression (2-5 v1 executions into one aggregate STARK, verified via `/zkvm/compress/verify`), not block compression. The zkVM is a custom Winterfell STARK VM, not RISC-V/EVM. Kept for history only.
 
-# 🔍 NUSA CHAIN - ANALISIS INTEGRASI LENGKAP
+# 🔍 ZRAX CHAIN - ANALISIS INTEGRASI LENGKAP
 
 ## 📊 STATUS INTEGRASI
 
@@ -170,7 +170,7 @@ src/consensus/miner.rs → Mining logic
 
 ### ⚠️ BELUM TERINTEGRASI (Ada di l2-vm tapi belum di src/rpc)
 
-#### 1. **Stablecoin (NUSD)** - ✅ INTEGRATED (Day 5)
+#### 1. **Stablecoin (ZRAXD)** - ✅ INTEGRATED (Day 5)
 ```
 l2-vm/src/stablecoin.rs → Core logic (171 lines) ✅
 src/rpc/stablecoin.rs → REST API wrapper (465 lines) ✅
@@ -179,8 +179,8 @@ src/rpc/stablecoin.rs → REST API wrapper (465 lines) ✅
 **Status:** ✅ Fully integrated with 7 REST endpoints
 
 **Features LIVE:**
-- ✅ Mint NUSD dengan collateral NUSA (150%)
-- ✅ Burn NUSD untuk redeem NUSA
+- ✅ Mint ZRAXD dengan collateral ZRAX (150%)
+- ✅ Burn ZRAXD untuk redeem ZRAX
 - ✅ Algorithmic peg mechanism ($1 target ±$0.01)
 - ✅ Rebalance (expand/contract supply by 1%)
 - ✅ Health monitoring & liquidation (120% threshold)
@@ -212,7 +212,7 @@ src/rpc/bridge.rs → REST wrapper + BridgeService
 
 **Fitur yang tersedia:**
 - Lock assets on source chain
-- Mint wrapped tokens on NUSA
+- Mint wrapped tokens on ZRAX
 - Burn wrapped & unlock original
 - Support 6 chains: Ethereum, Bitcoin, Solana, Polygon, BSC, Avalanche
 - Validator consensus (2/3)
@@ -492,7 +492,7 @@ docker-compose up -d postgres nusa-node grafana
 
 **Ini PASTI jalan:**
 - PostgreSQL database ✅
-- NUSA blockchain node dengan semua REST APIs ✅
+- ZRAX blockchain node dengan semua REST APIs ✅
 - Grafana monitoring ✅
 
 **REST APIs yang available:**
@@ -759,7 +759,7 @@ docker-compose up -d  # Will work for all services!
 ---
 
 **Kesimpulan:** 
-- NUSA Chain **100% FULLY FUNCTIONAL** ✅✅✅
+- Zarax **100% FULLY FUNCTIONAL** ✅✅✅
 - Docker akan jalan **PERFECTLY** (all services ready) ✅
 - **All 13 modules integrated** - Complete ecosystem! 🔥
 - Total achieved: **89+ REST endpoints, 13/13 modules** 🚀
@@ -767,4 +767,4 @@ docker-compose up -d  # Will work for all services!
 - **50K+ TPS capable** - Enterprise-grade performance! ⚡
 - **PRODUCTION READY** - Launch anytime! 🎉
 
-**🎉 NUSA CHAIN IS NOW A COMPLETE WEB3 ECOSYSTEM! 🎉**
+**🎉 ZRAX CHAIN IS NOW A COMPLETE WEB3 ECOSYSTEM! 🎉**

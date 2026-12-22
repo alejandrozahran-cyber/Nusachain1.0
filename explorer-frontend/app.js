@@ -1,4 +1,4 @@
-// NUSA SCAN — Nusa Chain Block Explorer Frontend (ES Module, Zero Dependencies)
+// ZRAX SCAN — Zarax Block Explorer Frontend (ES Module, Zero Dependencies)
 // Safe DOM rendering only (textContent / createElement / createElementNS). No innerHTML on API data.
 
 export const NUSA_DECIMALS = 12;
@@ -143,8 +143,8 @@ export function formatTimestampUtc(tsSec) {
 }
 
 /**
- * Deterministic NUSA block reward for a given height (batch 71,
- * option A): 5 NUSA halving every 1,600,000 blocks, BFT
+ * Deterministic ZRAX block reward for a given height (batch 71,
+ * option A): 5 ZRAX halving every 1,600,000 blocks, BFT
  * validators only (PoW mining disabled). Display value; the
  * node schedule is exact to the base unit (floored-cumulative
  * era emission + 24-unit final sweep, total exactly 16M).
@@ -157,7 +157,7 @@ export function computeBlockRewardNusa(height) {
 }
 
 /**
- * Exact BigInt split of transaction gas fees per NUSA tokenomics:
+ * Exact BigInt split of transaction gas fees per ZRAX tokenomics:
  * - Pre-deflation (< 9.5M minted): 70% Validator / 30% UBI Pool / 0% Burn
  * - Post-deflation (>= 9.5M minted): 20% Validator / 30% UBI Pool / 50% Burn
  */
@@ -210,7 +210,7 @@ export function classifyTxBadge(item) {
     return { label: "Wasm Deploy", variant: "amber", filterKey: "wasm" };
   }
   if (path.includes("/stablecoin") || path.includes("/vault") || path.includes("/nusd")) {
-    return { label: "NUSD Mint", variant: "emerald", filterKey: "nusd" };
+    return { label: "ZRAXD Mint", variant: "emerald", filterKey: "nusd" };
   }
   if (path.includes("/lending")) {
     return { label: "Lending", variant: "cyan", filterKey: "other" };
@@ -768,7 +768,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
     if (sup) {
       const circNusa = formatNusaUnits(sup.circulating_supply || "0", NUSA_DECIMALS, 0);
-      kpiSupply.textContent = `${circNusa} / 19M NUSA`;
+      kpiSupply.textContent = `${circNusa} / 19M ZRAX`;
 
       const mintedBig = BigInt(sup.total_minted || "0");
       const maxBig = BigInt(MAX_SUPPLY_NUSA) * NUSA_UNIT;
@@ -776,7 +776,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const pctClamped = Math.min(100, Math.max(0, pctBps));
       $("kpiMintedPct").textContent = `${pctClamped.toFixed(2)}%`;
       $("supplyProgressBar").style.width = `${pctClamped}%`;
-      $("kpiBurned").textContent = `${formatNusaUnits(sup.total_burned || "0", NUSA_DECIMALS, 2)} NUSA`;
+      $("kpiBurned").textContent = `${formatNusaUnits(sup.total_burned || "0", NUSA_DECIMALS, 2)} ZRAX`;
     } else {
       kpiSupply.textContent = "Connect RPC for supply";
       $("kpiMintedPct").textContent = "N/A";
@@ -788,10 +788,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     kpiUbi.classList.remove("skeleton");
     const ubi = state.ubiPool;
     if (ubi) {
-      kpiUbi.textContent = `${formatNusaUnits(ubi.pool_balance || "0", NUSA_DECIMALS, 2)} NUSA`;
+      kpiUbi.textContent = `${formatNusaUnits(ubi.pool_balance || "0", NUSA_DECIMALS, 2)} ZRAX`;
       $("kpiUbiClaims").textContent = ubi.can_fund_claims !== undefined && ubi.can_fund_claims !== null ? String(ubi.can_fund_claims) : "—";
     } else if (sup?.ubi_pool_balance !== undefined) {
-      kpiUbi.textContent = `${formatNusaUnits(sup.ubi_pool_balance, NUSA_DECIMALS, 2)} NUSA`;
+      kpiUbi.textContent = `${formatNusaUnits(sup.ubi_pool_balance, NUSA_DECIMALS, 2)} ZRAX`;
       const claimsReady = BigInt(sup.ubi_pool_balance || "0") / (5n * NUSA_UNIT);
       $("kpiUbiClaims").textContent = claimsReady.toString();
     } else {
@@ -967,7 +967,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
             ]),
           ]),
           el("div", { className: "feed-right" }, [
-            el("span", { className: "feed-amount mono", title: "Reward terjadwal (halving schedule), bukan reward aktual on-chain", textContent: `${reward} NUSA` }),
+            el("span", { className: "feed-amount mono", title: "Reward terjadwal (halving schedule), bukan reward aktual on-chain", textContent: `${reward} ZRAX` }),
             el("span", { className: "feed-meta mono", textContent: truncateHash(b.hash, 8, 5) }),
           ]),
         ]);
@@ -989,7 +989,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         const txStatus = honestTxStatus(tx.status);
         const amountLabel = isOp
           ? "Module Call"
-          : tx.amount !== undefined && tx.amount !== null ? `${formatNusaUnits(tx.amount, NUSA_DECIMALS, 4)} NUSA` : UNKNOWN_LABEL;
+          : tx.amount !== undefined && tx.amount !== null ? `${formatNusaUnits(tx.amount, NUSA_DECIMALS, 4)} ZRAX` : UNKNOWN_LABEL;
 
         const item = el("div", { className: "feed-item" }, [
           el("div", { className: "feed-main" }, [
@@ -1043,7 +1043,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           ]),
           el("td", {}, proposer ? makeAddressLink(proposer, 10, 6) : el("span", { className: "mono", textContent: UNKNOWN_LABEL })),
           el("td", {}, makePill(String(b.tx_count ?? 0), Number(b.tx_count) > 0 ? "rose" : "chrome")),
-          el("td", { className: "mono", title: "Reward terjadwal (halving schedule), bukan reward aktual on-chain", textContent: `${reward} NUSA` }),
+          el("td", { className: "mono", title: "Reward terjadwal (halving schedule), bukan reward aktual on-chain", textContent: `${reward} ZRAX` }),
         ])
       );
     }
@@ -1082,7 +1082,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           ]),
           el("td", {
             className: "mono",
-            textContent: isOp ? "Module Op" : tx.amount !== undefined && tx.amount !== null ? `${formatNusaUnits(tx.amount, NUSA_DECIMALS, 4)} NUSA` : UNKNOWN_LABEL,
+            textContent: isOp ? "Module Op" : tx.amount !== undefined && tx.amount !== null ? `${formatNusaUnits(tx.amount, NUSA_DECIMALS, 4)} ZRAX` : UNKNOWN_LABEL,
           }),
           el("td", {}, makePill(txStatus, txStatus === "failed" ? "danger" : txStatus === "success" ? "emerald" : "chrome")),
         ])
@@ -1131,10 +1131,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     const totalWeightBig = BigInt(val.total_weight || "0");
 
     $("valActiveCount").textContent = `${active.length} / ${allConfigured.length}`;
-    $("valTotalWeight").textContent = `${formatNusaUnits(totalWeightBig, NUSA_DECIMALS, 2)} NUSA`;
-    $("valQuorumWeight").textContent = `${formatNusaUnits(val.quorum_threshold_weight || "0", NUSA_DECIMALS, 2)} NUSA`;
+    $("valTotalWeight").textContent = `${formatNusaUnits(totalWeightBig, NUSA_DECIMALS, 2)} ZRAX`;
+    $("valQuorumWeight").textContent = `${formatNusaUnits(val.quorum_threshold_weight || "0", NUSA_DECIMALS, 2)} ZRAX`;
     $("valEpochPeers").textContent = val.epoch !== undefined && val.peers_connected !== undefined ? `Epoch ${val.epoch} · ${val.peers_connected} peers` : UNKNOWN_LABEL;
-    $("valMinStakeBadge").textContent = `Min Stake: ${formatNusaUnits(val.min_validator_stake || "0", NUSA_DECIMALS, 0)} NUSA`;
+    $("valMinStakeBadge").textContent = `Min Stake: ${formatNusaUnits(val.min_validator_stake || "0", NUSA_DECIMALS, 0)} ZRAX`;
 
     const union = Array.from(new Set([...active, ...allConfigured, ...suspended]));
     union.sort((a, b) => {
@@ -1168,7 +1168,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           ]),
           el("td", {
             className: "mono",
-            textContent: weights[addr] !== undefined ? `${formatNusaUnits(wBig, NUSA_DECIMALS, 2)} NUSA` : UNKNOWN_LABEL,
+            textContent: weights[addr] !== undefined ? `${formatNusaUnits(wBig, NUSA_DECIMALS, 2)} ZRAX` : UNKNOWN_LABEL,
           }),
           el("td", {}, el("div", { className: "power-bar-cell" }, [
             track,
@@ -1191,13 +1191,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       deflBadge.textContent = defl ? "Deflation Active (50% Burn)" : "Pre-Deflation (70/30)";
       deflBadge.className = `pill ${defl ? "pill-rose" : "pill-emerald"}`;
 
-      $("tokTotalMinted").textContent = `${formatNusaUnits(sup.total_minted || "0", NUSA_DECIMALS, 4)} NUSA`;
-      $("tokTotalBurned").textContent = `${formatNusaUnits(sup.total_burned || "0", NUSA_DECIMALS, 4)} NUSA`;
-      $("tokTotalSupply").textContent = `${formatNusaUnits(sup.total_supply || "0", NUSA_DECIMALS, 4)} NUSA`;
-      $("tokCirculating").textContent = `${formatNusaUnits(sup.circulating_supply || "0", NUSA_DECIMALS, 4)} NUSA`;
+      $("tokTotalMinted").textContent = `${formatNusaUnits(sup.total_minted || "0", NUSA_DECIMALS, 4)} ZRAX`;
+      $("tokTotalBurned").textContent = `${formatNusaUnits(sup.total_burned || "0", NUSA_DECIMALS, 4)} ZRAX`;
+      $("tokTotalSupply").textContent = `${formatNusaUnits(sup.total_supply || "0", NUSA_DECIMALS, 4)} ZRAX`;
+      $("tokCirculating").textContent = `${formatNusaUnits(sup.circulating_supply || "0", NUSA_DECIMALS, 4)} ZRAX`;
       $("tokCurrentReward").textContent = sup.current_block_reward_nusa !== undefined && sup.current_block_reward_nusa !== null
-        ? `${sup.current_block_reward_nusa} NUSA / blk`
-        : `${computeBlockRewardNusa(tipHeight + 1)} NUSA / blk (terjadwal)`;
+        ? `${sup.current_block_reward_nusa} ZRAX / blk`
+        : `${computeBlockRewardNusa(tipHeight + 1)} ZRAX / blk (terjadwal)`;
       $("tokFeeMode").textContent = defl
         ? "50% Burn · 30% UBI Pool · 20% Validator"
         : "70% Validator · 30% UBI Pool";
@@ -1207,18 +1207,18 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const devLock = BigInt(sup.dev_fund_locked || "0");
       const devPct = devBal > 0n ? Number((devUnl * 10000n) / devBal) / 100 : 0;
       $("devVestingBar").style.width = `${Math.min(100, devPct)}%`;
-      $("tokDevUnlocked").textContent = `${formatNusaUnits(devUnl, NUSA_DECIMALS, 2)} NUSA`;
-      $("tokDevLocked").textContent = `${formatNusaUnits(devLock, NUSA_DECIMALS, 2)} NUSA`;
-      $("tokDevBalance").textContent = `${formatNusaUnits(devBal, NUSA_DECIMALS, 2)} NUSA`;
+      $("tokDevUnlocked").textContent = `${formatNusaUnits(devUnl, NUSA_DECIMALS, 2)} ZRAX`;
+      $("tokDevLocked").textContent = `${formatNusaUnits(devLock, NUSA_DECIMALS, 2)} ZRAX`;
+      $("tokDevBalance").textContent = `${formatNusaUnits(devBal, NUSA_DECIMALS, 2)} ZRAX`;
     }
 
     if (ubi) {
-      $("tokUbiBalance").textContent = `${formatNusaUnits(ubi.pool_balance || "0", NUSA_DECIMALS, 2)} NUSA`;
-      $("tokUbiDaily").textContent = ubi.daily_claim_amount !== undefined ? `${formatNusaUnits(ubi.daily_claim_amount, NUSA_DECIMALS, 0)} NUSA / 24h` : UNKNOWN_LABEL;
+      $("tokUbiBalance").textContent = `${formatNusaUnits(ubi.pool_balance || "0", NUSA_DECIMALS, 2)} ZRAX`;
+      $("tokUbiDaily").textContent = ubi.daily_claim_amount !== undefined ? `${formatNusaUnits(ubi.daily_claim_amount, NUSA_DECIMALS, 0)} ZRAX / 24h` : UNKNOWN_LABEL;
       $("tokUbiVerified").textContent = ubi.verified_accounts !== undefined && ubi.verified_accounts !== null ? String(ubi.verified_accounts) : "—";
-      $("tokUbiDistributed").textContent = `${formatNusaUnits(ubi.total_distributed || "0", NUSA_DECIMALS, 2)} NUSA`;
+      $("tokUbiDistributed").textContent = `${formatNusaUnits(ubi.total_distributed || "0", NUSA_DECIMALS, 2)} ZRAX`;
     } else if (sup) {
-      $("tokUbiBalance").textContent = `${formatNusaUnits(sup.ubi_pool_balance || "0", NUSA_DECIMALS, 2)} NUSA`;
+      $("tokUbiBalance").textContent = `${formatNusaUnits(sup.ubi_pool_balance || "0", NUSA_DECIMALS, 2)} ZRAX`;
     }
 
     const activeEpoch = Math.floor(Math.max(0, tipHeight) / HALVING_INTERVAL);
@@ -1233,9 +1233,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           className: "mono",
           textContent: `${row.startBlock.toLocaleString("en-US")} – ${row.endBlock.toLocaleString("en-US")}`,
         }),
-        el("td", { className: "mono", textContent: `${row.reward} NUSA` }),
-        el("td", { className: "mono", textContent: `${row.validatorShare.toFixed(4).replace(/\.?0+$/, "")} NUSA` }),
-        el("td", { className: "mono", textContent: `${row.ubiShare.toFixed(4).replace(/\.?0+$/, "")} NUSA` }),
+        el("td", { className: "mono", textContent: `${row.reward} ZRAX` }),
+        el("td", { className: "mono", textContent: `${row.validatorShare.toFixed(4).replace(/\.?0+$/, "")} ZRAX` }),
+        el("td", { className: "mono", textContent: `${row.ubiShare.toFixed(4).replace(/\.?0+$/, "")} ZRAX` }),
         el(
           "td",
           {},
@@ -1317,7 +1317,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           "Block Reward (terjadwal)",
           el("span", {
             className: "mono",
-            textContent: `${reward} NUSA terjadwal (98% Validator: ${(reward * 0.98).toFixed(2)} · 2% UBI Pool: ${(reward * 0.02).toFixed(2)}; jadwal halving, bukan reward aktual on-chain)`,
+            textContent: `${reward} ZRAX terjadwal (98% Validator: ${(reward * 0.98).toFixed(2)} · 2% UBI Pool: ${(reward * 0.02).toFixed(2)}; jadwal halving, bukan reward aktual on-chain)`,
           })
         ),
       ]);
@@ -1338,7 +1338,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
               el("td", {}, makeTxLink(tx.hash, false)),
               el("td", {}, makeAddressLink(tx.from, 8, 4)),
               el("td", {}, makeAddressLink(tx.to, 8, 4)),
-              el("td", { className: "mono", textContent: `${formatNusaUnits(tx.amount, NUSA_DECIMALS, 4)} NUSA` }),
+              el("td", { className: "mono", textContent: `${formatNusaUnits(tx.amount, NUSA_DECIMALS, 4)} ZRAX` }),
               el("td", {}, makePill(honestTxStatus(tx.status), honestTxStatus(tx.status) === "failed" ? "danger" : honestTxStatus(tx.status) === "success" ? "emerald" : "chrome")),
             ])
           );
@@ -1440,14 +1440,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           "Value",
           el("span", {
             className: "mono",
-            textContent: `${formatNusaUnits(tx.amount || "0", NUSA_DECIMALS, 6)} NUSA (${tx.amount || "0"} raw)`,
+            textContent: `${formatNusaUnits(tx.amount || "0", NUSA_DECIMALS, 6)} ZRAX (${tx.amount || "0"} raw)`,
           })
         ),
         ...kvRow(
           "Gas Fee",
           el("span", {
             className: "mono",
-            textContent: `${formatNusaUnits(tx.fee || "0", NUSA_DECIMALS, 8)} NUSA (${tx.fee || "0"} raw)`,
+            textContent: `${formatNusaUnits(tx.fee || "0", NUSA_DECIMALS, 8)} ZRAX (${tx.fee || "0"} raw)`,
           })
         ),
         ...kvRow("Sequence", el("span", { className: "mono", textContent: String(tx.sequence ?? 0) })),
@@ -1457,15 +1457,15 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const splitGrid = el("div", { className: "kv-grid" }, [
         ...kvRow(
           `Validator (${split.validatorPct}%)`,
-          el("span", { className: "mono", textContent: `${formatNusaUnits(split.validator, NUSA_DECIMALS, 8)} NUSA` })
+          el("span", { className: "mono", textContent: `${formatNusaUnits(split.validator, NUSA_DECIMALS, 8)} ZRAX` })
         ),
         ...kvRow(
           `UBI Pool (${split.ubiPct}%)`,
-          el("span", { className: "mono highlight-cyan", textContent: `${formatNusaUnits(split.ubi, NUSA_DECIMALS, 8)} NUSA` })
+          el("span", { className: "mono highlight-cyan", textContent: `${formatNusaUnits(split.ubi, NUSA_DECIMALS, 8)} ZRAX` })
         ),
         ...kvRow(
           `Permanent Burn (${split.burnedPct}%)`,
-          el("span", { className: "mono highlight-rose", textContent: `${formatNusaUnits(split.burned, NUSA_DECIMALS, 8)} NUSA` })
+          el("span", { className: "mono highlight-rose", textContent: `${formatNusaUnits(split.burned, NUSA_DECIMALS, 8)} ZRAX` })
         ),
       ]);
       body.appendChild(
@@ -1536,7 +1536,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const [acct, historyResp, nusdResp, usdcResp, ubiResp] = await Promise.all([
         fetchJsonStrict(`${state.apiBase}/api/address/${enc}`),
         fetchJsonStrict(`${state.apiBase}/api/address/${enc}/history`).catch(() => ({ history: [] })),
-        fetchWithRpcFallback(`/api/token/balance/0xTOKEN_NUSD/${enc}`, `/token/balance/0xTOKEN_NUSD/${enc}`).catch(() => null),
+        fetchWithRpcFallback(`/api/token/balance/0xTOKEN_ZRAXD/${enc}`, `/token/balance/0xTOKEN_ZRAXD/${enc}`).catch(() => null),
         fetchWithRpcFallback(`/api/token/balance/0xTOKEN_USDC/${enc}`, `/token/balance/0xTOKEN_USDC/${enc}`).catch(() => null),
         fetchWithRpcFallback(`/api/ubi/status/${enc}`, `/ubi/status/${enc}`).catch(() => null),
       ]);
@@ -1564,17 +1564,17 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const balancesGrid = el("div", { className: "balance-cards" }, [
         el("div", { className: "balance-tile" }, [
           el("div", { className: "balance-asset-row" }, [
-            el("img", { src: "assets/nusa.svg", alt: "NUSA", className: "token-icon" }),
-            el("span", { textContent: "NUSA Native" }),
+            el("img", { src: "assets/nusa.svg", alt: "ZRAX", className: "token-icon" }),
+            el("span", { textContent: "ZRAX Native" }),
           ]),
-          el("strong", { className: "mono", textContent: `${nusaBal} NUSA` }),
+          el("strong", { className: "mono", textContent: `${nusaBal} ZRAX` }),
         ]),
         el("div", { className: "balance-tile" }, [
           el("div", { className: "balance-asset-row" }, [
-            el("img", { src: "assets/nusd.svg", alt: "NUSD", className: "token-icon" }),
-            el("span", { textContent: "NUSD Stablecoin" }),
+            el("img", { src: "assets/nusd.svg", alt: "ZRAXD", className: "token-icon" }),
+            el("span", { textContent: "ZRAXD Stablecoin" }),
           ]),
-          el("strong", { className: "mono", textContent: `${nusdBal} NUSD` }),
+          el("strong", { className: "mono", textContent: `${nusdBal} ZRAXD` }),
         ]),
         el("div", { className: "balance-tile" }, [
           el("div", { className: "balance-asset-row" }, [
@@ -1617,7 +1617,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
                 className: "mono",
                 textContent: isOp
                   ? "Module Call"
-                  : item.amount !== undefined && item.amount !== null ? `${formatNusaUnits(item.amount, NUSA_DECIMALS, 4)} NUSA` : UNKNOWN_LABEL,
+                  : item.amount !== undefined && item.amount !== null ? `${formatNusaUnits(item.amount, NUSA_DECIMALS, 4)} ZRAX` : UNKNOWN_LABEL,
               }),
             ])
           );

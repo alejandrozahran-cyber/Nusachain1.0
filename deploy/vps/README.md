@@ -1,4 +1,4 @@
-# Nusa Chain Single-Node Deployment (`nusa-mainnet-1` label) — VPS Ubuntu 24.04 Guide
+# Zarax Single-Node Deployment (`nusa-mainnet-1` label) — VPS Ubuntu 24.04 Guide
 
 > **Status (20 Dec 2026):** This deploys a **single node**, not a live decentralized mainnet: no independent validator set or public seeds exist yet, the public RPC is not currently live, and there has been no external audit. The `mainnet` naming below is a config label only.
 

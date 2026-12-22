@@ -276,7 +276,7 @@ class L3SecurityTests(unittest.TestCase):
             keypair=nusa_client.NusaKeypair.from_hex("06" * 32), dry_run=True
         )
         client.get_dex_pool = lambda _pid: {"reserve_a": 1_000, "reserve_b": 2_000}
-        client.get_oracle_price = lambda _asset="NUSA": {"price_usd": 2.0}
+        client.get_oracle_price = lambda _asset="ZRAX": {"price_usd": 2.0}
         client.get_dex_quote = lambda _pid, _tok, amt: {"amount_out": amt * 2}
 
         # Invalid risk_level rejected.
@@ -315,12 +315,12 @@ class L3SecurityTests(unittest.TestCase):
 
         # Oracle circuit breaker trips when AMM spot diverges > 5%.
         client.get_dex_quote = lambda _pid, _tok, amt: {"amount_out": amt * 2}
-        client.get_oracle_price = lambda _asset="NUSA": {"price_usd": 3.0}  # 33% diff
+        client.get_oracle_price = lambda _asset="ZRAX": {"price_usd": 3.0}  # 33% diff
         with self.assertRaises(RuntimeError):
             bot.execute_trade(mode="dex", pool_id="pool1", amount_in=10)
 
         # Missing oracle fails closed.
-        client.get_oracle_price = lambda _asset="NUSA": {}
+        client.get_oracle_price = lambda _asset="ZRAX": {}
         with self.assertRaises(RuntimeError):
             bot.execute_trade(mode="dex", pool_id="pool1", amount_in=10)
 

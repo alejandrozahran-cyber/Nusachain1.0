@@ -284,14 +284,14 @@ func TestGraduatedUBI(t *testing.T) {
 		t.Fatalf("Should start at Tier 1, got Tier %d", profile.UBITier)
 	}
 
-	// Calculate initial UBI (Tier 1 = 5 NUSA)
+	// Calculate initial UBI (Tier 1 = 5 ZRAX)
 	amount := ubi.CalculateGraduatedUBI(profile)
 	expectedBase := uint64(5 * 1e8)
 	if amount < expectedBase {
-		t.Fatalf("Tier 1 should get at least 5 NUSA, got %.2f", float64(amount)/1e8)
+		t.Fatalf("Tier 1 should get at least 5 ZRAX, got %.2f", float64(amount)/1e8)
 	}
 
-	t.Logf("✅ Tier 1 UBI: %.2f NUSA", float64(amount)/1e8)
+	t.Logf("✅ Tier 1 UBI: %.2f ZRAX", float64(amount)/1e8)
 
 	// Simulate good behavior for tier upgrade
 	profile.TierUpgradeDate = time.Now().Add(-91 * 24 * time.Hour) // 91 days ago
@@ -310,14 +310,14 @@ func TestGraduatedUBI(t *testing.T) {
 		t.Fatalf("Should be upgraded to Tier 2, got Tier %d", profile.UBITier)
 	}
 
-	// Calculate new UBI (Tier 2 = 7 NUSA)
+	// Calculate new UBI (Tier 2 = 7 ZRAX)
 	amount2 := ubi.CalculateGraduatedUBI(profile)
 	expectedBase2 := uint64(7 * 1e8)
 	if amount2 < expectedBase2 {
-		t.Fatalf("Tier 2 should get at least 7 NUSA, got %.2f", float64(amount2)/1e8)
+		t.Fatalf("Tier 2 should get at least 7 ZRAX, got %.2f", float64(amount2)/1e8)
 	}
 
-	t.Logf("✅ Tier 2 UBI: %.2f NUSA", float64(amount2)/1e8)
+	t.Logf("✅ Tier 2 UBI: %.2f ZRAX", float64(amount2)/1e8)
 	t.Log("✅ Graduated UBI system working correctly")
 }
 

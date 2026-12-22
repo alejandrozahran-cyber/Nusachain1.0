@@ -4,7 +4,7 @@
 
 ## ✅ Status: 100% INTEGRATED
 
-Parallel execution dengan BlockSTM telah berhasil diintegrasikan ke NUSA blockchain!
+Parallel execution dengan BlockSTM telah berhasil diintegrasikan ke ZRAX blockchain!
 
 ## 📋 Quick Summary
 

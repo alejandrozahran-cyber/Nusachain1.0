@@ -89,7 +89,7 @@ func (on *OracleNetwork) RegisterOracle(address string) bool {
 	return true
 }
 
-// Create price feed (e.g., NUSA/USD)
+// Create price feed (e.g., ZRAX/USD)
 func (on *OracleNetwork) CreatePriceFeed(pair string, updateFreq time.Duration) string {
 	feedID := fmt.Sprintf("feed_%s", pair)
 
@@ -242,7 +242,7 @@ func (on *OracleNetwork) FinalizeRequest(requestID string) bool {
 	for oracleAddr := range request.Responses {
 		if oracle, exists := on.Oracles[oracleAddr]; exists {
 			oracle.Reputation += 5
-			fmt.Printf("💰 Oracle %s earned %d NUSA\n", oracleAddr, rewardPerOracle)
+			fmt.Printf("💰 Oracle %s earned %d ZRAX\n", oracleAddr, rewardPerOracle)
 		}
 	}
 

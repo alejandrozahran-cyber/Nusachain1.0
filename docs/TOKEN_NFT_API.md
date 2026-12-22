@@ -1,7 +1,7 @@
-# NUSA Chain - Token & NFT API Documentation
+# Zarax - Token & NFT API Documentation
 
 ## Overview
-NUSA Chain supports **ERC-20-like tokens** and **ERC-721-like NFTs** via REST module routes. Mutating routes require signed `v2` `x-nusa-*` requests (actor-bound, replay-protected nonces) and are replicated through the module log; the unsigned `curl`/`fetch` examples below are illustrative payloads only. Pre-mainnet: no live network, public testnet OFF, no external audit yet (see `../README.md`).
+Zarax supports **ERC-20-like tokens** and **ERC-721-like NFTs** via REST module routes. Mutating routes require signed `v2` `x-nusa-*` requests (actor-bound, replay-protected nonces) and are replicated through the module log; the unsigned `curl`/`fetch` examples below are illustrative payloads only. Pre-mainnet: no live network, public testnet OFF, no external audit yet (see `../README.md`).
 
 ## Base URL
 ```
@@ -116,7 +116,7 @@ Get list of all ERC-20 tokens on the chain.
 
 ### 5. Approve / Allowance / TransferFrom (ERC-20-like, batch 14)
 
-`POST /token/approve` — signer must be `owner`; sets/replaces the allowance (approve `0` revokes; amount may exceed balance, `transferFrom` still checks balance). Reserved protocol symbols (`NUSA`/`NUSD`/`WNUSA`/`USDC`/`USDT`/`WETH`) and `system:*`/zero delegators are rejected on the allowance path.
+`POST /token/approve` — signer must be `owner`; sets/replaces the allowance (approve `0` revokes; amount may exceed balance, `transferFrom` still checks balance). Reserved protocol symbols (`ZRAX`/`ZRAXD`/`WZRAX`/`USDC`/`USDT`/`WETH`) and `system:*`/zero delegators are rejected on the allowance path.
 
 ```json
 { "token_address": "0xTOKEN_MTK", "owner": "nusa1alice", "spender": "nusa1bob", "amount": 100 }
@@ -290,8 +290,8 @@ Get all NFT collections on the chain.
 ## Use Cases
 
 ### 🪙 **ERC-20 Tokens** (Fungible)
-- **Cryptocurrencies:** NUSA, Bitcoin-like tokens
-- **Stablecoins:** NUSD (pegged to USD)
+- **Cryptocurrencies:** ZRAX, Bitcoin-like tokens
+- **Stablecoins:** ZRAXD (pegged to USD)
 - **Utility Tokens:** For DeFi, DAOs, Gaming
 - **Governance Tokens:** Voting in blockchain governance
 - **Reward Tokens:** Mining rewards, staking rewards
@@ -391,7 +391,7 @@ print(response.json())
 
 ```
 ┌─────────────────────────────────────────────────┐
-│           NUSA Chain Token System               │
+│           Zarax Token System               │
 ├─────────────────────────────────────────────────┤
 │                                                 │
 │  ┌──────────────┐         ┌──────────────┐    │
