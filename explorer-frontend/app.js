@@ -1818,10 +1818,42 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       });
     }, 1000);
 
-    // 6-second live chain poll
+    // 6-second live chain poll (fallback; long-poll below
+    // triggers an immediate refresh when the tip moves)
     setInterval(() => {
       refreshAll();
     }, 6000);
+
+    startEventPoll();
+  }
+
+  // Batch 46: long-poll the node's /events/poll tip watcher.
+  // Returns as soon as a new block lands; on any error
+  // (including 503 waiter cap) backs off and the 6s poll
+  // above remains the safety net.
+  async function startEventPoll() {
+    const base = state.rpcBase || state.apiBase;
+    if (!base) return;
+    let since = null;
+    for (;;) {
+      try {
+        const q = since === null ? "" : `?since=${since}`;
+        const resp = await fetch(`${base}/events/poll${q}`, {
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!resp.ok) throw new Error(`events/poll ${resp.status}`);
+        const data = await resp.json();
+        if (data && data.height !== null && data.height !== undefined) {
+          const h = Number(data.height);
+          if (Number.isFinite(h)) {
+            if (since !== null && data.changed) refreshAll();
+            since = h;
+          }
+        }
+      } catch (err) {
+        await new Promise((r) => setTimeout(r, 6000));
+      }
+    }
   }
 
   // Boot

@@ -2288,6 +2288,65 @@ impl RpcServer {
         let health = warp::path("health")
             .map(|| warp::reply::json(&json!({"status": "healthy"})));
 
+        // Batch 46: long-poll tip watcher for the explorer
+        // (see MAX_EVENT_POLL_WAITERS for why not WS/SSE).
+        let events_state = self.state.clone();
+        let events_poll = warp::path!("events" / "poll")
+            .and(warp::get())
+            .and(warp::query::<std::collections::HashMap<String, String>>())
+            .and_then(move |q: std::collections::HashMap<String, String>| {
+                let state = events_state.clone();
+                async move {
+                    let since: Option<u128> = q
+                        .get("since")
+                        .and_then(|v| v.trim().parse::<u128>().ok());
+                    let timeout_ms =
+                        resolve_poll_timeout_ms(q.get("timeout_ms").map(|s| s.as_str()));
+                    let _guard = match EventPollGuard::acquire() {
+                        Some(g) => g,
+                        None => {
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({
+                                    "error": "too many event pollers; retry with periodic refresh"
+                                })),
+                                warp::http::StatusCode::SERVICE_UNAVAILABLE,
+                            ));
+                        }
+                    };
+                    let deadline = tokio::time::Instant::now()
+                        + std::time::Duration::from_millis(timeout_ms);
+                    loop {
+                        let tip = match state.try_latest_block().await {
+                            Ok(t) => t,
+                            Err(e) => {
+                                // Fail-closed: a corrupt tip read
+                                // is a 500, never a fake height.
+                                return Ok(warp::reply::with_status(
+                                    warp::reply::json(&json!({
+                                        "error": format!("tip read failed: {}", e)
+                                    })),
+                                    warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                ));
+                            }
+                        };
+                        let tip_height = tip.as_ref().map(|b| b.height);
+                        if tip_changed(since, tip_height)
+                            || tokio::time::Instant::now() >= deadline
+                        {
+                            return Ok(warp::reply::with_status(
+                                warp::reply::json(&json!({
+                                    "height": tip_height.map(|h| h.to_string()),
+                                    "hash": tip.as_ref().map(|b| b.hash.clone()),
+                                    "changed": tip_changed(since, tip_height),
+                                })),
+                                warp::http::StatusCode::OK,
+                            ));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
+                }
+            });
+
         let metrics_state = self.state.clone();
         let go_event_url = std::env::var("GO_EVENT_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".to_string());
         let http_client = Client::new();
@@ -4000,6 +4059,7 @@ impl RpcServer {
             .or(state_proof)
             .or(root)
             .or(health)
+            .or(events_poll)
             .or(metrics)
             .or(control_produce)
             .or(pq_schemes)
@@ -5971,6 +6031,58 @@ fn default_pq_scheme() -> String {
 
 /// Body of `GET /v1/crypto/schemes`: only implemented schemes are
 /// listed as supported; the rest are explicitly not_implemented.
+/// Batch 46: explorer live updates without a websocket.
+/// True streaming (WS/SSE) cannot pass the hyper auth layer
+/// today: it collects the full response body before replying
+/// (see the warp_svc call site), so a stream would never
+/// flush and would pin a connection permit forever. Long-poll
+/// gives the same user-visible behaviour through the existing
+/// layer: `GET /events/poll?since=<height>&timeout_ms=<ms>`
+/// returns as soon as the tip moves past `since`, or after
+/// the (clamped) timeout with `changed:false`. Waiters are
+/// capped so pollers cannot exhaust the connection pool;
+/// excess requests get 503 and clients fall back to the
+/// existing periodic refresh.
+pub const MAX_EVENT_POLL_WAITERS: usize = 64;
+static EVENT_POLL_WAITERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct EventPollGuard;
+impl EventPollGuard {
+    fn acquire() -> Option<Self> {
+        let prev = EVENT_POLL_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if prev >= MAX_EVENT_POLL_WAITERS {
+            EVENT_POLL_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+impl Drop for EventPollGuard {
+    fn drop(&mut self) {
+        EVENT_POLL_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Clamp a requested long-poll wait to [0, 25_000] ms
+/// (default 20_000); invalid values keep the default.
+fn resolve_poll_timeout_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.min(25_000))
+        .unwrap_or(20_000)
+}
+
+/// Whether the tip has moved past what the client last saw.
+/// No `since` = report current tip immediately (changed).
+fn tip_changed(since: Option<u128>, tip_height: Option<u128>) -> bool {
+    match (since, tip_height) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(s), Some(h)) => h > s,
+    }
+}
+
 fn pq_schemes_body() -> serde_json::Value {
     json!({
         "default": default_pq_scheme(),
@@ -6977,5 +7089,27 @@ mod batch36_proof_tests {
         .await;
         assert!(resp.error.is_none(), "{:?}", resp.error);
         assert_eq!(resp.result, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn batch46_event_poll_helpers() {
+        assert_eq!(resolve_poll_timeout_ms(None), 20_000);
+        assert_eq!(resolve_poll_timeout_ms(Some("999999")), 25_000);
+        assert_eq!(resolve_poll_timeout_ms(Some("0")), 0);
+        assert_eq!(resolve_poll_timeout_ms(Some("junk")), 20_000);
+        assert!(tip_changed(None, None));
+        assert!(tip_changed(None, Some(5)));
+        assert!(!tip_changed(Some(5), None));
+        assert!(!tip_changed(Some(5), Some(5)));
+        assert!(tip_changed(Some(5), Some(6)));
+        // Waiter cap: fill, next acquire fails, drop frees.
+        let mut guards = Vec::new();
+        while let Some(g) = EventPollGuard::acquire() {
+            guards.push(g);
+            assert!(guards.len() <= MAX_EVENT_POLL_WAITERS);
+        }
+        assert_eq!(guards.len(), MAX_EVENT_POLL_WAITERS);
+        drop(guards.pop());
+        assert!(EventPollGuard::acquire().is_some());
     }
 }
