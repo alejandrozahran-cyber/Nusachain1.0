@@ -2111,7 +2111,8 @@ impl RpcServer {
         // Rollups/GameFi use sync Mutex state.
         if let Some(v) = self.state.load_module_state("rollups").await? {
             self.rollups
-                .restore(v)
+                .restore_checked(v)
+                .await
                 .map_err(|e| format!("restore rollups failed: {}", e))?;
             println!("💾 Restored module state: rollups");
         }
@@ -2232,7 +2233,8 @@ impl RpcServer {
             None => RollupService::new(self.state.clone()).snapshot(),
         };
         self.rollups
-            .restore(rollups_v)
+            .restore_checked(rollups_v)
+            .await
             .map_err(|e| format!("rollback restore rollups failed: {}", e))?;
 
         let gamefi_v = match by_name.remove("gamefi") {

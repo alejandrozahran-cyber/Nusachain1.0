@@ -488,11 +488,46 @@ impl RollupService {
         serde_json::to_value(snap).expect("rollup snapshot serialization")
     }
 
+    /// Batch 70 production restore: like `restore`, plus the
+    /// escrow-vs-ledger check — recorded deposits per rollup
+    /// must be covered by the actual L1 escrow balance
+    /// (`system:rollup:{id}:escrow`), so a tampered snapshot
+    /// cannot invent withdrawable deposits. Boot and
+    /// rollback/state-sync paths use this; plain `restore`
+    /// remains the ledger-unchecked variant for tests/local use.
+    pub async fn restore_checked(&self, v: serde_json::Value) -> Result<(), String> {
+        // Parse deposit totals first to know which escrows to read.
+        let deposits = v
+            .get("deposits")
+            .and_then(|d| d.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let mut escrow_balances: BTreeMap<String, u128> = BTreeMap::new();
+        for rollup_id in deposits.keys() {
+            let bal = self
+                .state
+                .try_get_balance(&rollup_escrow(rollup_id))
+                .await?
+                .unwrap_or(0);
+            escrow_balances.insert(rollup_id.clone(), bal);
+        }
+        self.restore_inner(v, Some(&escrow_balances))
+    }
+
     /// Restore a snapshot produced by `snapshot`, fully replacing all
     /// internal state. Parses and validates everything before touching
     /// live state, so a bad snapshot leaves the service unchanged.
     /// Synchronous; call only while no deposit/withdraw is in flight.
+    /// Ledger-unchecked: production paths use `restore_checked`.
     pub fn restore(&self, v: serde_json::Value) -> Result<(), String> {
+        self.restore_inner(v, None)
+    }
+
+    fn restore_inner(
+        &self,
+        v: serde_json::Value,
+        escrow_balances: Option<&BTreeMap<String, u128>>,
+    ) -> Result<(), String> {
         let mut snap: RollupSnapshot =
             serde_json::from_value(v).map_err(|e| format!("Invalid rollup snapshot: {}", e))?;
         if snap.v != 1 {
@@ -602,6 +637,68 @@ impl RollupService {
                         tx.tx_hash, rollup.rollup_id, tx.batch_id
                     ));
                 }
+            }
+        }
+
+        // Batch 70 escrow/bookkeeping invariants, before live
+        // state is touched: deposits only for existing rollups
+        // from non-system addresses; L2 balances sum exactly to
+        // recorded deposits per rollup (deposit/withdraw adjust
+        // both, L2 transfers conserve, fraud-revert replays
+        // both — a mismatch is invented or vanished value);
+        // and, when ledger balances are supplied, escrow covers
+        // recorded deposits.
+        for (rollup_id, per_addr) in &deposits {
+            if !snap.rollups.contains_key(rollup_id) {
+                return Err(format!(
+                    "Invalid rollup snapshot: deposits for unknown rollup {}",
+                    rollup_id
+                ));
+            }
+            let mut deposit_total: u128 = 0;
+            for (addr, amount) in per_addr {
+                if addr.trim().is_empty() || is_system_address(addr) {
+                    return Err(format!(
+                        "Invalid rollup snapshot: deposit from invalid address {} in {}",
+                        addr, rollup_id
+                    ));
+                }
+                deposit_total = deposit_total.checked_add(*amount).ok_or_else(|| {
+                    format!("Invalid rollup snapshot: deposit total overflow in {}", rollup_id)
+                })?;
+            }
+            let l2_total: u128 = l2_states
+                .get(rollup_id)
+                .map(|st| {
+                    st.balances
+                        .values()
+                        .fold(0u128, |acc, amt| acc.saturating_add(*amt))
+                })
+                .unwrap_or(0);
+            if l2_total != deposit_total {
+                return Err(format!(
+                    "Invalid rollup snapshot: L2 balances {} != recorded deposits {} in {}",
+                    l2_total, deposit_total, rollup_id
+                ));
+            }
+            if let Some(balances) = escrow_balances {
+                let escrow = balances.get(rollup_id).copied().unwrap_or(0);
+                if deposit_total > escrow {
+                    return Err(format!(
+                        "Invalid rollup snapshot: recorded deposits {} exceed escrow balance {} in {}",
+                        deposit_total, escrow, rollup_id
+                    ));
+                }
+            }
+        }
+        for (rollup_id, st) in &l2_states {
+            if !deposits.contains_key(rollup_id)
+                && st.balances.values().any(|amt| *amt > 0)
+            {
+                return Err(format!(
+                    "Invalid rollup snapshot: L2 balances without deposits in {}",
+                    rollup_id
+                ));
             }
         }
 
@@ -3357,6 +3454,32 @@ mod tests {
         bad3["rollups"][&rid]["next_batch_id"] = serde_json::json!(1);
         assert!(svc.restore(bad3).unwrap_err().contains("reuse"));
         assert_eq!(svc.get_rollup(rid.clone()).unwrap().next_batch_id, 2);
+    }
+
+    #[tokio::test]
+    async fn batch70_restore_checked_escrow_coverage_and_l2_equality() {
+        let (state, svc, rid) = gate3_setup().await;
+        let good = svc.snapshot();
+        // Escrow holds alice's 1_000 deposit: checked restore ok.
+        let svc2 = RollupService::new(state.clone());
+        svc2.restore_checked(good.clone()).await.unwrap();
+        assert_eq!(svc2.get_l2_balance(&rid, "alice"), 1_000);
+        // Invented deposit + matching invented L2 balance:
+        // equality holds but escrow does not cover -> rejected.
+        let mut bad = good.clone();
+        bad["deposits"][&rid]["mallory"] = serde_json::json!("5000");
+        bad["l2_states"][&rid]["balances"]["mallory"] = serde_json::json!("5000");
+        assert!(svc2.restore_checked(bad).await.is_err());
+        assert_eq!(svc2.get_l2_balance(&rid, "alice"), 1_000);
+        // Invented L2 balance alone: equality breaks -> rejected
+        // even on the ledger-unchecked path.
+        let mut bad2 = good.clone();
+        bad2["l2_states"][&rid]["balances"]["mallory"] = serde_json::json!("5000");
+        assert!(svc2.restore(bad2).is_err());
+        // Deposits for an unknown rollup: rejected.
+        let mut bad3 = good.clone();
+        bad3["deposits"]["rollup_ghost"] = serde_json::json!({"mallory": "1"});
+        assert!(svc2.restore(bad3).is_err());
     }
 
     /// Regression: GET /rollups/stats must reach the stats handler, not

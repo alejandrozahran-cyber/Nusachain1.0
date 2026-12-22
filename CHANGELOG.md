@@ -4,6 +4,9 @@ All notable changes to NUSA Chain.
 
 ## [Unreleased]
 
+### Batch 70 (22 Dec 2026) — see CHANGES-BATCH70-22DES.md
+- Rollup restore escrow coverage (`restore_checked` on boot + rollback/state-sync: recorded deposits <= actual L1 escrow) and L2-balances == recorded-deposits equality; completes the escrow-vs-ledger restore sweep. 790 passed / 0 failed / 15 ignored
+
 ### Batch 69 (22 Dec 2026) — see CHANGES-BATCH69-22DES.md
 - UBI state consistency invariants at load (proof binding to identity, known provider, exact claim totals) and WASM registry restore rejecting bytecode swapped under a content-addressed contract id (legacy counter ids still restore). 789 passed / 0 failed / 15 ignored
 
