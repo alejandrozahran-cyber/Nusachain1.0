@@ -36,6 +36,18 @@ services:
       GO_EVENT_URL: "${GO_EVENT_URL:-http://nusa-go-sidecar:8081}"
       GO_EVENT_TOKEN: "${GO_EVENT_TOKEN:?GO_EVENT_TOKEN is required; set a strong value in .env (same value reaches nusa-go-sidecar)}"
       NUSA_EXECUTOR_MODE: "${NUSA_EXECUTOR_MODE:-sequential}"
+      # Batch 62: boot-critical production vars must reach the node.
+      # NUSA_NETWORK defaults to mainnet and the node refuses to
+      # start in production without NUSA_UPGRADE_ADMIN_PUBKEY;
+      # previously compose dropped these, so a mainnet .env could
+      # never boot. For a local dev stack set NUSA_NETWORK=dev.
+      NUSA_UPGRADE_ADMIN_PUBKEY: "${NUSA_UPGRADE_ADMIN_PUBKEY:-}"
+      NUSA_SNAPSHOT_MAC_KEY: "${NUSA_SNAPSHOT_MAC_KEY:-}"
+      NUSA_GENESIS_HASH: "${NUSA_GENESIS_HASH:-}"
+      VALIDATORS: "${VALIDATORS:-}"
+      OPERATOR_ADDRESSES: "${OPERATOR_ADDRESSES:-}"
+      ORACLE_ADDRESSES: "${ORACLE_ADDRESSES:-}"
+      NUSA_PRODUCTION: "${NUSA_PRODUCTION:-}"
       NUSA_CHAIN_ID: "${NUSA_CHAIN_ID:-1313376900}"
     ports:
       - "127.0.0.1:8545:8545"
@@ -160,8 +172,8 @@ services:
     environment:
       TRADING_BOT_MODE: "both"
       NUSA_L1_RPC: "http://nusa-node:8545"
-      RPC_API_KEY: "${RPC_API_KEY:-}"
-      L3_API_KEY: "${L3_API_KEY:-}"
+      RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY must be set}"
+      L3_API_KEY: "${L3_API_KEY:?L3_API_KEY must be set}"
       ALLOWED_RECIPIENTS: "${ALLOWED_RECIPIENTS:-}"
       DRY_RUN: "${DRY_RUN:-true}"
       TRADING_LIVE_ENABLED: "${TRADING_LIVE_ENABLED:-false}"
@@ -194,7 +206,7 @@ services:
   # nusa_tx_total). Config + dashboard live in monitoring/; see
   # monitoring/README.md. Localhost-only: Prometheus has no auth.
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.17.0 # pinned batch 62 (was :latest)
     container_name: nusa-prometheus
     command:
       - --config.file=/etc/prometheus/prometheus.yml
@@ -221,7 +233,7 @@ services:
       - nusa-network
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.4.0 # pinned batch 62 (was :latest)
     container_name: nusa-grafana
     ports:
       - "127.0.0.1:3001:3000"

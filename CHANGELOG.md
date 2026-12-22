@@ -4,6 +4,9 @@ All notable changes to NUSA Chain.
 
 ## [Unreleased]
 
+### Batch 62 (22 Dec 2026) — see CHANGES-BATCH62-22DES.md
+- Compose static verification (`scripts/verify_compose_static.py`, stdlib-only, new CI job `compose-static`): fixed mainnet stack never booting (compose dropped `NUSA_UPGRADE_ADMIN_PUBKEY`/`VALIDATORS`/snapshot-MAC/genesis/operator/oracle vars), VPS env template missing required `GO_EVENT_TOKEN`, unpinned Prometheus/Grafana/Alpine images, `.env` leak into l1-core/l3-ai images (no `.dockerignore`), root containers in sidecar/L3, trading-bot empty-default secrets, stale `EXPOSE 8546`, README `RPC_BIND` format that silently dead-ends the published port, and DOCKER_QUICKSTART drift. Live Docker build/up still unverified (no Docker on dev VM); remote CI for batch 61 observed in-progress via public Actions page, not claimed green
+
 ### Batch 61 (22 Dec 2026) — see CHANGES-BATCH61-22DES.md
 - True websocket tip stream `GET /events/ws` for explorer live updates (minimal RFC 6455 in `src/rpc/websocket.rs`, upgrade intercepted in the hyper layer before body-collect; session/frame caps, ping/idle/write timeouts, API-key gate when `RPC_API_KEY` is configured, origin allowlist when `RPC_CORS_ORIGINS` is configured). Batch-46 long-poll `/events/poll` kept as fallback; explorer uses websocket first with bounded reconnect backoff
 

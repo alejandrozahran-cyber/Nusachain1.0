@@ -153,6 +153,7 @@ EOF
   fi
   pg_pass="$(rand_hex 24)"
   rpc_key="$(rand_hex 32)"
+  snapshot_mac_key="$(rand_hex 32)"
 
   umask 077
   cat > "${ENV_FILE}" <<EOF
@@ -168,6 +169,13 @@ TRUSTED_RPC=false
 # Set true only when every client can produce Dilithium2 signatures.
 NUSA_REQUIRE_PQ=false
 NUSA_CHAIN_ID=1313376900
+
+# REQUIRED before first boot on mainnet: Ed25519 admin PUBLIC key
+# (64 hex chars) authorized to sign upgrade proposals. The node
+# refuses to start in production without it. Ask the Founder /
+# network operator for the canonical value; never invent one.
+NUSA_UPGRADE_ADMIN_PUBKEY=
+NUSA_SNAPSHOT_MAC_KEY=${snapshot_mac_key}
 
 NODE_ID=${addr}
 VALIDATOR_PRIVKEY=${ed_priv}
@@ -204,7 +212,7 @@ validate_env_and_keys() {
   [[ -f "${KEYS_DIR}/validator-key.json" ]] || fail "Missing ${KEYS_DIR}/validator-key.json."
 
   # Parse .env safely without executing arbitrary shell code.
-  local faucet trusted pg_pass rpc_key node_id privkey req_pq pq_only priv_peers sentry chain_id validators
+  local faucet trusted pg_pass rpc_key node_id privkey req_pq pq_only priv_peers sentry chain_id validators upgrade_pubkey network snapshot_mac_key
   get_env_val() {
     local k="$1"
     grep -E "^${k}=" "${ENV_FILE}" | tail -n 1 | cut -d'=' -f2- | tr -d '\r'
@@ -222,12 +230,17 @@ validate_env_and_keys() {
   sentry="$(get_env_val SENTRY_MODE)"
   chain_id="$(get_env_val NUSA_CHAIN_ID)"
   validators="$(get_env_val VALIDATORS)"
+  upgrade_pubkey="$(get_env_val NUSA_UPGRADE_ADMIN_PUBKEY)"
+  network="$(get_env_val NUSA_NETWORK)"
 
   [[ "${faucet}" == "false" ]] || fail "FAUCET_ENABLED must be 'false' on validator nodes (got '${faucet}')"
   [[ "${trusted}" == "false" ]] || fail "TRUSTED_RPC must be 'false' on validator nodes (got '${trusted}')"
   [[ "${chain_id}" == "1313376900" ]] || fail "NUSA_CHAIN_ID must be 1313376900 for mainnet (got '${chain_id}')"
   [[ ${#pg_pass} -ge 16 ]] || fail "POSTGRES_PASSWORD must be at least 16 characters"
   [[ ${#rpc_key} -ge 24 ]] || fail "RPC_API_KEY must be at least 24 characters"
+  if [[ -z "${network}" || "${network}" == "mainnet" || -n "${validators}" ]]; then
+    [[ "${upgrade_pubkey}" =~ ^(0x)?[0-9a-fA-F]{64}$ ]] || fail "NUSA_UPGRADE_ADMIN_PUBKEY must be the 64-hex Ed25519 admin public key (node refuses to start in production without it); get the canonical value from the Founder/network operator"
+  fi
   [[ "${node_id}" =~ ^nusa1[0-9a-z]{20,}$ ]] || fail "NODE_ID must be a valid nusa1... address (got '${node_id}')"
   [[ "${privkey}" =~ ^(0x)?[0-9a-fA-F]{64}$ ]] || fail "VALIDATOR_PRIVKEY must be a 32-byte (64 hex chars) Ed25519 secret"
 

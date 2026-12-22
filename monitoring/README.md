@@ -15,8 +15,12 @@ nusa-node:8545/metrics ──scrape 15s──▶ prometheus:9090 ──query─�
 ```
 
 - The node serves `GET /metrics` (`src/rpc/server.rs`) in Prometheus
-  text format. In the compose stack `GO_EVENT_URL=off`, so the response
-  is exactly the two series below, read live from `WorldState`.
+  text format: the two node series below, read live from
+  `WorldState`. In the default compose stack `GO_EVENT_URL` points
+  at the Go sidecar, so the response additionally appends the
+  sidecar's own `/metrics` body when it answers (batch 62 doc fix;
+  with `GO_EVENT_URL=off` it is exactly the two node series). The
+  dashboard deliberately panels only the node series.
 - Prometheus scrapes it using `prometheus/prometheus.yml` (job
   `nusa-node`, target `nusa-node:8545`, path `/metrics`, every 15s) and
   also scrapes itself (job `prometheus`).

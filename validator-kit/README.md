@@ -21,9 +21,10 @@ chmod +x init-validator.sh
 
 This creates:
 - `validator-kit/keys/validator-key.json` (`0600`) with your hybrid **Ed25519 + Dilithium2** validator identity (`nusa1...`).
-- `validator-kit/.env` (`0600`) with randomized `POSTGRES_PASSWORD` and `RPC_API_KEY`.
+- `validator-kit/.env` (`0600`) with randomized `POSTGRES_PASSWORD`, `RPC_API_KEY`, and `NUSA_SNAPSHOT_MAC_KEY`.
 
 Edit `validator-kit/.env` to set:
+- `NUSA_UPGRADE_ADMIN_PUBKEY` (**required before first boot**): the canonical 64-hex Ed25519 admin public key from the Founder/network operator — the node refuses to start in production (mainnet default) without it; `--check-only` validates the format
 - `SEED_PEERS` (e.g. `seed1.nusa.network:30303,seed2.nusa.network:30303`)
 - `P2P_ADVERTISE_ADDR` (your public `IP:30303` or DNS name if behind NAT/LB)
 - Optional sentry settings (`SENTRY_MODE`, `PRIVATE_PEERS`, `PRIVATE_PEERS_ONLY`)

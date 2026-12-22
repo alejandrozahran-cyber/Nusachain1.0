@@ -30,6 +30,14 @@ services:
       RPC_MAX_BODY_BYTES: "${RPC_MAX_BODY_BYTES:-33554432}"
       RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY is required; run ./init-validator.sh}"
       GO_EVENT_URL: "off"
+      # Batch 62: production boot requires the upgrade admin pubkey
+      # (mainnet default); snapshot export/import requires the MAC
+      # key. init-validator.sh generates the MAC key and leaves the
+      # admin pubkey for the operator/Founder to fill in.
+      NUSA_UPGRADE_ADMIN_PUBKEY: "${NUSA_UPGRADE_ADMIN_PUBKEY:-}"
+      NUSA_SNAPSHOT_MAC_KEY: "${NUSA_SNAPSHOT_MAC_KEY:-}"
+      NUSA_GENESIS_HASH: "${NUSA_GENESIS_HASH:-}"
+      NUSA_PRODUCTION: "${NUSA_PRODUCTION:-}"
 
       # Validator identity & BFT signing keys (loaded from .env / keys/).
       NODE_ID: "${NODE_ID:?NODE_ID (nusa1...) is required; run ./init-validator.sh}"

@@ -11,6 +11,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+RUN useradd --system --no-create-home nusa && chown -R nusa:nusa /app
+USER nusa
+
 EXPOSE 8000
 
 CMD ["python", "src/auditor.py"]

@@ -124,12 +124,23 @@ Minimum required variables in `.env`:
 ```env
 POSTGRES_USER=nusa
 POSTGRES_PASSWORD=<strong-postgres-password>
-POSTGRES_DB=nusachain
+POSTGRES_DB=nusa_chain
 GRAFANA_ADMIN_USER=admin
 GRAFANA_ADMIN_PASSWORD=<strong-grafana-password>
 
-RPC_BIND=127.0.0.1:8545
+# Bare IP only (the node parses RPC_BIND as an IP address).
+# Inside the container 0.0.0.0 is correct: compose publishes the
+# port on 127.0.0.1 only, so the RPC stays loopback-only on the host.
+RPC_BIND=0.0.0.0
 RPC_API_KEY=<strong-random-api-key>
+L3_API_KEY=<openssl rand -hex 32>
+GO_EVENT_TOKEN=<openssl rand -hex 32>
+# Required on mainnet (the compose default): Ed25519 admin PUBLIC
+# key (64 hex) for upgrade proposals; the node refuses to start in
+# production without it. For a purely local dev stack instead set
+# NUSA_NETWORK=dev and leave this empty.
+NUSA_UPGRADE_ADMIN_PUBKEY=<64 hex chars>
+NUSA_SNAPSHOT_MAC_KEY=<openssl rand -hex 32>
 NUSA_CHAIN_ID=1313376900
 CHAIN_ID=1313376900
 NUSA_REQUIRE_PQ=false
@@ -156,6 +167,7 @@ docker compose up -d --build
 | `explorer-backend` | `nusa-explorer` | `127.0.0.1:8090` | Go Block Explorer API & static UI proxy |
 | `postgres` | `nusa-postgres` | Internal Docker network (`5432`) | PostgreSQL L1/L2 state & block storage |
 | `prometheus` | `nusa-prometheus` | `127.0.0.1:9090` | Scrapes node `GET /metrics` (`nusa_block_height`, `nusa_tx_total`); config in `monitoring/` |
+| `nusa-go-sidecar` | `nusa-go-sidecar` | `127.0.0.1:8081` | Go module-registry sidecar fed by node block/tx events (`GO_EVENT_URL`, token-required) |
 | `grafana` | `nusa-grafana` | `127.0.0.1:3001` | Monitoring dashboard, provisioned from `monitoring/grafana/` (`admin` / `GRAFANA_ADMIN_PASSWORD`) |
 
 Quick health verification:

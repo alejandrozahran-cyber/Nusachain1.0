@@ -17,9 +17,9 @@ RUN cargo fetch --locked
 
 COPY src/ ./src/
 
-RUN cargo build --release
+RUN cargo build --release --locked
 
-FROM alpine:latest
+FROM alpine:3.20
 
 RUN apk --no-cache add ca-certificates curl libgcc
 
@@ -31,6 +31,6 @@ RUN chmod +x nusa-node
 
 HEALTHCHECK --interval=10s --timeout=3s CMD curl -f http://localhost:8545/health || exit 1
 
-EXPOSE 8545 8546
+EXPOSE 8545 30303
 
 CMD ["./nusa-node"]

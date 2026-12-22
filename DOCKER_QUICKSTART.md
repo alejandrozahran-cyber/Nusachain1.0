@@ -2,12 +2,20 @@
 
 # Docker Compose Quick Start
 
-Compose runs the Rust node, PostgreSQL, the Go RPC-proxy explorer,
-Prometheus, and Grafana. The retired `l1-core` and `l3-ai` services are not included.
+Compose runs the Rust node, PostgreSQL, the Go explorer, the L3
+watchdog (`nusa-l3-ai`), the Go sidecar (`nusa-go-sidecar`),
+Prometheus, and Grafana. The trading bot is profile-gated
+(`docker compose --profile trading up nusa-trading-bot`) and
+dry-run by default; it is not part of the default stack.
 
-Set a strong, non-empty `RPC_API_KEY` in `.env` before starting; Compose
-fails closed when it is missing. For example, copy `.env.example`, replace
-the placeholder secrets, then run:
+Set strong, non-empty secrets in `.env` before starting
+(`POSTGRES_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`, `RPC_API_KEY`,
+`L3_API_KEY`, `GO_EVENT_TOKEN`); Compose fails closed when any is
+missing. On mainnet (the compose default) the node also refuses
+to start without `NUSA_UPGRADE_ADMIN_PUBKEY` (64-hex Ed25519 admin
+public key); for a purely local dev stack set `NUSA_NETWORK=dev`
+instead. Copy `.env.example`, fill the empty secrets
+(`openssl rand -hex 32` each), then run:
 
 ```bash
 docker compose up -d --build
@@ -15,11 +23,14 @@ docker compose up -d --build
 
 | Service | Port | Description |
 |---------|------|-------------|
-| Rust node RPC | 8545 | JSON-RPC and chain HTTP endpoints |
-| PostgreSQL | 5432 | Node state database |
-| Go explorer | 8090 | Static explorer page and RPC-proxy API |
-| Prometheus | 9090 | Scrapes node `/metrics` (localhost only) |
-| Grafana | 3001 | Monitoring dashboard (localhost only) |
+| Rust node RPC | 127.0.0.1:8545 | JSON-RPC and chain HTTP endpoints (loopback only) |
+| Rust node P2P | 30303 | BFT gossip (the only public port) |
+| PostgreSQL | internal 5432 | Node state database (no host port) |
+| Go explorer | 127.0.0.1:8090 | Static explorer page and indexer API |
+| Go sidecar | 127.0.0.1:8081 | Module registry fed by node events |
+| L3 watchdog | internal 8000 | Rollup watchdog auditor (no host port) |
+| Prometheus | 127.0.0.1:9090 | Scrapes node `/metrics` (localhost only) |
+| Grafana | 127.0.0.1:3001 | Monitoring dashboard (localhost only) |
 
 Check the node and explorer:
 
@@ -38,14 +49,14 @@ to untrusted networks.
 
 ### All services
 ```bash
-docker-compose logs -f
+docker compose logs -f
 ```
 
 ### Specific service
 ```bash
-docker-compose logs -f explorer-backend
-docker-compose logs -f nusa-node
-docker-compose logs -f postgres
+docker compose logs -f explorer-backend
+docker compose logs -f nusa-node
+docker compose logs -f postgres
 ```
 
 ---
@@ -54,34 +65,34 @@ docker-compose logs -f postgres
 
 ### Start services
 ```bash
-docker-compose up -d
+docker compose up -d
 ```
 
 ### Stop services
 ```bash
-docker-compose down
+docker compose down
 ```
 
 ### Stop and remove volumes (⚠️ WARNING: deletes all data!)
 ```bash
-docker-compose down -v
+docker compose down -v
 ```
 
 ### Restart single service
 ```bash
-docker-compose restart explorer-backend
-docker-compose restart nusa-node
+docker compose restart explorer-backend
+docker compose restart nusa-node
 ```
 
 ### Rebuild after code changes
 ```bash
-docker-compose build
-docker-compose up -d
+docker compose build
+docker compose up -d
 ```
 
 ### View running containers
 ```bash
-docker-compose ps
+docker compose ps
 ```
 
 ### Check resource usage
@@ -96,26 +107,26 @@ docker stats
 ### Service won't start
 ```bash
 # Check logs
-docker-compose logs explorer-backend
+docker compose logs explorer-backend
 
 # Check if ports are available
-lsof -i :8080
+lsof -i :8090
 lsof -i :8545
 
 # Restart service
-docker-compose restart explorer-backend
+docker compose restart explorer-backend
 ```
 
 ### Database connection failed
 ```bash
 # Check postgres status
-docker-compose ps postgres
+docker compose ps postgres
 
 # View postgres logs
-docker-compose logs postgres
+docker compose logs postgres
 
 # Restart postgres
-docker-compose restart postgres
+docker compose restart postgres
 ```
 
 ### Out of disk space
@@ -129,35 +140,29 @@ docker volume prune
 
 ### Port already in use
 ```bash
-# Find process using port 8080
-lsof -ti:8080 | xargs kill -9
+# Find process using port 8090
+lsof -ti:8090 | xargs kill -9
 
 # Or change port in docker-compose.yml
-# Change "8080:8080" to "8090:8080"
+# e.g. change "127.0.0.1:8090:8090" to "127.0.0.1:18090:8090"
 ```
 
 ---
 
 ## 🔒 Production Deployment
 
-### 1. Update passwords in docker-compose.yml
-```yaml
-environment:
-  POSTGRES_PASSWORD: your_secure_password_here
-```
-
-### 2. Use environment file
+### 1. Set secrets in `.env` (never in docker-compose.yml)
 ```bash
-# Create .env file
-cp .env.example .env
-
-# Edit .env with your secrets
-nano .env
-
-# Start with env file
-docker-compose --env-file .env up -d
+cp .env.example .env && chmod 600 .env
+# fill POSTGRES_PASSWORD / GRAFANA_ADMIN_PASSWORD / RPC_API_KEY /
+# L3_API_KEY / GO_EVENT_TOKEN with `openssl rand -hex 32` output;
+# compose refuses to start while any required secret is unset.
 ```
 
+### 2. Start with the env file
+```bash
+docker compose --env-file .env up -d
+```
 ### 3. Enable SSL/TLS
 Add nginx reverse proxy for HTTPS
 
@@ -213,7 +218,7 @@ curl -s http://localhost:8545/health | jq
    ```bash
    # Create Next.js app
    npx create-next-app@latest nusa-frontend
-   # Connect to http://localhost:8080
+   # Connect to http://localhost:8090
    ```
 
 4. **Run Tests:**
@@ -232,13 +237,13 @@ curl -s http://localhost:8545/health | jq
 ### Speed up builds
 ```bash
 # Use BuildKit (faster!)
-DOCKER_BUILDKIT=1 docker-compose build
+docker compose build  # BuildKit is the default in Compose v2
 ```
 
 ### Development mode (hot reload)
 ```bash
-# Mount source code as volume
-docker-compose -f docker-compose.dev.yml up
+# No dev compose file ships in this repo; rebuild the service instead
+docker compose up -d --build nusa-node
 ```
 
 ### Access container shell
@@ -276,11 +281,11 @@ A:
 A:
 ```bash
 # Backup postgres volume
-docker run --rm -v nusa_postgres_data:/data -v $(pwd):/backup \
+docker run --rm -v <project>_postgres_data:/data  # see `docker volume ls` -v $(pwd):/backup \
   alpine tar czf /backup/postgres-backup.tar.gz /data
 
 # Backup blockchain data
-docker run --rm -v nusa_chain_data:/data -v $(pwd):/backup \
+docker run --rm -v <project>_grafana_data:/data  # node state/KV lives in the ./data bind mount -v $(pwd):/backup \
   alpine tar czf /backup/chain-backup.tar.gz /data
 ```
 
@@ -288,9 +293,9 @@ docker run --rm -v nusa_chain_data:/data -v $(pwd):/backup \
 
 ## 📞 Need Help?
 
-- **GitHub Issues:** https://github.com/alejandrozahran-cyber/zahran-2-chain/issues
-- **Documentation:** [DEPLOYMENT.md](DEPLOYMENT.md)
-- **UBI Guide:** [docs/UBI.md](docs/UBI.md)
+- **GitHub Issues:** https://github.com/alejandrozahran-cyber/Nusachain1.0/issues
+- **Deployment:** [deploy/vps/README.md](deploy/vps/README.md)
+- **UBI Guide:** [UBI_SUSTAINABLE_IMPLEMENTATION.md](UBI_SUSTAINABLE_IMPLEMENTATION.md)
 
 ---
 

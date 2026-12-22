@@ -13,9 +13,13 @@ RUN go build -o /usr/local/bin/nusa-go ./cmd/nusa
 
 FROM alpine:3.19
 
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates wget \
+    && addgroup -S nusa \
+    && adduser -S -G nusa nusa
 
 COPY --from=build /usr/local/bin/nusa-go /usr/local/bin/nusa-go
+
+USER nusa
 
 EXPOSE 8081
 

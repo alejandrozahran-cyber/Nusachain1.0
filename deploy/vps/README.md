@@ -58,10 +58,10 @@ cp deploy/vps/.env.mainnet.example .env
 chmod 600 .env
 ```
 
-Generate 4 secret acak yang kuat dan isi ke `.env` (`POSTGRES_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`, `RPC_API_KEY`, `L3_API_KEY`):
+Generate 6 secret acak yang kuat dan isi ke `.env` (`POSTGRES_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`, `RPC_API_KEY`, `L3_API_KEY`, `GO_EVENT_TOKEN`, `NUSA_SNAPSHOT_MAC_KEY`) — `GO_EVENT_TOKEN` wajib sejak batch 50, compose gagal start tanpanya (batch 62):
 
 ```bash
-for k in POSTGRES_PASSWORD GRAFANA_ADMIN_PASSWORD RPC_API_KEY L3_API_KEY; do
+for k in POSTGRES_PASSWORD GRAFANA_ADMIN_PASSWORD RPC_API_KEY L3_API_KEY GO_EVENT_TOKEN NUSA_SNAPSHOT_MAC_KEY; do
   echo "$k=$(openssl rand -hex 32)"
 done
 ```
@@ -72,6 +72,7 @@ Salin output di atas ke `.env` (via `nano .env`), lalu pastikan nilai berikut te
 - `FAUCET_ENABLED=false`
 - `RPC_CORS_ORIGINS=https://wallet.zahran.live,https://explorer.zahran.live`
 - Isi `VALIDATORS=...` jika menjalankan node sebagai bagian dari set validator BFT multi-node.
+- Isi `NUSA_UPGRADE_ADMIN_PUBKEY=...` (kunci publik admin Ed25519 64-hex dari Founder): node menolak start di mainnet tanpanya (batch 62).
 
 Jalankan stack container:
 
