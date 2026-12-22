@@ -456,6 +456,24 @@ struct GameFiSnapshot {
 }
 
 impl GameFiService {
+    /// Next unused sequential id (batch 56). The old
+    /// `len() + 1` collides after a restore whose map has gaps
+    /// (e.g. only `nft_game_1_2` present, len=1 -> next id
+    /// overwrites it), silently replacing an existing entity
+    /// and its escrow identity. Callers must hold the map lock
+    /// from here through insert so concurrent creators cannot
+    /// pick the same id.
+    fn next_id<V>(map: &HashMap<String, V>, prefix: &str) -> String {
+        let mut n = map.len() as u64 + 1;
+        loop {
+            let id = format!("{}{}", prefix, n);
+            if !map.contains_key(&id) {
+                return id;
+            }
+            n += 1;
+        }
+    }
+
     pub fn new(state: Arc<WorldState>) -> Self {
         Self {
             games: Arc::new(Mutex::new(HashMap::new())),
@@ -521,6 +539,37 @@ impl GameFiService {
         if snap.v != 1 {
             return Err(format!("Unsupported gamefi snapshot version: {}", snap.v));
         }
+        // Batch 56 restore invariants: map key must equal the
+        // entity's own id (a mismatch makes escrow accounts
+        // derived from one id settle a different entity), and
+        // counters never go below the restored population.
+        for (k, g) in &snap.games {
+            if k != &g.game_id { return Err(format!("gamefi snapshot: game key {k} != id {}", g.game_id)); }
+        }
+        for (k, n) in &snap.nfts {
+            if k != &n.token_id { return Err(format!("gamefi snapshot: nft key {k} != id {}", n.token_id)); }
+        }
+        for (k, t) in &snap.tournaments {
+            if k != &t.tournament_id { return Err(format!("gamefi snapshot: tournament key {k} != id {}", t.tournament_id)); }
+        }
+        for (k, g) in &snap.guilds {
+            if k != &g.guild_id { return Err(format!("gamefi snapshot: guild key {k} != id {}", g.guild_id)); }
+        }
+        for (k, p) in &snap.staking_pools {
+            if k != &p.pool_id { return Err(format!("gamefi snapshot: pool key {k} != id {}", p.pool_id)); }
+        }
+        for (k, b) in &snap.lootboxes {
+            if k != &b.box_id { return Err(format!("gamefi snapshot: lootbox key {k} != id {}", b.box_id)); }
+        }
+        for (k, l) in &snap.marketplace {
+            if k != &l.listing_id { return Err(format!("gamefi snapshot: listing key {k} != id {}", l.listing_id)); }
+        }
+        for (k, pl) in &snap.players {
+            if k != &pl.address { return Err(format!("gamefi snapshot: player key {k} != address {}", pl.address)); }
+        }
+        let mut snap = snap;
+        snap.total_games = snap.total_games.max(snap.games.len() as u64);
+        snap.total_players = snap.total_players.max(snap.players.len() as u64);
         let mut lootboxes = self.lootboxes.lock().unwrap();
         let mut pending_lootboxes = self.pending_lootboxes.lock().unwrap();
         let mut tournaments = self.tournaments.lock().unwrap();
@@ -561,7 +610,8 @@ impl GameFiService {
         genre: String,
     ) -> Result<String, String> {
         let mut total = self.total_games.lock().unwrap();
-        let game_id = format!("game_{}", *total + 1);
+        let mut games = self.games.lock().unwrap();
+        let game_id = Self::next_id(&games, "game_");
 
         let game = Game {
             game_id: game_id.clone(),
@@ -578,9 +628,8 @@ impl GameFiService {
             tournament_active: false,
         };
 
-        let mut games = self.games.lock().unwrap();
         games.insert(game_id.clone(), game);
-        *total += 1;
+        *total = (*total).max(games.len() as u64);
 
         println!("🎮 Game launched: {} ({})", name, game_id);
 
@@ -627,7 +676,7 @@ impl GameFiService {
         players.insert(address.clone(), player);
 
         let mut total = self.total_players.lock().unwrap();
-        *total += 1;
+        *total = (*total + 1).max(players.len() as u64);
 
         println!("👤 Player registered: {}", address);
 
@@ -798,9 +847,8 @@ impl GameFiService {
         rarity: Rarity,
         owner: String,
     ) -> Result<String, String> {
-        let nfts = self.nfts.lock().unwrap();
-        let token_id = format!("nft_{}_{}", game_id, nfts.len() + 1);
-        drop(nfts);
+        let mut nfts = self.nfts.lock().unwrap();
+        let token_id = Self::next_id(&nfts, &format!("nft_{}_", game_id));
 
         let base_power = match rarity {
             Rarity::Common => 10,
@@ -830,7 +878,6 @@ impl GameFiService {
             enchantments: Vec::new(),
         };
 
-        let mut nfts = self.nfts.lock().unwrap();
         nfts.insert(token_id.clone(), nft);
 
         // Update player
@@ -954,9 +1001,8 @@ impl GameFiService {
         caller: Option<&str>,
     ) -> Result<String, String> {
         self.authorize_game_admin(&game_id, caller)?;
-        let tournaments = self.tournaments.lock().unwrap();
-        let tournament_id = format!("tour_{}_{}", game_id, tournaments.len() + 1);
-        drop(tournaments);
+        let mut tournaments = self.tournaments.lock().unwrap();
+        let tournament_id = Self::next_id(&tournaments, &format!("tour_{}_", game_id));
 
         let current_time = Self::current_timestamp();
 
@@ -974,7 +1020,6 @@ impl GameFiService {
             end_time: current_time + 7200,   // Ends in 2 hours
         };
 
-        let mut tournaments = self.tournaments.lock().unwrap();
         tournaments.insert(tournament_id.clone(), tournament);
 
         // Update game
@@ -1204,9 +1249,8 @@ impl GameFiService {
     // ========================================
 
     pub fn create_guild(&self, name: String, leader: String) -> Result<String, String> {
-        let guilds = self.guilds.lock().unwrap();
-        let guild_id = format!("guild_{}", guilds.len() + 1);
-        drop(guilds);
+        let mut guilds = self.guilds.lock().unwrap();
+        let guild_id = Self::next_id(&guilds, "guild_");
 
         let guild = Guild {
             guild_id: guild_id.clone(),
@@ -1219,7 +1263,6 @@ impl GameFiService {
             losses: 0,
         };
 
-        let mut guilds = self.guilds.lock().unwrap();
         guilds.insert(guild_id.clone(), guild);
 
         // Update player
@@ -1283,9 +1326,8 @@ impl GameFiService {
                 apy, MAX_GAMEFI_APY
             ));
         }
-        let pools = self.staking_pools.lock().unwrap();
-        let pool_id = format!("pool_{}_{}", game_id, pools.len() + 1);
-        drop(pools);
+        let mut pools = self.staking_pools.lock().unwrap();
+        let pool_id = Self::next_id(&pools, &format!("pool_{}_", game_id));
 
         let pool = StakingPool {
             pool_id: pool_id.clone(),
@@ -1296,7 +1338,6 @@ impl GameFiService {
             stakers: HashMap::new(),
         };
 
-        let mut pools = self.staking_pools.lock().unwrap();
         pools.insert(pool_id.clone(), pool);
 
         // Update game
@@ -1537,9 +1578,8 @@ impl GameFiService {
         caller: Option<&str>,
     ) -> Result<String, String> {
         self.authorize_game_admin(&game_id, caller)?;
-        let lootboxes = self.lootboxes.lock().unwrap();
-        let box_id = format!("box_{}_{}", game_id, lootboxes.len() + 1);
-        drop(lootboxes);
+        let mut lootboxes = self.lootboxes.lock().unwrap();
+        let box_id = Self::next_id(&lootboxes, &format!("box_{}_", game_id));
 
         let mut rarity_weights = HashMap::new();
         rarity_weights.insert("Common".to_string(), 50);
@@ -1558,7 +1598,6 @@ impl GameFiService {
             total_opened: 0,
         };
 
-        let mut lootboxes = self.lootboxes.lock().unwrap();
         lootboxes.insert(box_id.clone(), lootbox);
 
         Ok(box_id)
@@ -1877,9 +1916,8 @@ impl GameFiService {
         }
         drop(nfts);
 
-        let marketplace = self.marketplace.lock().unwrap();
-        let listing_id = format!("listing_{}", marketplace.len() + 1);
-        drop(marketplace);
+        let mut marketplace = self.marketplace.lock().unwrap();
+        let listing_id = Self::next_id(&marketplace, "listing_");
 
         let current_time = Self::current_timestamp();
 
@@ -1892,7 +1930,6 @@ impl GameFiService {
             sold: false,
         };
 
-        let mut marketplace = self.marketplace.lock().unwrap();
         marketplace.insert(listing_id.clone(), listing);
 
         Ok(listing_id)
@@ -3628,5 +3665,30 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(state.get_balance("alice").await, Some(1_100));
+    }
+
+    #[test]
+    fn batch56_id_never_overwrites_after_gapped_restore() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let svc = GameFiService::new(state.clone());
+        let g1 = svc.launch_game("A".into(), "dev".into(), "AAA".into(), "d".into(), "rpg".into()).unwrap();
+        let g2 = svc.launch_game("B".into(), "dev".into(), "BBB".into(), "d".into(), "rpg".into()).unwrap();
+        assert_eq!((g1.as_str(), g2.as_str()), ("game_1", "game_2"));
+        // Gapped snapshot: only game_2 survives, counter reset.
+        let mut snap = svc.snapshot();
+        snap["games"].as_object_mut().unwrap().remove("game_1");
+        snap["total_games"] = serde_json::Value::from(0);
+        let svc2 = GameFiService::new(state.clone());
+        svc2.restore(snap).unwrap();
+        let g3 = svc2.launch_game("C".into(), "dev".into(), "CCC".into(), "d".into(), "rpg".into()).unwrap();
+        assert_ne!(g3, "game_2", "must not overwrite restored game_2");
+        assert_eq!(svc2.get_game("game_2".into()).unwrap().name, "B");
+        // Key/id mismatch rejected, live state unchanged.
+        let mut bad = svc2.snapshot();
+        let game = bad["games"]["game_2"].clone();
+        bad["games"].as_object_mut().unwrap().insert("game_99".into(), game);
+        assert!(svc2.restore(bad).is_err());
+        assert_eq!(svc2.get_game("game_2".into()).unwrap().name, "B");
+        assert!(svc2.get_game("game_99".into()).is_err());
     }
 }
