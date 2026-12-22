@@ -631,6 +631,64 @@ impl UbiState {
                 .ok_or_else(|| "invalid ubi field total_distributed".to_string())?,
         };
         let total_claims = opt_u64(v, "total_claims")?.unwrap_or(0);
+        // Batch 69 UBI state invariants (tampered snapshot must
+        // not mint verified identities, reuse proofs, or rewrite
+        // claim history): every identity is a non-system account
+        // with a known provider and a bounded proof id whose
+        // proof key binds back to the same address; every used
+        // proof belongs to an existing identity; claim totals
+        // are internally exact (each claim pays the constant
+        // UBI_CLAIM_AMOUNT — changing that constant needs a
+        // state migration, documented here).
+        let mut sum_claimed: u128 = 0;
+        let mut sum_claims: u64 = 0;
+        for (addr, rec) in &verified_identities {
+            if addr.trim().is_empty() || addr.starts_with("system:") {
+                return Err(format!("invalid ubi identity address {}", addr));
+            }
+            if !matches!(rec.provider.as_str(), "worldid" | "gitcoin_passport" | "registry") {
+                return Err(format!("invalid ubi provider {} for {}", rec.provider, addr));
+            }
+            if rec.proof_id.is_empty() || rec.proof_id.len() > 128 {
+                return Err(format!("invalid ubi proof_id for {}", addr));
+            }
+            let proof_key = format!("{}:{}", rec.provider, rec.proof_id);
+            if used_proof_ids.get(&proof_key).map(|a| a.as_str()) != Some(addr.as_str()) {
+                return Err(format!(
+                    "ubi proof {} not bound to identity {}",
+                    proof_key, addr
+                ));
+            }
+            if rec.total_claimed != (rec.claim_count as u128).saturating_mul(UBI_CLAIM_AMOUNT) {
+                return Err(format!(
+                    "ubi total_claimed {} != claim_count {} * claim amount for {}",
+                    rec.total_claimed, rec.claim_count, addr
+                ));
+            }
+            if rec.claim_count == 0 && rec.last_claim_ts.is_some() {
+                return Err(format!("ubi identity {} has claim ts but no claims", addr));
+            }
+            sum_claimed = sum_claimed
+                .checked_add(rec.total_claimed)
+                .ok_or_else(|| "ubi total_claimed overflow".to_string())?;
+            sum_claims = sum_claims
+                .checked_add(rec.claim_count)
+                .ok_or_else(|| "ubi claim_count overflow".to_string())?;
+        }
+        for (proof_key, addr) in &used_proof_ids {
+            if !verified_identities.contains_key(addr) {
+                return Err(format!(
+                    "ubi used proof {} bound to unknown identity {}",
+                    proof_key, addr
+                ));
+            }
+        }
+        if total_distributed != sum_claimed || total_claims != sum_claims {
+            return Err(format!(
+                "ubi totals mismatch: distributed {}/{} claims {}/{}",
+                total_distributed, sum_claimed, total_claims, sum_claims
+            ));
+        }
         Ok(Self {
             verified_identities,
             used_proof_ids,
@@ -12315,6 +12373,46 @@ mod phase6_state_tests {
         assert_eq!(state.get_balance("nusa1alice").await, Some(10 * NUSA_UNIT));
     }
 
+    #[test]
+    fn batch69_ubi_state_invariants_reject_tampered_snapshot() {
+        let good = serde_json::json!({
+            "v": 1,
+            "verified_identities": {
+                "nusa1alice": {
+                    "provider": "registry", "proof_id": "op-001",
+                    "verified_at": 100, "last_claim_ts": 200,
+                    "last_claim_height": 5,
+                    "total_claimed": (UBI_CLAIM_AMOUNT * 2).to_string(),
+                    "claim_count": 2
+                }
+            },
+            "used_proof_ids": {"registry:op-001": "nusa1alice"},
+            "total_distributed": (UBI_CLAIM_AMOUNT * 2).to_string(),
+            "total_claims": 2
+        });
+        assert!(UbiState::from_json(&good).is_ok());
+        // Proof not bound back to the identity (Sybil reuse).
+        let mut bad = good.clone();
+        bad["used_proof_ids"] = serde_json::json!({});
+        assert!(UbiState::from_json(&bad).is_err());
+        // Used proof bound to unknown identity.
+        let mut bad = good.clone();
+        bad["used_proof_ids"]["registry:op-002"] = serde_json::json!("nusa1mallory");
+        assert!(UbiState::from_json(&bad).is_err());
+        // Claim history rewritten (count vs amount).
+        let mut bad = good.clone();
+        bad["verified_identities"]["nusa1alice"]["claim_count"] = serde_json::json!(3);
+        assert!(UbiState::from_json(&bad).is_err());
+        // Totals rewritten.
+        let mut bad = good.clone();
+        bad["total_distributed"] = serde_json::json!("0");
+        assert!(UbiState::from_json(&bad).is_err());
+        // Unknown provider / system identity.
+        let mut bad = good.clone();
+        bad["verified_identities"]["nusa1alice"]["provider"] = serde_json::json!("invented");
+        assert!(UbiState::from_json(&bad).is_err());
+    }
+
     /// Batch 23: UBI Sybil drain closed by default — an invented
     /// self-supplied proof_id no longer self-verifies; only the
     /// operator-verify path (`ubi_verify_identity`, operator role
@@ -14505,10 +14603,24 @@ mod batch38_tests {
             "total_distributed": "-5"
         }))
         .is_err());
-        // Valid round-trip still loads.
+        // Valid round-trip still loads (batch 69: the used
+        // proof must belong to an existing identity whose
+        // provider:proof_id key binds back to it).
         let mut ubi = UbiState::default();
         ubi.used_proof_ids
-            .insert("proof-1".to_string(), "nusa1a".to_string());
+            .insert("registry:proof-1".to_string(), "nusa1a".to_string());
+        ubi.verified_identities.insert(
+            "nusa1a".to_string(),
+            UbiIdentityRecord {
+                provider: "registry".to_string(),
+                proof_id: "proof-1".to_string(),
+                verified_at: 100,
+                last_claim_ts: None,
+                last_claim_height: None,
+                total_claimed: 0,
+                claim_count: 0,
+            },
+        );
         let back = UbiState::from_json(&ubi.to_json()).unwrap();
         assert_eq!(back.used_proof_ids.len(), 1);
     }

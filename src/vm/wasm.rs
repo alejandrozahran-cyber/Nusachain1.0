@@ -511,6 +511,23 @@ impl WasmVM {
             if code.len() < 4 || code.len() > MAX_WASM_BYTECODE_BYTES || &code[0..4] != b"\x00asm" {
                 return Err(format!("contract {id} bytecode fails size/magic checks"));
             }
+            // Batch 69: a content-addressed id (wasm_<64 hex>,
+            // batch 19) must actually be the hash of the stored
+            // bytecode — a tampered snapshot must not install
+            // different code under a trusted contract id. Legacy
+            // counter ids (wasm_1, ...) keep working as before.
+            // Commitment bytes stay opaque (legacy pre-batch-24
+            // values are kept for snapshot compatibility and
+            // nothing verifies openings against them).
+            if id.len() == 5 + 64
+                && id.starts_with("wasm_")
+                && id[5..].chars().all(|c| c.is_ascii_hexdigit())
+                && Self::contract_id_for_code(&code) != id
+            {
+                return Err(format!(
+                    "wasm registry contract {id} id does not match bytecode hash"
+                ));
+            }
             let commitment = match entry.get("commitment_hex").and_then(|x| x.as_str()) {
                 Some(h) => hex::decode(h).map_err(|e| format!("contract {id} invalid commitment_hex: {e}"))?,
                 None => Vec::new(),
@@ -1745,6 +1762,35 @@ mod tests {
             vec![],
         );
         assert!(vm.deploy_contract_checked(evil).is_err());
+    }
+
+    #[test]
+    fn batch69_registry_restore_rejects_code_under_trusted_id() {
+        let mut vm = WasmVM::new(1_000_000);
+        let code = storage_module(&get_byte_body());
+        let cid = vm.deploy_contract(code.clone());
+        let reg = vm.registry_snapshot();
+        // Valid roundtrip.
+        let mut vm2 = WasmVM::new(1_000_000);
+        vm2.restore_registry(&reg).unwrap();
+        assert_eq!(vm2.get_contract_count(), 1);
+        // Swap bytecode under the content-addressed id: rejected,
+        // live registry untouched.
+        let mut bad = reg.clone();
+        bad["contracts"][0]["code_hex"] =
+            serde_json::json!(hex::encode(storage_module(&set_body())));
+        assert!(vm2.restore_registry(&bad).is_err());
+        assert_eq!(vm2.get_contract_count(), 1);
+        assert!(vm2.get_contract_code_and_engine(&cid).is_ok());
+        // Legacy counter id with any valid bytecode still restores.
+        let legacy = serde_json::json!({"v": 1, "contracts": [{
+            "contract_id": "wasm_5",
+            "code_hex": hex::encode(storage_module(&set_body())),
+            "storage": []
+        }]});
+        let mut vm3 = WasmVM::new(1_000_000);
+        vm3.restore_registry(&legacy).unwrap();
+        assert_eq!(vm3.get_contract_count(), 1);
     }
 
     #[test]

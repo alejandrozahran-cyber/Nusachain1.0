@@ -4,6 +4,9 @@ All notable changes to NUSA Chain.
 
 ## [Unreleased]
 
+### Batch 69 (22 Dec 2026) — see CHANGES-BATCH69-22DES.md
+- UBI state consistency invariants at load (proof binding to identity, known provider, exact claim totals) and WASM registry restore rejecting bytecode swapped under a content-addressed contract id (legacy counter ids still restore). 789 passed / 0 failed / 15 ignored
+
 ### Batch 68 (22 Dec 2026) — see CHANGES-BATCH68-22DES.md
 - Shielded escrow-vs-ledger coverage at restore (unspent-note obligation <= `system:shielded-pool` balance on boot + rollback/state-sync paths; nullifiers>leaves and denomination>cap rejected), oracle restore invariants (asset alias collision, oracle key/timestamp validation, deviation evidence_id hash binding + dedupe, pending key/entry binding, size caps), private-contract blob/registry/nullifier caps. 785 passed / 0 failed / 15 ignored
 
