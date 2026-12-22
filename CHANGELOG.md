@@ -4,6 +4,9 @@ All notable changes to NUSA Chain.
 
 ## [Unreleased]
 
+### Batch 66 (22 Dec 2026) — see CHANGES-BATCH66-22DES.md
+- Allocation LOCKED by Founder Zahran and implemented: cap 19,000,000 = dev fund 2,000,000 + Founder 1,000,000 + public emission 16,000,000 (dev 950k superseded); genesis buckets in `system:dev-fund`/`system:founder-vesting` counted in `total_minted`, 6-month cliff + 24 monthly vesting releases enforced, only spend path is multisig co-signed replicated `POST /vesting/release` (threshold distinct Ed25519, release_id replay guard, transfer not mint); signer sets/thresholds/Founder address from env only (no hardcoded personal address), production boot fails closed unconfigured, Founder payout only to `NUSA_FOUNDER_ADDRESS`, extra genesis allocations refused in production, allocation+schedule+multisig bound into config hash, pre-batch-66 tokenomics snapshots fail closed on load; reward schedule unchanged, cap truncates era 2 so emission ends height 520,000 (98/2 = 15,680,000/320,000); TOKENOMICS/README/explorer/compose/env templates synced. 781 passed / 0 failed / 15 ignored
+
 ### Batch 65 (22 Dec 2026) — see CHANGES-BATCH65-22DES.md
 - DEX/marketplace escrow-vs-ledger coverage at restore (completing batches 59+64): pool reserves per leg must not exceed the `system:dex:{pool_id}` escrow balance (native or token; locked minimum liquidity and LP positions are claims on the reserves, exact check, no rounding tolerance), alias token pairs (`TOK` vs `0xTOKEN_TOK`) rejected, active auction highest bids must not exceed `system:marketplace:escrow` (listings escrow nothing; royalty/fee are carved out of the winning bid), zero-start active auctions rejected; phantom snapshots fail closed before live state is touched. README/CHANGELOG test counts synced (777 passed / 0 failed / 15 ignored); remote CI observed via public Actions page, not claimed green while in progress
 

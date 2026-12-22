@@ -74,6 +74,14 @@ services:
       # config-hash bound, identical on every validator).
       ROLLUP_HISTORY_RETENTION_SECS: "${ROLLUP_HISTORY_RETENTION_SECS:-}"
       ROLLUP_HISTORY_MAX_RETAINED_BATCHES: "${ROLLUP_HISTORY_MAX_RETAINED_BATCHES:-}"
+      # Batch 66 vesting multisig (config-hash bound, identical
+      # on every validator; production boot fails closed until
+      # signers/threshold/Founder address are configured).
+      NUSA_DEV_FUND_MULTISIG_SIGNERS: "${NUSA_DEV_FUND_MULTISIG_SIGNERS:-}"
+      NUSA_DEV_FUND_MULTISIG_THRESHOLD: "${NUSA_DEV_FUND_MULTISIG_THRESHOLD:-}"
+      NUSA_FOUNDER_MULTISIG_SIGNERS: "${NUSA_FOUNDER_MULTISIG_SIGNERS:-}"
+      NUSA_FOUNDER_MULTISIG_THRESHOLD: "${NUSA_FOUNDER_MULTISIG_THRESHOLD:-}"
+      NUSA_FOUNDER_ADDRESS: "${NUSA_FOUNDER_ADDRESS:-}"
     ports:
       # RPC is strictly bound to loopback; tunnel over SSH/WireGuard for ops.
       - "127.0.0.1:8545:8545"

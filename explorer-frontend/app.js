@@ -5,7 +5,9 @@ export const NUSA_DECIMALS = 12;
 export const NUSA_UNIT = 1_000_000_000_000n;
 export const MAX_SUPPLY_NUSA = 19_000_000;
 export const HALVING_INTERVAL = 190_000;
-export const DEV_FUND_NUSA = 950_000;
+export const DEV_FUND_NUSA = 2_000_000;
+export const FOUNDER_NUSA = 1_000_000;
+export const PUBLIC_EMISSION_NUSA = 16_000_000;
 export const UBI_DAILY_CLAIM_NUSA = 5;
 export const CHAIN_ID_MAINNET = "1313376900";
 

@@ -385,6 +385,7 @@ pub fn is_replicated_path(path: &str) -> bool {
         "shielded/",
         "private-contracts/",
         "ubi/",
+        "vesting/",
     ];
     PREFIXES.iter().any(|prefix| p.starts_with(prefix))
 }
@@ -938,6 +939,8 @@ pub async fn execute_module_ops_with_hook(
             // dispatches to the RPC module handlers via loopback.
             if is_validator_path(&op.path) {
                 Ok(execute_validator_op(state, op, height).await)
+            } else if is_core_path(&op.path) {
+                Ok(execute_vesting_op(state, op, block_timestamp).await)
             } else {
                 dispatch(op.clone(), block_timestamp).await
             }
@@ -1001,7 +1004,7 @@ async fn rollback_failed_op(
     op: &ModuleOp,
 ) -> Result<(), String> {
     state.rollback_op_savepoint(savepoint).await?;
-    if !is_validator_path(&op.path) {
+    if !is_core_path(&op.path) {
         match hook {
             Some(hook) => {
                 let snapshots = state.load_all_module_states().await?;
@@ -1033,6 +1036,16 @@ pub fn unjail_cooldown_blocks() -> u64 {
 
 pub fn is_validator_path(path: &str) -> bool {
     path.trim_start_matches('/').starts_with("validator/")
+}
+
+/// Batch 66: ops executed in core (no loopback dispatch, no
+/// in-memory module service to reload on rollback):
+/// `validator/*` staking and `vesting/release` genesis
+/// multisig releases (state lives in WorldState accounts +
+/// tokenomics module_state row, both ambient-tx bound).
+pub fn is_core_path(path: &str) -> bool {
+    let p = path.trim_start_matches('/');
+    p.starts_with("validator/") || p == "vesting/release"
 }
 
 /// Batch 43: single `EPOCH_BLOCKS` resolver (default 100, cap
@@ -1881,6 +1894,93 @@ async fn verify_oracle_slash_evidence(
     Ok((evidence_id, asset, recomputed))
 }
 
+/// Batch 66: execute `POST /vesting/release` in core.
+/// Body: `{"submitter": <signer>, "bucket": "dev"|"founder",
+/// "release_id": "<unique>", "recipient": "nusa1...",
+/// "amount": <base units>, "signatures": [{signer,pubkey,
+/// signature}, ...]}`. The submitter only relays; authority is
+/// the bucket multisig co-signatures over the canonical
+/// release message (config from env, bound into config_hash;
+/// unconfigured = fail closed). Vesting clock = deterministic
+/// block timestamp. Transfer of already-counted genesis units
+/// only — never a mint.
+pub async fn execute_vesting_op(
+    state: &WorldState,
+    op: &ModuleOp,
+    block_timestamp: i64,
+) -> (u16, serde_json::Value) {
+    let err = |msg: String| (200, serde_json::json!({"error": msg}));
+    let body: serde_json::Value = match serde_json::from_str(&op.body) {
+        Ok(v) => v,
+        Err(e) => return err(format!("invalid JSON body: {}", e)),
+    };
+    let field = |name: &str| {
+        body.get(name)
+            .and_then(|v| v.as_str())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let submitter = match field("submitter") {
+        Some(v) => v,
+        None => return err("missing submitter field".to_string()),
+    };
+    if op.signer != submitter {
+        return (
+            403,
+            serde_json::json!({"error": format!(
+                "signer {} does not match submitter {}",
+                op.signer, submitter
+            )}),
+        );
+    }
+    let bucket = match field("bucket") {
+        Some(v) if v == "dev" || v == "founder" => v,
+        _ => return err("bucket must be \"dev\" or \"founder\"".to_string()),
+    };
+    let release_id = match field("release_id") {
+        Some(v) => v,
+        None => return err("missing release_id field".to_string()),
+    };
+    let recipient = match field("recipient") {
+        Some(v) => v,
+        None => return err("missing recipient field".to_string()),
+    };
+    if crate::core::nusa_tx::NusaTxV1::address_to_bytes(&recipient).is_err() {
+        return err("recipient must be a valid nusa1 address".to_string());
+    }
+    let amount = match body_amount(&body) {
+        Some(a) if a > 0 => a,
+        _ => return err("amount must be a positive integer (base units)".to_string()),
+    };
+    let signatures: Vec<auth::ClaimSignature> = match body
+        .get("signatures")
+        .cloned()
+        .map(serde_json::from_value)
+    {
+        Some(Ok(v)) => v,
+        _ => return err("missing/invalid signatures array".to_string()),
+    };
+    let cfg = match auth::vesting_multisig_config(&bucket) {
+        Ok(c) => c,
+        Err(e) => return err(e),
+    };
+    if let Err(e) =
+        auth::verify_vesting_release(&bucket, &release_id, &recipient, amount, &signatures, &cfg)
+    {
+        return err(e);
+    }
+    match state
+        .release_vested_allocation(&bucket, &release_id, &recipient, amount, block_timestamp)
+        .await
+    {
+        Ok(mut receipt) => {
+            receipt["success"] = serde_json::json!(true);
+            (200, receipt)
+        }
+        Err(e) => err(e),
+    }
+}
+
 /// Execute a `validator/*` op in core. Endpoint shapes (all signed
 /// module ops, replicated):
 /// - `POST /validator/stake`   `{"validator": "nusa1...", "amount": N}`
@@ -2439,7 +2539,7 @@ pub async fn execute_block_effects_with_context_and_hook(
             None => {
                 // Validator-only ops need no loopback dispatch; give
                 // execute_module_ops a dispatch that errors if used.
-                if ops.iter().all(|op| is_validator_path(&op.path)) {
+                if ops.iter().all(|op| is_core_path(&op.path)) {
                     let unreachable: ModuleDispatch = Arc::new(|op, _ts| {
                         Box::pin(async move {
                             Err(format!("no dispatch wired for {}", op.path))
@@ -2514,7 +2614,7 @@ async fn reload_hook_after_rollback(
     hook: Option<&ModuleRestoreHook>,
     ops: &[ModuleOp],
 ) -> Result<(), String> {
-    let needs_hook = ops.iter().any(|op| !is_validator_path(&op.path));
+    let needs_hook = ops.iter().any(|op| !is_core_path(&op.path));
     if needs_hook {
         match hook {
             Some(hook) => hook(pre_module_states).await?,

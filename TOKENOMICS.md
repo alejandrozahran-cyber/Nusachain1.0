@@ -1,15 +1,16 @@
 # 💰 NUSA CHAIN - TOKENOMICS
 
-> **Status note (21 Dec 2026):** The figures below are design constants, not a live network. The hard cap is **decided: 19,000,000 NUSA** (Zahran, 21 Dec 2026; the floated 5,000,000 cap and 1,000,000 Satoshi-wallet burn were not adopted), enforced in code as `MAX_SUPPLY = 19_000_000 * 10^12` base units on every native mint path (genesis, BFT block reward, PoW miner, faucet) via the gate-4 supply invariant `total_minted <= MAX_SUPPLY`. Allocation/vesting below remain design figures pending final decisions. The dev fund is the internal `system:dev-fund` account (no external wallet), there is **no 3-of-5 multisig** and no enforced vesting lock yet, and UBI identity verification via WorldID/Gitcoin Passport is **not integrated** and the provider choice is **pending Zahran's decision** (batch 23: operator verification is required by default — `UBI_REQUIRE_OPERATOR_VERIFY` defaults true and a self-supplied `proof_id` never self-verifies; sybil resistance depends on the operator registry until a provider is integrated). Batch 26 corrected this file's arithmetic: 98/2 split is 17,689,000/361,000 (was off by 900), one era is ~264 days at the 120s design block time (~26.4 days at the 12s code default — final block time pending decision), emission ends at height 836,000 (~3.2 years @120s / ~116 days @12s, not ~30 years), and 5 NUSA/day UBI is deficit-bound beyond ~144 claimants/day in era 0 at 120s (see Economic Sustainability). See `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`) for current state.
+> **Status note (22 Dec 2026, batch 66):** Allocation is **LOCKED by Founder Zahran**: cap **19,000,000 NUSA** = dev fund **2,000,000** + Founder **1,000,000** + public emission **16,000,000**, enforced in code (`MAX_SUPPLY`, gate-4 `total_minted <= MAX_SUPPLY` on every native mint path: genesis buckets, BFT block reward, PoW miner, dev faucet). Genesis buckets sit in `system:dev-fund` / `system:founder-vesting`, counted in `total_minted` from genesis, and vest with a **6-month cliff + 24 monthly releases** (fully vested month 30); releases happen only via multisig co-signed `POST /vesting/release` module ops. **No personal address is hardcoded**: signer sets/thresholds/Founder payout address come from env (`NUSA_DEV_FUND_MULTISIG_SIGNERS`, `NUSA_DEV_FUND_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_MULTISIG_SIGNERS`, `NUSA_FOUNDER_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_ADDRESS`; 3-of-5 recommended, production threshold floor 2) and production boot **fails closed** until configured; Founder releases can only pay `NUSA_FOUNDER_ADDRESS`. Extra `GENESIS_ALLOCATIONS` are refused in production (no fourth bucket). UBI provider remains pending Founder decision (operator verification required by default, batch 23). Emission: reward 50 halving every 190,000 blocks, cap truncates era 2, ends height **520,000** (~722 days @120s design / ~72 days @12s code default; final block time pending). 5 NUSA/day UBI remains deficit-bound beyond ~144 claimants/day in era 0 at 120s (see Economic Sustainability). See `README.md` for current state.
 
 ## 📊 Token Supply Overview
 
 ### Maximum Supply
 - **Total Max Supply:** 19,000,000 NUSA
-- **Pre-mine (Development Fund):** 950,000 NUSA (5%)
-- **Mineable Supply:** 18,050,000 NUSA (95%)
-  - **Direct Mining Rewards:** 17,689,000 NUSA (98% to miners)
-  - **UBI Pool Funding:** 361,000 NUSA (2% mining tax, accumulated over the whole emission — see the corrected timeline below; it is NOT 30 years)
+- **Genesis — Development Fund:** 2,000,000 NUSA (10.53%, multisig + vesting)
+- **Genesis — Founder:** 1,000,000 NUSA (5.26%, multisig + vesting)
+- **Public Emission (block rewards):** 16,000,000 NUSA (84.21%)
+  - **Direct Producer Rewards:** 15,680,000 NUSA (98%)
+  - **UBI Pool Funding:** 320,000 NUSA (2% mining tax over the whole emission)
 
 ### Sustainable UBI Model
 - **No UBI Pre-allocation:** 0 NUSA (funded dynamically!)
@@ -26,9 +27,10 @@
 
 | Allocation | Amount | Percentage | Notes |
 |------------|--------|------------|-------|
-| **Mining Rewards (Direct)** | 17,689,000 NUSA | 93.1% | Goes directly to miners |
-| **UBI Pool (Mining Tax)** | 361,000 NUSA | 1.9% | 2% of mining rewards, accumulated over time |
-| **Development Fund** | 950,000 NUSA | 5.0% | Pre-allocated for core development |
+| **Producer Rewards (Direct)** | 15,680,000 NUSA | 82.5% | BFT proposer / PoW miner |
+| **UBI Pool (Mining Tax)** | 320,000 NUSA | 1.7% | 2% of block rewards, accumulated over time |
+| **Development Fund** | 2,000,000 NUSA | 10.5% | Genesis, multisig + vesting |
+| **Founder** | 1,000,000 NUSA | 5.3% | Genesis, multisig + vesting |
 | **Total** | 19,000,000 NUSA | 100% | |
 
 ### 🌍 Sustainable UBI System
@@ -73,13 +75,13 @@ usage that does not exist yet):
 | 1 | 25 | 360 | 72 | 3,600 | 720 |
 | 2 | 12.5 | 180 | 36 | 1,800 | 360 |
 | 3 | 6.25 | 90 | 18 | 900 | 180 |
-| 4 (partial, cap) | 3.125 | 45 | 9 | 450 | 90 |
+| 2 (partial, cap ends height 520,000) | 12.5 | 180 | 36 | 1,800 | 360 |
 
 **Lifetime bound:** total mining-tax funding over the entire
-emission is 2% of the 18,050,000 mineable supply = **361,000 NUSA
-= 72,200 person-days at 5 NUSA/day** (e.g. 100 people for 722
-days, 1,000 people for 72 days), before any fee income. After
-the cap is reached (height 836,000 — see Mining Rewards) mining
+emission is 2% of the 16,000,000 public emission = **320,000 NUSA
+= 64,000 person-days at 5 NUSA/day** (e.g. 100 people for 640
+days, 1,000 people for 64 days), before any fee income. After
+the cap is reached (height 520,000 — see Mining Rewards) mining
 tax income is **zero forever**; only the 30% tx-fee share and 1%
 deploy-fee share remain, and both are transfers from users, not
 new supply.
@@ -104,52 +106,47 @@ the pool cannot pay (never overdrawn).
 
 ---
 
-## 💎 Development Fund (5% = 950K NUSA)
+## 💎 Genesis Buckets: Dev Fund 2M + Founder 1M (batch 66, locked)
 
-### Purpose
-The 950K NUSA development fund ensures sustainable growth and enables key initiatives:
+### Accounts
+- **Dev fund:** internal account `system:dev-fund`, 2,000,000 NUSA at
+  genesis **inside** the cap (counted in `total_minted`, not on top).
+- **Founder:** internal account `system:founder-vesting`, 1,000,000
+  NUSA at genesis inside the cap. No personal wallet address exists
+  in code; payout can only go to env-configured `NUSA_FOUNDER_ADDRESS`.
+- Purpose split of the dev fund (development / marketing / listings /
+  partnerships) is an operational decision for the multisig signers,
+  not a code constant — earlier percentage breakdowns were design
+  figures and are removed rather than quoted as commitments.
 
-### Breakdown
-- **Core Development:** 40% (380K NUSA)
-  - Protocol improvements
-  - Security audits
-  - Bug bounties
-  
-- **Marketing & Community:** 30% (285K NUSA)
-  - Social media campaigns
-  - Influencer partnerships
-  - Community rewards
-  
-- **Exchange Listings:** 20% (190K NUSA)
-  - CEX listing fees (Binance, Coinbase, etc.)
-  - Liquidity provision
-  
-- **Partnerships:** 10% (95K NUSA)
-  - Strategic collaborations
-  - Integration incentives
+### Vesting (enforced, both buckets)
+- **Cliff:** 6 months from genesis timestamp — nothing releasable.
+- **Releases:** 24 equal monthly releases (months 7–30), cumulative
+  vested = `allocation × releases_elapsed / 24`; fully vested at
+  month 30. This is the recorded safe default; changing it before
+  genesis is a Founder decision and a coordinated upgrade
+  (`config_hash` binds allocation + schedule + multisig config).
+- **Enforcement:** the only spend path is the replicated module op
+  `POST /vesting/release` `{submitter, bucket, release_id, recipient,
+  amount, signatures[]}`. It verifies threshold distinct Ed25519
+  co-signatures from the bucket's configured signer set over a
+  canonical message binding chain/bucket/release_id/recipient/amount,
+  checks amount ≤ vested − already released, rejects spent
+  `release_id`s (approval replay guard), and transfers already-counted
+  units (never mints). Unconfigured multisig = release impossible
+  (fail closed); production boot refuses unconfigured/insufficient
+  multisig or missing `NUSA_FOUNDER_ADDRESS`. Threshold default 3
+  (3-of-5 recommended), production floor 2.
+- **Transparency:** `GET /supply` reports per-bucket allocation,
+  balance, vested, released, unlocked (releasable), locked.
 
-### Vesting Schedule (reporting only — no transfer lock enforced)
-- **Unlock:** 10% immediately (95,000 NUSA)
-- **Monthly:** 5% per month (47,500 NUSA) over 18 months; 95,000 + 18 × 47,500 = 950,000 ✓
-- **Transparency:** `dev_fund_vesting()` in `src/core/state.rs` only *reports*
-  unlocked/locked amounts in `GET /supply`; there is no code path that
-  spends from `system:dev-fund` and no lock enforcing this schedule on a
-  transfer. Allocation/vesting enforcement is a pending decision.
-
-### Dev Fund Account
-The dev fund is the internal account `system:dev-fund`, credited
-950,000 NUSA at genesis **inside** the 19M cap (it is counted in
-`total_minted`, not minted on top). There is no external dev-fund
-wallet address and no multisig yet.
-
-**Balance Verification (local node):**
 ```bash
-curl http://127.0.0.1:8545/supply   # dev_fund_balance / unlocked / locked
+curl http://127.0.0.1:8545/supply   # dev_fund_* / founder_* fields
 ```
 
 ---
 
-## ⛏️ Block Rewards / Mining (95% = 18.05M NUSA)
+## ⛏️ Block Rewards / Public Emission (84.21% = 16M NUSA)
 
 ### Block Rewards
 - **Initial Reward:** 50 NUSA per block, split 98% block producer
@@ -169,25 +166,22 @@ curl http://127.0.0.1:8545/supply   # dev_fund_balance / unlocked / locked
 | Blocks/day (max) | 720 | 7,200 | 14,400 |
 | Era-0 emission/day | 36,000 NUSA | 360,000 NUSA | 720,000 NUSA |
 | One era (190,000 blocks) | ~264 days (~8.7 months) | ~26.4 days | ~13.2 days |
-| Whole emission (836,000 blocks) | ~1,161 days (~3.2 years) | ~116 days | ~58 days |
+| Whole emission (520,000 blocks) | ~722 days (~2.0 years) | ~72 days | ~36 days |
 
-### Halving Schedule (cap truncates era 4)
-The uncapped geometric series 50 × 190,000 × (1 + ½ + ¼ + …)
-approaches 19,000,000 — but the 950,000 dev fund already sits
-inside the cap, so block rewards can mint only 18,050,000 and
-the cap cuts era 4 short. **Emission is not ~30 years** (the old
-figure in this file); it ends at height **836,000** if dev
-genesis + block rewards are the only mints (faucet/genesis
-allocations, also cap-counted, end it sooner):
+### Halving Schedule (cap truncates era 2)
+Reward schedule unchanged (50 NUSA, halving every 190,000 blocks);
+with 3,000,000 genesis inside the cap, block rewards mint exactly
+the 16,000,000 public-emission bucket and the cap cuts era 2 short.
+Emission ends at height **520,000** if genesis buckets + block
+rewards are the only mints (dev faucet/genesis allocations are
+cap-counted too and refused/forced off in production):
 
 | Block Range | Reward | Era Emission | Cumulative Block Rewards |
 |-------------|--------|--------------|--------------------------|
 | 1 – 190,000 | 50 NUSA | 9,500,000 | 9,500,000 |
 | 190,001 – 380,000 | 25 NUSA | 4,750,000 | 14,250,000 |
-| 380,001 – 570,000 | 12.5 NUSA | 2,375,000 | 16,625,000 |
-| 570,001 – 760,000 | 6.25 NUSA | 1,187,500 | 17,812,500 |
-| 760,001 – 836,000 (76,000 blocks, then cap) | 3.125 NUSA | 237,500 | **18,050,000 = cap − dev fund** |
-| 836,001 + | 0 (cap reached) | 0 | 18,050,000 |
+| 380,001 – 520,000 (140,000 blocks, then cap) | 12.5 NUSA | 1,750,000 | **16,000,000 = public emission** |
+| 520,001 + | 0 (cap reached) | 0 | 16,000,000 |
 
 ### Producer Share Example (arithmetic only)
 **Scenario:** you produce 1% of blocks in era 0 at the 120s design
@@ -195,7 +189,7 @@ rate — 7.2 blocks/day × 49 NUSA net (after 2% UBI tax) ≈
 **353 NUSA/day** (~10,600/month). At the 12s code default the
 same 1% is ~3,528 NUSA/day but emission ends 10× sooner; total
 earnings over the whole emission are bounded by the same
-17,689,000 NUSA producer share. NUSA has no market, price, or
+15,680,000 NUSA producer share. NUSA has no market, price, or
 listing — any fiat figure would be invented, so none is quoted.
 
 ---
@@ -205,7 +199,7 @@ listing — any fiat figure would be invented, so none is quoted.
 In code (`split_tx_fee`): before 9,500,000 NUSA minted, tx fees
 split 70% producer / 30% UBI pool / 0% burn; at/after
 9,500,000 minted (50% of cap — reached during era 1, since the
-dev fund counts toward minted), fees split **20% producer / 30%
+genesis buckets count toward minted), fees split **20% producer / 30%
 UBI pool / 50% burned**. Burned fees reduce circulating supply
 but do not reopen minting headroom (`total_minted` never
 decreases). No buyback-and-burn or dApp burn program exists.
@@ -228,7 +222,7 @@ decreases). No buyback-and-burn or dApp burn program exists.
 
 ## 📈 Long-Term Sustainability
 
-### After Emission Ends (height 836,000 — ~3.2 years @120s, ~116 days @12s)
+### After Emission Ends (height 520,000 — ~2.0 years @120s, ~72 days @12s)
 - **Producer Rewards:** transaction fees only (20% share after
   the 50%-minted threshold; 30% UBI pool, 50% burn)
 - **Fee Structure:** fixed split above. There is **no dynamic /
@@ -248,11 +242,11 @@ decreases). No buyback-and-burn or dApp burn program exists.
 
 | Aspect | NUSA Chain | Bitcoin | Ethereum | Solana |
 |--------|-----------|---------|----------|--------|
-| **Pre-mine** | 5% (dev fund) | 0% | ~72% | ~48% |
-| **Initial Distribution** | Mining (95%) | Mining (100%) | Presale | Presale |
+| **Pre-mine** | 15.8% (dev 2M + Founder 1M, vesting+multisig) | 0% | ~72% | ~48% |
+| **Initial Distribution** | Block rewards (84.2%) | Mining (100%) | Presale | Presale |
 | **Max Supply** | 19M fixed hard cap (decided 21 Dec 2026, enforced on all native mint paths) | 21M fixed | Unlimited | Inflationary |
 | **Halving** | Every 190K blocks | Every 210K blocks | None | None |
-| **Fair Launch (design intent, not live)** | 95% mineable by design; no launch has happened | ✅ 100% mineable | ❌ Presale | ❌ Presale |
+| **Fair Launch (design intent, not live)** | 84.2% public emission by design; no launch has happened | ✅ 100% mineable | ❌ Presale | ❌ Presale |
 
 **NUSA Chain = More fair than ETH/SOL, more reasonable than BTC (0% pre-mine is hard for solo dev)**
 

@@ -28,6 +28,34 @@ async fn async_main() {
     // ✅ LOAD .env PERTAMA
     dotenv().ok();
 
+    // Batch 66: genesis allocation locked (19M = dev 2M +
+    // Founder 1M + public emission 16M). In production the
+    // vesting multisig must be fully configured before boot
+    // (signers/threshold/Founder address from env, never
+    // invented in code) and extra GENESIS_ALLOCATIONS are
+    // refused — there is no fourth bucket; they would silently
+    // eat public emission. Dev chains may run unconfigured
+    // (releases then fail closed) and use genesis allocations
+    // for local accounts.
+    {
+        let production = core::auth::production_env();
+        if let Err(e) = core::auth::validate_vesting_multisig_config(
+            &|k| std::env::var(k).ok(),
+            production,
+        ) {
+            eprintln!("❌ Vesting multisig config refused: {e}");
+            std::process::exit(1);
+        }
+        if production {
+            if let Ok(spec) = std::env::var("GENESIS_ALLOCATIONS") {
+                if !spec.trim().is_empty() {
+                    eprintln!("❌ GENESIS_ALLOCATIONS refused in production: allocation is locked (dev 2M + Founder 1M + public emission 16M = 19M cap); extra genesis mints would eat public emission");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
     // Upgrade startup guard (batch 8): resolve admin pubkey / node
     // version / state schema from env and check the persisted
     // upgrade state before anything else starts. Production
@@ -113,23 +141,32 @@ async fn async_main() {
         Err(e) => eprintln!("⛔ Chain tip unreadable: {}", e),
     }
 
-    // 💼 Initialize Development Fund (5% of max supply = 950K NUSA)
-    println!("💼 Creating Development Fund account...");
-    
-    // Development Fund account (950K NUSA = 5% of 19M max supply)
-    // Used for: development, marketing, partnerships, exchange listings
-    // Already counted in total_minted via TokenomicsState::default
-    // (DEV_FUND_GENESIS_ALLOCATION) — do NOT also genesis-allocate it.
+    // 💼 Genesis buckets (batch 66, locked allocation):
+    // dev fund 2,000,000 + Founder 1,000,000, both inside the
+    // 19M cap and already counted in total_minted via
+    // TokenomicsState::default (GENESIS_ALLOCATION_TOTAL) — do
+    // NOT also genesis-allocate them. Both vest: 6-month cliff
+    // + 24 monthly releases, releasable only via multisig
+    // `POST /vesting/release` module ops. No personal address
+    // is hardcoded; Founder payout goes only to
+    // NUSA_FOUNDER_ADDRESS once configured.
+    println!("💼 Creating genesis vesting accounts (dev 2M + Founder 1M)...");
     state
         .create_account(
-            "system:dev-fund".to_string(),
-            950_000_000_000_000_000, // 950K NUSA (5% of max supply)
+            core::state::DEV_FUND_ACCOUNT.to_string(),
+            core::state::DEV_FUND_GENESIS_ALLOCATION,
         )
         .await;
-    
-    println!("✅ Development Fund created");
-    println!("   💰 Dev Fund: 950,000 NUSA (5% of max supply)");
-    println!("   📝 Allocation: Development, marketing, partnerships");
+    state
+        .create_account(
+            core::state::FOUNDER_VESTING_ACCOUNT.to_string(),
+            core::state::FOUNDER_GENESIS_ALLOCATION,
+        )
+        .await;
+    println!("✅ Genesis vesting accounts created");
+    println!("   💰 Dev Fund: 2,000,000 NUSA (multisig + vesting)");
+    println!("   👤 Founder: 1,000,000 NUSA (multisig + vesting)");
+    println!("   🌐 Public emission: 16,000,000 NUSA via block rewards (cap 19,000,000)");
 
     // 🌍 Initialize Sustainable UBI Pool (no pre-allocation, funded by mining tax)
     println!("🌍 Creating Sustainable UBI Pool account...");

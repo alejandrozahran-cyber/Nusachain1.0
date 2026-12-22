@@ -73,13 +73,32 @@ pub const NUSA_UNIT: u128 = 1_000_000_000_000;
 /// mint path via `total_minted <= MAX_SUPPLY` (gate 4).
 pub const MAX_SUPPLY: u128 = 19_000_000 * NUSA_UNIT;
 pub const DEV_FUND_ACCOUNT: &str = "system:dev-fund";
+pub const FOUNDER_VESTING_ACCOUNT: &str = "system:founder-vesting";
 pub const UBI_POOL_ACCOUNT: &str = "system:ubi-pool";
 pub const TREASURY_ACCOUNT: &str = "system:treasury";
-pub const DEV_FUND_GENESIS_ALLOCATION: u128 = 950_000 * NUSA_UNIT;
-pub const DEV_FUND_IMMEDIATE_UNLOCK: u128 = 95_000 * NUSA_UNIT;
-pub const DEV_FUND_MONTHLY_UNLOCK: u128 = 47_500 * NUSA_UNIT;
-pub const DEV_FUND_VESTING_MONTHS: u64 = 18;
-pub const DEV_FUND_MONTH_SECS: i64 = 30 * 86_400;
+/// Batch 66 — allocation LOCKED by Founder Zahran (22 Dec 2026):
+/// cap 19,000,000 = dev fund 2,000,000 + Founder 1,000,000 +
+/// public emission 16,000,000. No other genesis bucket exists;
+/// extra `GENESIS_ALLOCATIONS`/faucet mints in production would
+/// eat the public-emission bucket and are refused/forced off
+/// (see `main.rs` / faucet gate), so the three buckets sum to
+/// the cap exactly.
+pub const DEV_FUND_GENESIS_ALLOCATION: u128 = 2_000_000 * NUSA_UNIT;
+pub const FOUNDER_GENESIS_ALLOCATION: u128 = 1_000_000 * NUSA_UNIT;
+pub const GENESIS_ALLOCATION_TOTAL: u128 =
+    DEV_FUND_GENESIS_ALLOCATION + FOUNDER_GENESIS_ALLOCATION;
+pub const PUBLIC_EMISSION_ALLOCATION: u128 = 16_000_000 * NUSA_UNIT;
+/// Safe-default vesting for BOTH genesis buckets (recorded
+/// default, adjustable by Founder before genesis — changing it
+/// is a coordinated upgrade via `config_hash`): 6-month cliff
+/// (nothing releasable), then 24 equal monthly releases
+/// (months 7..=30), fully vested at month 30. Releases require
+/// multisig co-signatures (see `core::auth` vesting multisig);
+/// unconfigured multisig/Founder address fails closed in
+/// production and no release is possible without it anywhere.
+pub const VESTING_CLIFF_MONTHS: u64 = 6;
+pub const VESTING_RELEASE_MONTHS: u64 = 24;
+pub const VESTING_MONTH_SECS: i64 = 30 * 86_400;
 pub const INITIAL_BLOCK_REWARD: u128 = 50 * NUSA_UNIT;
 pub const HALVING_INTERVAL_BLOCKS: u64 = 190_000;
 pub const DEFLATION_THRESHOLD_SUPPLY: u128 = 9_500_000 * NUSA_UNIT;
@@ -208,24 +227,50 @@ pub fn contract_deploy_ubi_fee(deploy_fee: u128) -> u128 {
     pct_of(deploy_fee, CONTRACT_DEPLOY_UBI_PCT)
 }
 
-/// Dev-fund vesting: 10% (`95,000 NUSA`) unlocked at genesis + 5% (`47,500 NUSA`) per 30-day month for 18 months.
-/// Returns `(unlocked_balance, locked_balance)`.
-pub fn dev_fund_vesting(genesis_ts: i64, now_ts: i64, dev_fund_balance: u128) -> (u128, u128) {
-    let elapsed = now_ts.saturating_sub(genesis_ts).max(0);
-    let months = ((elapsed / DEV_FUND_MONTH_SECS) as u64).min(DEV_FUND_VESTING_MONTHS);
-    let total_vested = DEV_FUND_IMMEDIATE_UNLOCK
-        .saturating_add((months as u128).saturating_mul(DEV_FUND_MONTHLY_UNLOCK))
-        .min(DEV_FUND_GENESIS_ALLOCATION);
-    let locked = DEV_FUND_GENESIS_ALLOCATION
-        .saturating_sub(total_vested)
-        .min(dev_fund_balance);
-    (dev_fund_balance.saturating_sub(locked), locked)
+/// Cumulative vested amount of a genesis bucket at `now_ts`:
+/// 0 through the 6-month cliff, then `allocation * k / 24`
+/// after k monthly releases (k = months elapsed - cliff,
+/// capped at 24), exact full allocation from month 30.
+/// `genesis_ts <= 0` (genesis not started) vests nothing.
+pub fn vesting_vested_amount(allocation: u128, genesis_ts: i64, now_ts: i64) -> u128 {
+    if genesis_ts <= 0 || now_ts <= genesis_ts {
+        return 0;
+    }
+    let months = ((now_ts - genesis_ts) / VESTING_MONTH_SECS) as u64;
+    if months <= VESTING_CLIFF_MONTHS {
+        return 0;
+    }
+    let releases = (months - VESTING_CLIFF_MONTHS).min(VESTING_RELEASE_MONTHS);
+    // allocation <= 2M * 1e12, releases <= 24: product fits u128
+    // with huge headroom; checked anyway, fail to 0 never happens
+    // for the canonical allocations.
+    allocation
+        .checked_mul(releases as u128)
+        .map(|v| v / VESTING_RELEASE_MONTHS as u128)
+        .unwrap_or(0)
+}
+
+/// `(releasable_now, locked_balance, vested_total)` for a bucket
+/// whose account holds `balance` and from which `released`
+/// cumulative units already left via multisig releases.
+/// Releasable never exceeds the actual balance (a tampered /
+/// drained account cannot release phantom units).
+pub fn allocation_vesting(
+    allocation: u128,
+    genesis_ts: i64,
+    now_ts: i64,
+    balance: u128,
+    released: u128,
+) -> (u128, u128, u128) {
+    let vested = vesting_vested_amount(allocation, genesis_ts, now_ts);
+    let releasable = vested.saturating_sub(released).min(balance);
+    (releasable, balance.saturating_sub(releasable), vested)
 }
 
 /// Supply accounting (gate 4): ONE invariant for every native-unit
 /// creation path — `total_minted <= MAX_SUPPLY` (19M, unchanged) and
 /// every credited unit is counted exactly once in `total_minted`:
-/// dev-fund genesis (950k, in `Default`), `GENESIS_ALLOCATIONS`
+/// genesis buckets dev 2M + Founder 1M (in `Default`), `GENESIS_ALLOCATIONS`
 /// (`apply_genesis_allocation`, marker map below), BFT block rewards
 /// (`apply_block_economics`, capped), PoW miner rewards
 /// (`Miner::credit_reward_ops`, capped to remaining supply) and the
@@ -255,19 +300,29 @@ pub struct TokenomicsState {
     pub total_ubi_funded: u128,
     pub total_validator_fees: u128,
     pub last_reward_height: u64,
+    /// Batch 66: cumulative multisig-released units per genesis
+    /// bucket + spent release ids (approval replay guard: the
+    /// same co-signatures resubmitted by another submitter with
+    /// a fresh op nonce still cannot release twice).
+    pub dev_fund_released: u128,
+    pub founder_released: u128,
+    pub vesting_release_ids: std::collections::BTreeSet<String>,
 }
 
 impl Default for TokenomicsState {
     fn default() -> Self {
         Self {
             genesis_timestamp: 0,
-            total_minted: DEV_FUND_GENESIS_ALLOCATION,
+            total_minted: GENESIS_ALLOCATION_TOTAL,
             genesis_allocations: BTreeMap::new(),
             total_burned: 0,
             total_block_rewards: 0,
             total_ubi_funded: 0,
             total_validator_fees: 0,
             last_reward_height: 0,
+            dev_fund_released: 0,
+            founder_released: 0,
+            vesting_release_ids: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -286,6 +341,9 @@ impl TokenomicsState {
             "total_ubi_funded": self.total_ubi_funded.to_string(),
             "total_validator_fees": self.total_validator_fees.to_string(),
             "last_reward_height": self.last_reward_height,
+            "dev_fund_released": self.dev_fund_released.to_string(),
+            "founder_released": self.founder_released.to_string(),
+            "vesting_release_ids": self.vesting_release_ids.iter().collect::<Vec<_>>(),
         })
     }
 
@@ -334,15 +392,32 @@ impl TokenomicsState {
                 "invalid tokenomics field last_reward_height".to_string()
             })?,
         };
+        let vesting_release_ids = match v.get("vesting_release_ids") {
+            None => std::collections::BTreeSet::new(),
+            Some(x) => x
+                .as_array()
+                .ok_or_else(|| "invalid tokenomics field vesting_release_ids".to_string())?
+                .iter()
+                .map(|id| {
+                    id.as_str()
+                        .filter(|id| !id.is_empty() && id.len() <= 128)
+                        .map(|id| id.to_string())
+                        .ok_or_else(|| "invalid vesting release id".to_string())
+                })
+                .collect::<Result<std::collections::BTreeSet<String>, String>>()?,
+        };
         let state = Self {
             genesis_timestamp,
-            total_minted: parse_u128("total_minted", DEV_FUND_GENESIS_ALLOCATION)?,
+            total_minted: parse_u128("total_minted", GENESIS_ALLOCATION_TOTAL)?,
             genesis_allocations,
             total_burned: parse_u128("total_burned", 0)?,
             total_block_rewards: parse_u128("total_block_rewards", 0)?,
             total_ubi_funded: parse_u128("total_ubi_funded", 0)?,
             total_validator_fees: parse_u128("total_validator_fees", 0)?,
             last_reward_height,
+            dev_fund_released: parse_u128("dev_fund_released", 0)?,
+            founder_released: parse_u128("founder_released", 0)?,
+            vesting_release_ids,
         };
         // Fail closed on persisted supply state that already breaks
         // the invariant (tampered snapshot / manual DB edit): no
@@ -369,6 +444,25 @@ impl TokenomicsState {
                 "supply invariant violated: genesis allocations {} exceed total_minted {}",
                 genesis_sum, state.total_minted
             ));
+        }
+        // Batch 66: genesis buckets are inside total_minted from
+        // the start; a snapshot minted below the 3M genesis total
+        // is a pre-batch-66 (950k dev) or tampered state and must
+        // not silently continue under the locked allocation —
+        // coordinated fresh genesis / manual migration only.
+        if state.total_minted < GENESIS_ALLOCATION_TOTAL {
+            return Err(format!(
+                "supply invariant violated: total_minted {} below genesis allocation total {} (pre-batch-66 state?)",
+                state.total_minted, GENESIS_ALLOCATION_TOTAL
+            ));
+        }
+        if state.dev_fund_released > DEV_FUND_GENESIS_ALLOCATION
+            || state.founder_released > FOUNDER_GENESIS_ALLOCATION
+        {
+            return Err(
+                "supply invariant violated: vesting released exceeds its genesis allocation"
+                    .to_string(),
+            );
         }
         Ok(state)
     }
@@ -5512,6 +5606,93 @@ impl WorldState {
         }
     }
 
+    /// Batch 66: release vested genesis units from a bucket
+    /// (`"dev"` | `"founder"`) to `recipient`. This is a
+    /// TRANSFER of already-counted genesis units — it never
+    /// touches `total_minted`. Caller (core module-op execution)
+    /// MUST have verified the multisig co-signatures for this
+    /// exact (bucket, release_id, recipient, amount) and
+    /// serializes execution (block execution / savepoint), so
+    /// the load-check-transfer-save sequence is atomic with
+    /// the block. Fails closed: unknown bucket, zero amount,
+    /// system recipient, genesis not started, amount above
+    /// vested-minus-released, or a spent `release_id`.
+    pub async fn release_vested_allocation(
+        &self,
+        bucket: &str,
+        release_id: &str,
+        recipient: &str,
+        amount: u128,
+        now_ts: i64,
+    ) -> Result<serde_json::Value, String> {
+        let (account, allocation) = match bucket {
+            "dev" => (DEV_FUND_ACCOUNT, DEV_FUND_GENESIS_ALLOCATION),
+            "founder" => (FOUNDER_VESTING_ACCOUNT, FOUNDER_GENESIS_ALLOCATION),
+            other => return Err(format!("unknown vesting bucket {}", other)),
+        };
+        if amount == 0 {
+            return Err("vesting release amount must be > 0".to_string());
+        }
+        if release_id.is_empty() || release_id.len() > 128 {
+            return Err("vesting release_id must be 1..=128 chars".to_string());
+        }
+        if recipient.starts_with("system:") || recipient.trim().is_empty() {
+            return Err("vesting release recipient must not be a system account".to_string());
+        }
+        let mut tok = self.load_tokenomics_state().await?;
+        if tok.vesting_release_ids.contains(release_id) {
+            return Err(format!("vesting release_id {} already spent", release_id));
+        }
+        if tok.genesis_timestamp <= 0 {
+            return Err("vesting genesis timestamp not set yet".to_string());
+        }
+        let released = if bucket == "dev" {
+            tok.dev_fund_released
+        } else {
+            tok.founder_released
+        };
+        let balance = self.try_get_balance(account).await?.unwrap_or(0);
+        let (releasable, _locked, vested) = allocation_vesting(
+            allocation,
+            tok.genesis_timestamp,
+            now_ts,
+            balance,
+            released,
+        );
+        if amount > releasable {
+            return Err(format!(
+                "vesting release {} exceeds releasable {} for bucket {} (vested {}, already released {}, cliff {}mo + {} monthly)",
+                amount, releasable, bucket, vested, released,
+                VESTING_CLIFF_MONTHS, VESTING_RELEASE_MONTHS
+            ));
+        }
+        // Bookkeeping first (reserve), then transfer; a failed
+        // transfer rolls the reservation back best-effort. In
+        // block execution both sit in the ambient transaction /
+        // op savepoint, so failure there is atomic regardless.
+        let prev = tok.clone();
+        if bucket == "dev" {
+            tok.dev_fund_released = tok.dev_fund_released.saturating_add(amount);
+        } else {
+            tok.founder_released = tok.founder_released.saturating_add(amount);
+        }
+        tok.vesting_release_ids.insert(release_id.to_string());
+        self.save_tokenomics_state(&tok).await?;
+        if let Err(e) = self.transfer_balance(account, recipient, amount).await {
+            let _ = self.save_tokenomics_state(&prev).await;
+            return Err(format!("vesting release transfer failed (reservation rolled back): {}", e));
+        }
+        Ok(serde_json::json!({
+            "bucket": bucket,
+            "release_id": release_id,
+            "recipient": recipient,
+            "amount": amount.to_string(),
+            "vested_total": vested.to_string(),
+            "released_total": (released + amount).to_string(),
+            "releasable_remaining": (releasable - amount).to_string(),
+        }))
+    }
+
     /// Public supply & emission metrics computed deterministically from `WorldState`.
     pub async fn supply_summary(&self, now_ts: i64) -> Result<serde_json::Value, String> {
         let tok = self.load_tokenomics_state().await?;
@@ -5521,17 +5702,34 @@ impl WorldState {
                 .ok_or_else(|| format!("tip height {} exceeds u64", b.height))?,
             None => 0,
         };
-        let genesis_ts = if tok.genesis_timestamp > 0 {
-            tok.genesis_timestamp
-        } else {
-            tip.as_ref().map(|b| b.ts).unwrap_or(now_ts)
-        };
+        // Batch 66: vesting clock is the recorded genesis
+        // timestamp only — no tip/now fallback that could show
+        // units unlocked before genesis economics started.
+        let genesis_ts = tok.genesis_timestamp;
         let dev_fund_bal = self.try_get_balance(DEV_FUND_ACCOUNT).await?.unwrap_or(0);
+        let founder_bal = self
+            .try_get_balance(FOUNDER_VESTING_ACCOUNT)
+            .await?
+            .unwrap_or(0);
         let ubi_pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
-        let (dev_unlocked, dev_locked) = dev_fund_vesting(genesis_ts, now_ts, dev_fund_bal);
+        let (dev_unlocked, dev_locked, dev_vested) = allocation_vesting(
+            DEV_FUND_GENESIS_ALLOCATION,
+            genesis_ts,
+            now_ts,
+            dev_fund_bal,
+            tok.dev_fund_released,
+        );
+        let (founder_unlocked, founder_locked, founder_vested) = allocation_vesting(
+            FOUNDER_GENESIS_ALLOCATION,
+            genesis_ts,
+            now_ts,
+            founder_bal,
+            tok.founder_released,
+        );
         let total_supply = tok.total_minted.saturating_sub(tok.total_burned);
         let circulating_supply = total_supply
             .saturating_sub(dev_locked)
+            .saturating_sub(founder_locked)
             .saturating_sub(ubi_pool_bal);
         let next_height = tip_height.saturating_add(1);
         let current_block_reward = capped_block_reward(next_height, tok.total_minted);
@@ -5549,9 +5747,23 @@ impl WorldState {
             "total_supply_nusa": (total_supply as f64) / (NUSA_UNIT as f64),
             "circulating_supply": circulating_supply.to_string(),
             "circulating_supply_nusa": (circulating_supply as f64) / (NUSA_UNIT as f64),
+            "dev_fund_allocation": DEV_FUND_GENESIS_ALLOCATION.to_string(),
             "dev_fund_balance": dev_fund_bal.to_string(),
+            "dev_fund_vested": dev_vested.to_string(),
+            "dev_fund_released": tok.dev_fund_released.to_string(),
             "dev_fund_unlocked": dev_unlocked.to_string(),
             "dev_fund_locked": dev_locked.to_string(),
+            "founder_allocation": FOUNDER_GENESIS_ALLOCATION.to_string(),
+            "founder_balance": founder_bal.to_string(),
+            "founder_vested": founder_vested.to_string(),
+            "founder_released": tok.founder_released.to_string(),
+            "founder_unlocked": founder_unlocked.to_string(),
+            "founder_locked": founder_locked.to_string(),
+            "genesis_allocation_total": GENESIS_ALLOCATION_TOTAL.to_string(),
+            "public_emission_allocation": PUBLIC_EMISSION_ALLOCATION.to_string(),
+            "vesting_cliff_months": VESTING_CLIFF_MONTHS,
+            "vesting_release_months": VESTING_RELEASE_MONTHS,
+            "genesis_timestamp": genesis_ts,
             "ubi_pool_balance": ubi_pool_bal.to_string(),
             "ubi_pool_balance_nusa": (ubi_pool_bal as f64) / (NUSA_UNIT as f64),
             "total_block_rewards": tok.total_block_rewards.to_string(),
@@ -11953,23 +12165,26 @@ mod phase6_state_tests {
         assert_eq!(block_reward_for_height(380_001), 12_500_000_000_000);
         assert_eq!(block_reward_for_height(570_001), 6_250_000_000_000);
 
-        // Batch 26 emission math (TOKENOMICS.md sync): dev fund is
-        // INSIDE the cap, so block rewards can mint at most
-        // 19_000_000 - 950_000 = 18_050_000 NUSA. The uncapped
-        // geometric series (50 NUSA x 190_000 x 2) would reach
-        // 19_000_000, so the cap truncates era 4 (3.125 NUSA):
-        // cumulative through era 3 is 17_812_500, leaving 237_500
-        // = 76_000 blocks of era 4. Rewards therefore end at
-        // height 836_000 if dev genesis + block rewards are the
-        // only mints (faucet/genesis allocations end them sooner).
-        assert_eq!(DEV_FUND_GENESIS_ALLOCATION, 950_000 * NUSA_UNIT);
-        let mineable = MAX_SUPPLY - DEV_FUND_GENESIS_ALLOCATION;
-        assert_eq!(mineable, 18_050_000 * NUSA_UNIT);
-        // 98/2 split of the mineable supply (docs previously had
-        // 17_688_100 / 361_900, off by 900 each way).
-        assert_eq!(mineable * 98 / 100, 17_689_000 * NUSA_UNIT);
-        assert_eq!(mineable * 2 / 100, 361_000 * NUSA_UNIT);
-        let mut minted = DEV_FUND_GENESIS_ALLOCATION;
+        // Batch 66 locked allocation: cap 19M = dev 2M +
+        // Founder 1M + public emission 16M. Reward schedule
+        // unchanged (50, halving 190k); the cap truncates era 2
+        // (12.5): eras 0+1 emit 9.5M+4.75M=14.25M, leaving
+        // 1.75M = 140,000 era-2 blocks. Emission ends at height
+        // 520,000 if genesis buckets + block rewards are the
+        // only mints. 98/2 split of 16M = 15.68M / 320k UBI.
+        assert_eq!(DEV_FUND_GENESIS_ALLOCATION, 2_000_000 * NUSA_UNIT);
+        assert_eq!(FOUNDER_GENESIS_ALLOCATION, 1_000_000 * NUSA_UNIT);
+        assert_eq!(GENESIS_ALLOCATION_TOTAL, 3_000_000 * NUSA_UNIT);
+        assert_eq!(PUBLIC_EMISSION_ALLOCATION, 16_000_000 * NUSA_UNIT);
+        assert_eq!(
+            GENESIS_ALLOCATION_TOTAL + PUBLIC_EMISSION_ALLOCATION,
+            MAX_SUPPLY
+        );
+        let mineable = MAX_SUPPLY - GENESIS_ALLOCATION_TOTAL;
+        assert_eq!(mineable, PUBLIC_EMISSION_ALLOCATION);
+        assert_eq!(mineable * 98 / 100, 15_680_000 * NUSA_UNIT);
+        assert_eq!(mineable * 2 / 100, 320_000 * NUSA_UNIT);
+        let mut minted = GENESIS_ALLOCATION_TOTAL;
         let mut last_reward_height = 0u64;
         for height in 1..=900_000u64 {
             let reward = capped_block_reward(height, minted);
@@ -11979,7 +12194,7 @@ mod phase6_state_tests {
             minted += reward;
         }
         assert_eq!(minted, MAX_SUPPLY);
-        assert_eq!(last_reward_height, 836_000);
+        assert_eq!(last_reward_height, 520_000);
 
         // Cap at MAX_SUPPLY
         assert_eq!(capped_block_reward(1, MAX_SUPPLY - 10 * NUSA_UNIT), 10 * NUSA_UNIT);
@@ -11992,19 +12207,28 @@ mod phase6_state_tests {
         assert_eq!(split_tx_fee(1_000, 1_000_000 * NUSA_UNIT), (700, 300, 0));
         assert_eq!(split_tx_fee(1_000, DEFLATION_THRESHOLD_SUPPLY), (200, 300, 500));
 
-        // Dev fund vesting: 10% immediate (95k) + 5%/month (47.5k) over 18 months
+        // Batch 66 vesting: 6-month cliff (0 releasable), then
+        // 24 monthly releases; full at month 30.
+        let g = 1_700_000_000i64;
+        assert_eq!(vesting_vested_amount(DEV_FUND_GENESIS_ALLOCATION, g, g), 0);
         assert_eq!(
-            dev_fund_vesting(1_000, 1_000, DEV_FUND_GENESIS_ALLOCATION),
-            (95_000 * NUSA_UNIT, 855_000 * NUSA_UNIT)
+            vesting_vested_amount(DEV_FUND_GENESIS_ALLOCATION, g, g + 6 * VESTING_MONTH_SECS),
+            0,
+            "cliff end still 0; first release month 7"
         );
         assert_eq!(
-            dev_fund_vesting(1_000, 1_000 + DEV_FUND_MONTH_SECS, DEV_FUND_GENESIS_ALLOCATION),
-            (142_500 * NUSA_UNIT, 807_500 * NUSA_UNIT)
+            vesting_vested_amount(DEV_FUND_GENESIS_ALLOCATION, g, g + 7 * VESTING_MONTH_SECS),
+            DEV_FUND_GENESIS_ALLOCATION / 24
         );
         assert_eq!(
-            dev_fund_vesting(1_000, 1_000 + 18 * DEV_FUND_MONTH_SECS, DEV_FUND_GENESIS_ALLOCATION),
-            (950_000 * NUSA_UNIT, 0)
+            vesting_vested_amount(FOUNDER_GENESIS_ALLOCATION, g, g + 18 * VESTING_MONTH_SECS),
+            FOUNDER_GENESIS_ALLOCATION / 2
         );
+        assert_eq!(
+            vesting_vested_amount(FOUNDER_GENESIS_ALLOCATION, g, g + 30 * VESTING_MONTH_SECS),
+            FOUNDER_GENESIS_ALLOCATION
+        );
+        assert_eq!(vesting_vested_amount(FOUNDER_GENESIS_ALLOCATION, 0, g), 0);
 
         // End-to-end WorldState economics + deflation + contract deploy 1% UBI fee
         let state = WorldState::new_in_memory();
@@ -12231,7 +12455,7 @@ mod gate4_supply_tests {
         state.mint_with_cap("nusa1faucet", 100, "faucet").await.unwrap();
         assert_eq!(state.get_balance("nusa1faucet").await, Some(100));
         let tok = state.load_tokenomics_state().await.unwrap();
-        assert_eq!(tok.total_minted, DEV_FUND_GENESIS_ALLOCATION + 100);
+        assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL + 100);
 
         // Near cap: over-cap mint credits and counts NOTHING.
         let mut tok = tok;
@@ -12253,12 +12477,12 @@ mod gate4_supply_tests {
     async fn genesis_over_cap_rejected_restart_no_double_count_legacy_backfilled() {
         let state = WorldState::new_in_memory();
         // Over cap (dev fund already counted): nothing credited/counted.
-        let over = MAX_SUPPLY - DEV_FUND_GENESIS_ALLOCATION + 1;
+        let over = MAX_SUPPLY - GENESIS_ALLOCATION_TOTAL + 1;
         assert!(state.apply_genesis_allocation("nusa1gen", over).await.is_err());
         assert_eq!(state.get_balance("nusa1gen").await, None);
         assert_eq!(
             state.load_tokenomics_state().await.unwrap().total_minted,
-            DEV_FUND_GENESIS_ALLOCATION
+            GENESIS_ALLOCATION_TOTAL
         );
         // System accounts cannot be genesis-allocated (double-count guard).
         assert!(state.apply_genesis_allocation(DEV_FUND_ACCOUNT, 1).await.is_err());
@@ -12268,7 +12492,7 @@ mod gate4_supply_tests {
         assert_eq!(state.get_balance("nusa1gen").await, Some(1_000));
         assert_eq!(
             state.load_tokenomics_state().await.unwrap().total_minted,
-            DEV_FUND_GENESIS_ALLOCATION + 1_000
+            GENESIS_ALLOCATION_TOTAL + 1_000
         );
         // Restart re-application: no re-credit, no double-count.
         assert_eq!(
@@ -12278,7 +12502,7 @@ mod gate4_supply_tests {
         assert_eq!(state.get_balance("nusa1gen").await, Some(1_000));
         assert_eq!(
             state.load_tokenomics_state().await.unwrap().total_minted,
-            DEV_FUND_GENESIS_ALLOCATION + 1_000
+            GENESIS_ALLOCATION_TOTAL + 1_000
         );
         // Changed spec for a counted address fails closed.
         assert!(state.apply_genesis_allocation("nusa1gen", 2_000).await.is_err());
@@ -12294,7 +12518,7 @@ mod gate4_supply_tests {
         assert_eq!(state.get_balance("nusa1legacy").await, Some(777));
         assert_eq!(
             state.load_tokenomics_state().await.unwrap().total_minted,
-            DEV_FUND_GENESIS_ALLOCATION + 1_000 + 777
+            GENESIS_ALLOCATION_TOTAL + 1_000 + 777
         );
         assert_eq!(
             state.apply_genesis_allocation("nusa1legacy", 777).await.unwrap(),
@@ -12306,9 +12530,10 @@ mod gate4_supply_tests {
     async fn burn_reduces_supply_and_balances_sum_to_minted_minus_burned() {
         let state = WorldState::new_in_memory();
         state.create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION).await;
+        state.create_account(FOUNDER_VESTING_ACCOUNT.to_string(), FOUNDER_GENESIS_ALLOCATION).await;
         state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
         // Genesis up to exactly the 50% deflation threshold.
-        let genesis = DEFLATION_THRESHOLD_SUPPLY - DEV_FUND_GENESIS_ALLOCATION;
+        let genesis = DEFLATION_THRESHOLD_SUPPLY - GENESIS_ALLOCATION_TOTAL;
         state.apply_genesis_allocation("nusa1alice", genesis).await.unwrap();
         // Faucet mint counted too.
         state.mint_with_cap("nusa1bob", 5 * NUSA_UNIT, "faucet").await.unwrap();
@@ -12345,6 +12570,74 @@ mod gate4_supply_tests {
         );
     }
 
+    #[tokio::test]
+    async fn batch66_vesting_release_cliff_replay_and_no_mint() {
+        let state = WorldState::new_in_memory();
+        state.create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION).await;
+        state.create_account(FOUNDER_VESTING_ACCOUNT.to_string(), FOUNDER_GENESIS_ALLOCATION).await;
+        let g = 1_700_000_000i64;
+        let mut tok = state.load_tokenomics_state().await.unwrap();
+        assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL);
+        tok.genesis_timestamp = g;
+        state.save_tokenomics_state(&tok).await.unwrap();
+
+        // Cliff: nothing releasable through month 6.
+        assert!(state
+            .release_vested_allocation("dev", "r-cliff", "nusa1payee", 1, g + 6 * VESTING_MONTH_SECS)
+            .await
+            .is_err());
+        // Month 7: exactly 1/24 of dev bucket releasable.
+        let first = DEV_FUND_GENESIS_ALLOCATION / 24;
+        assert!(state
+            .release_vested_allocation("dev", "r-over", "nusa1payee", first + 1, g + 7 * VESTING_MONTH_SECS)
+            .await
+            .is_err());
+        let receipt = state
+            .release_vested_allocation("dev", "r-1", "nusa1payee", first, g + 7 * VESTING_MONTH_SECS)
+            .await
+            .unwrap();
+        assert_eq!(receipt["amount"], serde_json::json!(first.to_string()));
+        assert_eq!(state.get_balance("nusa1payee").await, Some(first));
+        // Replay of the same release_id rejects even later.
+        assert!(state
+            .release_vested_allocation("dev", "r-1", "nusa1payee", 1, g + 30 * VESTING_MONTH_SECS)
+            .await
+            .is_err());
+        // System recipient / unknown bucket reject.
+        assert!(state
+            .release_vested_allocation("dev", "r-2", "system:treasury", 1, g + 30 * VESTING_MONTH_SECS)
+            .await
+            .is_err());
+        assert!(state
+            .release_vested_allocation("treasury", "r-3", "nusa1payee", 1, g + 30 * VESTING_MONTH_SECS)
+            .await
+            .is_err());
+        // Month 30: remainder of dev + all Founder releasable;
+        // total_minted never moves (transfer, not mint).
+        state
+            .release_vested_allocation("dev", "r-4", "nusa1payee", DEV_FUND_GENESIS_ALLOCATION - first, g + 30 * VESTING_MONTH_SECS)
+            .await
+            .unwrap();
+        state
+            .release_vested_allocation("founder", "r-5", "nusa1founder", FOUNDER_GENESIS_ALLOCATION, g + 30 * VESTING_MONTH_SECS)
+            .await
+            .unwrap();
+        let tok = state.load_tokenomics_state().await.unwrap();
+        assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL);
+        assert_eq!(tok.dev_fund_released, DEV_FUND_GENESIS_ALLOCATION);
+        assert_eq!(tok.founder_released, FOUNDER_GENESIS_ALLOCATION);
+        assert_eq!(state.get_balance(DEV_FUND_ACCOUNT).await, Some(0));
+        assert_eq!(state.get_balance(FOUNDER_VESTING_ACCOUNT).await, Some(0));
+        // Pre-batch-66 snapshot (950k minted) fails closed on load.
+        let mut v = TokenomicsState::default().to_json();
+        v["total_minted"] = serde_json::json!((950_000 * NUSA_UNIT).to_string());
+        assert!(TokenomicsState::from_json(&v).is_err());
+        // Released above allocation fails closed.
+        let mut v = TokenomicsState::default().to_json();
+        v["dev_fund_released"] = serde_json::json!((DEV_FUND_GENESIS_ALLOCATION + 1).to_string());
+        assert!(TokenomicsState::from_json(&v).is_err());
+    }
+
     #[test]
     fn tokenomics_from_json_rejects_invariant_violations() {
         let mut v = TokenomicsState::default().to_json();
@@ -12352,13 +12645,13 @@ mod gate4_supply_tests {
         assert!(TokenomicsState::from_json(&v).is_err());
 
         let mut v = TokenomicsState::default().to_json();
-        v["total_burned"] = serde_json::json!((DEV_FUND_GENESIS_ALLOCATION + 1).to_string());
+        v["total_burned"] = serde_json::json!((GENESIS_ALLOCATION_TOTAL + 1).to_string());
         assert!(TokenomicsState::from_json(&v).is_err());
 
         // Genesis markers exceeding minted (tampered snapshot).
         let mut v = TokenomicsState::default().to_json();
         v["genesis_allocations"] = serde_json::json!({
-            "nusa1x": (DEV_FUND_GENESIS_ALLOCATION + 1).to_string()
+            "nusa1x": (GENESIS_ALLOCATION_TOTAL + 1).to_string()
         });
         assert!(TokenomicsState::from_json(&v).is_err());
 
@@ -12367,7 +12660,7 @@ mod gate4_supply_tests {
         v.as_object_mut().unwrap().remove("genesis_allocations");
         let loaded = TokenomicsState::from_json(&v).unwrap();
         assert!(loaded.genesis_allocations.is_empty());
-        assert_eq!(loaded.total_minted, DEV_FUND_GENESIS_ALLOCATION);
+        assert_eq!(loaded.total_minted, GENESIS_ALLOCATION_TOTAL);
     }
     #[tokio::test]
     async fn module_state_hash_excludes_local_only_wasm_rows() {

@@ -707,6 +707,39 @@ impl ConsensusConfig {
         // normalize identically whether unset, invalid or "0".
         material.push_str(&format!("rollup_history_retention_secs={}\n", crate::rpc::rollups::resolve_rollup_history_retention_secs(get("ROLLUP_HISTORY_RETENTION_SECS").as_deref())));
         material.push_str(&format!("rollup_history_max_retained_batches={}\n", crate::rpc::rollups::resolve_rollup_history_max_retained_batches(get("ROLLUP_HISTORY_MAX_RETAINED_BATCHES").as_deref())));
+        // Batch 66: locked genesis allocation + vesting schedule
+        // + multisig configuration are consensus identity: a
+        // peer with different buckets, cliff/releases, signer
+        // sets, thresholds or Founder address would execute
+        // vesting releases differently, so it fails the
+        // handshake instead of diverging. Resolved via the exact
+        // auth resolvers execution uses (production floors in).
+        material.push_str(&format!(
+            "allocation_cap={} dev={} founder={} public_emission={} vesting_cliff_months={} vesting_release_months={}\n",
+            crate::core::state::MAX_SUPPLY,
+            crate::core::state::DEV_FUND_GENESIS_ALLOCATION,
+            crate::core::state::FOUNDER_GENESIS_ALLOCATION,
+            crate::core::state::PUBLIC_EMISSION_ALLOCATION,
+            crate::core::state::VESTING_CLIFF_MONTHS,
+            crate::core::state::VESTING_RELEASE_MONTHS,
+        ));
+        for bucket in ["dev", "founder"] {
+            let cfg = crate::core::auth::resolve_vesting_multisig(bucket, get, production)
+                .unwrap_or(crate::core::auth::VestingMultisigConfig {
+                    signers: Vec::new(),
+                    threshold: 0,
+                    founder_address: None,
+                });
+            let mut signers = cfg.signers.clone();
+            signers.sort();
+            material.push_str(&format!(
+                "vesting_{}_signers={} threshold={} founder_address={}\n",
+                bucket,
+                signers.join(","),
+                cfg.threshold,
+                cfg.founder_address.as_deref().unwrap_or("")
+            ));
+        }
         use sha2::{Digest, Sha256};
         format!("0x{:x}", Sha256::digest(material.as_bytes()))
     }

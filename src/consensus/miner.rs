@@ -632,7 +632,7 @@ mod tests {
     /// mint); near cap it is capped to exactly the remaining supply.
     #[tokio::test]
     async fn miner_reward_counted_and_capped_at_max_supply() {
-        use crate::core::state::{DEV_FUND_GENESIS_ALLOCATION, MAX_SUPPLY, NUSA_UNIT};
+        use crate::core::state::{GENESIS_ALLOCATION_TOTAL, MAX_SUPPLY, NUSA_UNIT};
         let state = Arc::new(WorldState::new_in_memory());
         let mempool = Arc::new(Mempool::new(100));
         let miner = Miner::new("nusa1capminer".to_string(), mempool, state.clone());
@@ -642,7 +642,7 @@ mod tests {
         miner.credit_reward_ops(&miner.reward_ops(1)).await.unwrap();
         state.commit_ambient_tx().await.unwrap();
         let tok = state.load_tokenomics_state().await.unwrap();
-        assert_eq!(tok.total_minted, DEV_FUND_GENESIS_ALLOCATION + 50 * NUSA_UNIT);
+        assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL + 50 * NUSA_UNIT);
         assert_eq!(tok.total_block_rewards, 50 * NUSA_UNIT);
         assert_eq!(tok.total_ubi_funded, 1 * NUSA_UNIT);
         assert_eq!(tok.last_reward_height, 1);
@@ -679,10 +679,10 @@ mod tests {
 
     /// Gate 4: pool mode counts only units actually credited — the
     /// integer-division remainder stays unminted, so
-    /// total_minted == dev-fund genesis + sum(credited balances).
+    /// total_minted == genesis buckets (3M) + sum(credited balances).
     #[tokio::test]
     async fn miner_pool_remainder_not_counted_as_minted() {
-        use crate::core::state::DEV_FUND_GENESIS_ALLOCATION;
+        use crate::core::state::GENESIS_ALLOCATION_TOTAL;
         let state = Arc::new(WorldState::new_in_memory());
         let mempool = Arc::new(Mempool::new(100));
         let mut miner = Miner::new("nusa1poolcap".to_string(), mempool, state.clone());
@@ -709,7 +709,7 @@ mod tests {
             credited += state.get_balance(a).await.unwrap_or(0);
         }
         let tok = state.load_tokenomics_state().await.unwrap();
-        assert_eq!(tok.total_minted, DEV_FUND_GENESIS_ALLOCATION + credited);
+        assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL + credited);
         assert!(credited <= BLOCK_REWARD);
     }
 }
