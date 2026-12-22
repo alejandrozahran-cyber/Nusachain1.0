@@ -1,11 +1,14 @@
 //! Ethereum signed-transaction decoding for wallet compatibility.
 //!
-//! Accepts exactly what MetaMask / Trust Wallet / Rabby send for a
-//! native transfer: legacy EIP-155 or EIP-1559 (type 2) RLP with
-//! empty `data` and an empty access list. Anything that would need
-//! an EVM (contract call data, contract deployment, access lists,
-//! other tx types) is rejected with a clear error — NusaChain has
-//! EVM stage-1 core exists (vm::evm, batch 72) but is not yet wired to contract execution, and this adapter does not pretend otherwise.
+//! Accepts what MetaMask / Trust Wallet / Rabby send: legacy
+//! EIP-155 or EIP-1559 (type 2) RLP for native transfers,
+//! contract calls (`data` non-empty) and contract deployments
+//! (`to` empty, `data` = initcode) — batch 73 wired the EVM
+//! into replicated state, so all three execute. Still rejected
+//! with a clear error: non-empty access lists (gas-schedule
+//! semantics not implemented; accepting-and-ignoring would
+//! misprice execution), other tx types, and value below native
+//! precision.
 
 use super::nusa_tx::{
     NusaTxV1, VERSION_SECP256K1, WALLET_FIXED_FEE_NATIVE, WEI_PER_NATIVE_BASE_UNIT,
@@ -200,26 +203,30 @@ impl RlpItem {
     }
 }
 
-fn transfer_to(item: &RlpItem) -> Result<[u8; 20], String> {
+/// `to` field: `None` = contract deployment (empty `to`).
+fn transfer_to(item: &RlpItem) -> Result<Option<[u8; 20]>, String> {
     let bytes = item.as_bytes("to")?;
     if bytes.is_empty() {
-        return Err("Contract deployment not yet wired: EVM stage-1 core exists (batch 72), integration pending".to_string());
+        return Ok(None);
     }
     if bytes.len() != 20 {
         return Err("Invalid to address length".to_string());
     }
     let mut out = [0u8; 20];
     out.copy_from_slice(bytes);
-    Ok(out)
+    Ok(Some(out))
 }
 
-fn reject_call_data(item: &RlpItem) -> Result<(), String> {
-    if !item.as_bytes("data")?.is_empty() {
-        return Err(
-            "Contract call data not yet wired: EVM stage-1 core exists (batch 72), transfers only for now".to_string(),
-        );
+fn call_data(item: &RlpItem) -> Result<Vec<u8>, String> {
+    let data = item.as_bytes("data")?;
+    if data.len() > super::nusa_tx::MAX_ETH_DATA_BYTES {
+        return Err(format!(
+            "EVM data too large: {} bytes, maximum {}",
+            data.len(),
+            super::nusa_tx::MAX_ETH_DATA_BYTES
+        ));
     }
-    Ok(())
+    Ok(data.to_vec())
 }
 
 fn native_amount(value_wei: u128) -> Result<u128, String> {
@@ -258,7 +265,7 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
         ));
     };
 
-    let (chain_id, sequence, gas_limit, gas_price, priority, max_fee, to, value_wei, signature) =
+    let (chain_id, sequence, gas_limit, gas_price, priority, max_fee, to, value_wei, data, signature) =
         if tx_type == 0 {
             if fields.len() != 9 {
                 return Err(format!(
@@ -271,7 +278,7 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
             let gas_limit = fields[2].as_u128("gasLimit")?;
             let to = transfer_to(&fields[3])?;
             let value_wei = fields[4].as_u128("value")?;
-            reject_call_data(&fields[5])?;
+            let data = call_data(&fields[5])?;
             let v = fields[6].as_u128("v")?;
             if v == 27 || v == 28 {
                 return Err("Pre-EIP-155 signature without chain_id is not accepted".to_string());
@@ -296,6 +303,7 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
                 None,
                 to,
                 value_wei,
+                data,
                 signature,
             )
         } else {
@@ -312,10 +320,10 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
             let gas_limit = fields[4].as_u128("gasLimit")?;
             let to = transfer_to(&fields[5])?;
             let value_wei = fields[6].as_u128("value")?;
-            reject_call_data(&fields[7])?;
+            let data = call_data(&fields[7])?;
             if !fields[8].as_list("accessList")?.is_empty() {
                 return Err(
-                    "Access lists not yet supported: EVM integration pending (batch 72 stage-1 core), transfers only for now"
+                    "Access lists not yet supported (batch 73 EVM has no warm/cold gas schedule)"
                         .to_string(),
                 );
             }
@@ -338,6 +346,7 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
                 Some(max_fee),
                 to,
                 value_wei,
+                data,
                 signature,
             )
         };
@@ -353,7 +362,7 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
     let mut tx = NusaTxV1 {
         version: VERSION_SECP256K1,
         from: String::new(),
-        to: NusaTxV1::address_from_account_bytes(&to),
+        to: NusaTxV1::address_from_account_bytes(&to.unwrap_or([0u8; 20])),
         amount,
         fee: WALLET_FIXED_FEE_NATIVE,
         sequence,
@@ -369,6 +378,8 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
         eth_max_priority_fee_per_gas: priority,
         eth_max_fee_per_gas: max_fee,
         secp256k1_signature: Some(signature),
+        eth_create: to.is_none(),
+        eth_data: data,
         hash: String::new(),
     };
     tx.from = tx.expected_from()?;
@@ -424,6 +435,8 @@ mod tests {
                 None
             },
             secp256k1_signature: None,
+            eth_data: Vec::new(),
+            eth_create: false,
             hash: String::new(),
         };
         let signing_hash = tx.eth_signing_hash().unwrap();
@@ -532,40 +545,58 @@ mod tests {
     }
 
     #[test]
-    fn no_evm_and_precision_rejections() {
+    fn batch73_deploy_and_call_decode() {
+        // Properly signed deployment (empty to, initcode data)
+        // and contract call (data non-empty) both decode, keep
+        // their data bound into the signature, and round-trip
+        // through native gossip serialization.
+        for (create, data) in [
+            (true, vec![0x60, 0x00, 0x60, 0x00, 0xf3]),
+            (false, vec![0xa9, 0x05, 0x9c, 0xbb]),
+        ] {
+            let mut tx = signed_v3(2, MAINNET_CHAIN_ID, 4);
+            tx.eth_create = create;
+            tx.eth_data = data.clone();
+            if create {
+                tx.to = NusaTxV1::address_from_account_bytes(&[0u8; 20]);
+            }
+            tx.eth_gas_limit = Some(500_000);
+            // Re-sign over the EVM payload.
+            let mut key = [0u8; 32];
+            key[31] = 1;
+            let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
+            let signing_hash = tx.eth_signing_hash().unwrap();
+            let (sig, recovery_id) =
+                signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+            let mut signature = [0u8; 65];
+            signature[..64].copy_from_slice(&sig.to_bytes());
+            signature[64] = recovery_id.to_byte();
+            tx.secp256k1_signature = Some(signature);
+            tx.from = tx.expected_from().unwrap();
+            tx.hash = tx.calculate_hash();
+            let raw = tx.eth_signed_payload().unwrap();
+            let decoded = decode_eth_transfer(&raw, MAINNET_CHAIN_ID).unwrap();
+            assert_eq!(decoded.hash, tx.hash);
+            assert_eq!(decoded.eth_create, create);
+            assert_eq!(decoded.eth_data, data);
+            assert!(decoded.is_evm_tx());
+            let back = NusaTxV1::decode_raw(&tx.encode_signed()).unwrap();
+            assert_eq!(back.hash, tx.hash);
+            assert_eq!(back.eth_data, data);
+            assert_eq!(back.eth_create, create);
+            back.verify_signature().unwrap();
+            // Tampering with data after signing breaks recovery.
+            let mut tampered = decoded.clone();
+            tampered.eth_data.push(0xff);
+            assert!(tampered.verify_signature().is_err());
+        }
+    }
+
+    #[test]
+    fn precision_and_unsupported_rejections() {
         let to = [0x35u8; 20];
         let sig_r = rlp_str(&[1u8; 32]);
         let sig_s = rlp_str(&[2u8; 32]);
-        // Legacy with call data.
-        let raw = rlp_list(&[
-            rlp_int(0),
-            rlp_int(WALLET_GAS_PRICE_WEI),
-            rlp_int(21_000),
-            rlp_str(&to),
-            rlp_int(1_000_000),
-            rlp_str(&[0xde, 0xad]),
-            rlp_int(MAINNET_CHAIN_ID as u128 * 2 + 35),
-            sig_r.clone(),
-            sig_s.clone(),
-        ]);
-        assert!(decode_eth_transfer(&raw, MAINNET_CHAIN_ID)
-            .unwrap_err()
-            .contains("not yet wired"));
-        // Legacy deployment (empty to).
-        let raw = rlp_list(&[
-            rlp_int(0),
-            rlp_int(WALLET_GAS_PRICE_WEI),
-            rlp_int(21_000),
-            rlp_str(&[]),
-            rlp_int(0),
-            rlp_str(&[]),
-            rlp_int(MAINNET_CHAIN_ID as u128 * 2 + 35),
-            sig_r.clone(),
-            sig_s.clone(),
-        ]);
-        assert!(decode_eth_transfer(&raw, MAINNET_CHAIN_ID)
-            .unwrap_err()
-            .contains("deployment"));
         // Value below native precision.
         let raw = rlp_list(&[
             rlp_int(0),

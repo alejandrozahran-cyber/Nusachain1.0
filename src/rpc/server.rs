@@ -17,8 +17,9 @@ use crate::core::nusa_tx::{WALLET_GAS_PRICE_WEI, ETH_TRANSFER_GAS};
 use crate::core::nusa_tx::MAINNET_CHAIN_ID;
 use crate::core::{decode_eth_transfer, WorldState, Mempool, NusaTxV1};
 use crate::rpc::eth::{
-    format_block, format_pending_tx, format_receipt, format_tx, hex_quantity, native_to_wei,
-    no_evm_error, parse_account_address, parse_block_tag, rpc_error, BlockTag,
+    format_block, format_log, format_pending_tx, format_receipt, format_tx, hex_quantity,
+    merge_evm_receipt, native_to_wei, parse_account_address, parse_block_tag, parse_call_object,
+    rpc_error, BlockTag,
 };
 use crate::core::contract::ContractEngine;
 use crate::vm::WasmVM;
@@ -567,6 +568,8 @@ impl RpcServer {
             eth_max_priority_fee_per_gas: None,
             eth_max_fee_per_gas: None,
             secp256k1_signature: None,
+            eth_data: Vec::new(),
+            eth_create: false,
             hash: String::new(),
         };
         tx.hash = tx.calculate_hash();
@@ -766,27 +769,73 @@ impl RpcServer {
                 (json!(hex_quantity(sequence as u128)), None)
             }
             "eth_estimateGas" => {
-                if let Some(call) = params.get(0) {
-                    let data = call
-                        .get("data")
-                        .or_else(|| call.get("input"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("0x");
-                    if data != "0x" && !data.is_empty() {
-                        return (serde_json::Value::Null, Some(no_evm_error()));
-                    }
-                    match call.get("to").and_then(|v| v.as_str()) {
-                        Some(to) if !to.is_empty() => {}
-                        _ => {
-                            return err(
-                                -32000,
-                                "Contract deployment not yet wired: EVM stage-1 core exists (batch 72), integration pending"
-                                    .to_string(),
-                            )
+                let call = match params.get(0) {
+                    Some(value) => match parse_call_object(value) {
+                        Ok(call) => call,
+                        Err(e) => return err(-32602, e),
+                    },
+                    None => return err(-32602, "Missing call object".to_string()),
+                };
+                // Plain transfer to an address without code:
+                // intrinsic gas only.
+                if call.data.is_empty() {
+                    if let Some(to) = call.to {
+                        match crate::core::evm_state::evm_get_code(&state, to).await {
+                            Ok(code) if code.is_empty() => {
+                                return (json!(hex_quantity(ETH_TRANSFER_GAS)), None);
+                            }
+                            Ok(_) => {}
+                            Err(e) => return err(-32603, e),
                         }
                     }
                 }
-                (json!(hex_quantity(ETH_TRANSFER_GAS)), None)
+                let gas_cap = call.gas.unwrap_or(30_000_000).min(30_000_000);
+                let outcome = match call.to {
+                    Some(to) => {
+                        crate::core::evm_state::simulate_eth_call(
+                            &state,
+                            call.from,
+                            to,
+                            crate::vm::evm::U256::from_u128(call.value_wei),
+                            call.data.clone(),
+                            gas_cap,
+                            self.chain_id,
+                        )
+                        .await
+                    }
+                    None => {
+                        crate::core::evm_state::simulate_eth_deploy(
+                            &state,
+                            call.from,
+                            crate::vm::evm::U256::from_u128(call.value_wei),
+                            call.data.clone(),
+                            gas_cap,
+                            self.chain_id,
+                        )
+                        .await
+                    }
+                };
+                match outcome {
+                    Ok(outcome)
+                        if outcome.status == crate::vm::evm::EvmStatus::Success =>
+                    {
+                        (
+                            json!(hex_quantity(
+                                ETH_TRANSFER_GAS + outcome.gas_used as u128
+                            )),
+                            None,
+                        )
+                    }
+                    Ok(outcome) => err(
+                        -32000,
+                        format!(
+                            "execution reverted: {:?} 0x{}",
+                            outcome.status,
+                            hex::encode(&outcome.return_data)
+                        ),
+                    ),
+                    Err(e) => err(-32603, e),
+                }
             }
             "eth_sendRawTransaction" => {
                 let raw_hex = match params.get(0).and_then(|v| v.as_str()) {
@@ -847,7 +896,20 @@ impl RpcServer {
                                 Ok(b) => b.map(|b| b.hash),
                                 Err(e) => return err(-32603, e),
                             };
-                        (format_receipt(&row, block_hash.as_deref()), None)
+                        let receipt = format_receipt(&row, block_hash.as_deref());
+                        match crate::core::evm_state::evm_get_receipt(&state, &hash).await {
+                            Ok(Some(evm)) => (
+                                merge_evm_receipt(
+                                    receipt,
+                                    &evm,
+                                    block_hash.as_deref(),
+                                    &hash,
+                                ),
+                                None,
+                            ),
+                            Ok(None) => (receipt, None),
+                            Err(e) => return err(-32603, e),
+                        }
                     }
                     // Pending or unknown: Ethereum semantics.
                     Ok(None) => (serde_json::Value::Null, None),
@@ -894,13 +956,179 @@ impl RpcServer {
                 }
             }
             "eth_getCode" => {
-                // No contracts exist on NusaChain; every address is
-                // an externally owned account.
-                (json!("0x"), None)
+                let address = match params.get(0).map(parse_account_address) {
+                    Some(Ok(a)) => a,
+                    Some(Err(e)) => return err(-32602, e),
+                    None => return err(-32602, "Missing address".to_string()),
+                };
+                let bytes = match NusaTxV1::address_to_bytes(&address) {
+                    Ok(b) => b,
+                    Err(e) => return err(-32602, e),
+                };
+                match crate::core::evm_state::evm_get_code(&state, bytes).await {
+                    Ok(code) => (json!(format!("0x{}", hex::encode(code))), None),
+                    Err(e) => err(-32603, e),
+                }
             }
-            "eth_call" | "eth_getStorageAt" | "eth_createAccessList" => {
-                (serde_json::Value::Null, Some(no_evm_error()))
+            "eth_getStorageAt" => {
+                let address = match params.get(0).map(parse_account_address) {
+                    Some(Ok(a)) => a,
+                    Some(Err(e)) => return err(-32602, e),
+                    None => return err(-32602, "Missing address".to_string()),
+                };
+                let slot_hex = params
+                    .get(1)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0x0")
+                    .trim_start_matches("0x");
+                let slot_bytes = match hex::decode(if slot_hex.len() % 2 == 1 {
+                    format!("0{slot_hex}")
+                } else {
+                    slot_hex.to_string()
+                }) {
+                    Ok(b) if b.len() <= 32 => b,
+                    _ => return err(-32602, "Invalid storage slot".to_string()),
+                };
+                let bytes = match NusaTxV1::address_to_bytes(&address) {
+                    Ok(b) => b,
+                    Err(e) => return err(-32602, e),
+                };
+                let slot = crate::vm::evm::U256::from_be_bytes(&slot_bytes);
+                match crate::core::evm_state::evm_get_storage(&state, bytes, slot).await {
+                    Ok(value) => (
+                        json!(format!("0x{}", hex::encode(value.to_be_bytes()))),
+                        None,
+                    ),
+                    Err(e) => err(-32603, e),
+                }
             }
+            "eth_call" => {
+                let call = match params.get(0) {
+                    Some(value) => match parse_call_object(value) {
+                        Ok(call) => call,
+                        Err(e) => return err(-32602, e),
+                    },
+                    None => return err(-32602, "Missing call object".to_string()),
+                };
+                let Some(to) = call.to else {
+                    return err(
+                        -32602,
+                        "eth_call requires a `to` address (deployment simulation is eth_estimateGas without `to`)"
+                            .to_string(),
+                    );
+                };
+                if let BlockTag::Number(n) = parse_block_tag(params, 1) {
+                    let latest = match state.try_latest_block().await {
+                        Ok(tip) => tip.map(|b| b.height).unwrap_or(0),
+                        Err(e) => return err(-32603, e),
+                    };
+                    if n < latest {
+                        return err(
+                            -32000,
+                            "Historical eth_call is not available (no archive state); use latest"
+                                .to_string(),
+                        );
+                    }
+                }
+                let gas_cap = call.gas.unwrap_or(30_000_000).min(30_000_000);
+                match crate::core::evm_state::simulate_eth_call(
+                    &state,
+                    call.from,
+                    to,
+                    crate::vm::evm::U256::from_u128(call.value_wei),
+                    call.data.clone(),
+                    gas_cap,
+                    self.chain_id,
+                )
+                .await
+                {
+                    Ok(outcome)
+                        if outcome.status == crate::vm::evm::EvmStatus::Success =>
+                    {
+                        (
+                            json!(format!("0x{}", hex::encode(&outcome.return_data))),
+                            None,
+                        )
+                    }
+                    Ok(outcome) => (
+                        serde_json::Value::Null,
+                        Some(json!({
+                            "code": 3,
+                            "message": format!("execution reverted: {:?}", outcome.status),
+                            "data": format!("0x{}", hex::encode(&outcome.return_data)),
+                        })),
+                    ),
+                    Err(e) => err(-32603, e),
+                }
+            }
+            "eth_getLogs" => {
+                let filter = params.get(0).cloned().unwrap_or(json!({}));
+                let latest = match state.try_latest_block().await {
+                    Ok(tip) => tip.map(|b| b.height as u64).unwrap_or(0),
+                    Err(e) => return err(-32603, e),
+                };
+                let parse_tag = |value: Option<&serde_json::Value>, default: u64| -> u64 {
+                    match value {
+                        Some(serde_json::Value::String(s)) if s == "earliest" => 0,
+                        Some(serde_json::Value::String(s))
+                            if s == "latest" || s == "pending" =>
+                        {
+                            latest
+                        }
+                        Some(v) => crate::rpc::eth::parse_hex_quantity(v)
+                            .map(|n| n as u64)
+                            .unwrap_or(default),
+                        None => default,
+                    }
+                };
+                let from_height = parse_tag(filter.get("fromBlock"), latest);
+                let to_height = parse_tag(filter.get("toBlock"), latest);
+                let address = filter
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let topic0 = filter
+                    .get("topics")
+                    .and_then(|v| v.as_array())
+                    .and_then(|topics| topics.first())
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                match crate::core::evm_state::evm_get_logs(
+                    &state,
+                    from_height,
+                    to_height,
+                    address.as_deref(),
+                    topic0.as_deref(),
+                )
+                .await
+                {
+                    Ok(logs) => {
+                        let mut out = Vec::new();
+                        for (height, hash, index, log) in logs {
+                            let block_hash = state
+                                .try_get_block(height as u128)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|b| b.hash);
+                            out.push(format_log(
+                                &log,
+                                block_hash.as_deref(),
+                                height,
+                                &hash,
+                                index,
+                            ));
+                        }
+                        (serde_json::Value::Array(out), None)
+                    }
+                    Err(e) => err(-32603, e),
+                }
+            }
+            "eth_createAccessList" => err(
+                -32000,
+                "Access lists not yet supported (batch 73 EVM has no warm/cold gas schedule)"
+                    .to_string(),
+            ),
             _ => err(-32601, format!("Method not found: {}", req.method)),
         }
     }
@@ -6977,6 +7205,8 @@ mod eth_wallet_tests {
                 None
             },
             secp256k1_signature: None,
+            eth_data: Vec::new(),
+            eth_create: false,
             hash: String::new(),
         };
         let signing_hash = tx.eth_signing_hash().unwrap();
@@ -7005,6 +7235,145 @@ mod eth_wallet_tests {
                 state.clone(),
             )
             .await
+    }
+
+    /// Batch 73: full wallet flow — deploy via
+    /// eth_sendRawTransaction, execute, eth_getCode /
+    /// eth_call / eth_estimateGas / receipt with
+    /// contractAddress + logs / eth_getLogs.
+    #[tokio::test]
+    async fn batch73_eth_deploy_call_end_to_end() {
+        use crate::core::evm_state::{deploy_initcode, signed_evm_tx};
+        use crate::vm::evm::U256;
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let producer = Arc::new(BlockProducer::new(
+            mempool.clone(),
+            state.clone(),
+            "0xValidator".to_string(),
+            500,
+            false,
+        ));
+        let server = RpcServer::new_with_state(state.clone(), mempool.clone(), producer);
+        let sender_eth = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
+        let sender = NusaTxV1::eth_address_to_bech32(sender_eth).unwrap();
+        state.create_account(sender.clone(), 5_000_000_000_000).await;
+
+        // Runtime: store calldata at slot 0, LOG1, return it.
+        let runtime = [
+            0x60, 0, 0x35, 0x60, 0, 0x55,
+            0x60, 0, 0x54, 0x60, 0, 0x52,
+            0x60, 0xaa, 0x60, 32, 0x60, 0, 0xa1,
+            0x60, 32, 0x60, 0, 0xf3,
+        ];
+        let initcode = deploy_initcode(&runtime);
+        // Estimate deployment gas first (no `to`).
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_estimateGas",
+            json!([{"from": sender_eth, "data": format!("0x{}", hex::encode(&initcode))}]),
+        )
+        .await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+
+        let deploy = signed_evm_tx(0, true, [0u8; 20], 0, initcode);
+        let raw = format!("0x{}", hex::encode(deploy.eth_signed_payload().unwrap()));
+        let resp = rpc(&server, &state, "eth_sendRawTransaction", json!([raw])).await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        assert_eq!(resp.result, json!(deploy.hash));
+
+        let pending = mempool.get_transactions(10).await;
+        assert_eq!(pending.len(), 1);
+        let executor = crate::core::TransactionExecutor::new(state.clone());
+        let receipt = executor.execute(&pending[0], 1).await;
+        assert!(receipt.status, "{:?}", receipt.error);
+        let genesis = state.latest_block().await.unwrap();
+        state
+            .insert_block(1, "0xblock1", &genesis.hash, 1_700_000_000, 1)
+            .await
+            .unwrap();
+        state.insert_transactions(1, &pending, &[receipt]).await.unwrap();
+
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getTransactionReceipt",
+            json!([deploy.hash.clone()]),
+        )
+        .await;
+        assert_eq!(resp.result["status"], json!("0x1"));
+        assert_eq!(resp.result["to"], serde_json::Value::Null);
+        let contract = resp.result["contractAddress"].as_str().unwrap().to_string();
+        assert!(contract.starts_with("0x") && contract.len() == 42);
+
+        let resp = rpc(&server, &state, "eth_getCode", json!([contract, "latest"])).await;
+        assert_eq!(resp.result, json!(format!("0x{}", hex::encode(runtime))));
+
+        // Call storing 42, then read back via eth_call + storage.
+        let contract_bytes = NusaTxV1::eth_address_to_account_bytes(&contract).unwrap();
+        let call = signed_evm_tx(
+            1,
+            false,
+            contract_bytes,
+            0,
+            U256::from_u64(42).to_be_bytes().to_vec(),
+        );
+        let raw = format!("0x{}", hex::encode(call.eth_signed_payload().unwrap()));
+        let resp = rpc(&server, &state, "eth_sendRawTransaction", json!([raw])).await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let pending = mempool.get_transactions(10).await;
+        let receipt = executor.execute_at_timestamp(&pending[0], 2, 1_700_000_012).await;
+        assert!(receipt.status, "{:?}", receipt.error);
+        state
+            .insert_block(2, "0xblock2", "0xblock1", 1_700_000_012, 1)
+            .await
+            .unwrap();
+        state.insert_transactions(2, &pending, &[receipt]).await.unwrap();
+
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getTransactionReceipt",
+            json!([call.hash.clone()]),
+        )
+        .await;
+        assert_eq!(resp.result["status"], json!("0x1"));
+        assert_eq!(resp.result["logs"].as_array().unwrap().len(), 1);
+        assert_eq!(resp.result["logs"][0]["address"], json!(contract));
+
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getStorageAt",
+            json!([contract, "0x0", "latest"]),
+        )
+        .await;
+        assert_eq!(
+            resp.result,
+            json!(format!("0x{}", hex::encode(U256::from_u64(42).to_be_bytes())))
+        );
+
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_call",
+            json!([{"to": contract, "data": format!("0x{}", hex::encode(U256::from_u64(7).to_be_bytes()))}, "latest"]),
+        )
+        .await;
+        assert_eq!(
+            resp.result,
+            json!(format!("0x{}", hex::encode(U256::from_u64(7).to_be_bytes())))
+        );
+
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getLogs",
+            json!([{"fromBlock": "0x0", "toBlock": "latest", "address": contract}]),
+        )
+        .await;
+        assert_eq!(resp.result.as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -7037,9 +7406,9 @@ mod eth_wallet_tests {
         assert_eq!(resp.result, json!(format!("0x{:x}", WALLET_GAS_PRICE_WEI)));
         let resp = rpc(&server, &state, "eth_estimateGas", json!([{"to": sender_eth, "value": "0x0"}])).await;
         assert_eq!(resp.result, json!("0x5208"));
-        // Honest no-EVM error.
+        // eth_call to an EOA succeeds with empty returndata.
         let resp = rpc(&server, &state, "eth_call", json!([{"to": sender_eth, "data": "0x1234"}, "latest"])).await;
-        assert!(resp.error.unwrap()["message"].as_str().unwrap().contains("not yet wired"));
+        assert_eq!(resp.result, json!("0x"));
 
         // Send 0.5 NUSA via EIP-1559 raw tx.
         let (tx, raw) = signed_raw(2, 0, 500_000_000_000);

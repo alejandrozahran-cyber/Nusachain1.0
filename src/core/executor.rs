@@ -124,17 +124,14 @@ impl TransactionExecutor {
         block_number: u64,
         block_ts: i64,
     ) -> NusaTxReceipt {
-        match self
-            .state
-            .apply_nusa_tx(&tx.from, &tx.to, tx.sequence, tx.amount, tx.fee)
-            .await
-        {
-            Ok(_) => NusaTxReceipt {
+        match super::evm_state::apply_tx_full(&self.state, tx, block_number, block_ts).await {
+            Ok(outcome) => NusaTxReceipt {
                 tx_hash: tx.hash.clone(),
                 height: block_number as u128,
-                status: true,
-                error: None,
+                status: outcome.success,
+                error: outcome.error,
                 ts: block_ts,
+                fee_charged: true,
             },
             Err(e) => NusaTxReceipt {
                 tx_hash: tx.hash.clone(),
@@ -142,6 +139,7 @@ impl TransactionExecutor {
                 status: false,
                 error: Some(format!("Execution failed: {}", e)),
                 ts: block_ts,
+                fee_charged: false,
             },
         }
     }
@@ -412,5 +410,50 @@ mod tests {
             let got = run(mode, txs.clone(), &alice, &bob).await;
             assert_eq!(got, seq, "mode {}", mode.as_str());
         }
+    }
+
+    /// Batch 73: a batch containing EVM deploy + call produces
+    /// identical receipts, balances, contract storage and state
+    /// hash in every executor mode (transfer-only models fall
+    /// back to sequential execution for EVM batches).
+    #[tokio::test]
+    async fn every_mode_matches_sequential_with_evm_batch() {
+        use crate::core::evm_state::{deploy_initcode, evm_get_storage, signed_evm_tx};
+        use crate::vm::evm::{create_address, U256};
+        let sender_eth = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
+        let sender = NusaTxV1::eth_address_to_bech32(sender_eth).unwrap();
+        let sender_bytes = NusaTxV1::eth_address_to_account_bytes(sender_eth).unwrap();
+        let runtime = [0x60, 0, 0x35, 0x60, 0, 0x55, 0x00];
+        let contract = create_address(&sender_bytes, 0);
+        let txs = vec![
+            signed_evm_tx(0, true, [0u8; 20], 0, deploy_initcode(&runtime)),
+            signed_evm_tx(
+                1,
+                false,
+                contract,
+                1_000_000,
+                U256::from_u64(42).to_be_bytes().to_vec(),
+            ),
+        ];
+        let mut results = Vec::new();
+        for mode in ALL_MODES {
+            let state = Arc::new(WorldState::new_in_memory());
+            state.create_account(sender.clone(), 1_000_000_000).await;
+            let receipts = TransactionExecutor::with_mode(Arc::clone(&state), mode)
+                .execute_batch_at(txs.clone(), 5, 1_700_000_000)
+                .await;
+            results.push((
+                statuses(&receipts),
+                state.get_balance(&sender).await,
+                state.get_sequence(&sender).await,
+                evm_get_storage(&state, contract, U256::ZERO).await.unwrap(),
+                state.module_state_hash().await.unwrap(),
+            ));
+        }
+        for result in &results[1..] {
+            assert_eq!(result, &results[0]);
+        }
+        assert_eq!(results[0].0, vec![true, true]);
+        assert_eq!(results[0].3, U256::from_u64(42));
     }
 }

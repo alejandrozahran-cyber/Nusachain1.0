@@ -4,6 +4,7 @@ pub mod executor;
 pub mod mempool;
 pub mod module_log;
 pub mod eth_tx;
+pub mod evm_state;
 pub mod nusa_tx;
 pub mod state;
 pub mod kv_store;

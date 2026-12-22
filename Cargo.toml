@@ -50,6 +50,8 @@ k256 = { version = "0.13", features = ["ecdsa"] }
 # mirrors kms/keyfile.go + wallet-app keyfile params (N=65536,r=8,p=1).
 aes-gcm = "0.10"
 scrypt = "0.11"
+# Batch 73: modexp precompile (already in Cargo.lock as transitive).
+num-bigint = "0.4"
 # Batch 61: websocket handshake (Sec-WebSocket-Accept) for the
 # minimal RFC 6455 explorer tip stream in src/rpc/websocket.rs.
 # Both crates were already in Cargo.lock as transitive deps.

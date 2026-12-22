@@ -6,13 +6,12 @@
 //! existing executor. Native base units (1 NUSA = 10^12) are scaled
 //! by 10^6 into the wei representation EVM wallets display with 18
 //! decimals (1 NUSA = 10^18 wei-equivalent), so the NUSA amount a
-//! wallet shows is the NUSA amount on chain. EVM compatibility
-//! is the direction (Founder correction 22 Dec 2026, batch 72):
-//! a stage-1 bytecode interpreter core lives in `vm::evm`
-//! (tested, not yet wired into consensus/state), the WASM VM
-//! keeps running alongside, and until the integration stage
-//! lands eth_call / contract interactions return an honest
-//! error instead of pretending to execute.
+//! wallet shows is the NUSA amount on chain. Batch 73 wired
+//! the EVM (`vm::evm`, WASM kept alongside) into replicated
+//! state: eth_call / eth_estimateGas simulate against latest
+//! state, deployments and contract calls execute through the
+//! same mempool/executor path as transfers, and receipts/logs
+//! come from replicated EVM state.
 
 use serde_json::{json, Value};
 
@@ -150,13 +149,13 @@ pub fn format_pending_tx(tx: &NusaTxV1) -> Value {
         "blockNumber": Value::Null,
         "transactionIndex": Value::Null,
         "from": to_eth_address(&tx.from),
-        "to": to_eth_address(&tx.to),
+        "to": if tx.eth_create { Value::Null } else { json!(to_eth_address(&tx.to)) },
         "value": native_to_wei(tx.amount).map(hex_quantity).unwrap_or_else(|_| "0x0".to_string()),
         "gasPrice": hex_quantity(tx.eth_gas_price.unwrap_or(WALLET_GAS_PRICE_WEI)),
         "maxFeePerGas": hex_quantity(tx.eth_max_fee_per_gas.unwrap_or(WALLET_GAS_PRICE_WEI)),
         "maxPriorityFeePerGas": hex_quantity(tx.eth_max_priority_fee_per_gas.unwrap_or(WALLET_GAS_PRICE_WEI)),
         "gas": hex_quantity(tx.eth_gas_limit.unwrap_or(ETH_TRANSFER_GAS)),
-        "input": "0x",
+        "input": format!("0x{}", hex::encode(&tx.eth_data)),
         "chainId": hex_quantity(tx.chain_id as u128),
         "type": hex_quantity(tx.eth_tx_type.unwrap_or(2) as u128),
         "accessList": [],
@@ -222,11 +221,105 @@ pub fn rpc_error(code: i64, message: impl Into<String>) -> Value {
     json!({"code": code, "message": message.into()})
 }
 
-pub fn no_evm_error() -> Value {
-    rpc_error(
-        -32000,
-        "EVM stage-1 core exists (vm::evm) but is not yet wired to eth_call / contract execution; native NUSA transfers only for now",
-    )
+/// Parsed eth_call / eth_estimateGas call object.
+#[derive(Debug, Clone)]
+pub struct EthCallObject {
+    pub from: [u8; 20],
+    pub to: Option<[u8; 20]>,
+    pub value_wei: u128,
+    pub data: Vec<u8>,
+    pub gas: Option<u64>,
+}
+
+pub fn parse_call_object(value: &Value) -> Result<EthCallObject, String> {
+    let obj = value.as_object().ok_or("Call object must be an object")?;
+    let from = match obj.get("from") {
+        Some(v) => {
+            let native = parse_account_address(v)?;
+            NusaTxV1::address_to_bytes(&native)?
+        }
+        None => [0u8; 20],
+    };
+    let to = match obj.get("to") {
+        Some(Value::Null) | None => None,
+        Some(v) => {
+            let native = parse_account_address(v)?;
+            Some(NusaTxV1::address_to_bytes(&native)?)
+        }
+    };
+    let value_wei = match obj.get("value") {
+        Some(v) => parse_hex_quantity(v)?,
+        None => 0,
+    };
+    let data = match obj.get("data").or_else(|| obj.get("input")) {
+        Some(Value::String(hex_str)) => {
+            let clean = hex_str.strip_prefix("0x").unwrap_or(hex_str);
+            if clean.is_empty() {
+                Vec::new()
+            } else {
+                hex::decode(clean).map_err(|_| "Invalid data hex".to_string())?
+            }
+        }
+        Some(_) => return Err("data must be a hex string".to_string()),
+        None => Vec::new(),
+    };
+    if data.len() > crate::core::nusa_tx::MAX_ETH_DATA_BYTES {
+        return Err("data exceeds maximum size".to_string());
+    }
+    let gas = match obj.get("gas") {
+        Some(v) => Some(parse_hex_quantity(v)?.min(u64::MAX as u128) as u64),
+        None => None,
+    };
+    Ok(EthCallObject { from, to, value_wei, data, gas })
+}
+
+/// Ethereum log object from a replicated EVM log record.
+pub fn format_log(
+    log: &crate::core::evm_state::EvmLogRecord,
+    block_hash: Option<&str>,
+    block_number: u64,
+    tx_hash: &str,
+    log_index: usize,
+) -> Value {
+    json!({
+        "address": log.address,
+        "topics": log.topics,
+        "data": log.data,
+        "blockHash": block_hash,
+        "blockNumber": hex_quantity(block_number as u128),
+        "transactionHash": tx_hash,
+        "transactionIndex": "0x0",
+        "logIndex": hex_quantity(log_index as u128),
+        "removed": false,
+    })
+}
+
+/// Merge replicated EVM receipt detail (gas used, contract
+/// address, logs, create `to: null`) into a base receipt.
+pub fn merge_evm_receipt(
+    mut receipt: Value,
+    evm: &crate::core::evm_state::EvmReceiptRecord,
+    block_hash: Option<&str>,
+    tx_hash: &str,
+) -> Value {
+    receipt["gasUsed"] = json!(hex_quantity(evm.gas_used as u128));
+    receipt["cumulativeGasUsed"] = json!(hex_quantity(evm.gas_used as u128));
+    receipt["contractAddress"] = match &evm.contract_address {
+        Some(addr) => json!(addr),
+        None => Value::Null,
+    };
+    if evm.to.is_none() {
+        receipt["to"] = Value::Null;
+    }
+    receipt["status"] = json!(if evm.status { "0x1" } else { "0x0" });
+    receipt["logs"] = Value::Array(
+        evm.logs
+            .iter()
+            .enumerate()
+            .map(|(index, log)| format_log(log, block_hash, evm.height, tx_hash, index))
+            .collect(),
+    );
+    receipt
 }
 
 /// Fixed wallet fee in wei representation, for documentation/tests.

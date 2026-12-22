@@ -48,6 +48,18 @@ impl MegaExecutor {
         if transactions.is_empty() {
             return Vec::new();
         }
+        // Batch 73: optimistic/batched models only know native
+        // transfers; a batch touching the EVM executes
+        // sequentially so every mode matches sequential results.
+        if crate::core::evm_state::batch_may_touch_evm(&self.state, &transactions).await {
+            return crate::core::evm_state::execute_batch_sequential(
+                &self.state,
+                &transactions,
+                block_number,
+                block_ts,
+            )
+            .await;
+        }
         let addrs: Vec<String> = transactions
             .iter()
             .flat_map(|tx| [tx.from.clone(), tx.to.clone()])
@@ -80,6 +92,7 @@ impl MegaExecutor {
                     status: true,
                     error: None,
                     ts: block_ts,
+                    fee_charged: true,
                 },
                 Err(e) => NusaTxReceipt {
                     tx_hash: tx.hash.clone(),
@@ -87,6 +100,7 @@ impl MegaExecutor {
                     status: false,
                     error: Some(format!("Execution failed: {e}")),
                     ts: block_ts,
+                    fee_charged: false,
                 },
             })
             .collect();

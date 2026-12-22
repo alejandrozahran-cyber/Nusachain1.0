@@ -90,20 +90,20 @@ impl ExtremeExecutor {
                     status: false,
                     error: Some("Invalid signature".to_string()),
                     ts: block_ts,
+                    fee_charged: false,
                 });
                 continue;
             }
-            receipts.push(match self
-                .state
-                .apply_nusa_tx(&tx.from, &tx.to, tx.sequence, tx.amount, tx.fee)
+            receipts.push(match super::evm_state::apply_tx_full(&self.state, tx, block_number, block_ts)
                 .await
             {
-                Ok(()) => NusaTxReceipt {
+                Ok(outcome) => NusaTxReceipt {
                     tx_hash: tx.hash.clone(),
                     height: block_number as u128,
-                    status: true,
-                    error: None,
+                    status: outcome.success,
+                    error: outcome.error,
                     ts: block_ts,
+                    fee_charged: true,
                 },
                 Err(e) => NusaTxReceipt {
                     tx_hash: tx.hash.clone(),
@@ -111,6 +111,7 @@ impl ExtremeExecutor {
                     status: false,
                     error: Some(format!("Execution failed: {e}")),
                     ts: block_ts,
+                    fee_charged: false,
                 },
             });
         }

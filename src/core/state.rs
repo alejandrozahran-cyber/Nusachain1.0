@@ -186,6 +186,12 @@ pub const WASM_STORAGE_STATE_KEY: &str = "wasm-storage";
 /// the prev-state-hash check will — correctly — flag the
 /// divergence instead of silently forking contract state.
 pub const WASM_RPC_REGISTRY_STATE_KEY: &str = "wasm-rpc-registry";
+/// `module_state` key for replicated EVM state (batch 73):
+/// contract accounts (nonce/code/storage) + EVM receipts/logs.
+/// Bound into `module_state_hash` / the Merkle root like every
+/// other replicated module snapshot; balances stay in the
+/// native accounts table (authoritative, supply-accounted).
+pub const EVM_STATE_KEY: &str = "evm-state-v1";
 pub const LOCAL_ONLY_MODULE_STATE_KEYS: &[&str] = &[WASM_STORAGE_STATE_KEY];
 
 /// Batch 23: UBI self-verification is OFF by default. A claimant
@@ -8141,6 +8147,56 @@ impl WorldState {
         result
     }
 
+    /// Batch 73: apply absolute balance (and optionally
+    /// sequence) updates for a set of accounts, fallibly.
+    /// Used by EVM execution commit: the interpreter computes
+    /// final balances for every touched account, and they land
+    /// here in one call — inside the ambient block transaction
+    /// on Postgres, so block apply stays atomic. Unlike the
+    /// pub(crate) set_balance test helper, errors propagate.
+    pub async fn apply_account_updates(
+        &self,
+        updates: &[(String, u128, Option<u64>)],
+    ) -> Result<(), String> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        if let Some(db) = self.mem() {
+            let mut db = db.lock().unwrap();
+            for (address, balance, sequence) in updates {
+                let account = db.accounts.entry(address.clone()).or_default();
+                account.balance = *balance;
+                if let Some(sequence) = sequence {
+                    account.sequence = *sequence;
+                }
+            }
+            drop(db);
+            self.invalidate_cache_if_not_ambient();
+            return Ok(());
+        }
+        for (address, balance, sequence) in updates {
+            sqlx::query(
+                r#"
+                INSERT INTO accounts (address, balance, nonce, sequence)
+                VALUES ($1, $2, 0, $3)
+                ON CONFLICT (address) DO UPDATE
+                SET balance = EXCLUDED.balance,
+                    sequence = CASE WHEN $4 THEN EXCLUDED.sequence
+                                    ELSE accounts.sequence END
+                "#,
+            )
+            .bind(address)
+            .bind(BigDecimal::from(*balance))
+            .bind(sequence.unwrap_or(0) as i64)
+            .bind(sequence.is_some())
+            .exec_on(self)
+            .await
+            .map_err(|e| format!("apply_account_updates({}): {}", address, e))?;
+        }
+        self.invalidate_cache_if_not_ambient();
+        Ok(())
+    }
+
     /// Insert a block, enforcing chain continuity: on an empty chain only
     /// the genesis block (height 0) is accepted; afterwards the height must
     /// be exactly tip+1 and prev_hash must equal the tip's hash. This makes
@@ -12198,6 +12254,8 @@ mod phase6_state_tests {
                 eth_max_priority_fee_per_gas: None,
                 eth_max_fee_per_gas: None,
                 secp256k1_signature: None,
+                eth_data: Vec::new(),
+                eth_create: false,
                 hash: format!("0xtx{:04}", i),
             };
             tx.hash = format!("0xtx{:04}", i);
@@ -12207,6 +12265,7 @@ mod phase6_state_tests {
                 status: true,
                 error: None,
                 ts: 1_700_000_001,
+                fee_charged: false,
             });
             txs.push(tx);
         }

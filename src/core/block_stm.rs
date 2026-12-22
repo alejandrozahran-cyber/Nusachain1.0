@@ -94,6 +94,18 @@ impl BlockSTM {
             return Vec::new();
         }
 
+        // Batch 73: optimistic/batched models only know native
+        // transfers; a batch touching the EVM executes
+        // sequentially so every mode matches sequential results.
+        if crate::core::evm_state::batch_may_touch_evm(&self.state, &transactions).await {
+            return crate::core::evm_state::execute_batch_sequential(
+                &self.state,
+                &transactions,
+                block_number,
+                now_ts,
+            )
+            .await;
+        }
         let mut cache = self.prefetch_state(&transactions).await;
 
         let candidates: Vec<ExecCandidate> = transactions
@@ -122,6 +134,7 @@ impl BlockSTM {
                     status: false,
                     error: resolved.error,
                     ts: now_ts,
+                    fee_charged: false,
                 });
                 continue;
             }
@@ -136,6 +149,7 @@ impl BlockSTM {
                 status: true,
                 error: None,
                 ts: now_ts,
+                fee_charged: false,
             });
         }
 
@@ -149,6 +163,7 @@ impl BlockSTM {
                 .await
             {
                 receipt.status = false;
+                receipt.fee_charged = false;
                 receipt.error = Some(format!("Execution failed: {}", err));
             }
         }

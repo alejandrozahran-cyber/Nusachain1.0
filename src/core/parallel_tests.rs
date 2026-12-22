@@ -37,6 +37,8 @@ mod tests {
                 eth_max_priority_fee_per_gas: None,
                 eth_max_fee_per_gas: None,
                 secp256k1_signature: None,
+                eth_data: Vec::new(),
+                eth_create: false,
             };
             txs.push(tx);
         }
@@ -184,6 +186,8 @@ mod tests {
                 eth_max_priority_fee_per_gas: None,
                 eth_max_fee_per_gas: None,
                 secp256k1_signature: None,
+                eth_data: Vec::new(),
+                eth_create: false,
             });
         }
         

@@ -2524,7 +2524,9 @@ pub async fn execute_block_effects_with_context_and_hook(
         .await;
     let mut total_tx_fees: u128 = 0;
     for (tx, receipt) in txs.iter().zip(tx_receipts.iter()) {
-        if receipt.status {
+        // Batch 73: reverted EVM txs also charged their fee;
+        // distribute exactly what was debited.
+        if receipt.fee_charged {
             total_tx_fees = total_tx_fees.saturating_add(tx.fee);
         }
     }
