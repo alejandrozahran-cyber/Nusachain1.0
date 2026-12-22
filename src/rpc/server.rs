@@ -24,7 +24,7 @@ use crate::core::contract::ContractEngine;
 use crate::vm::WasmVM;
 use crate::rpc::governance::{GovernanceRpc, CreateProposalRequest, VoteRequest};
 use crate::rpc::token::{TokenRegistry, CreateTokenRequest, TransferTokenRequest, MintNFTRequest, ApproveTokenRequest, TransferFromTokenRequest, ApproveNFTRequest, SetApprovalForAllNFTRequest, TransferFromNFTRequest};
-use crate::rpc::marketplace::{NFTMarketplace, MintNFTRequest as MarketplaceMintRequest, ListNFTRequest, BuyNFTRequest, CreateAuctionRequest, PlaceBidRequest};
+use crate::rpc::marketplace::{NFTMarketplace, MintNFTRequest as MarketplaceMintRequest, ListNFTRequest, BuyNFTRequest, CreateAuctionRequest, PlaceBidRequest, CancelMarketplaceRequest};
 use crate::rpc::dex::{DEX, CreatePoolRequest, AddLiquidityRequest, RemoveLiquidityRequest, SwapRequest, TransferSharesRequest};
 use crate::rpc::lending::{LendingProtocol, CreatePoolRequest as LendingCreatePoolRequest, SupplyRequest, WithdrawRequest, BorrowRequest, DepositCollateralRequest, WithdrawCollateralRequest, RepayRequest, FlashLoanRequest, LiquidateRequest};
 use crate::rpc::stablecoin::{Stablecoin, MintRequest as StablecoinMintRequest, BurnRequest as StablecoinBurnRequest, RebalanceRequest};
@@ -3495,6 +3495,34 @@ impl RpcServer {
                 }
             });
 
+        let market_cancel_listing = self.nft_marketplace.clone();
+        let marketplace_cancel_listing = warp::path!("marketplace" / "cancel-listing")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |body: CancelMarketplaceRequest| {
+                let market = market_cancel_listing.clone();
+                async move {
+                    match market.cancel_listing(body).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
+        let market_cancel_auction = self.nft_marketplace.clone();
+        let marketplace_cancel_auction = warp::path!("marketplace" / "auction" / "cancel")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and_then(move |body: CancelMarketplaceRequest| {
+                let market = market_cancel_auction.clone();
+                async move {
+                    match market.cancel_auction(body).await {
+                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                    }
+                }
+            });
+
         let market_get_listings = self.nft_marketplace.clone();
         let marketplace_listings = warp::path!("marketplace" / "listings")
             .and(warp::get())
@@ -4106,6 +4134,8 @@ impl RpcServer {
             .or(marketplace_create_auction)
             .or(marketplace_place_bid)
             .or(marketplace_end_auction)
+            .or(marketplace_cancel_listing)
+            .or(marketplace_cancel_auction)
             .or(marketplace_listings)
             .or(marketplace_auctions)
             .or(marketplace_get_nft);

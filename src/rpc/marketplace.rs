@@ -80,6 +80,18 @@ pub struct CreateAuctionRequest {
     pub duration: u128,
 }
 
+/// Auction duration bounds (batch 55): at least a minute so a
+/// bid can land, at most 30 days so an NFT + escrowed bid can
+/// never be locked effectively forever by a huge duration.
+pub const MIN_AUCTION_DURATION_SECS: u128 = 60;
+pub const MAX_AUCTION_DURATION_SECS: u128 = 30 * 24 * 60 * 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelMarketplaceRequest {
+    pub nft_id: String,
+    pub seller: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlaceBidRequest {
     pub nft_id: String,
@@ -520,6 +532,9 @@ impl NFTMarketplace {
                 req.currency
             ));
         }
+        if req.price == 0 {
+            return Err("Listing price must be positive".to_string());
+        }
 
         listings.insert(
             req.nft_id.clone(),
@@ -698,11 +713,21 @@ impl NFTMarketplace {
             return Err("NFT already has an active auction".to_string());
         }
 
-        if req.duration == 0 {
-            return Err("Auction duration must be positive".to_string());
+        if req.starting_bid == 0 {
+            return Err("Starting bid must be positive".to_string());
+        }
+        if req.duration < MIN_AUCTION_DURATION_SECS
+            || req.duration > MAX_AUCTION_DURATION_SECS
+        {
+            return Err(format!(
+                "Auction duration must be between {} and {} seconds",
+                MIN_AUCTION_DURATION_SECS, MAX_AUCTION_DURATION_SECS
+            ));
         }
         let now = crate::core::module_log::deterministic_now_secs().max(0) as u128;
-        let end_time = now.saturating_add(req.duration);
+        let end_time = now
+            .checked_add(req.duration)
+            .ok_or("Auction end time overflow")?;
 
         auctions.insert(
             req.nft_id.clone(),
@@ -947,6 +972,81 @@ impl NFTMarketplace {
                 "escrow_account": MARKETPLACE_ESCROW_ACCOUNT
             },
             "message": "Auction ended successfully"
+        }))
+    }
+
+    /// Cancel an active listing (batch 55). Seller only; the
+    /// NFT stays with the seller and can be re-listed/auctioned.
+    pub async fn cancel_listing(
+        &self,
+        req: CancelMarketplaceRequest,
+    ) -> Result<serde_json::Value, String> {
+        let mut listings = self.listings.write().await;
+        let auctions = self.auctions.read().await;
+        let listing = listings
+            .get(&req.nft_id)
+            .ok_or_else(|| format!("Listing not found: {}", req.nft_id))?;
+        if !listing.active {
+            return Err("Listing is not active".to_string());
+        }
+        if listing.seller != req.seller {
+            return Err("403: only the seller can cancel this listing".to_string());
+        }
+        if auctions.get(&req.nft_id).map(|a| a.active).unwrap_or(false) {
+            return Err("NFT is in an active auction".to_string());
+        }
+        listings.get_mut(&req.nft_id).unwrap().active = false;
+        Ok(json!({
+            "success": true,
+            "nft_id": req.nft_id,
+            "seller": req.seller,
+            "message": "Listing cancelled"
+        }))
+    }
+
+    /// Cancel an active auction (batch 55). Seller only.
+    /// With no bids it can be cancelled any time. With a
+    /// highest bid it can only be cancelled BEFORE end_time,
+    /// and the escrowed bid is refunded to the bidder first;
+    /// after end_time the winner is entitled to settlement
+    /// via end_auction, so cancelling then is rejected.
+    pub async fn cancel_auction(
+        &self,
+        req: CancelMarketplaceRequest,
+    ) -> Result<serde_json::Value, String> {
+        let mut auctions = self.auctions.write().await;
+        let auction = auctions
+            .get(&req.nft_id)
+            .ok_or_else(|| format!("Auction not found: {}", req.nft_id))?;
+        if !auction.active {
+            return Err("Auction is not active".to_string());
+        }
+        if auction.seller != req.seller {
+            return Err("403: only the seller can cancel this auction".to_string());
+        }
+        let bidder = auction.highest_bidder.clone();
+        let bid = auction.current_bid;
+        if !bidder.is_empty() {
+            let now = crate::core::module_log::deterministic_now_secs().max(0) as u128;
+            if now >= auction.end_time {
+                return Err(
+                    "Auction has ended with bids; settle via end_auction".to_string()
+                );
+            }
+            // Refund escrow before deactivating; on failure the
+            // auction is unchanged and the bid stays escrowed.
+            self.transfer(MARKETPLACE_ESCROW_ACCOUNT, &bidder, bid)
+                .await
+                .map_err(|e| format!("Bid refund failed, auction unchanged: {}", e))?;
+        }
+        auctions.get_mut(&req.nft_id).unwrap().active = false;
+        Ok(json!({
+            "success": true,
+            "nft_id": req.nft_id,
+            "seller": req.seller,
+            "refunded_bidder": if bidder.is_empty() { serde_json::Value::Null } else { json!(bidder) },
+            "refunded_amount": if bidder.is_empty() { "0".to_string() } else { bid.to_string() },
+            "message": "Auction cancelled"
         }))
     }
 
@@ -1486,5 +1586,64 @@ mod tests {
             .marketplace_fee_bits
             .store(f64::NAN.to_bits(), Ordering::SeqCst);
         assert_eq!(market.fee_amount(amount), amount);
+    }
+
+    #[tokio::test]
+    async fn batch55_cancel_listing_auction_and_duration_bounds() {
+        let (state, market, nft_id) = setup().await;
+        state.set_balance("bidder", 10 * NUSA).await;
+        // Zero price / zero starting bid / duration out of bounds.
+        assert!(market.list_nft(ListNFTRequest {
+            nft_id: nft_id.clone(), seller: "seller".into(),
+            price: 0, currency: "NUSA".into(),
+        }).await.is_err());
+        for bad_duration in [0u128, 59, MAX_AUCTION_DURATION_SECS + 1, u128::MAX] {
+            assert!(market.create_auction(CreateAuctionRequest {
+                nft_id: nft_id.clone(), seller: "seller".into(),
+                starting_bid: NUSA, duration: bad_duration,
+            }).await.is_err(), "duration {bad_duration} must reject");
+        }
+        assert!(market.create_auction(CreateAuctionRequest {
+            nft_id: nft_id.clone(), seller: "seller".into(),
+            starting_bid: 0, duration: 3600,
+        }).await.is_err());
+        // List, stranger cannot cancel, seller can; then auction.
+        market.list_nft(ListNFTRequest {
+            nft_id: nft_id.clone(), seller: "seller".into(),
+            price: 4 * NUSA, currency: "NUSA".into(),
+        }).await.unwrap();
+        assert!(market.cancel_listing(CancelMarketplaceRequest {
+            nft_id: nft_id.clone(), seller: "mallory".into(),
+        }).await.is_err());
+        market.cancel_listing(CancelMarketplaceRequest {
+            nft_id: nft_id.clone(), seller: "seller".into(),
+        }).await.unwrap();
+        // Auction with a bid: cancel refunds escrow in full.
+        market.create_auction(CreateAuctionRequest {
+            nft_id: nft_id.clone(), seller: "seller".into(),
+            starting_bid: NUSA, duration: 3600,
+        }).await.unwrap();
+        market.place_bid(PlaceBidRequest {
+            nft_id: nft_id.clone(), bidder: "bidder".into(),
+            bid_amount: 2 * NUSA,
+        }).await.unwrap();
+        assert_eq!(balance(&state, "bidder").await, 8 * NUSA);
+        assert!(market.cancel_auction(CancelMarketplaceRequest {
+            nft_id: nft_id.clone(), seller: "mallory".into(),
+        }).await.is_err());
+        let res = market.cancel_auction(CancelMarketplaceRequest {
+            nft_id: nft_id.clone(), seller: "seller".into(),
+        }).await.unwrap();
+        assert_eq!(res["refunded_amount"], json!((2 * NUSA).to_string()));
+        assert_eq!(balance(&state, "bidder").await, 10 * NUSA);
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 0);
+        // Double cancel rejected; NFT can be listed again.
+        assert!(market.cancel_auction(CancelMarketplaceRequest {
+            nft_id: nft_id.clone(), seller: "seller".into(),
+        }).await.is_err());
+        market.list_nft(ListNFTRequest {
+            nft_id: nft_id.clone(), seller: "seller".into(),
+            price: NUSA, currency: "NUSA".into(),
+        }).await.unwrap();
     }
 }

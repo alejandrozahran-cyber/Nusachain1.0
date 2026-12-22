@@ -535,7 +535,8 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         "nft/set-approval-for-all" => "owner",
         "nft/transfer-from" => "spender",
         "marketplace/mint" | "token/create" => "creator",
-        "marketplace/list" | "marketplace/auction/create" | "gamefi/marketplace/list" => "seller",
+        "marketplace/list" | "marketplace/auction/create" | "marketplace/cancel-listing"
+        | "marketplace/auction/cancel" | "gamefi/marketplace/list" => "seller",
         "marketplace/buy" | "gamefi/marketplace/buy" => "buyer",
         "marketplace/auction/bid" => "bidder",
         "dex/liquidity/add" | "dex/liquidity/remove" => "provider",
