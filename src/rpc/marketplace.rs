@@ -453,6 +453,75 @@ impl NFTMarketplace {
             );
         }
 
+        // Batch 59 restore invariants, validated before any
+        // live state changes: active listing/auction must
+        // reference an existing NFT owned by the seller
+        // (otherwise buy/end settle against a phantom or
+        // someone else's NFT), never both at once, royalty
+        // in bounds, auction bid state coherent.
+        for nft in new_nfts.values() {
+            royalty_bps(nft.royalty_percentage).map_err(|e| {
+                format!("marketplace snapshot nft {}: {}", nft.token_id, e)
+            })?;
+        }
+        for listing in new_listings.values() {
+            if listing.active {
+                let nft = new_nfts.get(&listing.nft_id).ok_or_else(|| {
+                    format!("marketplace snapshot active listing for unknown nft {}", listing.nft_id)
+                })?;
+                if nft.owner != listing.seller {
+                    return Err(format!(
+                        "marketplace snapshot listing seller {} does not own {}",
+                        listing.seller, listing.nft_id
+                    ));
+                }
+                if listing.price == 0 || !listing.currency.eq_ignore_ascii_case("NUSA") {
+                    return Err(format!(
+                        "marketplace snapshot active listing {} has invalid price/currency",
+                        listing.nft_id
+                    ));
+                }
+                if new_auctions.get(&listing.nft_id).map(|a| a.active).unwrap_or(false) {
+                    return Err(format!(
+                        "marketplace snapshot nft {} has both active listing and auction",
+                        listing.nft_id
+                    ));
+                }
+            }
+        }
+        for auction in new_auctions.values() {
+            if auction.active {
+                let nft = new_nfts.get(&auction.nft_id).ok_or_else(|| {
+                    format!("marketplace snapshot active auction for unknown nft {}", auction.nft_id)
+                })?;
+                if nft.owner != auction.seller {
+                    return Err(format!(
+                        "marketplace snapshot auction seller {} does not own {}",
+                        auction.seller, auction.nft_id
+                    ));
+                }
+                if auction.current_bid < auction.starting_bid
+                    || auction.highest_bidder == auction.seller
+                    || (auction.highest_bidder.is_empty()
+                        && auction.current_bid != auction.starting_bid)
+                {
+                    return Err(format!(
+                        "marketplace snapshot auction {} has incoherent bid state",
+                        auction.nft_id
+                    ));
+                }
+            }
+        }
+        // Mint counter must stay ahead of every restored
+        // token id suffix, or the next mint collides.
+        let max_seq = new_nfts
+            .keys()
+            .filter_map(|id| id.rsplit('_').next().and_then(|n| n.parse::<u64>().ok()))
+            .max()
+            .map(|n| n + 1)
+            .unwrap_or(0);
+        let mint_counter = snap.mint_counter.max(max_seq);
+
         let mut listings = self.listings.write().await;
         let mut auctions = self.auctions.write().await;
         let mut nfts = self.nfts.write().await;
@@ -463,7 +532,7 @@ impl NFTMarketplace {
         *collections = snap.collections;
         self.marketplace_fee_bits
             .store(snap.marketplace_fee.to_bits(), Ordering::SeqCst);
-        self.mint_counter.store(snap.mint_counter, Ordering::SeqCst);
+        self.mint_counter.store(mint_counter, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1645,5 +1714,37 @@ mod tests {
             nft_id: nft_id.clone(), seller: "seller".into(),
             price: NUSA, currency: "NUSA".into(),
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch59_restore_invariants_and_counter_repair() {
+        let (_state, market, nft_id) = setup().await;
+        market.list_nft(ListNFTRequest {
+            nft_id: nft_id.clone(), seller: "seller".into(),
+            price: NUSA, currency: "NUSA".into(),
+        }).await.unwrap();
+        let snap = market.snapshot().await;
+        // Listing seller no longer owner.
+        let mut bad = snap.clone();
+        bad["listings"][&nft_id]["seller"] = serde_json::Value::from("mallory");
+        assert!(market.restore(bad).await.is_err());
+        assert_eq!(market.snapshot().await, snap, "live state untouched");
+        // Active listing + active auction at once.
+        let mut bad = snap.clone();
+        bad["auctions"][&nft_id] = serde_json::json!({
+            "seller": "seller", "starting_bid": "1", "current_bid": "1",
+            "highest_bidder": "", "end_time": "9999999999", "active": true
+        });
+        assert!(market.restore(bad).await.is_err());
+        // Counter reset: restore repairs it, next mint is fresh.
+        let mut reset = snap.clone();
+        reset["mint_counter"] = serde_json::Value::from(0);
+        market.restore(reset).await.unwrap();
+        let minted = market.mint_marketplace_nft(MintNFTRequest {
+            collection: "art".into(), name: "Second".into(),
+            description: "d".into(), image_uri: "ipfs://y".into(),
+            creator: "seller".into(), royalty_percentage: 0.0,
+        }).await.unwrap();
+        assert_ne!(minted["token_id"].as_str().unwrap(), nft_id);
     }
 }

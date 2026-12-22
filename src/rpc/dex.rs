@@ -400,6 +400,52 @@ impl DEX {
             }
             positions.insert(user.clone(), parsed);
         }
+        // Batch 59 restore invariants, validated before any
+        // live state changes: a corrupt snapshot must not
+        // create shares from nothing (position shares above
+        // pool total_shares would drain escrow on remove),
+        // point positions at nonexistent pools, or install
+        // a same-token / >100%-fee pool.
+        for (pool_id, pool) in &pools {
+            if pool.token_a.is_empty()
+                || pool.token_b.is_empty()
+                || pool.token_a.eq_ignore_ascii_case(&pool.token_b)
+            {
+                return Err(format!(
+                    "DEX snapshot pool {} has invalid token pair {}/{}",
+                    pool_id, pool.token_a, pool.token_b
+                ));
+            }
+            if pool.fee > 10_000 {
+                return Err(format!(
+                    "DEX snapshot pool {} fee {} bps exceeds 100%",
+                    pool_id, pool.fee
+                ));
+            }
+        }
+        let mut shares_by_pool: HashMap<&str, u128> = HashMap::new();
+        for (user, list) in &positions {
+            for pos in list {
+                if !pools.contains_key(&pos.pool_id) {
+                    return Err(format!(
+                        "DEX snapshot position for {} references unknown pool {}",
+                        user, pos.pool_id
+                    ));
+                }
+                let entry = shares_by_pool.entry(pos.pool_id.as_str()).or_insert(0);
+                *entry = entry
+                    .checked_add(pos.shares)
+                    .ok_or("DEX snapshot position shares overflow")?;
+            }
+        }
+        for (pool_id, total) in &shares_by_pool {
+            if *total > pools[*pool_id].total_shares {
+                return Err(format!(
+                    "DEX snapshot pool {} position shares {} exceed total_shares {}",
+                    pool_id, total, pools[*pool_id].total_shares
+                ));
+            }
+        }
         // Fully parsed: swap in (lock order pools -> positions, as everywhere).
         let mut live_pools = self.pools.write().await;
         let mut live_positions = self.positions.write().await;
@@ -1978,5 +2024,38 @@ mod tests {
         assert_eq!(fee_percent_string(30), "0.3%");
         assert_eq!(fee_percent_string(5), "0.05%");
         assert_eq!(fee_percent_string(250), "2.5%");
+    }
+
+    #[tokio::test]
+    async fn batch59_restore_rejects_phantom_shares() {
+        let (state, dex) = setup().await;
+        state.set_balance("provider", 100_000).await;
+        dex.add_liquidity(AddLiquidityRequest {
+            pool_id: "NUSA-TOK".to_string(),
+            provider: "provider".to_string(),
+            amount_a: 10_000,
+            amount_b: 10_000,
+            min_shares: 0,
+            deadline: None,
+        })
+        .await
+        .unwrap();
+        let snap = dex.snapshot().await;
+        // Inflate position shares beyond total_shares.
+        let mut bad = snap.clone();
+        bad["positions"]["provider"][0]["shares"] = json!("999999999");
+        assert!(dex.restore(bad).await.is_err());
+        assert_eq!(dex.snapshot().await, snap, "live state untouched");
+        // Position in unknown pool.
+        let mut bad = snap.clone();
+        bad["positions"]["provider"][0]["pool_id"] = json!("NOPE-TOK");
+        assert!(dex.restore(bad).await.is_err());
+        // Fee above 100%.
+        let mut bad = snap.clone();
+        bad["pools"]["NUSA-TOK"]["fee"] = json!("10001");
+        assert!(dex.restore(bad).await.is_err());
+        assert_eq!(dex.snapshot().await, snap);
+        // Clean snapshot restores fine.
+        dex.restore(snap).await.unwrap();
     }
 }
