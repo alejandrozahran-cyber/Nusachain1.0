@@ -34,7 +34,7 @@ services:
       # block/tx events push to it. Set GO_EVENT_URL=off to run the
       # Rust node standalone.
       GO_EVENT_URL: "${GO_EVENT_URL:-http://nusa-go-sidecar:8081}"
-      GO_EVENT_TOKEN: "${GO_EVENT_TOKEN:-}"
+      GO_EVENT_TOKEN: "${GO_EVENT_TOKEN:?GO_EVENT_TOKEN is required; set a strong value in .env (same value reaches nusa-go-sidecar)}"
       NUSA_EXECUTOR_MODE: "${NUSA_EXECUTOR_MODE:-sequential}"
       NUSA_CHAIN_ID: "${NUSA_CHAIN_ID:-1313376900}"
     ports:
@@ -248,9 +248,8 @@ services:
   # mirrors/measures only and never mints/finalizes/pays.
   # Localhost-only host port. Inside the container it binds
   # 0.0.0.0 so the Rust container can reach it on the compose
-  # network; set GO_EVENT_TOKEN (same value on nusa-node) to
-  # require auth on event ingestion. Required if the sidecar is
-  # ever given a DATABASE_URL (it refuses to start without one).
+  # network; GO_EVENT_TOKEN is required (batch 50, same value on
+  # nusa-node) so event ingestion is never unauthenticated here.
   nusa-go-sidecar:
     build:
       context: ./l1-core
@@ -259,7 +258,14 @@ services:
     environment:
       NUSA_GO_PORT: "8081"
       NUSA_GO_BIND_ADDR: "0.0.0.0"
-      NUSA_GO_EVENT_TOKEN: "${GO_EVENT_TOKEN:-}"
+      # Batch 50: the sidecar must reach the Rust node by service
+      # name (its built-in default 127.0.0.1:8545 is itself inside
+      # the container) and present the same RPC_API_KEY the node
+      # requires; event ingestion token is required, not optional,
+      # since the sidecar binds 0.0.0.0 on the compose network.
+      RUST_RPC_URL: "http://nusa-node:8545"
+      RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY is required; set a strong value in .env}"
+      NUSA_GO_EVENT_TOKEN: "${GO_EVENT_TOKEN:?GO_EVENT_TOKEN is required; set a strong value in .env}"
       NUSA_GO_CORS_ORIGINS: "${NUSA_GO_CORS_ORIGINS:-}"
     ports:
       - "127.0.0.1:8081:8081"
@@ -273,6 +279,8 @@ services:
       timeout: 3s
       retries: 3
     restart: unless-stopped
+    depends_on:
+      - nusa-node
     networks:
       - nusa-network
 

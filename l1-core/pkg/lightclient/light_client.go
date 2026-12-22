@@ -140,6 +140,20 @@ func (lcp *LightClientPool) FastSync(clientID string, targetBlock uint64) (*Sync
 	if err != nil {
 		return nil, fmt.Errorf("header fetch failed: %w", err)
 	}
+	// Batch 50 fail-closed: only advance SyncedBlock when the
+	// fetcher returned exactly one non-empty header per height in
+	// (SyncedBlock, targetBlock]. A short/empty/garbled response
+	// must not mark the client synced to a block it never saw.
+	if uint64(len(headers)) != targetBlock-client.SyncedBlock {
+		return nil, fmt.Errorf("header fetcher returned %d headers for range (%d, %d]; refusing to mark synced",
+			len(headers), client.SyncedBlock, targetBlock)
+	}
+	for i, h := range headers {
+		if len(h) == 0 {
+			return nil, fmt.Errorf("empty header at height %d; refusing to mark synced",
+				client.SyncedBlock+uint64(i)+1)
+		}
+	}
 	blocksSynced := uint64(len(headers))
 	var totalData uint64
 	for _, h := range headers {

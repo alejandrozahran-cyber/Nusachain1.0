@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func getenvFrom(m map[string]string) func(string) string {
@@ -100,5 +103,80 @@ func TestCORSAllowlistOnly(t *testing.T) {
 		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != want {
 			t.Fatalf("origin %s: ACAO %q want %q", origin, got, want)
 		}
+	}
+}
+
+// Batch 50: PQ endpoint must not claim a Go Dilithium implementation.
+func TestPQSchemesHonest(t *testing.T) {
+	rec := httptest.NewRecorder()
+	handlePQSchemes(rec, httptest.NewRequest(http.MethodGet, "/v1/crypto/schemes", nil))
+	var body struct {
+		Default        *string  `json:"default"`
+		Schemes        []string `json:"schemes"`
+		NotImplemented []string `json:"not_implemented"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Default != nil || len(body.Schemes) != 0 {
+		t.Fatalf("Go sidecar has no PQ signature scheme: %+v", body)
+	}
+	found := false
+	for _, name := range body.NotImplemented {
+		if name == "Dilithium2" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("Dilithium2 must be listed not_implemented for the Go sidecar")
+	}
+}
+
+// Batch 50: invalid first attempt must not burn the idempotency key;
+// duplicates dedupe; keys are endpoint-scoped and length-capped.
+func TestIdempotencyClaimAfterValidate(t *testing.T) {
+	store := &EventStore{idemMap: make(map[string]time.Time)}
+	post := func(path, body, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Idempotency-Key", key)
+		rec := httptest.NewRecorder()
+		store.handleBlock(rec, req)
+		return rec
+	}
+	good := `{"height":7,"hash":"h7","prev_hash":"h6","ts":1,"tx_count":0,"successful":0,"failed":0}`
+	if rec := post("/v1/events/block_produced", `{"height":0}`, "k1"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid event: %d", rec.Code)
+	}
+	if rec := post("/v1/events/block_produced", good, "k1"); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "deduped") {
+		t.Fatalf("corrected retry must process, not dedupe: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post("/v1/events/block_produced", good, "k1"); !strings.Contains(rec.Body.String(), "deduped") {
+		t.Fatalf("true duplicate must dedupe: %s", rec.Body.String())
+	}
+	if store.headers[7].Hash != "h7" {
+		t.Fatal("real per-height header must be stored")
+	}
+	long := strings.Repeat("x", maxIdempotencyKeyLen+1)
+	if rec := post("/v1/events/block_produced", good, long); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("oversized key: %d", rec.Code)
+	}
+}
+
+// Batch 50: oversized / trailing-data bodies are rejected.
+func TestDecodeJSONBodyCaps(t *testing.T) {
+	store := &EventStore{idemMap: make(map[string]time.Time)}
+	big := `{"height":1,"hash":"` + strings.Repeat("a", maxEventBodyBytes) + `","prev_hash":"p"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/events/block_produced", strings.NewReader(big))
+	rec := httptest.NewRecorder()
+	store.handleBlock(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized body: %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/v1/events/block_produced",
+		strings.NewReader(`{"height":1,"hash":"h","prev_hash":"p"} {"extra":1}`))
+	rec = httptest.NewRecorder()
+	store.handleBlock(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("trailing data: %d", rec.Code)
 	}
 }

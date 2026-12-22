@@ -83,17 +83,32 @@ func newModuleRegistry(store *EventStore) *moduleRegistry {
 		ubiInteg:   tokenomics.NewUBIIntegration(tok, ubiSys, dist),
 		validators: validators.NewValidatorNetwork(),
 	}
-	// Light client sync fetches real headers from this sidecar's event
-	// store; without a fetcher FastSync fails closed.
+	// Light client sync fetches real headers from this sidecar's
+	// per-height event store. Batch 50 fail-closed: the old fetcher
+	// fabricated every header in (from, to] with the LATEST block's
+	// hash. Now any height not actually observed is an error.
 	m.light.HeaderFetcher = func(from, to uint64) ([][]byte, error) {
+		if to <= from {
+			return nil, fmt.Errorf("invalid header range (%d, %d]", from, to)
+		}
+		if to-from > maxStoredHeaders {
+			return nil, fmt.Errorf("header range %d exceeds retained window %d", to-from, maxStoredHeaders)
+		}
 		store.mu.RLock()
 		defer store.mu.RUnlock()
-		if store.LastBlock == nil || to > store.LastBlock.Height {
-			return nil, fmt.Errorf("headers up to %d not observed yet", to)
-		}
 		headers := make([][]byte, 0, to-from)
 		for h := from + 1; h <= to; h++ {
-			b, _ := json.Marshal(map[string]any{"height": h, "hash": store.LastBlock.Hash})
+			ev, ok := store.headers[h]
+			if !ok {
+				return nil, fmt.Errorf("header %d not observed yet; refusing to fabricate", h)
+			}
+			b, err := json.Marshal(map[string]any{
+				"height": ev.Height, "hash": ev.Hash, "prev_hash": ev.PrevHash,
+				"ts": ev.Timestamp, "tx_count": ev.TxCount,
+			})
+			if err != nil {
+				return nil, err
+			}
 			headers = append(headers, b)
 		}
 		return headers, nil

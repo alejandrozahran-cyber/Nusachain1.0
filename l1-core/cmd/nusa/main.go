@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -37,12 +38,16 @@ const (
 `
 )
 
-// Only Dilithium2 is implemented; the rest are reported as
-// not_implemented by /v1/crypto/schemes, not claimed as supported.
-var pqSchemes = []string{"Dilithium2"}
+// Batch 50 honesty: the Go sidecar implements NO post-quantum
+// signature scheme (see pkg/crypto: Ed25519 + Kyber512 KEM only).
+// Dilithium2 exists on the Rust side (hybrid tx v2, off by
+// default) and does not cover this sidecar, so /v1/crypto/schemes
+// reports schemes=[] and lists every Dilithium/SPHINCS+ variant
+// as not_implemented instead of claiming Dilithium2 as default.
+var pqSchemes = []string{}
 
 var pqSchemesNotImplemented = []string{
-	"Dilithium3", "Dilithium5",
+	"Dilithium2", "Dilithium3", "Dilithium5",
 	"Dilithium2-AES", "Dilithium3-AES", "Dilithium5-AES",
 	"SPHINCS+-SHA2-128f-simple", "SPHINCS+-SHA2-128s-simple",
 	"SPHINCS+-SHA2-192f-simple", "SPHINCS+-SHA2-192s-simple",
@@ -150,28 +155,51 @@ type TxAppliedEvent struct {
 	TS       int64  `json:"ts"`
 }
 
+// maxStoredHeaders bounds the in-memory per-height header store
+// the light-client HeaderFetcher serves from (batch 50).
+const maxStoredHeaders = 10000
+
 type EventStore struct {
 	mu        sync.RWMutex
 	LastBlock *BlockProducedEvent
 	LastTx    *TxAppliedEvent
 	TxTotal   uint64
-	logFile   *os.File
-	logPath   string
-	db        *sql.DB
-	rustRPC   string
-	mempool   *mempool.Mempool
-	modules   *moduleRegistry
-	idemMu    sync.Mutex
-	idemMap   map[string]time.Time
+	// headers holds the real observed block event per height.
+	// The fetcher must fail closed on any missing height instead
+	// of fabricating a header from the latest block's hash.
+	headers map[uint64]BlockProducedEvent
+	logMu   sync.Mutex
+	logFile *os.File
+	logPath string
+	db      *sql.DB
+	rustRPC string
+	mempool *mempool.Mempool
+	modules *moduleRegistry
+	idemMu  sync.Mutex
+	idemMap map[string]time.Time
+}
+
+// maxEventBodyBytes caps ingestion bodies (batch 50): events and
+// mempool submissions are small JSON; an unbounded decoder is a
+// memory-exhaustion vector on an authenticated-but-shared network.
+const maxEventBodyBytes = 1 << 20
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxEventBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	// Reject trailing data after the first JSON value.
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("trailing data after JSON body")
+	}
+	return nil
 }
 
 func (s *EventStore) handleBlock(w http.ResponseWriter, r *http.Request) {
-	if !s.checkIdempotency(r) {
-		writeJSON(w, map[string]any{"ok": true, "deduped": true})
-		return
-	}
 	var event BlockProducedEvent
-	if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+	if err := decodeJSONBody(w, r, &event); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
@@ -179,8 +207,32 @@ func (s *EventStore) handleBlock(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Claim the idempotency key only after the request is valid:
+	// a malformed first attempt must not burn the key and make the
+	// corrected retry look like a deduped success (batch 50).
+	switch s.claimIdempotency(r) {
+	case idemDeduped:
+		writeJSON(w, map[string]any{"ok": true, "deduped": true})
+		return
+	case idemRejected:
+		http.Error(w, "idempotency key too long or store full", http.StatusTooManyRequests)
+		return
+	}
 	s.mu.Lock()
 	s.LastBlock = &event
+	if s.headers == nil {
+		s.headers = make(map[uint64]BlockProducedEvent)
+	}
+	s.headers[event.Height] = event
+	if len(s.headers) > maxStoredHeaders && event.Height > maxStoredHeaders {
+		// Evict everything below the retained window.
+		cutoff := event.Height - maxStoredHeaders
+		for h := range s.headers {
+			if h <= cutoff {
+				delete(s.headers, h)
+			}
+		}
+	}
 	s.mu.Unlock()
 	s.appendLog("block_produced", event)
 	s.persistBlock(event)
@@ -192,17 +244,21 @@ func (s *EventStore) handleBlock(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *EventStore) handleTx(w http.ResponseWriter, r *http.Request) {
-	if !s.checkIdempotency(r) {
-		writeJSON(w, map[string]any{"ok": true, "deduped": true})
-		return
-	}
 	var event TxAppliedEvent
-	if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+	if err := decodeJSONBody(w, r, &event); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
 	if err := validateTxEvent(&event); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	switch s.claimIdempotency(r) {
+	case idemDeduped:
+		writeJSON(w, map[string]any{"ok": true, "deduped": true})
+		return
+	case idemRejected:
+		http.Error(w, "idempotency key too long or store full", http.StatusTooManyRequests)
 		return
 	}
 	s.mu.Lock()
@@ -498,12 +554,12 @@ func (s *EventStore) handleMempool(w http.ResponseWriter, _ *http.Request) {
 }
 
 func handlePQSchemes(w http.ResponseWriter, _ *http.Request) {
-	// Default is Dilithium2, the only implemented scheme; an env
-	// value naming anything else must not claim it is supported.
 	writeJSON(w, map[string]any{
-		"default":         "Dilithium2",
+		"default":         nil,
 		"schemes":         pqSchemes,
 		"not_implemented": pqSchemesNotImplemented,
+		"implemented":     []string{"Ed25519 (not post-quantum)", "Kyber512 KEM (key encapsulation, not signatures)"},
+		"note":            "no PQ signature scheme in the Go sidecar; Rust-side Dilithium2 (hybrid tx v2, off by default) is separate",
 	})
 }
 
@@ -543,7 +599,7 @@ func (s *EventStore) handleMempoolSubmit(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req mempoolSubmitRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
@@ -701,6 +757,10 @@ func main() {
 		Addr:              cfg.bindAddr + ":" + cfg.port,
 		Handler:           withCORS(cfg.corsOrigins, mux),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
 	}
 
 	go func() {
@@ -827,8 +887,10 @@ func parseLimit(r *http.Request) int {
 }
 
 func (s *EventStore) appendLog(eventType string, payload any) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	// Dedicated mutex: the old RLock let concurrent appends
+	// interleave partial JSON lines in the event log (batch 50).
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
 	if s.logFile == nil {
 		return
 	}
@@ -844,29 +906,56 @@ func (s *EventStore) appendLog(eventType string, payload any) {
 	_, _ = s.logFile.Write(append(line, '\n'))
 }
 
-func (s *EventStore) checkIdempotency(r *http.Request) bool {
+type idemResult int
+
+const (
+	idemClaimed idemResult = iota
+	idemDeduped
+	idemRejected
+)
+
+const (
+	maxIdempotencyKeyLen = 128
+	maxIdempotencyKeys   = 10000
+	idempotencyTTL       = 10 * time.Minute
+)
+
+// claimIdempotency records the Idempotency-Key (scoped to the
+// endpoint path, so a block key cannot dedupe a tx) and reports
+// whether this request is the first, a duplicate within the TTL,
+// or rejected (key too long / store full of unexpired keys —
+// bounded memory instead of unbounded growth, batch 50).
+// Callers claim only after validating the request body.
+func (s *EventStore) claimIdempotency(r *http.Request) idemResult {
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if key == "" {
-		return true
+		return idemClaimed
 	}
+	if len(key) > maxIdempotencyKeyLen {
+		return idemRejected
+	}
+	scoped := r.URL.Path + "\x00" + key
 	now := time.Now()
 	s.idemMu.Lock()
 	defer s.idemMu.Unlock()
-	if ts, exists := s.idemMap[key]; exists {
-		if now.Sub(ts) < 10*time.Minute {
-			return false
-		}
+	if s.idemMap == nil {
+		s.idemMap = make(map[string]time.Time)
 	}
-	// cleanup occasionally
-	if len(s.idemMap) > 10000 {
+	if ts, exists := s.idemMap[scoped]; exists && now.Sub(ts) < idempotencyTTL {
+		return idemDeduped
+	}
+	if len(s.idemMap) >= maxIdempotencyKeys {
 		for k, v := range s.idemMap {
-			if now.Sub(v) > 10*time.Minute {
+			if now.Sub(v) >= idempotencyTTL {
 				delete(s.idemMap, k)
 			}
 		}
+		if len(s.idemMap) >= maxIdempotencyKeys {
+			return idemRejected
+		}
 	}
-	s.idemMap[key] = now
-	return true
+	s.idemMap[scoped] = now
+	return idemClaimed
 }
 
 func (s *EventStore) persistBlock(event BlockProducedEvent) {
@@ -964,14 +1053,24 @@ func fetchRustMempool(rustRPC string) (uint64, error) {
 		"params":  []any{},
 	}
 	body, _ := json.Marshal(payload)
-	resp, err := client.Post(rustRPC, "application/json", strings.NewReader(string(body)))
+	req, err := http.NewRequest(http.MethodPost, rustRPC, strings.NewReader(string(body)))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if key := os.Getenv("RPC_API_KEY"); key != "" {
+		req.Header.Set("x-api-key", key)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}
 	defer resp.Body.Close()
-
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("rust rpc status %d", resp.StatusCode)
+	}
 	var decoded rpcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&decoded); err != nil {
 		return 0, err
 	}
 	if decoded.Error != nil {
@@ -1050,10 +1149,20 @@ func getEnv(key, fallback string) string {
 }
 
 func getEnvDurationMs(key string, fallbackMs int) time.Duration {
+	// Clamp: a zero/negative interval panics time.NewTicker, and a
+	// huge one silently stalls block production (batch 50).
+	const minMs, maxMs = 50, 60000
+	ms := fallbackMs
 	if val := os.Getenv(key); val != "" {
-		if parsed, err := time.ParseDuration(val + "ms"); err == nil {
-			return parsed
+		if parsed, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+			ms = parsed
 		}
 	}
-	return time.Duration(fallbackMs) * time.Millisecond
+	if ms < minMs {
+		ms = minMs
+	}
+	if ms > maxMs {
+		ms = maxMs
+	}
+	return time.Duration(ms) * time.Millisecond
 }
