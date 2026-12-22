@@ -1733,6 +1733,7 @@ name = "nusa-chain"
 version = "1.0.0"
 dependencies = [
  "aes-gcm",
+ "base64 0.22.1",
  "bech32",
  "bigdecimal",
  "bincode",
@@ -1761,6 +1762,7 @@ dependencies = [
  "scrypt",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "sha3",
  "sqlx",

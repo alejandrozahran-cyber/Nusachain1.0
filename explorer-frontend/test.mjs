@@ -18,6 +18,8 @@ import {
   buildHalvingSchedule,
   resolveProposerLabel,
   honestTxStatus,
+  buildEventsWsUrl,
+  nextReconnectDelayMs,
   UNKNOWN_LABEL,
 } from "./app.js";
 
@@ -214,4 +216,34 @@ test("absent tx status is unknown, never success", () => {
   assert.equal(honestTxStatus(null), "tidak diketahui");
   assert.equal(honestTxStatus(""), "tidak diketahui");
   assert.equal(honestTxStatus("recorded"), "tidak diketahui");
+});
+
+test("buildEventsWsUrl derives ws/wss tip stream, rejects non-absolute bases", () => {
+  assert.equal(
+    buildEventsWsUrl("http://127.0.0.1:8545"),
+    "ws://127.0.0.1:8545/events/ws",
+  );
+  assert.equal(
+    buildEventsWsUrl("https://rpc.example.com/"),
+    "wss://rpc.example.com/events/ws",
+  );
+  assert.equal(
+    buildEventsWsUrl("http://127.0.0.1:8545/node"),
+    "ws://127.0.0.1:8545/node/events/ws",
+  );
+  // Relative bases and junk stay on the long-poll fallback.
+  assert.equal(buildEventsWsUrl("/api"), null);
+  assert.equal(buildEventsWsUrl(""), null);
+  assert.equal(buildEventsWsUrl(null), null);
+  assert.equal(buildEventsWsUrl("ftp://example.com"), null);
+});
+
+test("nextReconnectDelayMs is bounded exponential backoff", () => {
+  assert.equal(nextReconnectDelayMs(0), 1000);
+  assert.equal(nextReconnectDelayMs(1), 2000);
+  assert.equal(nextReconnectDelayMs(2), 4000);
+  assert.equal(nextReconnectDelayMs(5), 30000);
+  assert.equal(nextReconnectDelayMs(100), 30000);
+  assert.equal(nextReconnectDelayMs(-3), 1000);
+  assert.equal(nextReconnectDelayMs(undefined), 1000);
 });

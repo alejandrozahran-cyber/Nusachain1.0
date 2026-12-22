@@ -16,3 +16,4 @@ pub mod rollups;
 pub mod wasm;
 pub mod gamefi;
 pub mod upgrade;
+pub mod websocket;

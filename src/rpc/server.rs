@@ -2357,8 +2357,9 @@ impl RpcServer {
         let health = warp::path("health")
             .map(|| warp::reply::json(&json!({"status": "healthy"})));
 
-        // Batch 46: long-poll tip watcher for the explorer
-        // (see MAX_EVENT_POLL_WAITERS for why not WS/SSE).
+        // Batch 46: long-poll tip watcher for the explorer;
+        // batch 61 added the websocket stream at /events/ws
+        // (hyper layer below) and this stays as its fallback.
         let events_state = self.state.clone();
         let events_poll = warp::path!("events" / "poll")
             .and(warp::get())
@@ -5336,6 +5337,70 @@ impl RpcServer {
         let admission_server = self.clone();
         let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(self.max_connections));
         let cors_origins = Arc::new(parse_cors_origins_from_env());
+        // Batch 61: websocket tip stream (`GET /events/ws`,
+        // src/rpc/websocket.rs). One shared watcher polls the
+        // tip (same 250 ms cadence the long-poll used per
+        // waiter) and publishes only the latest value on a
+        // watch channel, so N sessions cost one tip read and a
+        // lagging session resyncs to the newest height instead
+        // of queueing events. `/events/poll` stays as fallback.
+        let (ws_tip_tx, ws_tip_rx) =
+            tokio::sync::watch::channel(None::<crate::rpc::websocket::TipEvent>);
+        let (ws_shutdown_tx, ws_shutdown_rx) =
+            tokio::sync::watch::channel(false);
+        let ws_limiter = crate::rpc::websocket::WsConnectionLimiter::new(
+            resolve_capped_usize_env(
+                std::env::var("RPC_WS_MAX_CONNECTIONS").ok().as_deref(),
+                crate::rpc::websocket::DEFAULT_MAX_WS_CONNECTIONS,
+                1,
+                1_024,
+            ),
+        );
+        {
+            let watcher_state = self.state.clone();
+            let mut watcher_shutdown = ws_shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut last_err = false;
+                loop {
+                    tokio::select! {
+                        _ = watcher_shutdown.changed() => {
+                            if *watcher_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    }
+                    match watcher_state.try_latest_block().await {
+                        Ok(tip) => {
+                            last_err = false;
+                            let event = tip.map(|b| crate::rpc::websocket::TipEvent {
+                                height: Some(b.height),
+                                hash: Some(b.hash),
+                            });
+                            ws_tip_tx.send_if_modified(|current| {
+                                if *current != event {
+                                    *current = event;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            // Fail-closed like the long-poll: a
+                            // corrupt tip read publishes nothing
+                            // (never a fake height); log once per
+                            // error streak, not every 250 ms.
+                            if !last_err {
+                                eprintln!("⛔ /events/ws tip read failed: {}", e);
+                                last_err = true;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        println!("🔌 WebSocket tip stream: GET /events/ws (long-poll fallback: GET /events/poll)");
         let max_body_bytes = self.max_body_bytes;
         let header_read_timeout_secs = self.header_read_timeout_secs;
         let body_read_timeout = std::time::Duration::from_secs(self.body_read_timeout_secs);
@@ -5348,21 +5413,46 @@ impl RpcServer {
             }
         };
         loop {
-            let conn_permit = match conn_semaphore.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => break,
-            };
-            let (stream, _remote) = match listener.accept().await {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("⚠️ RPC accept error: {}", e);
-                    continue;
+            // Batch 61: Ctrl-C now shuts down cleanly — signal
+            // websocket sessions to send close 1001, give them a
+            // brief drain window, then return (main ends, the
+            // process exits as it did under the default SIGINT
+            // kill, just without dropping sockets mid-frame).
+            let conn_permit = tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    println!("🛑 RPC shutdown: closing websocket sessions");
+                    ws_shutdown_tx.send_replace(true);
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    break;
                 }
+                permit = conn_semaphore.clone().acquire_owned() => match permit {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+            };
+            let (stream, _remote) = tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    println!("🛑 RPC shutdown: closing websocket sessions");
+                    ws_shutdown_tx.send_replace(true);
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    break;
+                }
+                accepted = listener.accept() => match accepted {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("⚠️ RPC accept error: {}", e);
+                        continue;
+                    }
+                },
             };
             let warp_svc = warp_svc.clone();
             let auth_state = auth_state.clone();
             let admission_server = admission_server.clone();
             let cors_origins = cors_origins.clone();
+            let ws_tip_rx = ws_tip_rx.clone();
+            let ws_shutdown_rx = ws_shutdown_rx.clone();
+            let ws_limiter = ws_limiter.clone();
+            let conn_semaphore = conn_semaphore.clone();
             tokio::spawn(async move {
                 let _conn_permit = conn_permit;
                 let io = hyper_util::rt::TokioIo::new(stream);
@@ -5372,6 +5462,10 @@ impl RpcServer {
                         let auth_state = auth_state.clone();
                         let server = admission_server.clone();
                         let cors_origins = cors_origins.clone();
+                        let ws_tip_rx = ws_tip_rx.clone();
+                        let ws_shutdown_rx = ws_shutdown_rx.clone();
+                        let ws_limiter = ws_limiter.clone();
+                        let conn_semaphore = conn_semaphore.clone();
                         async move {
                             let req_origin = req
                                 .headers()
@@ -5383,6 +5477,28 @@ impl RpcServer {
                                     req_origin.as_deref(),
                                     &cors_origins,
                                 ));
+                            }
+                            // Batch 61: websocket upgrade is
+                            // intercepted here, BEFORE the body
+                            // collect below (collecting would
+                            // never flush a stream — the batch-46
+                            // blocker). Auth/origin/caps are
+                            // enforced inside handle_ws_upgrade;
+                            // nothing reaches warp for this path.
+                            if req.uri().path() == "/events/ws" {
+                                return Ok::<_, std::convert::Infallible>(
+                                    handle_ws_upgrade(
+                                        req,
+                                        server.api_key.clone(),
+                                        req_origin.as_deref(),
+                                        &cors_origins,
+                                        &ws_limiter,
+                                        &conn_semaphore,
+                                        ws_tip_rx,
+                                        ws_shutdown_rx,
+                                    )
+                                    .await,
+                                );
                             }
                             let res: Result<
                                 warp::http::Response<Full<bytes::Bytes>>,
@@ -5676,7 +5792,11 @@ impl RpcServer {
                     .http1()
                     .timer(hyper_util::rt::TokioTimer::new())
                     .header_read_timeout(std::time::Duration::from_secs(header_read_timeout_secs));
-                if let Err(e) = conn_builder.serve_connection(io, svc).await {
+                // Batch 61: with_upgrades is required for the
+                // /events/ws websocket handoff; plain
+                // serve_connection rejects upgrades ("upgrade
+                // expected but low level API in use").
+                if let Err(e) = conn_builder.serve_connection_with_upgrades(io, svc).await {
                     eprintln!("⚠️ RPC connection error: {}", e);
                 }
             });
@@ -5880,7 +6000,7 @@ impl RpcServer {
 }
 
 /// True only for HTTP responses that actually mutated persisted module state.
-fn ct_eq(a: &str, b: &str) -> bool {
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
     if ab.len() != bb.len() {
         return false;
@@ -6139,18 +6259,16 @@ fn default_pq_scheme() -> String {
 
 /// Body of `GET /v1/crypto/schemes`: only implemented schemes are
 /// listed as supported; the rest are explicitly not_implemented.
-/// Batch 46: explorer live updates without a websocket.
-/// True streaming (WS/SSE) cannot pass the hyper auth layer
-/// today: it collects the full response body before replying
-/// (see the warp_svc call site), so a stream would never
-/// flush and would pin a connection permit forever. Long-poll
-/// gives the same user-visible behaviour through the existing
-/// layer: `GET /events/poll?since=<height>&timeout_ms=<ms>`
-/// returns as soon as the tip moves past `since`, or after
-/// the (clamped) timeout with `changed:false`. Waiters are
-/// capped so pollers cannot exhaust the connection pool;
-/// excess requests get 503 and clients fall back to the
-/// existing periodic refresh.
+/// Batch 46: explorer live updates via long-poll.
+/// `GET /events/poll?since=<height>&timeout_ms=<ms>` returns
+/// as soon as the tip moves past `since`, or after the
+/// (clamped) timeout with `changed:false`. Waiters are capped
+/// so pollers cannot exhaust the connection pool; excess
+/// requests get 503 and clients fall back to the existing
+/// periodic refresh. Batch 61 added true websocket streaming
+/// at `GET /events/ws` (see `handle_ws_upgrade` and
+/// `crate::rpc::websocket`); this long-poll remains the
+/// fallback when the upgrade is unavailable or rejected.
 pub const MAX_EVENT_POLL_WAITERS: usize = 64;
 static EVENT_POLL_WAITERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -6171,6 +6289,119 @@ impl Drop for EventPollGuard {
     fn drop(&mut self) {
         EVENT_POLL_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// Batch 61: `GET /events/ws` websocket upgrade, handled in
+/// the hyper layer before the body-collect path (which would
+/// never flush a stream). Gates, in order: upgrade headers
+/// present (else 426 pointing at the long-poll), handshake
+/// valid (400), API key when `RPC_API_KEY` is configured
+/// (401; header or `?api_key=` — stricter than the public
+/// long-poll GET because the connection is long-lived),
+/// browser origin allowlist when configured (403), session
+/// cap (503), and a global connection permit held for the
+/// session's lifetime (503) so websockets count against
+/// `max_connections` like every other connection. Only then
+/// is the socket handed to `run_ws_session`.
+#[allow(clippy::too_many_arguments)]
+async fn handle_ws_upgrade(
+    mut req: warp::http::Request<hyper::body::Incoming>,
+    api_key: Option<String>,
+    req_origin: Option<&str>,
+    cors_origins: &[String],
+    limiter: &Arc<crate::rpc::websocket::WsConnectionLimiter>,
+    conn_semaphore: &Arc<tokio::sync::Semaphore>,
+    tip_rx: tokio::sync::watch::Receiver<Option<crate::rpc::websocket::TipEvent>>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> warp::http::Response<http_body_util::Full<bytes::Bytes>> {
+    use crate::rpc::websocket as ws;
+    let json_err = |status: u16, msg: &str| {
+        let mut resp = warp::http::Response::builder()
+            .status(warp::http::StatusCode::from_u16(status).unwrap())
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                serde_json::json!({ "error": msg }).to_string(),
+            )))
+            .unwrap();
+        attach_cors_headers(&mut resp, req_origin, cors_origins);
+        resp
+    };
+    let headers: std::collections::HashMap<String, String> = req
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|v| (k.as_str().to_lowercase(), v.to_string()))
+        })
+        .collect();
+    if !ws::is_upgrade_request(&headers) {
+        return json_err(
+            426,
+            "websocket upgrade required: GET /events/ws with Upgrade: websocket, or use GET /events/poll",
+        );
+    }
+    let accept = match ws::validate_handshake(req.method().as_str(), &headers) {
+        Ok(a) => a,
+        Err((status, msg)) => return json_err(status, &msg),
+    };
+    let query = req.uri().query().unwrap_or("").to_string();
+    if !ws::ws_authorized(
+        api_key.as_deref(),
+        headers.get("x-api-key").map(|s| s.as_str()),
+        &query,
+    ) {
+        return json_err(
+            401,
+            "unauthorized: websocket requires RPC_API_KEY via x-api-key header or api_key query",
+        );
+    }
+    if !ws::ws_origin_allowed(req_origin, cors_origins) {
+        return json_err(403, "origin not allowed for websocket");
+    }
+    let Some(ws_guard) = limiter.try_acquire() else {
+        return json_err(
+            503,
+            "too many websocket sessions; retry with /events/poll",
+        );
+    };
+    let Ok(conn_permit) = conn_semaphore.clone().try_acquire_owned() else {
+        return json_err(503, "too many connections; retry shortly");
+    };
+    let since = ws::query_param(&query, "since")
+        .and_then(|v| v.trim().parse::<u128>().ok());
+    let upgrade = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        let _ws_guard = ws_guard;
+        let _conn_permit = conn_permit;
+        match tokio::time::timeout(std::time::Duration::from_secs(10), upgrade).await {
+            Ok(Ok(upgraded)) => {
+                let io = hyper_util::rt::TokioIo::new(upgraded);
+                let end = ws::run_ws_session(
+                    io,
+                    tip_rx,
+                    shutdown_rx,
+                    ws::WsConfig::default(),
+                    since,
+                )
+                .await;
+                if end != ws::WsSessionEnd::ClientClose {
+                    eprintln!("🔌 /events/ws session ended: {:?}", end);
+                }
+            }
+            Ok(Err(e)) => eprintln!("⚠️ /events/ws upgrade failed: {}", e),
+            Err(_) => eprintln!("⚠️ /events/ws upgrade timed out"),
+        }
+    });
+    let mut resp = warp::http::Response::builder()
+        .status(warp::http::StatusCode::SWITCHING_PROTOCOLS)
+        .header("upgrade", "websocket")
+        .header("connection", "Upgrade")
+        .header("sec-websocket-accept", accept)
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    attach_cors_headers(&mut resp, req_origin, cors_origins);
+    resp
 }
 
 /// Clamp a requested long-poll wait to [0, 25_000] ms
@@ -7286,5 +7517,262 @@ mod batch36_proof_tests {
         assert_eq!(resolve_capped_u64(Some("0"), 20, 1, 120), 20);
         assert_eq!(resolve_capped_usize_env(Some("999999999"), 256, 1, 4_096), 4_096);
         assert_eq!(resolve_capped_usize_env(None, 256, 1, 4_096), 256);
+    }
+}
+
+#[cfg(test)]
+mod batch61_ws_http_tests {
+    use super::*;
+    use crate::rpc::websocket as ws;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serve ONLY the /events/ws upgrade path through the same
+    /// hyper stack + handle_ws_upgrade the real listener uses,
+    /// on an ephemeral port. Returns the bound address.
+    async fn spawn_ws_server(
+        api_key: Option<String>,
+        tip: Option<ws::TipEvent>,
+    ) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tip_tx, tip_rx) = tokio::sync::watch::channel(tip);
+        let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let limiter = ws::WsConnectionLimiter::new(4);
+        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(8));
+        tokio::spawn(async move {
+            // Keep senders alive for the test's lifetime.
+            let _keep = (tip_tx, sd_tx);
+            loop {
+                let (stream, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let tip_rx = tip_rx.clone();
+                let sd_rx = sd_rx.clone();
+                let limiter = limiter.clone();
+                let conn_semaphore = conn_semaphore.clone();
+                let api_key = api_key.clone();
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let svc = hyper::service::service_fn(
+                        move |req: warp::http::Request<hyper::body::Incoming>| {
+                            let tip_rx = tip_rx.clone();
+                            let sd_rx = sd_rx.clone();
+                            let limiter = limiter.clone();
+                            let conn_semaphore = conn_semaphore.clone();
+                            let api_key = api_key.clone();
+                            async move {
+                                Ok::<_, std::convert::Infallible>(
+                                    handle_ws_upgrade(
+                                        req,
+                                        api_key,
+                                        None,
+                                        &[],
+                                        &limiter,
+                                        &conn_semaphore,
+                                        tip_rx,
+                                        sd_rx,
+                                    )
+                                    .await,
+                                )
+                            }
+                        },
+                    );
+                    let mut builder = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    );
+                    builder
+                        .http1()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(std::time::Duration::from_secs(10));
+                    let _ = builder.serve_connection_with_upgrades(io, svc).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn raw_request(
+        addr: std::net::SocketAddr,
+        request: &str,
+    ) -> tokio::net::TcpStream {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
+    }
+
+    /// Read until the HTTP header block ends; returns
+    /// (headers, leftover bytes already read past them).
+    async fn read_http_headers(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                return (headers, buf[pos + 4..].to_vec());
+            }
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read(&mut chunk),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(n > 0, "connection closed before headers: {:?}", buf);
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    fn masked_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mask = [1u8, 2, 3, 4];
+        let mut out = vec![0x80 | opcode, 0x80 | payload.len() as u8];
+        out.extend_from_slice(&mask);
+        out.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ mask[i % 4]),
+        );
+        out
+    }
+
+    /// Read one unmasked server frame, consuming `leftover`
+    /// first. Returns (opcode, payload).
+    async fn fill_at_least(
+        stream: &mut tokio::net::TcpStream,
+        leftover: &mut Vec<u8>,
+        need: usize,
+    ) {
+        while leftover.len() < need {
+            let mut chunk = [0u8; 1024];
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read(&mut chunk),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(n > 0, "connection closed mid-frame");
+            leftover.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    async fn read_server_frame(
+        stream: &mut tokio::net::TcpStream,
+        leftover: &mut Vec<u8>,
+    ) -> (u8, Vec<u8>) {
+        fill_at_least(stream, leftover, 2).await;
+        let opcode = leftover[0] & 0x0F;
+        assert_eq!(leftover[1] & 0x80, 0, "server frame must be unmasked");
+        let len = match leftover[1] & 0x7F {
+            126 => {
+                fill_at_least(stream, leftover, 4).await;
+                u16::from_be_bytes([leftover[2], leftover[3]]) as usize
+            }
+            n => n as usize,
+        };
+        let header = if leftover[1] & 0x7F == 126 { 4 } else { 2 };
+        fill_at_least(stream, leftover, header + len).await;
+        let payload = leftover[header..header + len].to_vec();
+        leftover.drain(..header + len);
+        (opcode, payload)
+    }
+
+    const UPGRADE_REQ: &str = "GET /events/ws?since=41 HTTP/1.1\r\n\
+        Host: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+        Sec-WebSocket-Version: 13\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+    #[tokio::test]
+    async fn batch61_ws_upgrade_over_real_hyper() {
+        let addr = spawn_ws_server(
+            None,
+            Some(ws::TipEvent {
+                height: Some(42),
+                hash: Some("hash42".to_string()),
+            }),
+        )
+        .await;
+
+        // Plain GET (no upgrade) -> 426 pointing at long-poll.
+        let mut s = raw_request(
+            addr,
+            "GET /events/ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (headers, _) = read_http_headers(&mut s).await;
+        assert!(headers.contains("426"), "headers: {headers}");
+
+        // Real upgrade -> 101 + RFC 6455 accept value, then the
+        // initial tip frame, ping->pong, clean close echo.
+        let mut s =
+            raw_request(addr, &format!("{UPGRADE_REQ}\r\n")).await;
+        let (headers, mut leftover) = read_http_headers(&mut s).await;
+        assert!(headers.contains("101"), "headers: {headers}");
+        assert!(
+            headers
+                .to_lowercase()
+                .contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="),
+            "headers: {headers}"
+        );
+        let (op, payload) = read_server_frame(&mut s, &mut leftover).await;
+        assert_eq!(op, ws::OP_TEXT);
+        let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(v["height"], "42");
+        assert_eq!(v["hash"], "hash42");
+        assert_eq!(v["changed"], true); // since=41 < 42
+
+        s.write_all(&masked_client_frame(ws::OP_PING, b"zz"))
+            .await
+            .unwrap();
+        let (op, payload) = read_server_frame(&mut s, &mut leftover).await;
+        assert_eq!(op, ws::OP_PONG);
+        assert_eq!(payload, b"zz");
+
+        s.write_all(&masked_client_frame(
+            ws::OP_CLOSE,
+            &ws::CLOSE_NORMAL.to_be_bytes(),
+        ))
+        .await
+        .unwrap();
+        let (op, payload) = read_server_frame(&mut s, &mut leftover).await;
+        assert_eq!(op, ws::OP_CLOSE);
+        assert_eq!(
+            u16::from_be_bytes([payload[0], payload[1]]),
+            ws::CLOSE_NORMAL
+        );
+    }
+
+    #[tokio::test]
+    async fn batch61_ws_upgrade_auth_rejected_when_key_configured() {
+        let addr = spawn_ws_server(Some("s3cret".to_string()), None).await;
+
+        // No key -> 401, no upgrade.
+        let mut s =
+            raw_request(addr, &format!("{UPGRADE_REQ}\r\n")).await;
+        let (headers, _) = read_http_headers(&mut s).await;
+        assert!(headers.contains("401"), "headers: {headers}");
+
+        // Wrong key -> 401.
+        let mut s = raw_request(
+            addr,
+            &format!("{UPGRADE_REQ}x-api-key: wrong\r\n\r\n"),
+        )
+        .await;
+        let (headers, _) = read_http_headers(&mut s).await;
+        assert!(headers.contains("401"), "headers: {headers}");
+
+        // Correct header key -> 101.
+        let mut s = raw_request(
+            addr,
+            &format!("{UPGRADE_REQ}x-api-key: s3cret\r\n\r\n"),
+        )
+        .await;
+        let (headers, _) = read_http_headers(&mut s).await;
+        assert!(headers.contains("101"), "headers: {headers}");
     }
 }

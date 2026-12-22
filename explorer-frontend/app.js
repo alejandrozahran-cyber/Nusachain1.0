@@ -315,6 +315,38 @@ export function honestTxStatus(status) {
   return st === "success" || st === "failed" ? st : "tidak diketahui";
 }
 
+/**
+ * Batch 61: websocket URL for the node's /events/ws tip stream,
+ * derived from the RPC base (http->ws, https->wss). Returns null
+ * when the base cannot carry a websocket (relative path, junk),
+ * in which case the caller stays on the long-poll fallback.
+ */
+export function buildEventsWsUrl(rpcBase) {
+  if (typeof rpcBase !== "string" || !rpcBase.trim()) return null;
+  let url;
+  try {
+    url = new URL(rpcBase.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol === "http:") url.protocol = "ws:";
+  else if (url.protocol === "https:") url.protocol = "wss:";
+  else return null;
+  url.pathname = `${url.pathname.replace(/\/+$/, "")}/events/ws`;
+  url.search = "";
+  url.hash = "";
+  return url.toString();
+}
+
+/**
+ * Bounded reconnect backoff for the tip stream: 1s doubling to a
+ * 30s cap. Attempt 0 (first failure) waits 1s.
+ */
+export function nextReconnectDelayMs(attempt) {
+  const n = Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 0;
+  return Math.min(1000 * 2 ** n, 30000);
+}
+
 // =====================================================================
 // Browser Runtime Controller (guarded so Node tests can import pure helpers)
 // =====================================================================
@@ -1827,32 +1859,105 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     startEventPoll();
   }
 
-  // Batch 46: long-poll the node's /events/poll tip watcher.
-  // Returns as soon as a new block lands; on any error
-  // (including 503 waiter cap) backs off and the 6s poll
-  // above remains the safety net.
+  // Batch 61: live tip stream. Primary transport is the
+  // node's websocket (`/events/ws`, pushed tip events);
+  // whenever it cannot connect or drops (older node, proxy
+  // without upgrade support, 401 when RPC_API_KEY is set,
+  // 503 session cap) one long-poll cycle against the batch-46
+  // `/events/poll` runs as fallback before retrying the
+  // socket with bounded backoff. The 6s interval poll above
+  // remains the final safety net either way.
   async function startEventPoll() {
     const base = state.rpcBase || state.apiBase;
     if (!base) return;
     let since = null;
-    for (;;) {
-      try {
-        const q = since === null ? "" : `?since=${since}`;
-        const resp = await fetch(`${base}/events/poll${q}`, {
-          signal: AbortSignal.timeout(30000),
-        });
-        if (!resp.ok) throw new Error(`events/poll ${resp.status}`);
-        const data = await resp.json();
-        if (data && data.height !== null && data.height !== undefined) {
-          const h = Number(data.height);
-          if (Number.isFinite(h)) {
-            if (since !== null && data.changed) refreshAll();
-            since = h;
-          }
+    let attempt = 0;
+
+    const noteTip = (data) => {
+      if (data && data.height !== null && data.height !== undefined) {
+        const h = Number(data.height);
+        if (Number.isFinite(h)) {
+          if (since !== null && h > since) refreshAll();
+          if (since === null || h > since) since = h;
         }
-      } catch (err) {
-        await new Promise((r) => setTimeout(r, 6000));
       }
+    };
+
+    const longPollOnce = async () => {
+      const q = since === null ? "" : `?since=${since}`;
+      const resp = await fetch(`${base}/events/poll${q}`, {
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!resp.ok) throw new Error(`events/poll ${resp.status}`);
+      noteTip(await resp.json());
+    };
+
+    // Resolves true if the socket stayed up long enough to be
+    // considered healthy (backoff resets), false otherwise.
+    const wsSession = (wsUrl) =>
+      new Promise((resolve) => {
+        let socket;
+        try {
+          const sep = wsUrl.includes("?") ? "&" : "?";
+          socket = new WebSocket(
+            since === null ? wsUrl : `${wsUrl}${sep}since=${since}`,
+          );
+        } catch {
+          resolve(false);
+          return;
+        }
+        const openedAt = Date.now();
+        let opened = false;
+        // A socket stuck in CONNECTING (black-holed proxy)
+        // must not stall the fallback loop forever.
+        const connectTimer = setTimeout(() => {
+          if (!opened) {
+            try {
+              socket.close();
+            } catch {
+              // already closing
+            }
+          }
+        }, 10000);
+        const done = () => {
+          clearTimeout(connectTimer);
+          resolve(opened && Date.now() - openedAt >= 5000);
+        };
+        socket.onopen = () => {
+          opened = true;
+        };
+        socket.onmessage = (event) => {
+          try {
+            noteTip(JSON.parse(event.data));
+          } catch {
+            // Non-JSON frame: ignore, stream stays up.
+          }
+        };
+        socket.onerror = () => {
+          try {
+            socket.close();
+          } catch {
+            // already closing
+          }
+        };
+        socket.onclose = done;
+      });
+
+    for (;;) {
+      const wsUrl = buildEventsWsUrl(base);
+      if (wsUrl && typeof WebSocket !== "undefined") {
+        const healthy = await wsSession(wsUrl);
+        if (healthy) attempt = 0;
+      }
+      // Fallback: one long-poll cycle (also paces reconnects
+      // so a dead socket cannot spin). Errors just back off.
+      try {
+        await longPollOnce();
+      } catch (err) {
+        // 6s interval poll is the safety net.
+      }
+      await new Promise((r) => setTimeout(r, nextReconnectDelayMs(attempt)));
+      attempt += 1;
     }
   }
 

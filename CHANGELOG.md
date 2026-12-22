@@ -4,6 +4,9 @@ All notable changes to NUSA Chain.
 
 ## [Unreleased]
 
+### Batch 61 (22 Dec 2026) — see CHANGES-BATCH61-22DES.md
+- True websocket tip stream `GET /events/ws` for explorer live updates (minimal RFC 6455 in `src/rpc/websocket.rs`, upgrade intercepted in the hyper layer before body-collect; session/frame caps, ping/idle/write timeouts, API-key gate when `RPC_API_KEY` is configured, origin allowlist when `RPC_CORS_ORIGINS` is configured). Batch-46 long-poll `/events/poll` kept as fallback; explorer uses websocket first with bounded reconnect backoff
+
 ### Batches 22–46 (21–22 Dec 2026) — see CHANGES-BATCH*.md
 - Consensus config hash binding env parameters (22), supply cap 19M fail-closed on all mint paths + KV per-record keys (27–28), Merkle state root/proofs consensus-committed with scheme/chain/genesis binding (34, snapshot v2), dirty-tracking KV persist, incremental Merkle root + proof cache, copy-on-write sharded in-memory state (35–39), fail-closed corrupt-vs-absent reads and checked height/sequence conversions (40–44), hard caps on security env parameters — peer limits, auth replay window, oracle staleness/deviation, active validators, round timeout (42–43)
 - Governance anti-Sybil floors (30), paid marketplace royalties (31), DEX canonical pairs/deadlines/LP transfer (33) and exact integer price impact, quote = swap formula (45), explorer long-poll tip watcher `/events/poll` (46)
