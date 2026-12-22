@@ -4781,8 +4781,9 @@ impl RpcServer {
         let server_wasm_execute = self.clone();
         let wasm_execute = warp::path!("wasm" / "execute")
             .and(warp::post())
+            .and(warp::header::optional::<String>("x-nusa-signer"))
             .and(warp::body::json())
-            .and_then(move |req: WasmExecuteRequest| {
+            .and_then(move |signer_hdr: Option<String>, req: WasmExecuteRequest| {
                 let server = server_wasm_execute.clone();
                 async move {
                     let _permit = match server.compute_semaphore.clone().acquire_owned().await {
@@ -4791,7 +4792,7 @@ impl RpcServer {
                             return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "compute limiter closed"})));
                         }
                     };
-                    match server.wasm_rpc.execute_contract(req.contract_id, req.method, req.params).await {
+                    match server.wasm_rpc.execute_contract_with_caller(req.contract_id, req.method, req.params, signer_hdr).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
                         Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
                     }
@@ -4801,8 +4802,9 @@ impl RpcServer {
         let server_wasm_call = self.clone();
         let wasm_call = warp::path!("wasm" / "call")
             .and(warp::post())
+            .and(warp::header::optional::<String>("x-nusa-signer"))
             .and(warp::body::json())
-            .and_then(move |req: WasmCallRequest| {
+            .and_then(move |signer_hdr: Option<String>, req: WasmCallRequest| {
                 let server = server_wasm_call.clone();
                 async move {
                     let _permit = match server.compute_semaphore.clone().acquire_owned().await {
@@ -4811,7 +4813,7 @@ impl RpcServer {
                             return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "compute limiter closed"})));
                         }
                     };
-                    match server.wasm_rpc.call_contract(req.contract_id, req.method, req.params).await {
+                    match server.wasm_rpc.call_contract_with_caller(req.contract_id, req.method, req.params, signer_hdr).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
                         Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
                     }

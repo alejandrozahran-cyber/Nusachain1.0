@@ -543,7 +543,8 @@ class _SourceModel:
 # confidence instead of being silently skipped.
 #
 # Host-import ground truth is src/vm/wasm.rs: Nusa contracts may import
-# only nusa.input_len/input_read/storage_* and flash-loan borrowers only
+# only nusa.input_len/input_read/caller_len/caller_read/storage_* and
+# flash-loan borrowers only
 # nusa.balance/loan_amount/fee_amount/repay_amount/transfer/
 # callback_data_len/callback_data/flash_loan, with exact signatures.
 # Any other import is rejected at deploy validation and is flagged here
@@ -556,6 +557,8 @@ _WAT_KNOWN_IMPORTS: Dict[str, Tuple[List[str], List[str]]] = {
     # Contract route (contract_import_signature in src/vm/wasm.rs).
     "input_len": ([], ["i32"]),
     "input_read": (["i32"], ["i32"]),
+    "caller_len": ([], ["i32"]),
+    "caller_read": (["i32"], ["i32"]),
     "storage_len": (["i32", "i32"], ["i32"]),
     "storage_delete": (["i32", "i32"], ["i32"]),
     "storage_get": (["i32", "i32", "i32"], ["i32"]),
@@ -572,7 +575,7 @@ _WAT_KNOWN_IMPORTS: Dict[str, Tuple[List[str], List[str]]] = {
 }
 # Imports that read/write the exported "memory" (host requirement).
 _WAT_MEMORY_IMPORTS = {
-    "input_read", "storage_len", "storage_get", "storage_set",
+    "input_read", "caller_read", "storage_len", "storage_get", "storage_set",
     "storage_delete", "transfer", "callback_data",
 }
 _WAT_ENTRYPOINTS = {"nusa_execute", "run", "_start", "on_flash_loan"}
@@ -1561,7 +1564,8 @@ class _WatModule:
     # (reads and host-side storage writes); value-moving or unknown
     # imports can, so only those create a CEI/reentrancy shape.
     _CEI_SAFE_IMPORTS = {
-        "input_len", "input_read", "storage_len", "storage_get",
+        "input_len", "input_read", "caller_len", "caller_read",
+        "storage_len", "storage_get",
         "storage_set", "storage_delete", "balance", "loan_amount",
         "fee_amount", "repay_amount", "callback_data_len", "callback_data",
     }

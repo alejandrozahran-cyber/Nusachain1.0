@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::core::state::WorldState;
-use crate::vm::wasm::{WasmVM, MAX_WASM_BYTECODE_BYTES};
+use crate::vm::wasm::{WasmVM, MAX_WASM_BYTECODE_BYTES, MAX_WASM_PARAMS_BYTES};
 
 /// `module_state` key holding this route's registry snapshot
 /// (bytecode + commitment + per-contract host storage).
@@ -174,6 +174,37 @@ impl WasmRpc {
         }))
     }
 
+    /// Decode execute/call params strictly (batch 53): invalid
+    /// hex/base64 is an error, never silently empty params (the
+    /// old `unwrap_or_default` executed the contract with empty
+    /// calldata on a typo), and the blob is size-capped.
+    pub fn decode_params(params: Option<String>) -> Result<Vec<u8>, String> {
+        let Some(p) = params else { return Ok(vec![]) };
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            return Ok(vec![]);
+        }
+        // An explicit 0x prefix means hex, full stop: "0xzz" must
+        // not fall through to base64 (where "zz" is valid) and
+        // execute with unintended calldata.
+        let bytes = if let Some(hex_part) = trimmed.strip_prefix("0x") {
+            hex::decode(hex_part)
+                .map_err(|_| "Invalid params hex".to_string())?
+        } else {
+            hex::decode(trimmed)
+                .or_else(|_| base64::decode(trimmed))
+                .map_err(|_| "Invalid params encoding (expected hex or base64)".to_string())?
+        };
+        if bytes.len() > MAX_WASM_PARAMS_BYTES {
+            return Err(format!(
+                "WASM params exceed maximum size ({} > {} bytes)",
+                bytes.len(),
+                MAX_WASM_PARAMS_BYTES
+            ));
+        }
+        Ok(bytes)
+    }
+
     /// Execute a WASM contract method (state-changing)
     pub async fn execute_contract(
         &self,
@@ -181,13 +212,20 @@ impl WasmRpc {
         method: String,
         params: Option<String>,
     ) -> Result<serde_json::Value, String> {
-        let params_bytes = if let Some(p) = params {
-            hex::decode(&p)
-                .or_else(|_| base64::decode(&p))
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
+        self.execute_contract_with_caller(contract_id, method, params, None)
+            .await
+    }
+
+    /// [`Self::execute_contract`] with the verified signer
+    /// threaded to the contract as `nusa.caller_*` (batch 53).
+    pub async fn execute_contract_with_caller(
+        &self,
+        contract_id: String,
+        method: String,
+        params: Option<String>,
+        caller: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let params_bytes = Self::decode_params(params)?;
 
         // Hold the write lock across execution + commit +
         // persist: storage writes are atomic w.r.t. other
@@ -203,7 +241,7 @@ impl WasmRpc {
         let cid_exec = contract_id.clone();
         let method_exec = method.clone();
         let (result, updated) = tokio::task::spawn_blocking(move || {
-            WasmVM::execute_code_with_storage(
+            WasmVM::execute_code_with_storage_caller(
                 &engine,
                 &cid_exec,
                 &code,
@@ -211,6 +249,7 @@ impl WasmRpc {
                 params_bytes,
                 gas_limit,
                 working,
+                caller.as_deref(),
             )
         })
         .await
@@ -245,13 +284,19 @@ impl WasmRpc {
         method: String,
         params: Option<String>,
     ) -> Result<serde_json::Value, String> {
-        let params_bytes = if let Some(p) = params {
-            hex::decode(&p)
-                .or_else(|_| base64::decode(&p))
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
+        self.call_contract_with_caller(contract_id, method, params, None)
+            .await
+    }
+
+    /// [`Self::call_contract`] with a verified caller identity.
+    pub async fn call_contract_with_caller(
+        &self,
+        contract_id: String,
+        method: String,
+        params: Option<String>,
+        caller: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let params_bytes = Self::decode_params(params)?;
         let (engine, code, gas_limit, storage) = {
             let vm = self.vm.read().await;
             let (engine, code) = vm.get_contract_code_and_engine(&contract_id)?;
@@ -261,7 +306,7 @@ impl WasmRpc {
         let cid_exec = contract_id.clone();
         let method_exec = method.clone();
         let (result, _discarded) = tokio::task::spawn_blocking(move || {
-            WasmVM::execute_code_with_storage(
+            WasmVM::execute_code_with_storage_caller(
                 &engine,
                 &cid_exec,
                 &code,
@@ -269,6 +314,7 @@ impl WasmRpc {
                 params_bytes,
                 gas_limit,
                 storage,
+                caller.as_deref(),
             )
         })
         .await
@@ -412,6 +458,20 @@ mod tests {
         let json = result.unwrap();
         assert_eq!(json["success"], true);
         assert!(json["contract_id"].as_str().unwrap().starts_with("wasm_"));
+    }
+
+    #[test]
+    fn batch53_params_invalid_is_error_not_empty() {
+        assert_eq!(WasmRpc::decode_params(None).unwrap(), Vec::<u8>::new());
+        assert_eq!(WasmRpc::decode_params(Some("0x0102".into())).unwrap(), vec![1, 2]);
+        assert_eq!(WasmRpc::decode_params(Some("AQI=".into())).unwrap(), vec![1, 2]);
+        // Garbage must not silently become empty calldata.
+        assert!(WasmRpc::decode_params(Some("not-hex!!".into())).is_err());
+        assert!(WasmRpc::decode_params(Some("0xzz".into())).is_err());
+        let big = "ab".repeat(MAX_WASM_PARAMS_BYTES + 1);
+        assert!(WasmRpc::decode_params(Some(big))
+            .unwrap_err()
+            .contains("params exceed"));
     }
 
     #[tokio::test]

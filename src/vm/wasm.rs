@@ -10,6 +10,10 @@ pub const MAX_WASM_BYTECODE_BYTES: usize = 512 * 1024;
 pub const MAX_WASM_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_WASM_OUTPUT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_WASM_FUEL: u64 = 1_000_000;
+/// Maximum calldata/params blob handed to a contract (batch 53).
+pub const MAX_WASM_PARAMS_BYTES: usize = 64 * 1024;
+/// Maximum caller address length exposed via `nusa.caller_*`.
+pub const MAX_WASM_CALLER_BYTES: usize = 256;
 
 /// Per-contract host-storage caps (batch 16). Enforced on every
 /// `storage_set`, on snapshot restore, and before execution, so a
@@ -73,6 +77,12 @@ struct WasmStoreState {
     /// imports (typed ABI calldata, see `core::abi`; empty for
     /// legacy zero-parameter calls).
     input: Vec<u8>,
+    /// Verified signer address bytes for this execution, exposed
+    /// via `nusa.caller_len` / `nusa.caller_read` (batch 53).
+    /// Empty when the execution has no authenticated caller
+    /// (local/read-only routes) — contracts must treat empty as
+    /// unauthenticated, never as a privileged identity.
+    caller: Vec<u8>,
     /// Working copy of the executing contract's storage. Host
     /// imports mutate only this map; the caller commits it back
     /// solely after successful execution, so a trap / fuel
@@ -88,6 +98,12 @@ struct WasmStoreState {
 ///   input_read(ptr) -> i32 copies the blob into the exported
 ///                          "memory" at ptr; returns bytes written
 ///                          or -1 if out of bounds / no memory
+/// Caller identity (batch 53; the verified module-op signer,
+/// threaded by the host — never taken from calldata/body):
+///   caller_len() -> i32    byte length of the caller address
+///                          (0 = no authenticated caller)
+///   caller_read(ptr) -> i32 copies the address bytes; same
+///                          contract as input_read
 ///
 /// Per-contract key-value storage (batch 16; keys/values are raw
 /// bytes in the exported "memory", scoped to the executing
@@ -110,8 +126,8 @@ struct WasmStoreState {
 /// instantiation.
 fn contract_import_signature(name: &str) -> Option<(Vec<ValType>, Vec<ValType>)> {
     match name {
-        "input_len" => Some((vec![], vec![ValType::I32])),
-        "input_read" => Some((vec![ValType::I32], vec![ValType::I32])),
+        "input_len" | "caller_len" => Some((vec![], vec![ValType::I32])),
+        "input_read" | "caller_read" => Some((vec![ValType::I32], vec![ValType::I32])),
         "storage_len" | "storage_delete" => {
             Some((vec![ValType::I32, ValType::I32], vec![ValType::I32]))
         }
@@ -585,7 +601,44 @@ impl WasmVM {
         fuel_limit: u64,
         storage: ContractStorage,
     ) -> Result<(Vec<u8>, ContractStorage), String> {
+        Self::execute_code_with_storage_caller(
+            engine, contract_id, code, method, params, fuel_limit, storage, None,
+        )
+    }
+
+    /// [`Self::execute_code_with_storage`] with the verified
+    /// caller (module-op signer) exposed to the contract via
+    /// `nusa.caller_len` / `nusa.caller_read`. The caller must
+    /// come from host-side authentication, never from the request
+    /// body/calldata, or any caller could impersonate another.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_code_with_storage_caller(
+        engine: &Engine,
+        contract_id: &str,
+        code: &[u8],
+        method: &str,
+        params: Vec<u8>,
+        fuel_limit: u64,
+        storage: ContractStorage,
+        caller: Option<&str>,
+    ) -> Result<(Vec<u8>, ContractStorage), String> {
         validate_storage(&storage)?;
+        if params.len() > MAX_WASM_PARAMS_BYTES {
+            return Err(format!(
+                "WASM params exceed maximum size ({} > {} bytes)",
+                params.len(),
+                MAX_WASM_PARAMS_BYTES
+            ));
+        }
+        let caller_bytes = match caller.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(c) => {
+                if c.len() > MAX_WASM_CALLER_BYTES || c.chars().any(|ch| ch.is_control()) {
+                    return Err("invalid caller address for WASM execution".to_string());
+                }
+                c.as_bytes().to_vec()
+            }
+            None => Vec::new(),
+        };
         if code.len() > MAX_WASM_BYTECODE_BYTES {
             return Err(format!(
                 "WASM bytecode exceeds maximum size ({} > {} bytes)",
@@ -608,7 +661,7 @@ impl WasmVM {
         let total = storage_total(&storage);
         let mut store = Store::new(
             engine,
-            WasmStoreState { limits, input: params, storage, storage_total: total },
+            WasmStoreState { limits, input: params, caller: caller_bytes, storage, storage_total: total },
         );
         store.limiter(|state| &mut state.limits);
         store
@@ -634,6 +687,39 @@ impl WasmVM {
                         return -1;
                     }
                     let data = caller.data().input.clone();
+                    let Some(memory) =
+                        caller.get_export("memory").and_then(|e| e.into_memory())
+                    else {
+                        return -1;
+                    };
+                    let mem = memory.data_mut(&mut caller);
+                    let ptr = ptr as usize;
+                    if ptr.checked_add(data.len()).map_or(true, |end| end > mem.len()) {
+                        return -1;
+                    }
+                    mem[ptr..ptr + data.len()].copy_from_slice(&data);
+                    data.len().min(i32::MAX as usize) as i32
+                },
+            )
+            .map_err(define)?;
+        linker
+            .func_wrap(
+                "nusa",
+                "caller_len",
+                |caller: Caller<'_, WasmStoreState>| -> i32 {
+                    caller.data().caller.len().min(i32::MAX as usize) as i32
+                },
+            )
+            .map_err(define)?;
+        linker
+            .func_wrap(
+                "nusa",
+                "caller_read",
+                |mut caller: Caller<'_, WasmStoreState>, ptr: i32| -> i32 {
+                    if ptr < 0 {
+                        return -1;
+                    }
+                    let data = caller.data().caller.clone();
                     let Some(memory) =
                         caller.get_export("memory").and_then(|e| e.into_memory())
                     else {
@@ -779,13 +865,24 @@ impl WasmVM {
 
     /// Execute and commit storage writes on success only.
     pub fn execute(&mut self, contract_id: &str, method: &str, params: Vec<u8>) -> Result<Vec<u8>, String> {
+        self.execute_with_caller(contract_id, method, params, None)
+    }
+
+    /// [`Self::execute`] with a verified caller identity.
+    pub fn execute_with_caller(
+        &mut self,
+        contract_id: &str,
+        method: &str,
+        params: Vec<u8>,
+        caller: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
         let code = self
             .instances
             .get(contract_id)
             .cloned()
             .ok_or_else(|| "Contract not found".to_string())?;
         let storage = self.get_contract_storage(contract_id).unwrap_or_default();
-        let (bytes, updated) = Self::execute_code_with_storage(
+        let (bytes, updated) = Self::execute_code_with_storage_caller(
             &self.engine,
             contract_id,
             &code,
@@ -793,6 +890,7 @@ impl WasmVM {
             params,
             self.gas_limit,
             storage,
+            caller,
         )?;
         self.commit_storage(contract_id, updated)?;
         Ok(bytes)
@@ -1253,8 +1351,9 @@ pub fn bytecode_hash_commitment(code: &[u8]) -> Vec<u8> {
 
 /// Hand-assembled storage-contract modules for tests across the
 /// crate. Imports (function indices): 0 input_len, 1 input_read,
-/// 2 storage_len, 3 storage_get, 4 storage_set, 5 storage_delete;
-/// `run` is index 6, `() -> i32`. Memory: key "counter" at 0,
+/// 2 storage_len, 3 storage_get, 4 storage_set, 5 storage_delete,
+/// 6 caller_len, 7 caller_read; `run` is index 8, `() -> i32`.
+/// Memory: key "counter" at 0,
 /// value "abc" at 100, scratch/out at 200.
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -1317,13 +1416,15 @@ pub(crate) mod test_support {
             0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
             0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
         ]));
-        let imports: [(&str, u8); 6] = [
+        let imports: [(&str, u8); 8] = [
             ("input_len", 0),
             ("input_read", 1),
             ("storage_len", 2),
             ("storage_get", 3),
             ("storage_set", 4),
             ("storage_delete", 2),
+            ("caller_len", 0),
+            ("caller_read", 1),
         ];
         let mut imp = leb(imports.len());
         for (n, ty) in imports {
@@ -1338,7 +1439,7 @@ pub(crate) mod test_support {
         exports.extend(name("memory"));
         exports.extend([2, 0]);
         exports.extend(name("run"));
-        exports.extend([0, 6]);
+        exports.extend([0, 8]);
         wasm.extend(section(7, &exports));
         let mut func_body = vec![0]; // no locals
         func_body.extend_from_slice(body);
@@ -1399,6 +1500,22 @@ pub(crate) mod test_support {
         let mut b = Vec::new();
         for v in [0, 7] { b.extend(i32c(v)); }
         b.extend(call(5));
+        b
+    }
+
+    /// caller_len() -> len (0 when unauthenticated)
+    pub fn caller_len_body() -> Vec<u8> {
+        call(6).to_vec()
+    }
+
+    /// caller_read(out=200); return memory[200] (0 when empty)
+    pub fn caller_first_byte_body() -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(i32c(200));
+        b.extend(call(7));
+        b.push(0x1a); // drop
+        b.extend(i32c(200));
+        b.extend([0x2d, 0, 0]); // i32.load8_u
         b
     }
 
@@ -1480,6 +1597,37 @@ mod tests {
         assert_eq!(run_i32(&mut vm2, &cid, vec![]), 0, "absent now");
         vm2.load_contract(cid.clone(), storage_module(&len_body()), vec![]);
         assert_eq!(run_i32(&mut vm2, &cid, vec![]), -1);
+    }
+
+    #[test]
+    fn caller_imports_expose_threaded_signer_only() {
+        let mut vm = WasmVM::new(1_000_000);
+        let len_cid = vm.deploy_contract(storage_module(&caller_len_body()));
+        let byte_cid = vm.deploy_contract(storage_module(&caller_first_byte_body()));
+        // No authenticated caller: len 0, read writes nothing.
+        assert_eq!(run_i32(&mut vm, &len_cid, vec![]), 0);
+        assert_eq!(run_i32(&mut vm, &byte_cid, vec![]), 0);
+        // Threaded verified signer is visible to the contract.
+        let out = vm
+            .execute_with_caller(&len_cid, "run", vec![], Some("nusa1alice"))
+            .unwrap();
+        assert_eq!(out, b"ok:10");
+        let out = vm
+            .execute_with_caller(&byte_cid, "run", vec![], Some("nusa1alice"))
+            .unwrap();
+        assert_eq!(out, format!("ok:{}", b'n' as i32).as_bytes());
+        // Oversized/control-char caller rejected before execution.
+        assert!(vm
+            .execute_with_caller(&len_cid, "run", vec![], Some(&"a".repeat(257)))
+            .is_err());
+        assert!(vm
+            .execute_with_caller(&len_cid, "run", vec![], Some("a\nb"))
+            .is_err());
+        // Params cap.
+        assert!(vm
+            .execute(&len_cid, "run", vec![0u8; MAX_WASM_PARAMS_BYTES + 1])
+            .unwrap_err()
+            .contains("params exceed"));
     }
 
     #[test]

@@ -662,6 +662,7 @@ impl ContractEngine {
         method: &str,
         params: Vec<u8>,
         storage: ContractStorage,
+        caller: Option<String>,
     ) -> Result<(Vec<u8>, ContractStorage), ContractError> {
         // WASM execution is CPU-bound; keep it off the async workers
         // (same pattern as the /v1/wasm/execute route).
@@ -670,7 +671,7 @@ impl ContractEngine {
         let method_owned = method.to_string();
         let fuel = self.fuel_limit;
         tokio::task::spawn_blocking(move || {
-            WasmVM::execute_code_with_storage(
+            WasmVM::execute_code_with_storage_caller(
                 &engine,
                 &address_owned,
                 &code,
@@ -678,6 +679,7 @@ impl ContractEngine {
                 params,
                 fuel,
                 storage,
+                caller.as_deref(),
             )
         })
         .await
@@ -704,6 +706,19 @@ impl ContractEngine {
         method: &str,
         params: Vec<u8>,
     ) -> Result<Vec<u8>, ContractError> {
+        self.call_with_caller(address, method, params, None).await
+    }
+
+    /// [`Self::call`] with the verified signer threaded to the
+    /// contract as `nusa.caller_*` (batch 53). Host-authenticated
+    /// identity only; never a body/calldata-named address.
+    pub async fn call_with_caller(
+        &self,
+        address: &str,
+        method: &str,
+        params: Vec<u8>,
+        caller: Option<String>,
+    ) -> Result<Vec<u8>, ContractError> {
         let _exec_guard = self.exec_lock.lock().await;
         let (code, abi, storage) = self.lookup(address).await?;
 
@@ -725,7 +740,7 @@ impl ContractEngine {
                 }
             }
             let (bytes, updated) = self
-                .execute(address, code, &abi_method.name.clone(), params, storage)
+                .execute(address, code, &abi_method.name.clone(), params, storage, caller.clone())
                 .await?;
             self.commit_storage(address, updated).await?;
             return Ok(bytes);
@@ -750,7 +765,7 @@ impl ContractEngine {
             }
         }
 
-        let (bytes, updated) = self.execute(address, code, method, params, storage).await?;
+        let (bytes, updated) = self.execute(address, code, method, params, storage, caller).await?;
         self.commit_storage(address, updated).await?;
         Ok(bytes)
     }
@@ -768,6 +783,17 @@ impl ContractEngine {
         method: &str,
         args: Vec<AbiValue>,
     ) -> Result<Option<AbiValue>, ContractError> {
+        self.call_typed_with_caller(address, method, args, None).await
+    }
+
+    /// [`Self::call_typed`] with a verified caller identity.
+    pub async fn call_typed_with_caller(
+        &self,
+        address: &str,
+        method: &str,
+        args: Vec<AbiValue>,
+        caller: Option<String>,
+    ) -> Result<Option<AbiValue>, ContractError> {
         let _exec_guard = self.exec_lock.lock().await;
         let (code, abi, storage) = self.lookup(address).await?;
         let abi_method = abi
@@ -775,7 +801,7 @@ impl ContractEngine {
             .ok_or_else(|| ContractError::Abi(AbiError::UnknownMethod(method.to_string())))?
             .clone();
         let calldata = encode_call(&abi_method, &args)?;
-        let (raw, updated) = self.execute(address, code, method, calldata, storage).await?;
+        let (raw, updated) = self.execute(address, code, method, calldata, storage, caller).await?;
         // Decode first: a return blob that does not match the
         // declared type fails the call, so its writes roll back
         // with it instead of committing under an error.
@@ -793,6 +819,18 @@ impl ContractEngine {
         address: &str,
         method: &str,
         args: &[serde_json::Value],
+    ) -> Result<serde_json::Value, ContractError> {
+        self.call_typed_json_with_caller(address, method, args, None)
+            .await
+    }
+
+    /// [`Self::call_typed_json`] with a verified caller identity.
+    pub async fn call_typed_json_with_caller(
+        &self,
+        address: &str,
+        method: &str,
+        args: &[serde_json::Value],
+        caller: Option<String>,
     ) -> Result<serde_json::Value, ContractError> {
         let (_code, abi, _storage) = self.lookup(address).await?;
         let abi_method = abi
@@ -817,7 +855,7 @@ impl ContractEngine {
                 other => ContractError::Abi(other),
             })?);
         }
-        let result = self.call_typed(address, method, typed).await?;
+        let result = self.call_typed_with_caller(address, method, typed, caller).await?;
         Ok(result
             .map(|v| v.to_json())
             .unwrap_or(serde_json::Value::Null))
