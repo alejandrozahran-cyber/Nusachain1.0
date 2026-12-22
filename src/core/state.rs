@@ -139,8 +139,34 @@ pub const BLOCK_REWARD_UBI_PCT: u128 = 2;
 pub const TX_FEE_UBI_PCT: u128 = 30;
 pub const TX_FEE_BURN_PCT_DEFLATION: u128 = 50;
 pub const CONTRACT_DEPLOY_UBI_PCT: u128 = 1;
+/// Batch 72 — dynamic UBI (Founder direction 22 Dec 2026):
+/// the daily claim is an equal split of the pool across
+/// operator-verified claimants, capped at 5 NUSA. The amount
+/// is fixed at the first successful claim of each UTC day
+/// (`pool_balance / verified_count`, floored, capped) so every
+/// claimant that day receives exactly the same amount; more
+/// verified claimants => a smaller share, never new minting
+/// (claims debit the pool escrow only, cap 19M untouched).
+/// Below the 0.01 NUSA floor a claim is refused rather than
+/// paying dust. Operator-manual verification remains the
+/// default admission path (batch 23); a real provider
+/// (World ID/Gitcoin) is still a Founder decision.
 pub const UBI_CLAIM_AMOUNT: u128 = 5 * NUSA_UNIT;
+pub const UBI_MIN_CLAIM_AMOUNT: u128 = NUSA_UNIT / 100;
+pub const UBI_SCHEME: &str =
+    "dynamic-daily-equal-split-v1:cap-5-min-0.01-operator-verify";
 pub const UBI_COOLDOWN_SECS: i64 = 86_400;
+
+/// Equal-split daily UBI amount for a pool balance and a
+/// verified-claimant count. Pure and deterministic: every
+/// validator computing it from the same replicated state
+/// gets the same amount.
+pub fn ubi_daily_amount(pool_balance: u128, verified_count: usize) -> u128 {
+    if verified_count == 0 {
+        return 0;
+    }
+    (pool_balance / verified_count as u128).min(UBI_CLAIM_AMOUNT)
+}
 pub const TOKENOMICS_STATE_KEY: &str = "system:tokenomics";
 pub const UBI_STATE_KEY: &str = "system:ubi";
 /// `module_state` key for the local-only `/v1/wasm` host storage
@@ -579,6 +605,13 @@ pub struct UbiState {
     pub used_proof_ids: BTreeMap<String, String>,
     pub total_distributed: u128,
     pub total_claims: u64,
+    /// Batch 72 dynamic UBI: UTC day number
+    /// (`now_ts / 86_400`) the stored `daily_amount` was
+    /// fixed for, and how many claims paid that amount.
+    /// `None`/0 on legacy (pre-batch-72) state.
+    pub daily_epoch: Option<i64>,
+    pub daily_amount: u128,
+    pub daily_claims: u64,
 }
 
 impl UbiState {
@@ -612,6 +645,9 @@ impl UbiState {
             "used_proof_ids": proofs,
             "total_distributed": self.total_distributed.to_string(),
             "total_claims": self.total_claims,
+            "daily_epoch": self.daily_epoch,
+            "daily_amount": self.daily_amount.to_string(),
+            "daily_claims": self.daily_claims,
         })
     }
 
@@ -714,15 +750,28 @@ impl UbiState {
                 .ok_or_else(|| "invalid ubi field total_distributed".to_string())?,
         };
         let total_claims = opt_u64(v, "total_claims")?.unwrap_or(0);
+        let daily_epoch = opt_i64(v, "daily_epoch")?;
+        let daily_amount = match v.get("daily_amount") {
+            None => 0,
+            Some(x) => x
+                .as_str()
+                .and_then(|t| t.parse::<u128>().ok())
+                .ok_or_else(|| "invalid ubi field daily_amount".to_string())?,
+        };
+        let daily_claims = opt_u64(v, "daily_claims")?.unwrap_or(0);
         // Batch 69 UBI state invariants (tampered snapshot must
         // not mint verified identities, reuse proofs, or rewrite
         // claim history): every identity is a non-system account
         // with a known provider and a bounded proof id whose
         // proof key binds back to the same address; every used
-        // proof belongs to an existing identity; claim totals
-        // are internally exact (each claim pays the constant
-        // UBI_CLAIM_AMOUNT — changing that constant needs a
-        // state migration, documented here).
+        // proof belongs to an existing identity. Batch 72:
+        // claims pay a dynamic daily amount in
+        // [UBI_MIN_CLAIM_AMOUNT, UBI_CLAIM_AMOUNT], so a
+        // record's total must lie in
+        // [count*min, count*cap] (legacy fixed-5 history is
+        // inside that range); the stored daily amount itself
+        // is bounded by the cap and a day's claims cannot
+        // exceed the verified registry.
         let mut sum_claimed: u128 = 0;
         let mut sum_claims: u64 = 0;
         for (addr, rec) in &verified_identities {
@@ -742,10 +791,12 @@ impl UbiState {
                     proof_key, addr
                 ));
             }
-            if rec.total_claimed != (rec.claim_count as u128).saturating_mul(UBI_CLAIM_AMOUNT) {
+            let lo = (rec.claim_count as u128).saturating_mul(UBI_MIN_CLAIM_AMOUNT);
+            let hi = (rec.claim_count as u128).saturating_mul(UBI_CLAIM_AMOUNT);
+            if rec.total_claimed < lo || rec.total_claimed > hi {
                 return Err(format!(
-                    "ubi total_claimed {} != claim_count {} * claim amount for {}",
-                    rec.total_claimed, rec.claim_count, addr
+                    "ubi total_claimed {} outside [{}, {}] for {} claims by {}",
+                    rec.total_claimed, lo, hi, rec.claim_count, addr
                 ));
             }
             if rec.claim_count == 0 && rec.last_claim_ts.is_some() {
@@ -766,6 +817,13 @@ impl UbiState {
                 ));
             }
         }
+        if daily_amount > UBI_CLAIM_AMOUNT
+            || (daily_epoch.is_none() && (daily_amount != 0 || daily_claims != 0))
+            || (daily_epoch.is_some() && daily_amount < UBI_MIN_CLAIM_AMOUNT)
+            || daily_claims as usize > verified_identities.len()
+        {
+            return Err("invalid ubi daily amount/epoch/claims".to_string());
+        }
         if total_distributed != sum_claimed || total_claims != sum_claims {
             return Err(format!(
                 "ubi totals mismatch: distributed {}/{} claims {}/{}",
@@ -777,6 +835,9 @@ impl UbiState {
             used_proof_ids,
             total_distributed,
             total_claims,
+            daily_epoch,
+            daily_amount,
+            daily_claims,
         })
     }
 }
@@ -6087,16 +6148,37 @@ impl WorldState {
             }
         }
 
+        // Batch 72 dynamic daily equal split: the day's amount
+        // is fixed at the first successful claim of the UTC
+        // day from replicated state only (pool balance and
+        // verified count), so all claimants that day are paid
+        // identically and validators agree. More verified
+        // claimants => smaller share; the 5 NUSA cap and the
+        // 0.01 floor bound it. A refused (below-floor) day
+        // stores nothing, so a later pool top-up can still
+        // open the day.
         let pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
-        if pool_bal < UBI_CLAIM_AMOUNT {
+        let day = now_ts.div_euclid(UBI_COOLDOWN_SECS);
+        let verified_count = ubi.verified_identities.len();
+        let amount = if ubi.daily_epoch == Some(day) {
+            ubi.daily_amount
+        } else {
+            ubi_daily_amount(pool_bal, verified_count)
+        };
+        if amount < UBI_MIN_CLAIM_AMOUNT || pool_bal < amount {
             return Err(format!(
-                "Insufficient UBI pool balance: has {}, needs {}",
-                pool_bal, UBI_CLAIM_AMOUNT
+                "Insufficient UBI pool balance: has {}, daily amount {} for {} verified claimants (min {})",
+                pool_bal, amount, verified_count, UBI_MIN_CLAIM_AMOUNT
             ));
+        }
+        if ubi.daily_epoch != Some(day) {
+            ubi.daily_epoch = Some(day);
+            ubi.daily_amount = amount;
+            ubi.daily_claims = 0;
         }
 
         let tx_hash = self
-            .transfer_balance(UBI_POOL_ACCOUNT, addr, UBI_CLAIM_AMOUNT)
+            .transfer_balance(UBI_POOL_ACCOUNT, addr, amount)
             .await?;
 
         let (claim_count, total_user_claimed) = {
@@ -6106,20 +6188,25 @@ impl WorldState {
                 .ok_or_else(|| "verified identity missing".to_string())?;
             rec.last_claim_ts = Some(now_ts);
             rec.last_claim_height = Some(height);
-            rec.total_claimed = rec.total_claimed.saturating_add(UBI_CLAIM_AMOUNT);
+            rec.total_claimed = rec.total_claimed.saturating_add(amount);
             rec.claim_count = rec.claim_count.saturating_add(1);
             (rec.claim_count, rec.total_claimed)
         };
-        ubi.total_distributed = ubi.total_distributed.saturating_add(UBI_CLAIM_AMOUNT);
+        ubi.total_distributed = ubi.total_distributed.saturating_add(amount);
         ubi.total_claims = ubi.total_claims.saturating_add(1);
+        ubi.daily_claims = ubi.daily_claims.saturating_add(1);
         self.save_ubi_state(&ubi).await?;
 
-        let remaining_pool = pool_bal.saturating_sub(UBI_CLAIM_AMOUNT);
+        let remaining_pool = pool_bal.saturating_sub(amount);
         Ok(serde_json::json!({
             "success": true,
             "address": addr,
-            "amount": UBI_CLAIM_AMOUNT.to_string(),
-            "amount_nusa": (UBI_CLAIM_AMOUNT as f64) / (NUSA_UNIT as f64),
+            "amount": amount.to_string(),
+            "amount_nusa": (amount as f64) / (NUSA_UNIT as f64),
+            "daily_amount": amount.to_string(),
+            "daily_epoch": day,
+            "verified_accounts": verified_count,
+            "ubi_scheme": UBI_SCHEME,
             "claim_count": claim_count,
             "claim_streak": claim_count,
             "user_total_claimed": total_user_claimed.to_string(),
@@ -6135,21 +6222,30 @@ impl WorldState {
         let ubi = self.load_ubi_state().await?;
         let tok = self.load_tokenomics_state().await?;
         let pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
+        let est_daily = ubi_daily_amount(pool_bal, ubi.verified_identities.len());
+        let can_fund_claims = if est_daily == 0 { 0 } else { pool_bal / est_daily };
         Ok(serde_json::json!({
             "pool_account": UBI_POOL_ACCOUNT,
             "pool_balance": pool_bal.to_string(),
             "pool_balance_nusa": (pool_bal as f64) / (NUSA_UNIT as f64),
             "pool_remaining": pool_bal.to_string(),
             "pool_remaining_nusa": (pool_bal as f64) / (NUSA_UNIT as f64),
-            "daily_claim_amount": UBI_CLAIM_AMOUNT.to_string(),
-            "daily_claim_amount_nusa": (UBI_CLAIM_AMOUNT as f64) / (NUSA_UNIT as f64),
+            "daily_claim_amount": ubi.daily_amount.to_string(),
+            "daily_claim_amount_nusa": (ubi.daily_amount as f64) / (NUSA_UNIT as f64),
+            "daily_epoch": ubi.daily_epoch,
+            "daily_claims": ubi.daily_claims,
+            "estimated_next_daily_amount": est_daily.to_string(),
+            "claim_cap": UBI_CLAIM_AMOUNT.to_string(),
+            "claim_cap_nusa": (UBI_CLAIM_AMOUNT as f64) / (NUSA_UNIT as f64),
+            "min_claim_amount": UBI_MIN_CLAIM_AMOUNT.to_string(),
+            "ubi_scheme": UBI_SCHEME,
             "cooldown_secs": UBI_COOLDOWN_SECS,
             "verified_accounts": ubi.verified_identities.len(),
             "total_claims": ubi.total_claims,
             "total_distributed": ubi.total_distributed.to_string(),
             "total_distributed_nusa": (ubi.total_distributed as f64) / (NUSA_UNIT as f64),
             "total_ubi_funded": tok.total_ubi_funded.to_string(),
-            "can_fund_claims": pool_bal / UBI_CLAIM_AMOUNT,
+            "can_fund_claims": can_fund_claims,
         }))
     }
 
@@ -6170,7 +6266,15 @@ impl WorldState {
                 "last_claim_height": rec.last_claim_height,
                 "next_claim_ts": next_ts,
                 "cooldown_remaining_secs": cooldown_remaining,
-                "eligible_now": cooldown_remaining == 0 && pool_bal >= UBI_CLAIM_AMOUNT,
+                "eligible_now": cooldown_remaining == 0 && {
+                    let day = now_ts.div_euclid(UBI_COOLDOWN_SECS);
+                    let amt = if ubi.daily_epoch == Some(day) {
+                        ubi.daily_amount
+                    } else {
+                        ubi_daily_amount(pool_bal, ubi.verified_identities.len())
+                    };
+                    amt >= UBI_MIN_CLAIM_AMOUNT && pool_bal >= amt
+                },
             }))
         } else {
             Ok(serde_json::json!({
@@ -12552,9 +12656,12 @@ mod phase6_state_tests {
         let mut bad = good.clone();
         bad["used_proof_ids"]["registry:op-002"] = serde_json::json!("nusa1mallory");
         assert!(UbiState::from_json(&bad).is_err());
-        // Claim history rewritten (count vs amount).
+        // Claim history rewritten beyond the dynamic range
+        // (batch 72: total must lie in [count*min, count*cap]).
         let mut bad = good.clone();
-        bad["verified_identities"]["nusa1alice"]["claim_count"] = serde_json::json!(3);
+        bad["verified_identities"]["nusa1alice"]["total_claimed"] =
+            serde_json::json!((UBI_CLAIM_AMOUNT * 3).to_string());
+        bad["total_distributed"] = serde_json::json!((UBI_CLAIM_AMOUNT * 3).to_string());
         assert!(UbiState::from_json(&bad).is_err());
         // Totals rewritten.
         let mut bad = good.clone();
@@ -12617,6 +12724,63 @@ mod phase6_state_tests {
             .unwrap();
         assert_eq!(res["amount"], serde_json::json!((5 * NUSA_UNIT).to_string()));
         assert_eq!(state.get_balance("nusa1sybil").await, Some(5 * NUSA_UNIT));
+    }
+
+    /// Batch 72: dynamic UBI equal split — more verified
+    /// claimants means a smaller (but equal that day) share,
+    /// capped at 5, floored at 0.01, pool escrow only.
+    #[tokio::test]
+    async fn batch72_ubi_dynamic_daily_equal_split() {
+        // Pure split math.
+        assert_eq!(ubi_daily_amount(720 * NUSA_UNIT, 144), 5 * NUSA_UNIT);
+        assert_eq!(ubi_daily_amount(720 * NUSA_UNIT, 720), NUSA_UNIT);
+        assert_eq!(ubi_daily_amount(720 * NUSA_UNIT, 1000), 72 * NUSA_UNIT / 100);
+        assert_eq!(ubi_daily_amount(10_000 * NUSA_UNIT, 10), UBI_CLAIM_AMOUNT);
+        assert_eq!(ubi_daily_amount(100, 0), 0);
+
+        let state = WorldState::new_in_memory();
+        state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
+        // 4 verified claimants, pool 8 NUSA => 2 each that day.
+        for (addr, proof) in [
+            ("nusa1a", "op-a"), ("nusa1b", "op-b"),
+            ("nusa1c", "op-c"), ("nusa1d", "op-d"),
+        ] {
+            state.ubi_verify_identity(addr, "registry", proof, 1_700_000_000).await.unwrap();
+        }
+        state.add_balance(UBI_POOL_ACCOUNT, 8 * NUSA_UNIT).await.unwrap();
+        let day0 = 1_700_006_400; // exact UTC day boundary
+        for addr in ["nusa1a", "nusa1b", "nusa1c"] {
+            let res = state.ubi_claim(addr, None, None, day0 + 60, 1).await.unwrap();
+            assert_eq!(res["amount"], serde_json::json!((2 * NUSA_UNIT).to_string()));
+        }
+        // Pool top-up mid-day does not change today's amount.
+        state.add_balance(UBI_POOL_ACCOUNT, 100 * NUSA_UNIT).await.unwrap();
+        let res = state.ubi_claim("nusa1d", None, None, day0 + 120, 2).await.unwrap();
+        assert_eq!(res["amount"], serde_json::json!((2 * NUSA_UNIT).to_string()));
+        // Next day recomputes: pool 100, 4 verified => cap 5.
+        let res = state
+            .ubi_claim("nusa1a", None, None, day0 + UBI_COOLDOWN_SECS + 60, 3)
+            .await
+            .unwrap();
+        assert_eq!(res["amount"], serde_json::json!((5 * NUSA_UNIT).to_string()));
+        // Persisted daily state round-trips and validates.
+        let ubi = state.load_ubi_state().await.unwrap();
+        assert_eq!(ubi.daily_amount, 5 * NUSA_UNIT);
+        assert!(UbiState::from_json(&ubi.to_json()).is_ok());
+
+        // Below-floor day refused, nothing stored/paid.
+        let poor = WorldState::new_in_memory();
+        poor.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
+        for i in 0..200 {
+            poor.ubi_verify_identity(
+                &format!("nusa1u{}", i), "registry",
+                &format!("op-{}", i), 1_700_000_000,
+            ).await.unwrap();
+        }
+        poor.add_balance(UBI_POOL_ACCOUNT, NUSA_UNIT).await.unwrap();
+        assert!(poor.ubi_claim("nusa1u0", None, None, day0, 1).await.is_err());
+        assert_eq!(poor.get_balance(UBI_POOL_ACCOUNT).await, Some(NUSA_UNIT));
+        assert_eq!(poor.load_ubi_state().await.unwrap().daily_epoch, None);
     }
 
     /// Batch 23: a deploy fee refunded after a failed deploy

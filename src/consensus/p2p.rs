@@ -665,6 +665,13 @@ impl ConsensusConfig {
             "ubi_require_operator_verify={}\n",
             ubi_require_operator_verify
         ));
+        // Batch 72: dynamic UBI scheme bound into the hash; a
+        // pre-72 node (fixed 5 NUSA claim) is rejected at
+        // handshake instead of paying a different amount.
+        material.push_str(&format!(
+            "ubi_scheme={}\n",
+            crate::core::state::UBI_SCHEME
+        ));
         material.push_str(&format!(
             "oracle_min_submitters={}\n",
             oracle_min_submitters

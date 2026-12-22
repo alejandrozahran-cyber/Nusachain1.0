@@ -6,8 +6,13 @@
 //! existing executor. Native base units (1 NUSA = 10^12) are scaled
 //! by 10^6 into the wei representation EVM wallets display with 18
 //! decimals (1 NUSA = 10^18 wei-equivalent), so the NUSA amount a
-//! wallet shows is the NUSA amount on chain. There is no EVM:
-//! eth_call and contract interactions return an honest error.
+//! wallet shows is the NUSA amount on chain. EVM compatibility
+//! is the direction (Founder correction 22 Dec 2026, batch 72):
+//! a stage-1 bytecode interpreter core lives in `vm::evm`
+//! (tested, not yet wired into consensus/state), the WASM VM
+//! keeps running alongside, and until the integration stage
+//! lands eth_call / contract interactions return an honest
+//! error instead of pretending to execute.
 
 use serde_json::{json, Value};
 
@@ -220,7 +225,7 @@ pub fn rpc_error(code: i64, message: impl Into<String>) -> Value {
 pub fn no_evm_error() -> Value {
     rpc_error(
         -32000,
-        "NusaChain has no EVM: eth_call / contract interactions are not supported, native NUSA transfers only",
+        "EVM stage-1 core exists (vm::evm) but is not yet wired to eth_call / contract execution; native NUSA transfers only for now",
     )
 }
 

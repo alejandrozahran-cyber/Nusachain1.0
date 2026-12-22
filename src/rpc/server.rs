@@ -780,7 +780,7 @@ impl RpcServer {
                         _ => {
                             return err(
                                 -32000,
-                                "Contract deployment is not supported: NusaChain has no EVM"
+                                "Contract deployment not yet wired: EVM stage-1 core exists (batch 72), integration pending"
                                     .to_string(),
                             )
                         }
@@ -7039,7 +7039,7 @@ mod eth_wallet_tests {
         assert_eq!(resp.result, json!("0x5208"));
         // Honest no-EVM error.
         let resp = rpc(&server, &state, "eth_call", json!([{"to": sender_eth, "data": "0x1234"}, "latest"])).await;
-        assert!(resp.error.unwrap()["message"].as_str().unwrap().contains("no EVM"));
+        assert!(resp.error.unwrap()["message"].as_str().unwrap().contains("not yet wired"));
 
         // Send 0.5 NUSA via EIP-1559 raw tx.
         let (tx, raw) = signed_raw(2, 0, 500_000_000_000);

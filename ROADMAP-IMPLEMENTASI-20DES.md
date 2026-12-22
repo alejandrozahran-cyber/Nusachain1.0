@@ -68,7 +68,7 @@ tidak boleh diputuskan sepihak.
 
 | # | Item | Sudah ada | Yang kurang | Ukuran | Butuh Zahran |
 |---|---|---|---|---|---|
-| 3.1 | EVM/Solidity (atau Move/Multi-VM) | `eth_*` transfer native saja; `eth_call` error no-EVM jujur | VM kontrak nyata = proyek arsitektur besar; alternatif resmi: nyatakan WASM-only | L | Keputusan strategis: EVM dibangun atau WASM-only dinyatakan resmi |
+| 3.1 | EVM/Solidity (atau Move/Multi-VM) | `eth_*` transfer native saja; `eth_call` error no-EVM jujur | VM kontrak nyata = proyek arsitektur besar; **KEPUTUSAN FOUNDER 22 Des (batch 72): EVM** — fondasi interpreter tahap 1 landed (`src/vm/evm.rs`, teruji, belum wired konsensus/eth_call); WASM tetap jalan; tahap integrasi: storage kontrak tereplikasi, CREATE/CALL, gas parity, precompiles | L | DIPUTUSKAN Founder 22 Des: EVM dibangun bertahap |
 | 3.2 | PQ di konsensus | Ed25519 vote/proposal/handshake; PQ di tx/modul | Dilithium2 (atau skema lain) di vote/proposal/handshake + ukuran pesan | L | Pilihan skema + toleransi overhead |
 | 3.3 | BLS aggregation konsensus | Batch 24: klaim KZG DICABUT — commitment bytecode WASM sekarang hash BLAKE3, crate `ark-*`/gnark KZG (setup seed publik/tau dikenal) dihapus; BLS aggregation tetap belum ada | BLS nyata + setup terpercaya bila memang dibutuhkan | L | Keputusan bangun vs tetap tanpa BLS |
 | 3.4 | Light client Ethereum trustless | Committee-attested checkpoint | Verifikasi konsensus Ethereum/Merkle-Patricia/BLS sync committee | L | — (tetap committee-attested sampai ini ada; jangan diklaim trustless) |
@@ -102,7 +102,7 @@ tidak boleh diputuskan sepihak.
 4. Provider verifikasi UBI + kredensial, atau operator-verify default (2.4).
 5. Arah bridge: withdraw/vault dibangun atau deposit-only resmi (2.6).
 6. GameFi achievement: pembuat, kriteria unlock, sumber reward (2.17).
-7. EVM dibangun atau WASM-only resmi (3.1); BLS/sharding/IPFS/IBC (3.3/3.7).
+7. EVM DIPUTUSKAN Founder 22 Des, tahap 1 batch 72 (3.1); BLS/sharding/IPFS/IBC (3.3/3.7).
 8. Server/domain/operator untuk testnet publik (3.5) dan budget audit
    eksternal (3.8).
 

@@ -5,7 +5,7 @@
 //! empty `data` and an empty access list. Anything that would need
 //! an EVM (contract call data, contract deployment, access lists,
 //! other tx types) is rejected with a clear error — NusaChain has
-//! no EVM and this adapter does not pretend otherwise.
+//! EVM stage-1 core exists (vm::evm, batch 72) but is not yet wired to contract execution, and this adapter does not pretend otherwise.
 
 use super::nusa_tx::{
     NusaTxV1, VERSION_SECP256K1, WALLET_FIXED_FEE_NATIVE, WEI_PER_NATIVE_BASE_UNIT,
@@ -203,7 +203,7 @@ impl RlpItem {
 fn transfer_to(item: &RlpItem) -> Result<[u8; 20], String> {
     let bytes = item.as_bytes("to")?;
     if bytes.is_empty() {
-        return Err("Contract deployment is not supported: NusaChain has no EVM".to_string());
+        return Err("Contract deployment not yet wired: EVM stage-1 core exists (batch 72), integration pending".to_string());
     }
     if bytes.len() != 20 {
         return Err("Invalid to address length".to_string());
@@ -216,7 +216,7 @@ fn transfer_to(item: &RlpItem) -> Result<[u8; 20], String> {
 fn reject_call_data(item: &RlpItem) -> Result<(), String> {
     if !item.as_bytes("data")?.is_empty() {
         return Err(
-            "Contract call data is not supported: NusaChain has no EVM, transfers only".to_string(),
+            "Contract call data not yet wired: EVM stage-1 core exists (batch 72), transfers only for now".to_string(),
         );
     }
     Ok(())
@@ -315,7 +315,7 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
             reject_call_data(&fields[7])?;
             if !fields[8].as_list("accessList")?.is_empty() {
                 return Err(
-                    "Access lists are not supported: NusaChain has no EVM, transfers only"
+                    "Access lists not yet supported: EVM integration pending (batch 72 stage-1 core), transfers only for now"
                         .to_string(),
                 );
             }
@@ -550,7 +550,7 @@ mod tests {
         ]);
         assert!(decode_eth_transfer(&raw, MAINNET_CHAIN_ID)
             .unwrap_err()
-            .contains("no EVM"));
+            .contains("not yet wired"));
         // Legacy deployment (empty to).
         let raw = rlp_list(&[
             rlp_int(0),

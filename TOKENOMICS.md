@@ -1,6 +1,6 @@
 # 💰 NUSA CHAIN - TOKENOMICS
 
-> **Status note (22 Dec 2026, batch 66):** Allocation is **LOCKED by Founder Zahran**: cap **19,000,000 NUSA** = dev fund **2,000,000** + Founder **1,000,000** + public emission **16,000,000**, enforced in code (`MAX_SUPPLY`, gate-4 `total_minted <= MAX_SUPPLY` on every native mint path: genesis buckets, BFT validator block reward — the ONLY production emission path — and the dev-only faucet, forced off in production/mainnet/testnet). Genesis buckets sit in `system:dev-fund` / `system:founder-vesting`, counted in `total_minted` from genesis, and vest with a **6-month cliff + 24 monthly releases** (fully vested month 30); releases happen only via multisig co-signed `POST /vesting/release` module ops. **No personal address is hardcoded**: signer sets/thresholds/Founder payout address come from env (`NUSA_DEV_FUND_MULTISIG_SIGNERS`, `NUSA_DEV_FUND_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_MULTISIG_SIGNERS`, `NUSA_FOUNDER_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_ADDRESS`; 3-of-5 recommended, production threshold floor 2) and production boot **fails closed** until configured; Founder releases can only pay `NUSA_FOUNDER_ADDRESS`. Extra `GENESIS_ALLOCATIONS` are refused in production (no fourth bucket). UBI provider remains pending Founder decision (operator verification required by default, batch 23). **Batch 71 (22 Dec 2026): PoW miner DISABLED fail-closed by Founder decision — BFT validators only; `MINING_MODE`/`MINING_POOL_ENABLED` refuse startup in every environment. Emission retuned (option A): reward 5 NUSA, halving every 1,600,000 blocks, canonical block time 12s (production floor 12s). Era 0 emits 8,000,000; the geometric schedule totals EXACTLY 16,000,000 (base-unit exact, see Block Rewards), so the cap never truncates a scheduled reward; meaningful emission is ~99.2% done after era 6 (~4.3 years @12s), with a dust tail to height 100,800,000.** 5 NUSA/day UBI remains deficit-bound beyond ~144 claimants/day in era 0 (see Economic Sustainability). See `README.md` for current state.
+> **Status note (22 Dec 2026, batch 66):** Allocation is **LOCKED by Founder Zahran**: cap **19,000,000 NUSA** = dev fund **2,000,000** + Founder **1,000,000** + public emission **16,000,000**, enforced in code (`MAX_SUPPLY`, gate-4 `total_minted <= MAX_SUPPLY` on every native mint path: genesis buckets, BFT validator block reward — the ONLY production emission path — and the dev-only faucet, forced off in production/mainnet/testnet). Genesis buckets sit in `system:dev-fund` / `system:founder-vesting`, counted in `total_minted` from genesis, and vest with a **6-month cliff + 24 monthly releases** (fully vested month 30); releases happen only via multisig co-signed `POST /vesting/release` module ops. **No personal address is hardcoded**: signer sets/thresholds/Founder payout address come from env (`NUSA_DEV_FUND_MULTISIG_SIGNERS`, `NUSA_DEV_FUND_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_MULTISIG_SIGNERS`, `NUSA_FOUNDER_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_ADDRESS`; 3-of-5 recommended, production threshold floor 2) and production boot **fails closed** until configured; Founder releases can only pay `NUSA_FOUNDER_ADDRESS`. Extra `GENESIS_ALLOCATIONS` are refused in production (no fourth bucket). UBI provider remains pending Founder decision (operator verification required by default, batch 23). **Batch 71 (22 Dec 2026): PoW miner DISABLED fail-closed by Founder decision — BFT validators only; `MINING_MODE`/`MINING_POOL_ENABLED` refuse startup in every environment. Emission retuned (option A): reward 5 NUSA, halving every 1,600,000 blocks, canonical block time 12s (production floor 12s). Era 0 emits 8,000,000; the geometric schedule totals EXACTLY 16,000,000 (base-unit exact, see Block Rewards), so the cap never truncates a scheduled reward; meaningful emission is ~99.2% done after era 6 (~4.3 years @12s), with a dust tail to height 100,800,000.** **Batch 72: UBI is a dynamic equal daily split (cap 5, floor 0.01, operator-verified claimants; scheme bound into config hash). Min validator stake default 1,000 NUSA recorded (production floor, batch 22). EVM compatibility is the direction (batch 72 stage-1 core, not yet wired; WASM keeps running).** See `README.md` for current state.
 
 ## 📊 Token Supply Overview
 
@@ -18,7 +18,7 @@
   - 2% of all BFT block rewards
   - 30% of transaction fees
   - Smart contract deployment fees (1%)
-- **UBI Distribution:** 5 NUSA/verified person/day
+- **UBI Distribution (batch 72, dynamic):** equal daily split of the pool across operator-verified claimants, capped at 5 NUSA/person/day, floor 0.01 — more claimants, smaller share
 - **Verification:** WorldID or Gitcoin Passport (**planned, not integrated yet**, provider decision pending — currently operator verification required by default, batch 23)
 
 ---
@@ -50,8 +50,8 @@
 4. **Future:** Staking yields, DeFi protocol revenue
 
 #### Distribution (Expense from UBI Pool)
-- **Amount:** 5 NUSA per verified person per day
-- **Verification:** WorldID or Gitcoin Passport (**planned, not integrated yet**)
+- **Amount (batch 72):** dynamic — fixed at the first claim of each UTC day as `min(5, pool_balance / verified_count)` NUSA, identical for every claimant that day, refused below 0.01 NUSA. Era-0 pool income 720/day therefore pays 5 each to 144 verified, 1 each to 720, 0.72 each to 1,000. Claims debit the pool escrow only; no minting, cap untouched.
+- **Verification:** operator-manual registry by default (batch 23); WorldID or Gitcoin Passport (**planned, not integrated yet — provider remains a Founder decision**)
 - **Frequency:** Daily claims
 - **Limit:** One claim per 24 hours
 - **Sybil Protection:** Planned biometric verification (not integrated); today operator verification is required by default (batch 23) and an invented `proof_id` cannot self-verify
@@ -101,9 +101,12 @@ UBI is a small, time-limited distribution (hundreds of people,
 funded mainly during emission), not a perpetual mass UBI.**
 Sustainable claimant count = (daily pool income) / 5, and any
 launch plan must state which lever (claim amount, claimant cap,
-fee income, external funding) closes the gap. UBI amount/provider
-remain pending Zahran decisions; claims also fail closed when
-the pool cannot pay (never overdrawn).
+fee income, external funding) closes the gap. Batch 72 made the amount dynamic (equal split, cap 5, floor
+0.01), so the deficit now shows up as a smaller share rather
+than refused claims; the lifetime bound above is unchanged.
+UBI provider remains a pending Founder decision; claims also
+fail closed when the pool cannot pay the day's amount (never
+overdrawn).
 
 ---
 
