@@ -10,12 +10,15 @@
 // Safe by default: DRY_RUN=true unless explicitly set DRY_RUN=false.
 
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   DEFAULT_CHAIN_ID,
   keypairFromSeed,
   signBytes,
   signedModuleHeaders,
+  parseChainId,
 } from "../wallet-app/lib.mjs";
 
 const MAX_CHECKPOINT_AGE_BLOCKS = 1024;
@@ -247,6 +250,7 @@ export function parseEvmDepositLog(log, contractToAsset, sourceChain = "Ethereum
 
   return {
     blockNumber,
+    logIndex,
     event: {
       event_id: `${txHash}:${logIndex}`,
       recipient,
@@ -276,21 +280,37 @@ export function buildDepositPayload({
   committeeKeypairs,
   claimCoSigners,
   operatorAddress,
+  // Batch 51: full unsigned header chain checkpoint+1..eventHeight.
+  // The Rust verifier requires continuity from the trusted
+  // checkpoint, so a lone header at the event height only verifies
+  // when the event sits exactly at checkpoint+1.
+  headers: headerChain,
 }) {
   const event = blockEvents[eventIndex];
   if (!event) throw new Error("eventIndex out of bounds");
-  const header = {
+  const unsignedHeaders = headerChain ?? [{
     height: blockHeight,
     prev_hash: checkpointPrevHash,
     events_root: externalEventsRoot(externalChainId, blockEvents),
     timestamp: blockTimestamp,
     state_root: stateRoot,
     receipts_root: receiptsRoot,
-    signatures: [],
-  };
-  header.signatures = committeeKeypairs.map((kp) =>
-    signExternalHeader(externalChainId, header, kp),
-  );
+  }];
+  if (unsignedHeaders.length === 0 ||
+      unsignedHeaders[unsignedHeaders.length - 1].height !== blockHeight) {
+    throw new Error("header chain must end at the event block height");
+  }
+  for (let i = 1; i < unsignedHeaders.length; i++) {
+    if (unsignedHeaders[i].height !== unsignedHeaders[i - 1].height + 1 ||
+        unsignedHeaders[i].prev_hash !==
+          externalHeaderHash(externalChainId, unsignedHeaders[i - 1])) {
+      throw new Error(`header chain discontinuity at height ${unsignedHeaders[i].height}`);
+    }
+  }
+  const headers = unsignedHeaders.map((h) => ({
+    ...h,
+    signatures: committeeKeypairs.map((kp) => signExternalHeader(externalChainId, h, kp)),
+  }));
   const merkleProof = externalMerkleProof(externalChainId, blockEvents, eventIndex);
   const claimId = `${externalChainId}:${event.event_id}`;
   const sourceField = `${event.source_chain}#${event.asset}`;
@@ -315,7 +335,7 @@ export function buildDepositPayload({
     source_chain: event.source_chain,
     signatures,
     light_client: {
-      headers: [header],
+      headers,
       event,
       merkle_proof: merkleProof,
       event_height: blockHeight,
@@ -323,25 +343,172 @@ export function buildDepositPayload({
   };
 }
 
-async function evmJsonRpc(rpcUrl, method, params = []) {
-  const resp = await fetch(rpcUrl, {
+const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
+const DEFAULT_SCAN_WINDOW = 256;
+
+/** Env integer with hard bounds (batch 51): garbage or out-of-range
+ * values are a startup error, never NaN silently disabling the
+ * confirmation lag / poll loop. */
+export function parseEnvInt(name, raw, fallback, min, max) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const t = String(raw).trim();
+  if (!/^-?\d+$/.test(t)) throw new Error(`${name} must be an integer, got: ${raw}`);
+  const n = Number(t);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new Error(`${name} must be in [${min}, ${max}], got: ${raw}`);
+  }
+  return n;
+}
+
+async function fetchWithTimeout(url, init, timeoutMs) {
+  return fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+}
+
+async function evmJsonRpc(rpcUrl, method, params = [], timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
+  const resp = await fetchWithTimeout(rpcUrl, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
+  }, timeoutMs);
   if (!resp.ok) throw new Error(`EVM RPC HTTP ${resp.status}`);
   const body = await resp.json();
   if (body.error) throw new Error(`EVM RPC error: ${JSON.stringify(body.error)}`);
   return body.result;
 }
 
+// ---------------------------------------------------------- state (batch 51)
+//
+// Restart safety: nextBlock / last header / header cache / seen
+// event ids / nonce persist atomically (tmp + fsync + rename)
+// after every completed height and every submitted event, so a
+// restart resumes instead of rescanning from EVM_START_BLOCK and
+// resubmitting deposits the node already processed. Dry-run never
+// writes state (a previewed deposit must not be marked seen).
+
+export function createRelayerState(cfg) {
+  return {
+    externalChainId: cfg.externalChainId,
+    checkpointHeight: cfg.checkpointHeight,
+    checkpointHash: cfg.checkpointHash,
+    nextBlock: cfg.startBlock,
+    lastHeaderHeight: cfg.startBlock - 1,
+    lastHeaderHash: cfg.startBlock === cfg.checkpointHeight + 1
+      ? cfg.checkpointHash : null,
+    headers: new Map(),
+    seenEventIds: new Set(),
+    nonce: Math.floor(Date.now() / 1000) * 1000,
+  };
+}
+
+export function serializeRelayerState(state) {
+  return JSON.stringify({
+    version: 1,
+    externalChainId: state.externalChainId,
+    checkpointHeight: state.checkpointHeight,
+    checkpointHash: state.checkpointHash,
+    nextBlock: state.nextBlock,
+    lastHeaderHeight: state.lastHeaderHeight,
+    lastHeaderHash: state.lastHeaderHash,
+    headers: [...state.headers.values()].sort((a, b) => a.height - b.height),
+    seenEventIds: [...state.seenEventIds],
+    nonce: state.nonce,
+  });
+}
+
+export function deserializeRelayerState(raw, cfg) {
+  const data = typeof raw === "string" ? JSON.parse(raw) : raw;
+  if (!data || data.version !== 1) throw new Error("relayer state: unsupported version");
+  if (data.externalChainId !== cfg.externalChainId) {
+    throw new Error(
+      `relayer state is for external chain ${data.externalChainId}, config is ${cfg.externalChainId}; refusing to resume`);
+  }
+  const state = createRelayerState(cfg);
+  state.nextBlock = data.nextBlock;
+  state.lastHeaderHeight = data.lastHeaderHeight;
+  state.lastHeaderHash = data.lastHeaderHash;
+  state.headers = new Map((data.headers || []).map((h) => [h.height, h]));
+  state.seenEventIds = new Set(data.seenEventIds || []);
+  state.nonce = data.nonce;
+  if (!Number.isSafeInteger(state.nextBlock) || state.nextBlock < 1 ||
+      state.lastHeaderHeight !== state.nextBlock - 1 ||
+      !Number.isSafeInteger(state.nonce) || state.nonce < 0) {
+    throw new Error("relayer state: inconsistent nextBlock/lastHeaderHeight/nonce");
+  }
+  // Checkpoint rotation: the operator may advance the trusted
+  // checkpoint to a height this relayer already built, provided
+  // the configured hash matches our computed header hash there.
+  if (cfg.checkpointHeight !== data.checkpointHeight ||
+      cfg.checkpointHash !== data.checkpointHash) {
+    const at = state.headers.get(cfg.checkpointHeight);
+    const computed = cfg.checkpointHeight === data.checkpointHeight
+      ? data.checkpointHash
+      : at ? externalHeaderHash(cfg.externalChainId, at) : null;
+    if (cfg.checkpointHeight < data.checkpointHeight || computed !== cfg.checkpointHash) {
+      throw new Error(
+        "relayer state checkpoint does not match config and is not a verifiable rotation; refusing to resume");
+    }
+    for (const h of [...state.headers.keys()]) {
+      if (h <= cfg.checkpointHeight) state.headers.delete(h);
+    }
+    state.checkpointHeight = cfg.checkpointHeight;
+    state.checkpointHash = cfg.checkpointHash;
+  }
+  return state;
+}
+
+export function saveRelayerState(statePath, state) {
+  const tmp = `${statePath}.tmp-${process.pid}`;
+  const fd = fs.openSync(tmp, "w", 0o600);
+  try {
+    fs.writeSync(fd, serializeRelayerState(state) + "\n");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, statePath);
+  try {
+    const dirFd = fs.openSync(path.dirname(path.resolve(statePath)), "r");
+    try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+  } catch { /* directory fsync is best-effort */ }
+}
+
+export function loadRelayerState(statePath, cfg) {
+  if (!statePath || !fs.existsSync(statePath)) return createRelayerState(cfg);
+  return deserializeRelayerState(fs.readFileSync(statePath, "utf8"), cfg);
+}
+
+function persist(cfg, state) {
+  if (cfg.dryRun || !cfg.statePath) return;
+  saveRelayerState(cfg.statePath, state);
+}
+
 export async function pollOnce(cfg, state) {
-  const tipHex = await evmJsonRpc(cfg.evmRpcUrl, "eth_blockNumber");
+  const timeoutMs = cfg.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  if (state.nextBlock <= cfg.checkpointHeight) {
+    throw new Error(
+      `nextBlock ${state.nextBlock} is at/below checkpoint height ${cfg.checkpointHeight}; ` +
+      `set EVM_START_BLOCK=${cfg.checkpointHeight + 1} (events at/below the checkpoint cannot be proven)`);
+  }
+  if (state.lastHeaderHeight !== state.nextBlock - 1 || !state.lastHeaderHash) {
+    throw new Error(
+      "relayer state has no header hash for the block before nextBlock; " +
+      "start from checkpoint+1 or restore the persisted state");
+  }
+  const maxProvable = cfg.checkpointHeight + MAX_CHECKPOINT_AGE_BLOCKS;
+  if (state.nextBlock > maxProvable) {
+    throw new Error(
+      `checkpoint too old: next block ${state.nextBlock} is beyond checkpoint ` +
+      `${cfg.checkpointHeight}+${MAX_CHECKPOINT_AGE_BLOCKS}; rotate the trusted checkpoint ` +
+      `to height ${state.lastHeaderHeight} hash ${state.lastHeaderHash} on the validators and in relayer env, then restart`);
+  }
+  const tipHex = await evmJsonRpc(cfg.evmRpcUrl, "eth_blockNumber", [], timeoutMs);
   const tip = Number.parseInt(tipHex, 16);
+  if (!Number.isSafeInteger(tip) || tip < 0) throw new Error(`invalid EVM tip: ${tipHex}`);
   const safeTip = tip - cfg.confirmations;
   if (safeTip < state.nextBlock) return { processed: 0, safeTip };
 
-  const toBlock = Math.min(safeTip, state.nextBlock + MAX_CHECKPOINT_AGE_BLOCKS - 1);
+  const scanWindow = cfg.scanWindow ?? DEFAULT_SCAN_WINDOW;
+  const toBlock = Math.min(safeTip, maxProvable, state.nextBlock + scanWindow - 1);
   const contracts = Object.keys(cfg.contractToAsset);
   const logFilter = {
     fromBlock: "0x" + state.nextBlock.toString(16),
@@ -351,26 +518,63 @@ export async function pollOnce(cfg, state) {
   if (cfg.depositEventTopic0) {
     logFilter.topics = [cfg.depositEventTopic0];
   }
-  const logs = await evmJsonRpc(cfg.evmRpcUrl, "eth_getLogs", [logFilter]);
+  const logs = await evmJsonRpc(cfg.evmRpcUrl, "eth_getLogs", [logFilter], timeoutMs);
+  if (!Array.isArray(logs)) throw new Error("eth_getLogs did not return an array");
 
-  // Group ALL parsed events per block first so canonical block Merkle roots remain identical across partial retries.
+  // Group parsed events per block, ordered by logIndex so the
+  // canonical events_root is identical across retries regardless
+  // of RPC return order.
   const byBlock = new Map();
   for (const log of logs) {
     try {
       const parsed = parseEvmDepositLog(log, cfg.contractToAsset, cfg.sourceChain);
+      if (parsed.blockNumber < state.nextBlock || parsed.blockNumber > toBlock) {
+        throw new Error(`log block ${parsed.blockNumber} outside scanned range`);
+      }
       if (!byBlock.has(parsed.blockNumber)) byBlock.set(parsed.blockNumber, []);
-      byBlock.get(parsed.blockNumber).push(parsed.event);
+      byBlock.get(parsed.blockNumber).push(parsed);
     } catch (err) {
       console.warn(`[relayer] Skipping unparseable log: ${err.message}`);
     }
   }
+  for (const list of byBlock.values()) list.sort((a, b) => a.logIndex - b.logIndex);
 
   let processed = 0;
-  for (const [blkNum, events] of [...byBlock.entries()].sort((a, b) => a[0] - b[0])) {
+  let skippedProcessed = 0;
+  for (let blkNum = state.nextBlock; blkNum <= toBlock; blkNum++) {
     const blk = await evmJsonRpc(cfg.evmRpcUrl, "eth_getBlockByNumber", [
       "0x" + blkNum.toString(16),
       false,
-    ]);
+    ], timeoutMs);
+    if (!blk || Number.parseInt(blk.number, 16) !== blkNum) {
+      throw new Error(`EVM block ${blkNum} missing or mismatched; not advancing`);
+    }
+    const events = (byBlock.get(blkNum) || []).map((p) => p.event);
+    const header = {
+      height: blkNum,
+      prev_hash: state.lastHeaderHash,
+      events_root: externalEventsRoot(cfg.externalChainId, events),
+      timestamp: Number.parseInt(blk.timestamp, 16),
+      state_root: blk.stateRoot,
+      receipts_root: blk.receiptsRoot,
+    };
+    if (!Number.isSafeInteger(header.timestamp) ||
+        !/^0x[0-9a-fA-F]{64}$/.test(header.state_root || "") ||
+        !/^0x[0-9a-fA-F]{64}$/.test(header.receipts_root || "")) {
+      throw new Error(`EVM block ${blkNum} has malformed timestamp/stateRoot/receiptsRoot; not advancing`);
+    }
+    // Full continuity chain checkpoint+1..blkNum from the cache.
+    const headerChain = [];
+    for (let h = cfg.checkpointHeight + 1; h < blkNum; h++) {
+      const cached = state.headers.get(h);
+      if (!cached) {
+        throw new Error(
+          `missing cached header ${h} for continuity chain; restore state or restart from checkpoint+1`);
+      }
+      headerChain.push(cached);
+    }
+    headerChain.push(header);
+
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
       if (state.seenEventIds.has(ev.event_id)) continue;
@@ -378,25 +582,25 @@ export async function pollOnce(cfg, state) {
       const payload = buildDepositPayload({
         externalChainId: cfg.externalChainId,
         nusaChainId: cfg.nusaChainId,
-        checkpointPrevHash: state.lastHeaderHash,
         blockHeight: blkNum,
-        blockTimestamp: Number.parseInt(blk.timestamp, 16),
-        stateRoot: blk.stateRoot,
-        receiptsRoot: blk.receiptsRoot,
         blockEvents: events,
         eventIndex: i,
         txId,
         committeeKeypairs: cfg.committeeKeypairs,
         claimCoSigners: cfg.claimCoSigners,
         operatorAddress: cfg.operatorKeypair.address,
+        headers: headerChain,
       });
 
       if (cfg.dryRun) {
-        console.log(`[relayer][DRY_RUN] Would submit /bridge/deposit tx_id=${txId} asset=${ev.asset} amount=${ev.amount} to=${ev.recipient}`);
+        console.log(`[relayer][DRY_RUN] Would submit /bridge/deposit tx_id=${txId} asset=${ev.asset} amount=${ev.amount} to=${ev.recipient} headers=${headerChain.length}`);
       } else {
         const bodyStr = JSON.stringify(payload);
         const ts = Math.floor(Date.now() / 1000);
+        // Reserve + persist the nonce BEFORE submitting so a crash
+        // after submission cannot reuse it for a different body.
         const nonce = state.nonce++;
+        persist(cfg, state);
         const headers = {
           "content-type": "application/json",
           ...signedModuleHeaders(cfg.operatorKeypair, "/bridge/deposit", bodyStr, nonce, ts, {
@@ -404,36 +608,43 @@ export async function pollOnce(cfg, state) {
           }),
         };
         if (cfg.rpcApiKey) headers["x-api-key"] = cfg.rpcApiKey;
-        const resp = await fetch(`${cfg.nusaRpcUrl}/bridge/deposit`, {
+        const resp = await fetchWithTimeout(`${cfg.nusaRpcUrl}/bridge/deposit`, {
           method: "POST",
           headers,
           body: bodyStr,
-        });
-        const resJson = await resp.json();
-        if (!resp.ok || !resJson.success) {
-          throw new Error(`Nusa /bridge/deposit failed (${resp.status}): ${JSON.stringify(resJson)}`);
+        }, timeoutMs);
+        const resJson = await resp.json().catch(() => null);
+        const errText = JSON.stringify(resJson || {});
+        if ((!resp.ok || !resJson?.success) && /already processed/i.test(errText)) {
+          // Idempotent skip: the claim landed in a previous run
+          // (e.g. crash before persisting seen). Not an error and
+          // must not wedge the poll loop forever (batch 51).
+          console.log(`[relayer] ${txId} already processed on Nusa; skipping`);
+          skippedProcessed++;
+        } else if (!resp.ok || !resJson?.success) {
+          throw new Error(`Nusa /bridge/deposit failed (${resp.status}): ${errText}`);
+        } else {
+          console.log(`[relayer] Submitted ${txId} (claim=${resJson.claim_id}, height=${resJson.external_height})`);
         }
-        console.log(`[relayer] Submitted ${txId} (claim=${resJson.claim_id}, height=${resJson.external_height})`);
       }
       state.seenEventIds.add(ev.event_id);
       if (state.seenEventIds.size > 10_000) {
         const first = state.seenEventIds.values().next().value;
         state.seenEventIds.delete(first);
       }
+      persist(cfg, state);
       processed++;
     }
-    state.lastHeaderHash = externalHeaderHash(cfg.externalChainId, {
-      height: blkNum,
-      prev_hash: state.lastHeaderHash,
-      events_root: externalEventsRoot(cfg.externalChainId, events),
-      timestamp: Number.parseInt(blk.timestamp, 16),
-      state_root: blk.stateRoot,
-      receipts_root: blk.receiptsRoot,
-    });
+    // Height complete: advance the chain head and persist before
+    // moving on, so restart resumes at blkNum+1 with the cache.
+    state.headers.set(blkNum, header);
+    state.lastHeaderHeight = blkNum;
+    state.lastHeaderHash = externalHeaderHash(cfg.externalChainId, header);
+    state.nextBlock = blkNum + 1;
+    persist(cfg, state);
   }
 
-  state.nextBlock = toBlock + 1;
-  return { processed, safeTip };
+  return { processed, skippedProcessed, safeTip };
 }
 
 function loadConfigFromEnv() {
@@ -465,6 +676,16 @@ function loadConfigFromEnv() {
   }
 
   const dryRun = process.env.DRY_RUN !== "false";
+  if (Object.keys(contractToAsset).length === 0) {
+    throw new Error("EVM_BRIDGE_CONTRACTS must contain at least one <0xContract>=<SYMBOL> pair");
+  }
+  for (const addr of Object.keys(contractToAsset)) {
+    if (!/^0x[0-9a-f]{40}$/.test(addr)) throw new Error(`invalid EVM bridge contract address: ${addr}`);
+  }
+  const checkpointHash = process.env.BRIDGE_EXTERNAL_CHECKPOINT_HASH || sha256Hex("genesis");
+  if (!/^0x[0-9a-fA-F]{64}$/.test(checkpointHash)) {
+    throw new Error("BRIDGE_EXTERNAL_CHECKPOINT_HASH must be 0x + 64 hex chars");
+  }
   return {
     dryRun,
     evmRpcUrl: process.env.EVM_RPC_URL || "http://127.0.0.1:8546",
@@ -472,11 +693,15 @@ function loadConfigFromEnv() {
     rpcApiKey: process.env.RPC_API_KEY || "",
     externalChainId: process.env.BRIDGE_EXTERNAL_CHAIN_ID || "eth-sepolia",
     sourceChain: process.env.EVM_SOURCE_CHAIN || "Ethereum",
-    nusaChainId: Number.parseInt(process.env.NUSA_CHAIN_ID || String(DEFAULT_CHAIN_ID), 10),
-    confirmations: Number.parseInt(process.env.EVM_CONFIRMATIONS || String(DEFAULT_CONFIRMATIONS), 10),
-    startBlock: Number.parseInt(process.env.EVM_START_BLOCK || "1", 10),
-    checkpointHash: process.env.BRIDGE_EXTERNAL_CHECKPOINT_HASH || sha256Hex("genesis"),
-    pollIntervalMs: Number.parseInt(process.env.POLL_INTERVAL_MS || "5000", 10),
+    nusaChainId: parseChainId(process.env.NUSA_CHAIN_ID),
+    confirmations: parseEnvInt("EVM_CONFIRMATIONS", process.env.EVM_CONFIRMATIONS, DEFAULT_CONFIRMATIONS, 0, 10_000),
+    checkpointHeight: parseEnvInt("BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT", process.env.BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT, 0, 0, Number.MAX_SAFE_INTEGER),
+    startBlock: parseEnvInt("EVM_START_BLOCK", process.env.EVM_START_BLOCK, 1, 1, Number.MAX_SAFE_INTEGER),
+    checkpointHash,
+    pollIntervalMs: parseEnvInt("POLL_INTERVAL_MS", process.env.POLL_INTERVAL_MS, 5000, 250, 300_000),
+    fetchTimeoutMs: parseEnvInt("RELAYER_FETCH_TIMEOUT_MS", process.env.RELAYER_FETCH_TIMEOUT_MS, DEFAULT_FETCH_TIMEOUT_MS, 1000, 60_000),
+    scanWindow: parseEnvInt("RELAYER_SCAN_WINDOW", process.env.RELAYER_SCAN_WINDOW, DEFAULT_SCAN_WINDOW, 1, MAX_CHECKPOINT_AGE_BLOCKS),
+    statePath: process.env.RELAYER_STATE_PATH || "relayer-state.json",
     contractToAsset,
     depositEventTopic0: process.env.DEPOSIT_EVENT_TOPIC0 || "",
     operatorKeypair: opSeeds[0],
@@ -491,12 +716,11 @@ async function main() {
     `[relayer] Starting (dryRun=${cfg.dryRun}, externalChain=${cfg.externalChainId}, ` +
       `nusaRpc=${cfg.nusaRpcUrl}, operator=${cfg.operatorKeypair.address})`,
   );
-  const state = {
-    nextBlock: cfg.startBlock,
-    lastHeaderHash: cfg.checkpointHash,
-    nonce: Math.floor(Date.now() / 1000) * 1000,
-    seenEventIds: new Set(),
-  };
+  const state = loadRelayerState(cfg.statePath, cfg);
+  console.log(
+    `[relayer] Resuming at block ${state.nextBlock} (checkpoint ${cfg.checkpointHeight}, ` +
+      `seen=${state.seenEventIds.size}, state=${cfg.statePath}${cfg.dryRun ? ", dry-run: state not written" : ""})`,
+  );
   for (;;) {
     try {
       await pollOnce(cfg, state);
