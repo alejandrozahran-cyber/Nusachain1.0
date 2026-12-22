@@ -180,6 +180,10 @@ pub struct AddLiquidityRequest {
     pub provider: String,
     pub amount_a: u128,
     pub amount_b: u128,
+    /// Slippage guard (batch 54): reject if minted shares would
+    /// be below this (pool ratio moved since the quote). 0 = none.
+    #[serde(default)]
+    pub min_shares: u128,
     #[serde(default)]
     pub deadline: Option<i64>,
 }
@@ -189,6 +193,12 @@ pub struct RemoveLiquidityRequest {
     pub pool_id: String,
     pub provider: String,
     pub shares: u128,
+    /// Slippage guards (batch 54): reject if either leg would
+    /// return below its minimum. 0 = none.
+    #[serde(default)]
+    pub min_amount_a: u128,
+    #[serde(default)]
+    pub min_amount_b: u128,
     #[serde(default)]
     pub deadline: Option<i64>,
 }
@@ -697,6 +707,12 @@ impl DEX {
         if shares == 0 {
             return Err("Liquidity too small to mint shares".to_string());
         }
+        if shares < req.min_shares {
+            return Err(format!(
+                "Slippage too high: would mint {} shares, minimum {}",
+                shares, req.min_shares
+            ));
+        }
 
         let native_debit = (if is_native(&pool.token_a) { used_a } else { 0 })
             .checked_add(if is_native(&pool.token_b) { used_b } else { 0 })
@@ -714,6 +730,19 @@ impl DEX {
             .total_shares
             .checked_add(added_total_shares)
             .ok_or("Overflow in calculation")?;
+
+        // Pre-validate the merged position BEFORE debiting, so
+        // nothing after the transfer can fail (batch 54). Lock
+        // order pools -> positions, as in remove_liquidity.
+        let mut positions = self.positions.write().await;
+        if let Some(existing) = positions
+            .get(&req.provider)
+            .and_then(|list| list.iter().find(|pos| pos.pool_id == req.pool_id))
+        {
+            existing.shares.checked_add(shares).ok_or("Overflow in calculation")?;
+            existing.token_a_deposited.checked_add(used_a).ok_or("Overflow in calculation")?;
+            existing.token_b_deposited.checked_add(used_b).ok_or("Overflow in calculation")?;
+        }
 
         // Debit both legs (only optimal amounts) first; on failure nothing has mutated.
         self.move_legs(&[
@@ -738,7 +767,6 @@ impl DEX {
             token_b_deposited: used_b,
         };
 
-        let mut positions = self.positions.write().await;
         if locked_burn_shares > 0 {
             positions
                 .entry(DEX_BURN_ADDRESS.to_string())
@@ -750,9 +778,22 @@ impl DEX {
                     token_b_deposited: 0,
                 });
         }
-        positions.entry(req.provider.clone())
-            .or_insert_with(Vec::new)
-            .push(position);
+        // Merge into the provider's existing position in this
+        // pool (batch 54): one entry per (provider, pool) instead
+        // of an unbounded Vec push per deposit.
+        let list = positions.entry(req.provider.clone()).or_insert_with(Vec::new);
+        if let Some(existing) = list.iter_mut().find(|pos| pos.pool_id == position.pool_id) {
+            existing.shares = existing.shares.checked_add(position.shares)
+                .ok_or("Overflow in calculation")?;
+            existing.token_a_deposited = existing.token_a_deposited
+                .checked_add(position.token_a_deposited)
+                .ok_or("Overflow in calculation")?;
+            existing.token_b_deposited = existing.token_b_deposited
+                .checked_add(position.token_b_deposited)
+                .ok_or("Overflow in calculation")?;
+        } else {
+            list.push(position);
+        }
 
         Ok(json!({
             "success": true,
@@ -793,10 +834,10 @@ impl DEX {
             .map(|list| {
                 list.iter()
                     .filter(|pos| pos.pool_id == req.pool_id)
-                    .map(|pos| pos.shares)
-                    .sum()
+                    .try_fold(0u128, |acc, pos| acc.checked_add(pos.shares))
             })
-            .unwrap_or(0);
+            .unwrap_or(Some(0))
+            .ok_or("Overflow in calculation")?;
         if owned_shares < req.shares {
             return Err(format!(
                 "Provider holds {} shares in this pool, cannot burn {}",
@@ -807,6 +848,15 @@ impl DEX {
         // Calculate amounts to return via 256-bit math
         let amount_a = Self::mul_div_u128(req.shares, pool.reserve_a, pool.total_shares)?;
         let amount_b = Self::mul_div_u128(req.shares, pool.reserve_b, pool.total_shares)?;
+        if amount_a < req.min_amount_a || amount_b < req.min_amount_b {
+            return Err(format!(
+                "Slippage too high: would return {}/{} , minimum {}/{}",
+                amount_a, amount_b, req.min_amount_a, req.min_amount_b
+            ));
+        }
+        if amount_a == 0 && amount_b == 0 {
+            return Err("Shares too small to return any liquidity".to_string());
+        }
 
         let native_credit = (if is_native(&pool.token_a) { amount_a } else { 0 })
             .checked_add(if is_native(&pool.token_b) { amount_b } else { 0 })
@@ -896,10 +946,10 @@ impl DEX {
             .map(|list| {
                 list.iter()
                     .filter(|pos| pos.pool_id == req.pool_id)
-                    .map(|pos| pos.shares)
-                    .sum()
+                    .try_fold(0u128, |acc, pos| acc.checked_add(pos.shares))
             })
-            .unwrap_or(0);
+            .unwrap_or(Some(0))
+            .ok_or("Overflow in calculation")?;
         if owned < req.shares {
             return Err(format!(
                 "Account holds {} shares in this pool, cannot transfer {}",
@@ -916,13 +966,16 @@ impl DEX {
                 let take = std::cmp::min(pos.shares, remaining);
                 // Proportional deposit accounting (floor; the
                 // remainder stays with the sender entry).
+                // 256-bit mul_div (batch 54): the plain
+                // `deposited * take` overflows u128 for large
+                // positions (panic in debug, wrap in release).
                 let dep_a = if pos.shares > 0 {
-                    pos.token_a_deposited * take / pos.shares
+                    Self::mul_div_u128(pos.token_a_deposited, take, pos.shares)?
                 } else {
                     0
                 };
                 let dep_b = if pos.shares > 0 {
-                    pos.token_b_deposited * take / pos.shares
+                    Self::mul_div_u128(pos.token_b_deposited, take, pos.shares)?
                 } else {
                     0
                 };
@@ -1251,6 +1304,7 @@ mod tests {
                 amount_a: 10_000,
                 amount_b: 10_000,
             deadline: None,
+                min_shares: 0,
             })
             .await
             .unwrap();
@@ -1304,6 +1358,7 @@ mod tests {
                 provider: "provider".to_string(),
                 shares: provider_shares,
             deadline: None,
+                min_amount_a: 0, min_amount_b: 0,
             })
             .await
             .unwrap();
@@ -1327,7 +1382,8 @@ mod tests {
             amount_a: 10_000,
             amount_b: 10_000,
         deadline: None,
-        })
+                min_shares: 0,
+            })
         .await
         .unwrap();
         let before = dex.snapshot().await;
@@ -1354,6 +1410,7 @@ mod tests {
                 amount_a: 500,
                 amount_b: 500,
             deadline: None,
+                min_shares: 0,
             })
             .await
             .is_err());
@@ -1365,6 +1422,7 @@ mod tests {
                 provider: "poor".to_string(),
                 shares: 1,
             deadline: None,
+                min_amount_a: 0, min_amount_b: 0,
             })
             .await
             .is_err());
@@ -1384,7 +1442,8 @@ mod tests {
             amount_a: 1_000,
             amount_b: 2_000,
         deadline: None,
-        })
+                min_shares: 0,
+            })
         .await
         .unwrap();
 
@@ -1460,7 +1519,8 @@ mod tests {
             amount_a: 20_000 * usdc_whole,
             amount_b: 10 * weth_whole,
         deadline: None,
-        })
+                min_shares: 0,
+            })
         .await
         .unwrap();
 
@@ -1555,6 +1615,7 @@ mod tests {
                 amount_a: 1_000,
                 amount_b: 1_000,
             deadline: None,
+                min_shares: 0,
             })
             .await
             .is_err());
@@ -1567,6 +1628,7 @@ mod tests {
                 amount_a: 100_000 * weth_whole,
                 amount_b: 100_000 * dai_whole,
             deadline: None,
+                min_shares: 0,
             })
             .await
             .unwrap();
@@ -1588,6 +1650,7 @@ mod tests {
                 amount_a: 50_000 * dai_whole,
                 amount_b: 10_000 * weth_whole,
             deadline: None,
+                min_shares: 0,
             })
             .await
             .unwrap();
@@ -1701,7 +1764,8 @@ mod tests {
             amount_a: 100_000 * nusa_whole,
             amount_b: 100_000 * usdc_whole,
         deadline: None,
-        })
+                min_shares: 0,
+            })
         .await
         .unwrap();
         dex.add_liquidity(AddLiquidityRequest {
@@ -1710,7 +1774,8 @@ mod tests {
             amount_a: 100_000 * nusd_whole,
             amount_b: 100_000 * usdc_whole,
         deadline: None,
-        })
+                min_shares: 0,
+            })
         .await
         .unwrap();
 
@@ -1782,6 +1847,7 @@ mod tests {
                 amount_a: 10_000,
                 amount_b: 10_000,
                 deadline: None,
+                min_shares: 0,
             })
             .await
             .unwrap();
@@ -1835,12 +1901,62 @@ mod tests {
                 provider: "trader".to_string(),
                 shares: shares / 2,
                 deadline: None,
+                min_amount_a: 0, min_amount_b: 0,
             })
             .await
             .unwrap();
         let paid: u128 = removed["native_credited"].as_str().unwrap().parse().unwrap();
         assert!(paid > 0);
         assert_eq!(state.get_balance("trader").await, Some(10_000 + paid));
+    }
+
+    #[tokio::test]
+    async fn batch54_min_shares_min_amounts_and_position_merge() {
+        let (state, dex) = setup().await;
+        state.set_balance("provider", 100_000).await;
+        // min_shares above what the deposit mints: rejected, no debit.
+        let err = dex
+            .add_liquidity(AddLiquidityRequest {
+                pool_id: "NUSA-TOK".to_string(),
+                provider: "provider".to_string(),
+                amount_a: 10_000,
+                amount_b: 10_000,
+                min_shares: 9_001,
+                deadline: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("Slippage"), "unexpected: {err}");
+        assert_eq!(state.get_balance("provider").await, Some(100_000));
+        // Exact min_shares passes; second deposit merges position.
+        for _ in 0..2 {
+            dex.add_liquidity(AddLiquidityRequest {
+                pool_id: "NUSA-TOK".to_string(),
+                provider: "provider".to_string(),
+                amount_a: 10_000,
+                amount_b: 10_000,
+                min_shares: 9_000,
+                deadline: None,
+            })
+            .await
+            .unwrap();
+        }
+        let positions = dex.get_positions("provider".to_string()).await.unwrap();
+        let list = positions["positions"].as_array().unwrap();
+        assert_eq!(list.len(), 1, "deposits must merge into one position");
+        // min_amount guard on remove.
+        let err = dex
+            .remove_liquidity(RemoveLiquidityRequest {
+                pool_id: "NUSA-TOK".to_string(),
+                provider: "provider".to_string(),
+                shares: 1_000,
+                min_amount_a: u128::MAX,
+                min_amount_b: 0,
+                deadline: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("Slippage"), "unexpected: {err}");
     }
 
     #[test]
