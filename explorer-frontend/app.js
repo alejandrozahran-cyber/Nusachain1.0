@@ -4,7 +4,9 @@
 export const NUSA_DECIMALS = 12;
 export const NUSA_UNIT = 1_000_000_000_000n;
 export const MAX_SUPPLY_NUSA = 19_000_000;
-export const HALVING_INTERVAL = 190_000;
+export const HALVING_INTERVAL = 1_600_000;
+export const INITIAL_BLOCK_REWARD_NUSA = 5;
+export const LAST_EMISSION_HEIGHT = 100_800_000;
 export const DEV_FUND_NUSA = 2_000_000;
 export const FOUNDER_NUSA = 1_000_000;
 export const PUBLIC_EMISSION_NUSA = 16_000_000;
@@ -141,13 +143,17 @@ export function formatTimestampUtc(tsSec) {
 }
 
 /**
- * Deterministic NUSA block reward for a given height: 50 NUSA halving every 190,000 blocks.
+ * Deterministic NUSA block reward for a given height (batch 71,
+ * option A): 5 NUSA halving every 1,600,000 blocks, BFT
+ * validators only (PoW mining disabled). Display value; the
+ * node schedule is exact to the base unit (floored-cumulative
+ * era emission + 24-unit final sweep, total exactly 16M).
  */
 export function computeBlockRewardNusa(height) {
   const h = Math.max(1, Number(height) || 1);
+  if (h > LAST_EMISSION_HEIGHT) return 0;
   const epoch = Math.floor((h - 1) / HALVING_INTERVAL);
-  if (epoch >= 64) return 0;
-  return 50 / (2 ** epoch);
+  return INITIAL_BLOCK_REWARD_NUSA / (2 ** epoch);
 }
 
 /**
@@ -280,7 +286,7 @@ export function buildHalvingSchedule(currentHeight = 0) {
   for (let epoch = 0; epoch < 6; epoch++) {
     const startBlock = epoch * HALVING_INTERVAL + 1;
     const endBlock = (epoch + 1) * HALVING_INTERVAL;
-    const reward = 50 / (2 ** epoch);
+    const reward = INITIAL_BLOCK_REWARD_NUSA / (2 ** epoch);
     const validatorShare = reward * 0.98;
     const ubiShare = reward * 0.02;
     let status = "upcoming";

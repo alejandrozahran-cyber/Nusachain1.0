@@ -9,7 +9,7 @@ mod crypto;
 
 use std::sync::Arc;
 use core::{WorldState, Mempool};
-use consensus::{BlockProducer, ConsensusConfig, Miner, P2pNode};
+use consensus::{BlockProducer, ConsensusConfig, P2pNode};
 use dotenvy::dotenv;
 
 fn main() {
@@ -38,6 +38,16 @@ async fn async_main() {
     // (releases then fail closed) and use genesis allocations
     // for local accounts.
     {
+        // Batch 71: PoW miner disabled fail-closed (Founder
+        // decision, BFT only). MINING_MODE /
+        // MINING_POOL_ENABLED refuse startup in every
+        // environment, before any state is opened.
+        if let Err(e) =
+            consensus::miner::reject_mining_env(&|k| std::env::var(k).ok())
+        {
+            eprintln!("❌ {e}");
+            std::process::exit(1);
+        }
         let production = core::auth::production_env();
         if let Err(e) = core::auth::validate_vesting_multisig_config(
             &|k| std::env::var(k).ok(),
@@ -166,12 +176,12 @@ async fn async_main() {
     println!("✅ Genesis vesting accounts created");
     println!("   💰 Dev Fund: 2,000,000 NUSA (multisig + vesting)");
     println!("   👤 Founder: 1,000,000 NUSA (multisig + vesting)");
-    println!("   🌐 Public emission: 16,000,000 NUSA via block rewards (cap 19,000,000)");
+    println!("   🌐 Public emission: 16,000,000 NUSA via BFT validator block rewards (5 NUSA, halving every 1,600,000 blocks, 12s; cap 19,000,000; PoW mining disabled)");
 
-    // 🌍 Initialize Sustainable UBI Pool (no pre-allocation, funded by mining tax)
+    // 🌍 Initialize Sustainable UBI Pool (no pre-allocation, funded by block-reward share)
     println!("🌍 Creating Sustainable UBI Pool account...");
     
-    // UBI Pool account (starts at 0, funded by 2% mining tax + 30% tx fees)
+    // UBI Pool account (starts at 0, funded by 2% of BFT block reward + 30% tx fees)
     state
         .create_account(
             "system:ubi-pool".to_string(),
@@ -180,7 +190,7 @@ async fn async_main() {
         .await;
     
     println!("✅ Sustainable UBI Pool created");
-    println!("   🌱 Funding: 2% of mining rewards + 30% of transaction fees");
+    println!("   🌱 Funding: 2% of BFT block rewards + 30% of transaction fees");
     println!("   👤 Distribution: 5 NUSA/verified person/day");
     println!("   ♻️  Model: Self-sustaining, no pre-mine needed");
 
@@ -200,7 +210,10 @@ async fn async_main() {
     println!("   Verify: POST /ubi/verify");
     println!("   Status: GET /ubi/status/{{address}}");
 
-    // ⛏️ Check if mining mode is enabled
+    // Batch 71: no mining mode. BFT consensus (when
+    // configured) is the block producer; otherwise the
+    // single-node validator producer runs. MINING_MODE was
+    // already refused at startup above.
     let consensus_config = ConsensusConfig::from_env();
     let consensus_mode = consensus_config.enabled();
     if consensus_mode {
@@ -212,50 +225,17 @@ async fn async_main() {
             if consensus_config.tamper_post_state_hash {
                 " ⚠️ NUSA_TAMPER_POST_STATE_HASH test hook ON"
             } else { "" });
-    }
-    let mining_mode = !consensus_mode && std::env::var("MINING_MODE")
-        .unwrap_or_else(|_| "false".to_string())
-        .to_lowercase() == "true";
-
-    if mining_mode {
-        println!();
-        println!("⛏️  MINING MODE ENABLED!");
-        
-        let miner_address = std::env::var("MINER_ADDRESS")
-            .unwrap_or_else(|_| {
-                println!("⚠️  MINER_ADDRESS not set, using default");
-                "0xMinerDefault".to_string()
-            });
-        
-        println!("💰 Mining rewards will be sent to: {}", miner_address);
-        
-        let miner = Arc::new(Miner::new(
-            miner_address,
-            mempool.clone(),
-            state.clone(),
-        ));
-        
-        // Start mining in background
-        let miner_clone = miner.clone();
-        tokio::spawn(async move {
-            miner_clone.start_mining().await;
-        });
-        
-        println!("⚡ Miner started successfully!");
     } else {
         println!();
-        println!("🏭 Validator mode (non-mining)");
-        println!("   To enable mining: MINING_MODE=true");
+        println!("🏭 Validator mode (single-node; BFT consensus when VALIDATORS configured)");
+        println!("   PoW mining disabled (batch 71): MINING_MODE is refused at startup");
     }
-
-    // In mining mode the miner is the single block producer; the validator
-    // producer stays disabled so heights never race.
     let producer = Arc::new(BlockProducer::new(
         mempool.clone(),
         state.clone(),
         "0xValidator".to_string(),
         500,
-        !mining_mode && !consensus_mode,
+        !consensus_mode,
     ));
 
     println!("⚡ Block producer starting (0.5s block time)...");

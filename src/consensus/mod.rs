@@ -4,7 +4,9 @@ pub mod producer;
 pub mod miner;
 
 pub use producer::BlockProducer;
-pub use miner::Miner;
+// Batch 71: Miner is no longer re-exported as a live
+// component; `miner` module remains for the fail-closed
+// guards + documented history.
 pub use p2p::{BlockPayload, ConsensusConfig, P2pNode};
 
 #[cfg(test)]

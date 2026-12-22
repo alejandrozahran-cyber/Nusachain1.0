@@ -99,8 +99,41 @@ pub const PUBLIC_EMISSION_ALLOCATION: u128 = 16_000_000 * NUSA_UNIT;
 pub const VESTING_CLIFF_MONTHS: u64 = 6;
 pub const VESTING_RELEASE_MONTHS: u64 = 24;
 pub const VESTING_MONTH_SECS: i64 = 30 * 86_400;
-pub const INITIAL_BLOCK_REWARD: u128 = 50 * NUSA_UNIT;
-pub const HALVING_INTERVAL_BLOCKS: u64 = 190_000;
+/// Batch 71 — emission retune option A, LOCKED by Founder
+/// Zahran (22 Dec 2026): BFT validators are the ONLY emission
+/// path; the PoW miner is disabled fail-closed (see
+/// `consensus::miner`). Initial reward 5 NUSA, halving every
+/// 1,600,000 blocks, canonical block time 12s (production
+/// floor in `consensus::p2p`). Era 0 emits 5 x 1.6M = 8M;
+/// the geometric series sums to exactly the 16M public
+/// bucket, so the cap never truncates a scheduled reward:
+/// genesis 3M + scheduled emission 16M = MAX_SUPPLY 19M.
+pub const INITIAL_BLOCK_REWARD: u128 = 5 * NUSA_UNIT;
+pub const HALVING_INTERVAL_BLOCKS: u64 = 1_600_000;
+/// Canonical block time (seconds) for the emission schedule:
+/// one era = 1.6M x 12s = 222.2 days (~0.61 years).
+pub const BLOCK_TIME_SECS: i64 = 12;
+/// Emission scheme identifier, bound into the consensus
+/// `config_hash`: a pre-batch-71 node (50 NUSA / 190k era /
+/// PoW miner mint path) computes a different hash and is
+/// rejected at handshake, fail-closed.
+pub const EMISSION_SCHEME: &str = "bft-only-v1:reward-5-halving-1600000-blocktime-12s";
+/// PoW mining mint path: permanently disabled by Founder
+/// decision (batch 71). Kept as a named constant so the
+/// config hash, supply summary and docs all state it
+/// explicitly instead of the miner silently disappearing.
+pub const POW_MINING_ENABLED: bool = false;
+/// Number of emission eras (0..=62). Era 62's ideal total is
+/// 1 base unit; after it the schedule pays exactly 0.
+pub const EMISSION_ERAS: u64 = 63;
+/// Last height that pays a (dust) reward: 63 x 1,600,000.
+pub const LAST_EMISSION_HEIGHT: u64 = EMISSION_ERAS * HALVING_INTERVAL_BLOCKS;
+/// Final-block sweep (base units): per-era totals are
+/// `floor(era_ideal)` (see `block_reward_for_height`), which
+/// leaves 24 base units of the 16M bucket unscheduled; they
+/// are paid on the final emission block so scheduled public
+/// emission totals EXACTLY 16,000,000 NUSA, no more, no less.
+pub const FINAL_EMISSION_SWEEP_UNITS: u128 = 24;
 pub const DEFLATION_THRESHOLD_SUPPLY: u128 = 9_500_000 * NUSA_UNIT;
 pub const BLOCK_REWARD_UBI_PCT: u128 = 2;
 pub const TX_FEE_UBI_PCT: u128 = 30;
@@ -184,17 +217,64 @@ pub fn pct_of(amount: u128, pct: u128) -> u128 {
         .saturating_add((amount % 100).saturating_mul(pct) / 100)
 }
 
-/// Deterministic halving schedule: 50 NUSA for blocks 1..=190_000, halving every 190_000 blocks.
+/// Deterministic halving schedule (batch 71, option A):
+/// 5 NUSA for heights 1..=1,600,000, halving every
+/// 1,600,000 blocks, 0 at height 0 and after
+/// `LAST_EMISSION_HEIGHT`.
+///
+/// Exactness: a plain `INITIAL >> era` shift truncates from
+/// era 13 (5e12 base units is only divisible by 2^12) and
+/// would strand 22,400,000 base units of the 16M bucket.
+/// Instead each block pays the difference of floored
+/// cumulative era emission,
+/// `floor((t+1)*INITIAL/2^era) - floor(t*INITIAL/2^era)`
+/// (t = 0-based index inside the era), so:
+/// - eras 0..=12 pay the constant `INITIAL >> era` exactly
+///   (5, 2.5, 1.25, ... NUSA);
+/// - later eras pay floor/ceil of the ideal per-block
+///   reward, differing by at most 1 base unit, and each era
+///   total is exactly `floor(1,600,000*INITIAL/2^era)`;
+/// - era totals sum to 16M NUSA minus 24 base units, paid
+///   as `FINAL_EMISSION_SWEEP_UNITS` on the last emission
+///   block. Scheduled total == PUBLIC_EMISSION_ALLOCATION
+///   exactly; the MAX_SUPPLY cap therefore never truncates
+///   a scheduled reward on a chain whose only mints are the
+///   genesis buckets + this schedule (production).
 pub fn block_reward_for_height(height: u64) -> u128 {
-    if height == 0 {
+    if height == 0 || height > LAST_EMISSION_HEIGHT {
         return 0;
     }
-    let halvings = (height - 1) / HALVING_INTERVAL_BLOCKS;
-    if halvings >= 64 {
-        0
-    } else {
-        INITIAL_BLOCK_REWARD >> halvings
+    let era = (height - 1) / HALVING_INTERVAL_BLOCKS;
+    let t = ((height - 1) % HALVING_INTERVAL_BLOCKS) as u128;
+    // (t+1) <= 1.6M and INITIAL = 5e12, so the product is
+    // <= 8e18: no u128 overflow for any era.
+    let cumulative = |blocks: u128| (blocks * INITIAL_BLOCK_REWARD) >> era;
+    let mut reward = cumulative(t + 1) - cumulative(t);
+    if height == LAST_EMISSION_HEIGHT {
+        reward += FINAL_EMISSION_SWEEP_UNITS;
     }
+    reward
+}
+
+/// Scheduled emission total of one era (base units),
+/// including the final sweep in the last era. Sum over
+/// eras 0..EMISSION_ERAS == PUBLIC_EMISSION_ALLOCATION.
+pub fn public_emission_era_total(era: u64) -> u128 {
+    if era >= EMISSION_ERAS {
+        return 0;
+    }
+    let total = ((HALVING_INTERVAL_BLOCKS as u128) * INITIAL_BLOCK_REWARD) >> era;
+    if era == EMISSION_ERAS - 1 {
+        total + FINAL_EMISSION_SWEEP_UNITS
+    } else {
+        total
+    }
+}
+
+/// Total scheduled public emission (base units): exactly
+/// `PUBLIC_EMISSION_ALLOCATION` (16,000,000 NUSA).
+pub fn scheduled_public_emission_total() -> u128 {
+    (0..EMISSION_ERAS).map(public_emission_era_total).sum()
 }
 
 /// Block reward capped so `total_minted` never exceeds `MAX_SUPPLY` (19,000,000 NUSA).
@@ -271,10 +351,13 @@ pub fn allocation_vesting(
 /// creation path — `total_minted <= MAX_SUPPLY` (19M, unchanged) and
 /// every credited unit is counted exactly once in `total_minted`:
 /// genesis buckets dev 2M + Founder 1M (in `Default`), `GENESIS_ALLOCATIONS`
-/// (`apply_genesis_allocation`, marker map below), BFT block rewards
-/// (`apply_block_economics`, capped), PoW miner rewards
-/// (`Miner::credit_reward_ops`, capped to remaining supply) and the
-/// dev faucet (`mint_with_cap`, strict reject over cap). Everything
+/// (`apply_genesis_allocation`, marker map below; refused in
+/// production), BFT validator block rewards
+/// (`apply_block_economics`, capped — the ONLY production
+/// emission path since batch 71; the PoW miner mint path is
+/// disabled fail-closed) and the dev-only faucet
+/// (`mint_with_cap`, strict reject over cap; forced off in
+/// production/mainnet/testnet). Everything
 /// else that credits a native balance is a transfer of already-minted
 /// units (UBI claim = pool debit, bridge/rollup/gamefi/governance/
 /// shielded = escrow debit, tx-fee validator/UBI shares = re-credit of
@@ -5829,6 +5912,12 @@ impl WorldState {
             "total_validator_fees": tok.total_validator_fees.to_string(),
             "tip_height": tip_height,
             "halving_interval_blocks": HALVING_INTERVAL_BLOCKS,
+            "initial_block_reward": INITIAL_BLOCK_REWARD.to_string(),
+            "block_time_secs": BLOCK_TIME_SECS,
+            "emission_scheme": EMISSION_SCHEME,
+            "pow_mining_enabled": POW_MINING_ENABLED,
+            "last_emission_height": LAST_EMISSION_HEIGHT,
+            "scheduled_public_emission_total": scheduled_public_emission_total().to_string(),
             "halving_epoch": halving_epoch,
             "current_block_reward": current_block_reward.to_string(),
             "current_block_reward_nusa": (current_block_reward as f64) / (NUSA_UNIT as f64),
@@ -12215,21 +12304,46 @@ mod phase6_state_tests {
         assert_eq!(NUSA_UNIT, 1_000_000_000_000);
         assert_eq!(MAX_SUPPLY, 19_000_000 * NUSA_UNIT);
 
-        // Halving schedule every 190_000 blocks: 50 -> 25 -> 12.5 -> 6.25 NUSA
+        // Batch 71 halving schedule (option A): 5 NUSA era 0,
+        // halving every 1,600,000 blocks: 5 -> 2.5 -> 1.25.
+        assert_eq!(INITIAL_BLOCK_REWARD, 5 * NUSA_UNIT);
+        assert_eq!(HALVING_INTERVAL_BLOCKS, 1_600_000);
+        assert_eq!(BLOCK_TIME_SECS, 12);
+        assert!(!POW_MINING_ENABLED);
         assert_eq!(block_reward_for_height(0), 0);
-        assert_eq!(block_reward_for_height(1), 50 * NUSA_UNIT);
-        assert_eq!(block_reward_for_height(190_000), 50 * NUSA_UNIT);
-        assert_eq!(block_reward_for_height(190_001), 25 * NUSA_UNIT);
-        assert_eq!(block_reward_for_height(380_001), 12_500_000_000_000);
-        assert_eq!(block_reward_for_height(570_001), 6_250_000_000_000);
+        assert_eq!(block_reward_for_height(1), 5 * NUSA_UNIT);
+        assert_eq!(block_reward_for_height(1_600_000), 5 * NUSA_UNIT);
+        assert_eq!(block_reward_for_height(1_600_001), 25 * NUSA_UNIT / 10);
+        assert_eq!(block_reward_for_height(3_200_000), 25 * NUSA_UNIT / 10);
+        assert_eq!(block_reward_for_height(3_200_001), 125 * NUSA_UNIT / 100);
+        assert_eq!(block_reward_for_height(4_800_001), 625 * NUSA_UNIT / 1000);
+        // Era 13 ideal is 610,351,562.5 base units/block: the
+        // floored-cumulative schedule alternates floor/ceil by
+        // 1 unit and the era total is exact (no shift dust).
+        let era13_first = 13 * HALVING_INTERVAL_BLOCKS + 1;
+        assert_eq!(block_reward_for_height(era13_first), 610_351_562);
+        assert_eq!(block_reward_for_height(era13_first + 1), 610_351_563);
+        let era13_sum: u128 = (era13_first..era13_first + HALVING_INTERVAL_BLOCKS)
+            .map(block_reward_for_height)
+            .sum();
+        assert_eq!(era13_sum, public_emission_era_total(13));
+        // Final era is clean: last block pays the 24-unit sweep,
+        // the next height pays 0 forever.
+        assert_eq!(LAST_EMISSION_HEIGHT, 100_800_000);
+        assert_eq!(
+            block_reward_for_height(LAST_EMISSION_HEIGHT),
+            FINAL_EMISSION_SWEEP_UNITS
+        );
+        assert_eq!(block_reward_for_height(LAST_EMISSION_HEIGHT + 1), 0);
+        assert_eq!(block_reward_for_height(u64::MAX), 0);
 
-        // Batch 66 locked allocation: cap 19M = dev 2M +
-        // Founder 1M + public emission 16M. Reward schedule
-        // unchanged (50, halving 190k); the cap truncates era 2
-        // (12.5): eras 0+1 emit 9.5M+4.75M=14.25M, leaving
-        // 1.75M = 140,000 era-2 blocks. Emission ends at height
-        // 520,000 if genesis buckets + block rewards are the
-        // only mints. 98/2 split of 16M = 15.68M / 320k UBI.
+        // Batch 66 locked allocation + batch 71 retune: cap
+        // 19M = dev 2M + Founder 1M + public emission 16M.
+        // Era 0 emits 5 x 1.6M = 8M; geometric total is
+        // exactly 16M, so the cap never truncates a scheduled
+        // reward. 98/2 split of 16M = 15.68M / 320k UBI
+        // (nominal; per-block 2% floor leaves dust-era UBI
+        // shares in the validator share, sum always = reward).
         assert_eq!(DEV_FUND_GENESIS_ALLOCATION, 2_000_000 * NUSA_UNIT);
         assert_eq!(FOUNDER_GENESIS_ALLOCATION, 1_000_000 * NUSA_UNIT);
         assert_eq!(GENESIS_ALLOCATION_TOTAL, 3_000_000 * NUSA_UNIT);
@@ -12242,24 +12356,54 @@ mod phase6_state_tests {
         assert_eq!(mineable, PUBLIC_EMISSION_ALLOCATION);
         assert_eq!(mineable * 98 / 100, 15_680_000 * NUSA_UNIT);
         assert_eq!(mineable * 2 / 100, 320_000 * NUSA_UNIT);
+        // Exact scheduled total: era totals sum to the 16M
+        // public bucket to the base unit, and walking the
+        // eras from genesis minted never hits the cap early
+        // (no sudden truncation); it lands exactly on
+        // MAX_SUPPLY after the final era.
+        assert_eq!(public_emission_era_total(0), 8_000_000 * NUSA_UNIT);
+        assert_eq!(public_emission_era_total(1), 4_000_000 * NUSA_UNIT);
+        assert_eq!(public_emission_era_total(EMISSION_ERAS), 0);
+        assert_eq!(
+            scheduled_public_emission_total(),
+            PUBLIC_EMISSION_ALLOCATION
+        );
         let mut minted = GENESIS_ALLOCATION_TOTAL;
-        let mut last_reward_height = 0u64;
-        for height in 1..=900_000u64 {
-            let reward = capped_block_reward(height, minted);
-            if reward > 0 {
-                last_reward_height = height;
-            }
-            minted += reward;
+        for era in 0..EMISSION_ERAS {
+            minted += public_emission_era_total(era);
+            assert!(minted <= MAX_SUPPLY, "era {era} over cap");
         }
         assert_eq!(minted, MAX_SUPPLY);
-        assert_eq!(last_reward_height, 520_000);
+        // Per-block capped reward equals scheduled reward at
+        // era boundaries when minted tracks the schedule.
+        assert_eq!(
+            capped_block_reward(1, GENESIS_ALLOCATION_TOTAL),
+            block_reward_for_height(1)
+        );
+        assert_eq!(
+            capped_block_reward(
+                LAST_EMISSION_HEIGHT,
+                MAX_SUPPLY - FINAL_EMISSION_SWEEP_UNITS
+            ),
+            FINAL_EMISSION_SWEEP_UNITS
+        );
 
-        // Cap at MAX_SUPPLY
-        assert_eq!(capped_block_reward(1, MAX_SUPPLY - 10 * NUSA_UNIT), 10 * NUSA_UNIT);
+        // Cap at MAX_SUPPLY (defence in depth if a dev-chain
+        // faucet/genesis mint ate into the bucket)
+        assert_eq!(capped_block_reward(1, MAX_SUPPLY - 3 * NUSA_UNIT), 3 * NUSA_UNIT);
         assert_eq!(capped_block_reward(1, MAX_SUPPLY), 0);
 
-        // 98% validator / 2% UBI block reward split
-        assert_eq!(split_block_reward(50 * NUSA_UNIT), (49 * NUSA_UNIT, 1 * NUSA_UNIT));
+        // 98% validator / 2% UBI block reward split (era 0:
+        // 5 -> 4.9 validator + 0.1 UBI, exact)
+        assert_eq!(
+            split_block_reward(5 * NUSA_UNIT),
+            (49 * NUSA_UNIT / 10, NUSA_UNIT / 10)
+        );
+        for h in [1u64, 1_600_001, era13_first, LAST_EMISSION_HEIGHT] {
+            let r = block_reward_for_height(h);
+            let (v, u) = split_block_reward(r);
+            assert_eq!(v + u, r, "split must conserve reward at {h}");
+        }
 
         // Tx fee split: pre-50% (70% validator, 30% UBI, 0% burn) vs post-50% (20% validator, 30% UBI, 50% burn)
         assert_eq!(split_tx_fee(1_000, 1_000_000 * NUSA_UNIT), (700, 300, 0));
@@ -12295,19 +12439,28 @@ mod phase6_state_tests {
         state.create_account("nusa1deployer".to_string(), 1_000 * NUSA_UNIT).await;
 
         let r1 = state.apply_block_economics(1, 1_700_000_000, "nusa1val1", 10 * NUSA_UNIT).await.unwrap();
-        assert_eq!(r1.validator_reward, 49 * NUSA_UNIT);
-        assert_eq!(r1.ubi_reward, 1 * NUSA_UNIT);
+        assert_eq!(r1.validator_reward, 49 * NUSA_UNIT / 10);
+        assert_eq!(r1.ubi_reward, NUSA_UNIT / 10);
         assert_eq!(r1.validator_fees, 7 * NUSA_UNIT);
         assert_eq!(r1.ubi_fees, 3 * NUSA_UNIT);
         assert_eq!(r1.burned_fees, 0);
-        assert_eq!(state.get_balance("nusa1val1").await, Some(56 * NUSA_UNIT));
-        assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(4 * NUSA_UNIT));
+        assert_eq!(
+            state.get_balance("nusa1val1").await,
+            Some(119 * NUSA_UNIT / 10)
+        );
+        assert_eq!(
+            state.get_balance(UBI_POOL_ACCOUNT).await,
+            Some(31 * NUSA_UNIT / 10)
+        );
 
         // 1% of 100 NUSA deploy fee goes to UBI pool
         let (ubi_cut, treasury_cut) = state.apply_contract_deploy_fee("nusa1deployer", 100 * NUSA_UNIT).await.unwrap();
         assert_eq!(ubi_cut, 1 * NUSA_UNIT);
         assert_eq!(treasury_cut, 99 * NUSA_UNIT);
-        assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(5 * NUSA_UNIT));
+        assert_eq!(
+            state.get_balance(UBI_POOL_ACCOUNT).await,
+            Some(41 * NUSA_UNIT / 10)
+        );
 
         // Trigger deflation threshold (9.5M minted) and verify 50% burn reduces total_supply
         let mut tok = state.load_tokenomics_state().await.unwrap();

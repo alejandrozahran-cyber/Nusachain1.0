@@ -152,9 +152,11 @@ pub struct RpcServer {
     /// How long a module POST waits for finalization before
     /// returning 202 pending (env MODULE_OP_WAIT_SECS, default 20).
     module_wait_secs: u64,
-    /// Mining mode: producer disabled and miner does not include
-    /// module ops, so replicated endpoints fall back to phase 3
-    /// local execution (documented; not replicated).
+    /// Batch 71: always false — PoW mining mode is disabled
+    /// fail-closed (startup refuses MINING_MODE), so
+    /// replicated endpoints never fall back to mining-mode
+    /// local execution. Field retained so the admission
+    /// logic keeps an explicit, auditable gate.
     mining_mode: bool,
     /// Concurrency limiter for CPU-heavy local endpoints (/zkvm/prove, /v1/wasm/execute).
     compute_semaphore: Arc<tokio::sync::Semaphore>,
@@ -260,14 +262,17 @@ impl RpcServer {
         let mut faucet_enabled = std::env::var("FAUCET_ENABLED")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let is_mainnet_env = std::env::var("NUSA_NETWORK")
-            .map(|v| v.trim().eq_ignore_ascii_case("mainnet"))
-            .unwrap_or(false);
+        // Batch 71: BFT block reward is the only production
+        // emission path, so the dev faucet is forced OFF in
+        // every production-like environment (mainnet,
+        // testnet, NUSA_PRODUCTION) and in multi-validator
+        // consensus mode — not just mainnet. Local dev only.
+        let production_env = crate::core::state::production_env();
         let has_validators_env = std::env::var("VALIDATORS")
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
-        if faucet_enabled && (is_mainnet_env || has_validators_env) {
-            eprintln!("🛑 Refusing FAUCET_ENABLED=true in mainnet or multi-validator consensus mode; forcing faucet OFF");
+        if faucet_enabled && (production_env || has_validators_env) {
+            eprintln!("🛑 Refusing FAUCET_ENABLED=true in production/mainnet/testnet or multi-validator consensus mode; forcing faucet OFF (BFT emission only, batch 71)");
             faucet_enabled = false;
         }
         // Default cap: 10 NUSA (1 NUSA = 1_000_000_000_000 units).
@@ -298,8 +303,8 @@ impl RpcServer {
                 hex::encode(buf)
             },
             module_wait_secs: resolve_capped_u64(std::env::var("MODULE_OP_WAIT_SECS").ok().as_deref(), 20, 1, 120),
-            mining_mode: std::env::var("MINING_MODE").map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(false)
-                && std::env::var("VALIDATORS").map(|v| v.trim().is_empty()).unwrap_or(true),
+            // Batch 71: mining mode cannot be enabled by env.
+            mining_mode: false,
             compute_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 resolve_capped_usize_env(
                     std::env::var("RPC_MAX_CONCURRENT_COMPUTE").ok().as_deref(),

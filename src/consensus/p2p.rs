@@ -116,21 +116,21 @@ pub const MAX_KNOWN_PEERS: usize = 512;
 pub const SNAPSHOT_CHUNK_BYTES: usize = 512 * 1024;
 pub const MAX_SNAPSHOT_CHUNKS: usize = 64;
 pub const FAST_SYNC_LAG_THRESHOLD: u64 = 50;
-/// Batch 22: default consensus minimum block time. TOKENOMICS
-/// assumes 2 min/block (reward 50 NUSA, era 190k blocks); 12s is
-/// the interim conservative parameter pending Zahran's block-time
-/// decision — it bounds emission to <= 7_200 blocks/day
-/// (<= 360_000 NUSA/day in era 0, vs ~4.32M/day at ~1 block/s)
-/// while keeping per-block capacity (2_500 txs) far above the
-/// measured ~149 finalized TPS. Raise toward 120s to match
-/// TOKENOMICS exactly; that is a config-hash change (all peers
-/// must agree) and should be set before genesis/public testnet.
-pub const DEFAULT_MIN_BLOCK_TIME_SECS: i64 = 12;
-/// Batch 22: production/mainnet (and public testnet) fail-closed
-/// floor for `NUSA_MIN_BLOCK_TIME_SECS`: env values below this
-/// are clamped up, never honoured. Dev (no production network
-/// markers) may override lower, including in tests.
-pub const PRODUCTION_MIN_BLOCK_TIME_FLOOR_SECS: i64 = 6;
+/// Batch 71: canonical block time LOCKED by Founder Zahran
+/// at 12s with the option-A emission retune (5 NUSA reward,
+/// halving every 1,600,000 blocks; era = 222.2 days). Bounds
+/// emission to <= 7,200 blocks/day (<= 36,000 NUSA/day in
+/// era 0) while keeping per-block capacity (2,500 txs) far
+/// above the measured ~149 finalized TPS.
+pub const DEFAULT_MIN_BLOCK_TIME_SECS: i64 = crate::core::state::BLOCK_TIME_SECS;
+/// Batch 71: production/mainnet/testnet fail-closed floor
+/// for `NUSA_MIN_BLOCK_TIME_SECS` is the canonical 12s
+/// itself: env values below it are clamped up, never
+/// honoured, so production emission rate cannot be doubled
+/// by a stale env file. Dev (no production network markers)
+/// may override lower, including in tests. Raising it in
+/// production is a config-hash change (all peers agree).
+pub const PRODUCTION_MIN_BLOCK_TIME_FLOOR_SECS: i64 = 12;
 /// Batch 22: default minimum validator stake, 1000 NUSA in base
 /// units (matches validator-kit). Env `MIN_VALIDATOR_STAKE`
 /// overrides in dev; production clamps below-default values up.
@@ -161,8 +161,9 @@ pub fn production_network(get: &impl Fn(&str) -> Option<String>) -> bool {
             .unwrap_or(false)
 }
 
-/// Resolve `NUSA_MIN_BLOCK_TIME_SECS`: default 12s; production
-/// clamps to the 6s floor (fail-closed); dev may go lower (>= 0,
+/// Resolve `NUSA_MIN_BLOCK_TIME_SECS`: default 12s;
+/// production clamps to the canonical 12s floor
+/// (fail-closed, batch 71); dev may go lower (>= 0,
 /// timestamps must still strictly increase).
 pub fn resolve_min_block_time_secs(raw: Option<&str>, production: bool) -> i64 {
     // Batch 43: upper safety bound only (1h); the actual block
@@ -722,6 +723,26 @@ impl ConsensusConfig {
             crate::core::state::PUBLIC_EMISSION_ALLOCATION,
             crate::core::state::VESTING_CLIFF_MONTHS,
             crate::core::state::VESTING_RELEASE_MONTHS,
+        ));
+        // Batch 71: emission scheme is consensus identity —
+        // initial reward, halving interval, era count/final
+        // sweep, reward/fee UBI splits and the disabled PoW
+        // miner. A pre-batch-71 peer (50 NUSA / 190k era /
+        // miner mint path) computes a different hash and is
+        // rejected at handshake instead of diverging supply.
+        material.push_str(&format!(
+            "emission_scheme={} initial_block_reward={} halving_interval_blocks={} emission_eras={} last_emission_height={} final_sweep_units={} block_reward_ubi_pct={} tx_fee_ubi_pct={} tx_fee_burn_pct={} deflation_threshold={} pow_mining_enabled={}\n",
+            crate::core::state::EMISSION_SCHEME,
+            crate::core::state::INITIAL_BLOCK_REWARD,
+            crate::core::state::HALVING_INTERVAL_BLOCKS,
+            crate::core::state::EMISSION_ERAS,
+            crate::core::state::LAST_EMISSION_HEIGHT,
+            crate::core::state::FINAL_EMISSION_SWEEP_UNITS,
+            crate::core::state::BLOCK_REWARD_UBI_PCT,
+            crate::core::state::TX_FEE_UBI_PCT,
+            crate::core::state::TX_FEE_BURN_PCT_DEFLATION,
+            crate::core::state::DEFLATION_THRESHOLD_SUPPLY,
+            crate::core::state::POW_MINING_ENABLED,
         ));
         for bucket in ["dev", "founder"] {
             let cfg = crate::core::auth::resolve_vesting_multisig(bucket, get, production)
@@ -4600,7 +4621,7 @@ mod wave2_p0_regression_tests {
 
     #[test]
     fn batch22_min_block_time_bounds_emission() {
-        // Default 12s, production floor 6s, dev override allowed.
+        // Default 12s, production floor 12s (batch 71), dev override allowed.
         assert_eq!(resolve_capped_usize(None, MAX_P2P_PEERS), MAX_P2P_PEERS);
         assert_eq!(resolve_capped_usize(Some("999999"), MAX_P2P_PEERS), MAX_P2P_PEERS);
         assert_eq!(resolve_capped_usize(Some("7"), MAX_P2P_PEERS), 7);
@@ -4630,14 +4651,15 @@ mod wave2_p0_regression_tests {
         assert!(crate::core::state::pg_next_sequence_i64(i64::MAX as u64).is_err());
         assert_eq!(resolve_min_block_time_secs(None, false), 12);
         assert_eq!(resolve_min_block_time_secs(None, true), 12);
-        assert_eq!(resolve_min_block_time_secs(Some("1"), true), 6);
-        assert_eq!(resolve_min_block_time_secs(Some("0"), true), 6);
+        assert_eq!(resolve_min_block_time_secs(Some("1"), true), 12);
+        assert_eq!(resolve_min_block_time_secs(Some("0"), true), 12);
+        assert_eq!(resolve_min_block_time_secs(Some("6"), true), 12);
         assert_eq!(resolve_min_block_time_secs(Some("1"), false), 1);
         assert_eq!(resolve_min_block_time_secs(Some("120"), true), 120);
         assert_eq!(resolve_min_block_time_secs(Some("junk"), true), 12);
         // A block 1s after its parent is rejected at the default;
         // exactly parent+12 is the earliest valid timestamp, so
-        // era-0 emission is bounded to 50 NUSA per >=12s.
+        // era-0 emission is bounded to 5 NUSA per >=12s.
         let tip = 1_700_000_000;
         assert!(validate_proposal_timestamp(tip + 1, tip, tip + 1, 12).is_err());
         assert!(validate_proposal_timestamp(tip + 11, tip, tip + 11, 12).is_err());

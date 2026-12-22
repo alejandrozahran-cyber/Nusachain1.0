@@ -1,7 +1,6 @@
 #![allow(dead_code)]
 
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 use crate::core::{Block, Mempool, TransactionExecutor, WorldState};
@@ -12,20 +11,50 @@ use crate::core::{Block, Mempool, TransactionExecutor, WorldState};
 // so ~1 in 16 hashes passed and thousands of blocks were "mined" per
 // second without ever being stored.)
 const DEFAULT_DIFFICULTY_BITS: u32 = 16;
-// Batch 26: reward/halving come from the canonical tokenomics
-// constants in core::state (50 NUSA, era = 190_000 blocks) so the
-// PoW miner and BFT block economics can never drift apart. The
-// miner previously kept its own copies AND halved one block early
-// (`block_number / 190_000` pays 25 NUSA at height 190_000, while
-// the canonical schedule pays 50 for heights 1..=190_000).
+// Batch 71: PoW mining is DISABLED fail-closed by Founder
+// Zahran's decision — BFT validators are the only emission
+// path (5 NUSA, halving every 1,600,000 blocks, 12s). The
+// miner code below is retained as documented history (not
+// silently deleted), but every entry point that could mint,
+// credit a reward, distribute a pool payout or produce a
+// block refuses explicitly, in every environment (dev,
+// testnet, mainnet). `MINING_MODE=true` /
+// `MINING_POOL_ENABLED=true` refuse node startup (see
+// `reject_mining_env`, wired in main.rs). Re-enabling mining
+// would require a new Founder decision + coordinated
+// upgrade (emission scheme is bound into `config_hash`).
 const BLOCK_REWARD: u128 = crate::core::state::INITIAL_BLOCK_REWARD;
 
-/// Phase 7: the reward credits for one mined block, as data. The
-/// coordinator/producer integration point if rewards ever move into
-/// BFT apply: compute with [`Miner::reward_ops`], then credit with
-/// [`Miner::credit_reward_ops`] *inside* the caller's ambient block
-/// transaction (it refuses to run outside one, so the credit can
-/// never commit separately from the block).
+/// Batch 71: explicit refusal returned by every disabled PoW
+/// miner entry point. One canonical message so operators,
+/// tests and docs all state the same thing.
+pub const POW_MINING_DISABLED_MSG: &str = "PoW mining is disabled (batch 71, Founder decision):     BFT validators are the only emission path; miner mint/reward/pool payout refused fail-closed";
+
+/// Startup guard: `MINING_MODE` / `MINING_POOL_ENABLED`
+/// truthy values are refused in EVERY environment (not just
+/// production), so a stale env file can never resurrect the
+/// miner mint path on dev, testnet or mainnet.
+pub fn reject_mining_env(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    for key in ["MINING_MODE", "MINING_POOL_ENABLED"] {
+        if let Some(v) = get(key) {
+            let v = v.trim();
+            if v.eq_ignore_ascii_case("true") || v == "1" {
+                return Err(format!(
+                    "{key}={v} refused: {POW_MINING_DISABLED_MSG}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Phase 7 (historical): the reward credits for one mined
+/// block, as data. Since batch 71 [`Miner::reward_ops`]
+/// always returns zero amounts and
+/// [`Miner::credit_reward_ops`] always refuses, so no
+/// mintable ops can be constructed through this type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MiningRewardOps {
     pub block_number: u128,
@@ -85,10 +114,12 @@ pub fn leading_zero_bits(hash_hex: &str) -> u32 {
     bits
 }
 
-/// Proof-of-Work Miner. In MINING_MODE the miner is the single block
-/// producer: it executes mempool transactions, mines the next block on
-/// top of the stored chain tip, stores it, and credits the block
-/// reward — once per stored block.
+/// Proof-of-Work Miner — DISABLED since batch 71 (Founder
+/// decision: BFT only). Retained for history/audit trace;
+/// `start_mining`/`mine_block`/`credit_reward_ops` and the
+/// pool payout paths all refuse fail-closed and cannot mint
+/// or produce blocks in any environment. Historically, in
+/// MINING_MODE the miner was the single block producer.
 ///
 /// Phase 7 atomicity: the whole round (unbonding release, tx
 /// execution, block insert, tx insert, miner + UBI reward credits)
@@ -116,12 +147,9 @@ pub struct Miner {
     pub blocks_mined: Arc<RwLock<u128>>,
     pub mining: Arc<RwLock<bool>>,
     block_interval_ms: u64,
-    /// Batch 7: optional mining pool (MINING_POOL_ENABLED=true).
-    /// When set, the miner's 98% reward share is distributed
-    /// through the pool by submitted shares instead of credited
-    /// directly. Default off: direct credit, exactly as before.
-    /// Whether PoW mining itself stays is Zahran's pending
-    /// decision; this only wires the pool accounting honestly.
+    /// Batch 7 pool, disabled with the miner in batch 71:
+    /// `MiningPool::from_env` always returns None and pool
+    /// payouts refuse, so this is always None in practice.
     pool: Option<Arc<MiningPool>>,
 }
 
@@ -148,45 +176,15 @@ impl Miner {
         }
     }
 
-    /// Start mining loop
+    /// Batch 71: mining loop disabled. Returns immediately
+    /// without producing blocks or minting, in every
+    /// environment; `mining` stays false.
     pub async fn start_mining(&self) {
         {
             let mut is_mining = self.mining.write().await;
-            *is_mining = true;
+            *is_mining = false;
         }
-
-        println!("⛏️  Mining started!");
-        println!("💰 Miner address: {}", self.miner_address);
-        println!(
-            "🎯 Difficulty: {} leading zero bits | min block interval: {}ms",
-            *self.current_difficulty.read().await,
-            self.block_interval_ms
-        );
-
-        while *self.mining.read().await {
-            let started = Instant::now();
-            match self.mine_block().await {
-                Ok(block) => {
-                    println!(
-                        "✅ Block #{} mined & stored | hash {} | prev {} | nonce {} | {} txs",
-                        block.number,
-                        block.hash,
-                        block.parent_hash,
-                        block.nonce,
-                        block.transactions.len()
-                    );
-                }
-                Err(e) => {
-                    eprintln!("⚠️ Mining round failed: {}", e);
-                }
-            }
-            // Enforce a sane block rate for local dev.
-            let elapsed = started.elapsed();
-            let interval = Duration::from_millis(self.block_interval_ms);
-            if elapsed < interval {
-                tokio::time::sleep(interval - elapsed).await;
-            }
-        }
+        eprintln!("⛔ {POW_MINING_DISABLED_MSG}");
     }
 
     /// Stop mining
@@ -201,11 +199,19 @@ impl Miner {
     /// `NUSA_FAIL_MINER_AT=after_block_insert|after_reward` aborts
     /// the round at that point (default off).
     pub async fn mine_block(&self) -> Result<Block, String> {
-        let fail_at = std::env::var("NUSA_FAIL_MINER_AT").ok();
-        self.mine_block_inner(fail_at.as_deref()).await
+        // Batch 71 fail-closed: no PoW block production, no
+        // reward mint, no state touched — before any ambient
+        // transaction or execution guard is taken.
+        Err(POW_MINING_DISABLED_MSG.to_string())
     }
 
     async fn mine_block_inner(&self, fail_at: Option<&str>) -> Result<Block, String> {
+        // Batch 71: retained historical implementation below
+        // is unreachable; refuse before touching state.
+        let _ = fail_at;
+        return Err(POW_MINING_DISABLED_MSG.to_string());
+        #[allow(unreachable_code)]
+        {
         // Serialize with BFT apply/speculation and local mutations:
         // the ambient transaction is process-global.
         let _guard = crate::core::module_log::execution_guard().await;
@@ -232,6 +238,7 @@ impl Miner {
                 }
                 Err(e)
             }
+        }
         }
     }
 
@@ -351,17 +358,16 @@ impl Miner {
         Ok(block)
     }
 
-    /// Reward credits for `block_number` (miner 98% + UBI pool 2%).
+    /// Batch 71: always zero amounts — no mintable miner
+    /// reward ops exist. (Historically miner 98% + UBI 2%.)
     pub fn reward_ops(&self, block_number: u128) -> MiningRewardOps {
-        let total_reward = self.calculate_block_reward(block_number);
-        let ubi_amount = (total_reward * UBI_TAX_RATE) / 100;
         MiningRewardOps {
             block_number,
-            total_reward,
+            total_reward: 0,
             miner_address: self.miner_address.clone(),
-            miner_amount: total_reward - ubi_amount,
+            miner_amount: 0,
             ubi_pool_address: UBI_POOL_ADDRESS.to_string(),
-            ubi_amount,
+            ubi_amount: 0,
         }
     }
 
@@ -370,7 +376,14 @@ impl Miner {
     /// otherwise, so a reward can never commit separately from its
     /// block. Either credit failing returns Err and the caller's
     /// rollback undoes both.
+    #[allow(unreachable_code)]
     pub async fn credit_reward_ops(&self, ops: &MiningRewardOps) -> Result<(), String> {
+        // Batch 71 fail-closed: even hand-crafted ops inside
+        // an ambient transaction cannot mint via the miner.
+        // The historical capped-credit body below is retained
+        // unreachable for audit trace.
+        let _ = ops;
+        return Err(POW_MINING_DISABLED_MSG.to_string());
         if !self.state.ambient_tx_active() {
             return Err(
                 "credit_reward_ops requires an ambient block transaction                  (begin_ambient_tx) so the reward commits with its block"
@@ -447,9 +460,9 @@ impl Miner {
         Ok(())
     }
 
-    /// Calculate block reward (with halving). Delegates to the
-    /// canonical schedule: 50 NUSA for heights 1..=190_000, halving
-    /// every 190_000 blocks, 0 at height 0 (batch 26 off-by-one fix).
+    /// Canonical BFT schedule reference only (5 NUSA,
+    /// halving every 1,600,000 blocks): the miner cannot
+    /// claim this reward since batch 71.
     fn calculate_block_reward(&self, block_number: u128) -> u128 {
         let height = u64::try_from(block_number).unwrap_or(u64::MAX);
         crate::core::state::block_reward_for_height(height)
@@ -481,240 +494,138 @@ mod tests {
         assert_eq!(leading_zero_bits("not-hex"), 0);
     }
 
-    /// Batch 26: miner halving boundary matches BFT canonical
-    /// schedule exactly (era = 190_000 blocks, 50 NUSA era 0).
+    /// Batch 71: canonical BFT schedule reference (5 NUSA,
+    /// halving every 1,600,000 blocks) — the miner cannot
+    /// claim it, reward_ops are always zero.
     #[test]
-    fn miner_halving_boundary_matches_canonical_schedule() {
+    fn miner_reward_ops_zero_and_schedule_is_bft_canonical() {
         let state = Arc::new(WorldState::new_in_memory());
         let mempool = Arc::new(Mempool::new(100));
         let miner = Miner::new("nusa1miner-halving".to_string(), mempool, state);
         let unit = crate::core::state::NUSA_UNIT;
         assert_eq!(miner.calculate_block_reward(0), 0);
-        assert_eq!(miner.calculate_block_reward(1), 50 * unit);
-        assert_eq!(miner.calculate_block_reward(190_000), 50 * unit);
-        assert_eq!(miner.calculate_block_reward(190_001), 25 * unit);
-        assert_eq!(miner.calculate_block_reward(380_000), 25 * unit);
-        assert_eq!(miner.calculate_block_reward(380_001), 12 * unit + unit / 2);
-        assert_eq!(BLOCK_REWARD, 50 * unit);
-        assert_eq!(HALVING_INTERVAL, 190_000);
-        for h in [1u64, 189_999, 190_000, 190_001, 836_000] {
-            assert_eq!(
-                miner.calculate_block_reward(h as u128),
-                crate::core::state::block_reward_for_height(h)
-            );
+        assert_eq!(miner.calculate_block_reward(1), 5 * unit);
+        assert_eq!(miner.calculate_block_reward(1_600_000), 5 * unit);
+        assert_eq!(miner.calculate_block_reward(1_600_001), 25 * unit / 10);
+        assert_eq!(BLOCK_REWARD, 5 * unit);
+        assert_eq!(HALVING_INTERVAL, 1_600_000);
+        for h in [0u128, 1, 1_600_000, 1_600_001, 100_800_000] {
+            let ops = miner.reward_ops(h);
+            assert_eq!(ops.total_reward, 0);
+            assert_eq!(ops.miner_amount, 0);
+            assert_eq!(ops.ubi_amount, 0);
+        }
+        assert_eq!(UBI_POOL_ADDRESS, "system:ubi-pool");
+    }
+
+    /// Batch 71: startup env guard refuses mining/pool env
+    /// in every environment, accepts unset/false.
+    #[test]
+    fn reject_mining_env_fail_closed() {
+        let get = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            move |k: &str| map.get(k).cloned()
+        };
+        assert!(reject_mining_env(&get(&[])).is_ok());
+        assert!(reject_mining_env(&get(&[("MINING_MODE", "false")])).is_ok());
+        assert!(reject_mining_env(&get(&[("MINING_POOL_ENABLED", "0")])).is_ok());
+        for pairs in [
+            vec![("MINING_MODE", "true")],
+            vec![("MINING_MODE", "1")],
+            vec![("MINING_POOL_ENABLED", "TRUE")],
+        ] {
+            let err = reject_mining_env(&get(&pairs)).unwrap_err();
+            assert!(err.contains("disabled"), "unexpected: {err}");
+            assert!(err.contains("BFT"), "unexpected: {err}");
         }
     }
 
+    /// Batch 71: mine_block / start_mining refuse and touch
+    /// no state — tip stays genesis, no balances, supply
+    /// invariant (genesis buckets only) unchanged.
     #[tokio::test]
-    async fn mined_blocks_are_stored_sequential_and_rewarded_once() {
-        std::env::set_var("MINING_DIFFICULTY", "8");
-        std::env::set_var("MINING_BLOCK_INTERVAL_MS", "0");
+    async fn miner_cannot_produce_or_mint() {
+        use crate::core::state::{GENESIS_ALLOCATION_TOTAL, MAX_SUPPLY};
         let state = Arc::new(WorldState::new_in_memory());
         let mempool = Arc::new(Mempool::new(100));
         let miner = Miner::new("nusa1miner".to_string(), mempool, state.clone());
 
-        let b1 = miner.mine_block().await.unwrap();
-        let b2 = miner.mine_block().await.unwrap();
-
-        assert_eq!(b1.number, 1);
-        assert_eq!(b2.number, 2);
-        assert_eq!(b2.parent_hash, b1.hash);
-        assert!(b1.verify() && b2.verify());
-        assert!(leading_zero_bits(&b1.hash) >= 8);
-
-        // Stored, and tip advanced.
-        let tip = state.latest_block().await.unwrap();
-        assert_eq!(tip.height, 2);
-        assert_eq!(tip.hash, b2.hash);
-
-        // Reward credited exactly once per stored block (98% of 50 NUSA).
-        let expected = 2 * (BLOCK_REWARD - BLOCK_REWARD * UBI_TAX_RATE / 100);
-        assert_eq!(state.get_balance("nusa1miner").await, Some(expected));
-        // UBI pool got 2% per block, in the same transactions, at
-        // the canonical claimable pool account (batch 12B: was a
-        // stranded `0xUBI_POOL_...` placeholder).
-        assert_eq!(UBI_POOL_ADDRESS, "system:ubi-pool");
-        assert_eq!(
-            state.get_balance("system:ubi-pool").await,
-            Some(2 * (BLOCK_REWARD * UBI_TAX_RATE / 100))
-        );
+        let err = miner.mine_block().await.unwrap_err();
+        assert!(err.contains("disabled"), "unexpected: {err}");
+        miner.start_mining().await;
+        assert!(!*miner.mining.read().await);
+        assert_eq!(miner.get_blocks_mined().await, 0);
+        assert_eq!(state.latest_block().await.unwrap().height, 0);
+        assert_eq!(state.get_balance("nusa1miner").await, None);
+        assert_eq!(state.get_balance(UBI_POOL_ADDRESS).await, None);
+        let tok = state.load_tokenomics_state().await.unwrap();
+        assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL);
+        assert_eq!(tok.total_block_rewards, 0);
+        assert!(tok.total_minted <= MAX_SUPPLY);
     }
 
-    /// Phase 7: a failure after block insert / after reward credit
-    /// rolls back the WHOLE round — no block, no reward — and the
-    /// next round mines the same height and pays exactly once.
+    /// Batch 71 gate 4: even hand-crafted reward ops inside
+    /// an ambient transaction cannot mint via the miner;
+    /// balances and total_minted are unchanged.
     #[tokio::test]
-    async fn failed_round_rolls_back_block_and_reward() {
-        std::env::set_var("MINING_DIFFICULTY", "8");
-        std::env::set_var("MINING_BLOCK_INTERVAL_MS", "0");
-        let state = Arc::new(WorldState::new_in_memory());
-        let mempool = Arc::new(Mempool::new(100));
-        let miner = Miner::new("nusa1miner2".to_string(), mempool, state.clone());
-
-        for fail_at in ["after_block_insert", "after_reward"] {
-            let err = miner.mine_block_inner(Some(fail_at)).await.unwrap_err();
-            assert!(err.contains("injected"), "unexpected: {}", err);
-            // Tip still genesis, no reward, no UBI credit.
-            assert_eq!(state.latest_block().await.unwrap().height, 0);
-            assert_eq!(state.get_balance("nusa1miner2").await, None);
-            assert_eq!(state.get_balance(UBI_POOL_ADDRESS).await, None);
-            assert_eq!(miner.get_blocks_mined().await, 0);
-        }
-        // Clean round: height 1, reward exactly once.
-        let block = miner.mine_block_inner(None).await.unwrap();
-        assert_eq!(block.number, 1);
-        let ops = miner.reward_ops(1);
-        assert_eq!(state.get_balance("nusa1miner2").await, Some(ops.miner_amount));
-        assert_eq!(state.get_balance(UBI_POOL_ADDRESS).await, Some(ops.ubi_amount));
-        assert_eq!(ops.miner_amount + ops.ubi_amount, ops.total_reward);
-    }
-
-    /// Phase 7: reward credit refuses to run outside an ambient
-    /// block transaction (cannot commit separately from a block).
-    #[tokio::test]
-    async fn credit_reward_ops_requires_ambient_tx() {
-        let state = Arc::new(WorldState::new_in_memory());
-        let mempool = Arc::new(Mempool::new(100));
-        let miner = Miner::new("nusa1miner3".to_string(), mempool, state.clone());
-        let ops = miner.reward_ops(1);
-        assert!(miner.credit_reward_ops(&ops).await.is_err());
-        assert_eq!(state.get_balance("nusa1miner3").await, None);
-    }
-
-    /// Batch 7: pool payout splits by shares, pool fee to pool
-    /// address, shares reset only on success; standalone
-    /// distribute_reward wraps its own ambient transaction.
-    #[tokio::test]
-    async fn pool_distributes_by_shares_with_fee() {
-        let state = Arc::new(WorldState::new_in_memory());
-        let pool = MiningPool::new("nusa1pool".to_string(), 2);
-        pool.register_miner("nusa1alice".to_string()).await;
-        pool.register_miner("nusa1bob".to_string()).await;
-        pool.submit_share("nusa1alice".to_string(), 300).await;
-        pool.submit_share("nusa1bob".to_string(), 100).await;
-
-        pool.distribute_reward(1_000_000, Arc::clone(&state)).await.unwrap();
-        // Fee 2% = 20_000; distributable 980_000 split 3:1.
-        assert_eq!(state.get_balance("nusa1pool").await, Some(20_000));
-        assert_eq!(state.get_balance("nusa1alice").await, Some(735_000));
-        assert_eq!(state.get_balance("nusa1bob").await, Some(245_000));
-        // Shares reset: a second distribution pays nothing.
-        pool.distribute_reward(1_000_000, Arc::clone(&state)).await.unwrap();
-        assert_eq!(state.get_balance("nusa1alice").await, Some(735_000));
-    }
-
-    /// Batch 7: miner with pool enabled routes the 98% share
-    /// through the pool inside the mining round transaction.
-    #[tokio::test]
-    async fn miner_pool_mode_pays_through_pool() {
-        std::env::set_var("MINING_DIFFICULTY", "8");
-        std::env::set_var("MINING_BLOCK_INTERVAL_MS", "0");
-        let state = Arc::new(WorldState::new_in_memory());
-        let mempool = Arc::new(Mempool::new(100));
-        let mut miner = Miner::new("nusa1poolminer".to_string(), mempool, state.clone());
-        miner.pool = Some(Arc::new(MiningPool::new("nusa1pooladdr".to_string(), 2)));
-
-        let block = miner.mine_block().await.unwrap();
-        assert_eq!(block.number, 1);
-        let ops = miner.reward_ops(1);
-        let fee = ops.miner_amount * 2 / 100;
-        // Sole share holder: miner gets miner_amount - pool fee.
-        assert_eq!(
-            state.get_balance("nusa1poolminer").await,
-            Some(ops.miner_amount - fee)
-        );
-        assert_eq!(state.get_balance("nusa1pooladdr").await, Some(fee));
-        assert_eq!(state.get_balance(UBI_POOL_ADDRESS).await, Some(ops.ubi_amount));
-    }
-
-    /// Gate 4: miner reward counted in total_minted; at MAX_SUPPLY
-    /// the reward is 0 (block still credits nothing, no over-cap
-    /// mint); near cap it is capped to exactly the remaining supply.
-    #[tokio::test]
-    async fn miner_reward_counted_and_capped_at_max_supply() {
-        use crate::core::state::{GENESIS_ALLOCATION_TOTAL, MAX_SUPPLY, NUSA_UNIT};
+    async fn credit_reward_ops_refuses_even_crafted_ops() {
+        use crate::core::state::{GENESIS_ALLOCATION_TOTAL, NUSA_UNIT};
         let state = Arc::new(WorldState::new_in_memory());
         let mempool = Arc::new(Mempool::new(100));
         let miner = Miner::new("nusa1capminer".to_string(), mempool, state.clone());
-
-        // Normal: 50 NUSA reward counted once.
+        let crafted = MiningRewardOps {
+            block_number: 1,
+            total_reward: 5 * NUSA_UNIT,
+            miner_address: "nusa1capminer".to_string(),
+            miner_amount: 49 * NUSA_UNIT / 10,
+            ubi_pool_address: UBI_POOL_ADDRESS.to_string(),
+            ubi_amount: NUSA_UNIT / 10,
+        };
+        // Outside and inside an ambient transaction: refused.
+        assert!(miner.credit_reward_ops(&crafted).await.is_err());
         state.begin_ambient_tx().await.unwrap();
-        miner.credit_reward_ops(&miner.reward_ops(1)).await.unwrap();
+        let err = miner.credit_reward_ops(&crafted).await.unwrap_err();
+        assert!(err.contains("disabled"), "unexpected: {err}");
         state.commit_ambient_tx().await.unwrap();
+        assert_eq!(state.get_balance("nusa1capminer").await, None);
+        assert_eq!(state.get_balance(UBI_POOL_ADDRESS).await, None);
         let tok = state.load_tokenomics_state().await.unwrap();
-        assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL + 50 * NUSA_UNIT);
-        assert_eq!(tok.total_block_rewards, 50 * NUSA_UNIT);
-        assert_eq!(tok.total_ubi_funded, 1 * NUSA_UNIT);
-        assert_eq!(tok.last_reward_height, 1);
-
-        // Near cap: only the remaining 10 NUSA is minted (9.8 / 0.2).
-        let mut tok = tok;
-        tok.total_minted = MAX_SUPPLY - 10 * NUSA_UNIT;
-        state.save_tokenomics_state(&tok).await.unwrap();
-        let miner_before = state.get_balance("nusa1capminer").await.unwrap();
-        let ubi_before = state.get_balance(UBI_POOL_ADDRESS).await.unwrap();
-        state.begin_ambient_tx().await.unwrap();
-        miner.credit_reward_ops(&miner.reward_ops(2)).await.unwrap();
-        state.commit_ambient_tx().await.unwrap();
-        assert_eq!(
-            state.get_balance("nusa1capminer").await,
-            Some(miner_before + 98 * NUSA_UNIT / 10)
-        );
-        assert_eq!(
-            state.get_balance(UBI_POOL_ADDRESS).await,
-            Some(ubi_before + 2 * NUSA_UNIT / 10)
-        );
-        assert_eq!(state.load_tokenomics_state().await.unwrap().total_minted, MAX_SUPPLY);
-
-        // At cap: zero reward, zero mint, height still marked so BFT
-        // economics cannot pay this height a second time.
-        state.begin_ambient_tx().await.unwrap();
-        miner.credit_reward_ops(&miner.reward_ops(3)).await.unwrap();
-        state.commit_ambient_tx().await.unwrap();
-        assert_eq!(state.get_balance("nusa1capminer").await, Some(miner_before + 98 * NUSA_UNIT / 10));
-        let tok = state.load_tokenomics_state().await.unwrap();
-        assert_eq!(tok.total_minted, MAX_SUPPLY);
-        assert_eq!(tok.last_reward_height, 3);
+        assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL);
+        assert_eq!(tok.total_block_rewards, 0);
+        assert_eq!(tok.last_reward_height, 0);
     }
 
-    /// Gate 4: pool mode counts only units actually credited — the
-    /// integer-division remainder stays unminted, so
-    /// total_minted == genesis buckets (3M) + sum(credited balances).
+    /// Batch 71: pool payouts refuse (standalone distribute
+    /// was an unaccounted credit path) and credit nothing;
+    /// env-configured pool can never be constructed.
     #[tokio::test]
-    async fn miner_pool_remainder_not_counted_as_minted() {
-        use crate::core::state::GENESIS_ALLOCATION_TOTAL;
+    async fn pool_payout_refuses_and_credits_nothing() {
         let state = Arc::new(WorldState::new_in_memory());
-        let mempool = Arc::new(Mempool::new(100));
-        let mut miner = Miner::new("nusa1poolcap".to_string(), mempool, state.clone());
-        let pool = Arc::new(MiningPool::new("nusa1poolcapaddr".to_string(), 2));
-        pool.register_miner("nusa1sharealice".to_string()).await;
-        pool.register_miner("nusa1sharebob".to_string()).await;
-        pool.submit_share("nusa1sharealice".to_string(), 1).await;
-        pool.submit_share("nusa1sharebob".to_string(), 1).await;
-        *miner.current_difficulty.write().await = 1;
-        miner.pool = Some(pool);
-
+        let pool = MiningPool::new("nusa1pool".to_string(), 2);
+        pool.register_miner("nusa1alice".to_string()).await;
+        pool.submit_share("nusa1alice".to_string(), 300).await;
+        let err = pool
+            .distribute_reward(1_000_000, Arc::clone(&state))
+            .await
+            .unwrap_err();
+        assert!(err.contains("disabled"), "unexpected: {err}");
         state.begin_ambient_tx().await.unwrap();
-        miner.credit_reward_ops(&miner.reward_ops(1)).await.unwrap();
+        assert!(pool
+            .distribute_reward_in_tx(1_000_000, Arc::clone(&state))
+            .await
+            .is_err());
         state.commit_ambient_tx().await.unwrap();
-
-        let mut credited: u128 = 0;
-        for a in [
-            "nusa1poolcap",
-            "nusa1sharealice",
-            "nusa1sharebob",
-            "nusa1poolcapaddr",
-            UBI_POOL_ADDRESS,
-        ] {
-            credited += state.get_balance(a).await.unwrap_or(0);
-        }
-        let tok = state.load_tokenomics_state().await.unwrap();
-        assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL + credited);
-        assert!(credited <= BLOCK_REWARD);
+        assert_eq!(state.get_balance("nusa1alice").await, None);
+        assert_eq!(state.get_balance("nusa1pool").await, None);
+        assert!(MiningPool::from_env().is_none());
     }
 }
 
-/// Mining pool for coordinating multiple miners
+/// Mining pool — DISABLED since batch 71 with the miner
+/// (payouts refuse fail-closed; retained for history).
 pub struct MiningPool {
     pub pool_address: String,
     pub miners: Arc<RwLock<Vec<String>>>,
@@ -729,27 +640,17 @@ impl MiningPool {
     /// misconfigured (logged), so the miner falls back to direct
     /// reward credit instead of paying a placeholder address.
     pub fn from_env() -> Option<Arc<Self>> {
-        let enabled = matches!(
+        // Batch 71: pool disabled with the miner. Startup
+        // already refuses MINING_POOL_ENABLED=true
+        // (`reject_mining_env`); this is defence in depth so
+        // no code path can construct an env-configured pool.
+        if matches!(
             std::env::var("MINING_POOL_ENABLED").ok().as_deref(),
             Some(v) if v.eq_ignore_ascii_case("true") || v == "1"
-        );
-        if !enabled {
-            return None;
+        ) {
+            eprintln!("⛔ {POW_MINING_DISABLED_MSG}");
         }
-        let address = std::env::var("MINING_POOL_ADDRESS").unwrap_or_default();
-        if address.trim().is_empty() {
-            eprintln!(
-                "⚠️ MINING_POOL_ENABLED=true but MINING_POOL_ADDRESS is empty; pool disabled, direct reward credit"
-            );
-            return None;
-        }
-        let fee = std::env::var("MINING_POOL_FEE_PERCENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u8>().ok())
-            .unwrap_or(2)
-            .min(50);
-        println!("👷 Mining pool enabled: {} (fee {}%)", address, fee);
-        Some(Arc::new(Self::new(address, fee)))
+        None
     }
 
     pub fn new(pool_address: String, fee_percent: u8) -> Self {
@@ -796,6 +697,12 @@ impl MiningPool {
         total_reward: u128,
         state: Arc<WorldState>,
     ) -> Result<(), String> {
+        // Batch 71 fail-closed (this standalone path credited
+        // balances without supply accounting; it must never
+        // run again). Historical body retained unreachable.
+        let _ = (total_reward, &state);
+        return Err(POW_MINING_DISABLED_MSG.to_string());
+        #[allow(unreachable_code)]
         let _guard = crate::core::module_log::execution_guard().await;
         state.begin_ambient_tx().await?;
         match self.distribute_reward_in_tx(total_reward, Arc::clone(&state)).await {
@@ -823,6 +730,10 @@ impl MiningPool {
         total_reward: u128,
         state: Arc<WorldState>,
     ) -> Result<u128, String> {
+        // Batch 71 fail-closed: pool payout cannot credit.
+        let _ = (total_reward, &state);
+        return Err(POW_MINING_DISABLED_MSG.to_string());
+        #[allow(unreachable_code)]
         if !state.ambient_tx_active() {
             return Err(
                 "distribute_reward_in_tx requires an ambient block transaction".to_string(),

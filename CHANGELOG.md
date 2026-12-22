@@ -4,6 +4,9 @@ All notable changes to NUSA Chain.
 
 ## [Unreleased]
 
+### Batch 71 (22 Dec 2026) — see CHANGES-BATCH71-22DES.md
+- BFT only: PoW miner disabled fail-closed by Founder decision (`MINING_MODE`/`MINING_POOL_ENABLED` refuse startup in every environment; miner/pool reward entry points refuse, crafted ops cannot mint; RPC mining mode hard-off; dev faucet forced off in production/mainnet/testnet; miner code retained as documented history). Emission retune option A: reward 5 NUSA, halving every 1,600,000 blocks, canonical 12s block time (production floor 12s); era 0 = 8M, schedule totals exactly 16,000,000 to the base unit (floored-cumulative era emission + 24-unit final sweep at height 100,800,000), cap never truncates a scheduled reward; 98/2 reward split and fee splits unchanged; emission scheme bound into config hash. TOKENOMICS/README/WHITEPAPER/MINING banners/.env/validator-kit/explorer synced. 787 passed / 0 failed / 15 ignored (miner tests 9 -> 6, refusal tests replace mining-works tests); explorer 12/12
+
 ### Batch 70 (22 Dec 2026) — see CHANGES-BATCH70-22DES.md
 - Rollup restore escrow coverage (`restore_checked` on boot + rollback/state-sync: recorded deposits <= actual L1 escrow) and L2-balances == recorded-deposits equality; completes the escrow-vs-ledger restore sweep. 790 passed / 0 failed / 15 ignored
 

@@ -70,12 +70,13 @@ test("formatNusaUnits formats 12-decimal and 6-decimal BigInt values without pre
   assert.equal(formatNusaUnits("1234567", 6, 2), "1.23");
 });
 
-test("computeBlockRewardNusa follows 190,000-block halving schedule", () => {
-  assert.equal(computeBlockRewardNusa(1), 50);
-  assert.equal(computeBlockRewardNusa(190_000), 50);
-  assert.equal(computeBlockRewardNusa(190_001), 25);
-  assert.equal(computeBlockRewardNusa(380_001), 12.5);
-  assert.equal(computeBlockRewardNusa(570_001), 6.25);
+test("computeBlockRewardNusa follows 1,600,000-block halving schedule (batch 71)", () => {
+  assert.equal(computeBlockRewardNusa(1), 5);
+  assert.equal(computeBlockRewardNusa(1_600_000), 5);
+  assert.equal(computeBlockRewardNusa(1_600_001), 2.5);
+  assert.equal(computeBlockRewardNusa(3_200_001), 1.25);
+  assert.equal(computeBlockRewardNusa(4_800_001), 0.625);
+  assert.equal(computeBlockRewardNusa(100_800_001), 0);
 });
 
 test("computeFeeSplit preserves total fee in pre- and post-deflation modes", () => {
@@ -127,10 +128,10 @@ test("computeNetworkMetrics, buildActivityChartSeries, and buildHalvingSchedule 
   const series = buildActivityChartSeries(blocks, 3);
   assert.deepEqual(series.map((s) => s.height), [10, 11, 12]);
 
-  const schedule = buildHalvingSchedule(190_005);
+  const schedule = buildHalvingSchedule(1_600_005);
   assert.equal(schedule[0].status, "completed");
   assert.equal(schedule[1].status, "active");
-  assert.equal(schedule[1].reward, 25);
+  assert.equal(schedule[1].reward, 2.5);
   assert.equal(schedule[2].status, "upcoming");
 
   assert.equal(truncateHash("0x1234567890abcdef", 6, 4), "0x1234…cdef");

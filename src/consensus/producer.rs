@@ -15,8 +15,9 @@ pub struct BlockProducer {
     block_time_ms: u64,
     go_event_url: Option<String>,
     http_client: Client,
-    /// False when MINING_MODE is on: the miner is then the single block
-    /// producer, so the validator producer must not compete for heights.
+    /// False in BFT consensus mode (P2pNode produces); true
+    /// for the single-node validator producer. (PoW mining
+    /// mode was removed fail-closed in batch 71.)
     enabled: bool,
     /// Serializes interval production vs RPC produce_once calls.
     produce_lock: Mutex<()>,
@@ -117,7 +118,7 @@ impl BlockProducer {
 
     pub async fn start(&self) {
         if !self.enabled {
-            println!("🏭 Block producer disabled (MINING_MODE: miner produces blocks)");
+            println!("🏭 Block producer disabled (BFT consensus produces blocks)");
             return;
         }
         match self.executor.state().try_latest_block().await {
