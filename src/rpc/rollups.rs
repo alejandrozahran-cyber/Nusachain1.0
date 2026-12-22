@@ -49,6 +49,16 @@ pub const MAX_BATCH_TXS: usize = 1_000;
 /// Maximum accepted fraud-proof payload. The payload is untrusted and not
 /// parsed (verdict = re-execution), so this only bounds stored/snapshot size.
 pub const MAX_FRAUD_PROOF_BYTES: usize = 64 * 1024;
+/// Maximum pending (unbatched) transactions per rollup (batch 52).
+/// Bounds memory/snapshot size and the pending-outgoing scan in
+/// `submit_transaction`; excess submissions are rejected, never
+/// silently dropped.
+pub const MAX_PENDING_TXS: usize = 10_000;
+/// Maximum L2 transaction payload (batch 52). Bounds stored data
+/// and WASM dry-run work per submission.
+pub const MAX_TX_DATA_BYTES: usize = 256 * 1024;
+/// Maximum from/to address length accepted on L2 submissions.
+pub const MAX_L2_ADDRESS_LEN: usize = 256;
 
 /// Native-balance escrow account for a rollup's bridged deposits.
 pub fn rollup_escrow(rollup_id: &str) -> String {
@@ -168,6 +178,19 @@ pub struct RollupDepositEvent {
     pub after_batch_id: u128,
 }
 
+/// A bridge withdrawal, replayed (debited) on fraud-revert exactly
+/// like deposits are replayed (credited): without it, a withdrawal
+/// recorded after the reverted batch would resurrect in the
+/// restored L2 state and could be withdrawn twice (batch 52).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollupWithdrawEvent {
+    pub address: String,
+    #[serde(with = "u128_flex")]
+    pub amount: u128,
+    #[serde(with = "u128_flex")]
+    pub after_batch_id: u128,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rollup {
     pub rollup_id: String,
@@ -180,6 +203,8 @@ pub struct Rollup {
     pub active: bool,
     #[serde(default)]
     pub deposit_log: Vec<RollupDepositEvent>,
+    #[serde(default)]
+    pub withdraw_log: Vec<RollupWithdrawEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -399,6 +424,23 @@ impl RollupService {
         Ok(())
     }
 
+    /// Drop deposit/withdraw log entries that can never be replayed
+    /// again: fraud-revert only targets an unfinalized non-reverted
+    /// batch and replays entries with `after_batch_id >= target`, so
+    /// entries below the smallest such batch (or all entries when
+    /// none exists) are dead weight in memory/snapshots (batch 52).
+    fn prune_replay_logs(rollup: &mut Rollup) {
+        let threshold = rollup
+            .batches
+            .iter()
+            .filter(|b| !b.reverted && !b.finalized)
+            .map(|b| b.batch_id)
+            .min()
+            .unwrap_or(u128::MAX);
+        rollup.deposit_log.retain(|ev| ev.after_batch_id >= threshold);
+        rollup.withdraw_log.retain(|ev| ev.after_batch_id >= threshold);
+    }
+
     // Deploy new rollup (gates ZkRollup behind NUSA_ENABLE_EXPERIMENTAL_ZK)
     pub fn deploy_rollup(
         &self,
@@ -428,6 +470,7 @@ impl RollupService {
             batches: Vec::new(),
             active: true,
             deposit_log: Vec::new(),
+            withdraw_log: Vec::new(),
         };
 
         rollups.insert(rollup_id.clone(), rollup);
@@ -455,8 +498,30 @@ impl RollupService {
         if !rollup.active {
             return Err("Rollup not active".to_string());
         }
-        if from.is_empty() || to.is_empty() {
+        if from.is_empty() || to.is_empty()
+            || from.len() > MAX_L2_ADDRESS_LEN
+            || to.len() > MAX_L2_ADDRESS_LEN
+            || is_system_address(&from)
+            || is_system_address(&to)
+        {
             return Err("Invalid from/to address".to_string());
+        }
+        if data.len() > MAX_TX_DATA_BYTES {
+            return Err(format!(
+                "Transaction data exceeds {} bytes",
+                MAX_TX_DATA_BYTES
+            ));
+        }
+        let pending_count = rollup
+            .transactions
+            .iter()
+            .filter(|t| t.batch_id == 0)
+            .count();
+        if pending_count >= MAX_PENDING_TXS {
+            return Err(format!(
+                "Pending transaction pool full ({}); batch existing transactions first",
+                MAX_PENDING_TXS
+            ));
         }
 
         let l2_states = self.l2_states.lock().unwrap();
@@ -563,6 +628,13 @@ impl RollupService {
             tx_count.min(MAX_BATCH_TXS)
         };
         let selected_indices: Vec<usize> = pending_indices.into_iter().take(take).collect();
+        if selected_indices.is_empty() {
+            // Batch 52: an empty batch advances the state root and
+            // challenge/finality bookkeeping without moving any
+            // transaction; it only serves to grief exits (withdraw
+            // blocks on unfinalized batches) and bloat snapshots.
+            return Err("Cannot create empty batch: no pending transactions".to_string());
+        }
 
         let mut batch_txs: Vec<RollupTransaction> = selected_indices
             .iter()
@@ -619,6 +691,7 @@ impl RollupService {
         l2_states.insert(rollup_id.clone(), working_state);
         rollup.batches.push(batch);
         rollup.state_root = committed_root;
+        Self::prune_replay_logs(rollup);
 
         println!(
             "📦 Batch created: {} in rollup {} ({} txs)",
@@ -733,6 +806,21 @@ impl RollupService {
                         .insert(ev.address.clone(), cur.saturating_add(ev.amount));
                 }
             }
+            // Replay withdrawals symmetrically (batch 52): funds
+            // already paid out on L1 after the reverted batch must
+            // not resurrect in the restored L2 balance.
+            for ev in &rollup.withdraw_log {
+                if ev.after_batch_id >= batch_id {
+                    let cur = working_restore.balances.get(&ev.address).copied().unwrap_or(0);
+                    let next = cur.saturating_sub(ev.amount);
+                    if next == 0 {
+                        working_restore.balances.remove(&ev.address);
+                    } else {
+                        working_restore.balances.insert(ev.address.clone(), next);
+                    }
+                }
+            }
+            Self::prune_replay_logs(rollup);
             rollup.state_root = prev_state_root;
             l2_states.insert(rollup_id, working_restore);
             Ok("Fraud proven, batch reverted".to_string())
@@ -1070,8 +1158,20 @@ impl RollupService {
             .await?;
 
         // Mutate bookkeeping and L2 balance only after the transfer succeeded.
-        // Lock order: deposits -> l2_states -> total_transactions.
+        // Lock order: rollups -> deposits -> l2_states -> total_transactions.
         let tx_hash = {
+            {
+                let mut rollups = self.rollups.lock().unwrap();
+                if let Some(rollup) = rollups.get_mut(&rollup_id) {
+                    let after_batch_id =
+                        rollup.batches.last().map(|b| b.batch_id).unwrap_or(0);
+                    rollup.withdraw_log.push(RollupWithdrawEvent {
+                        address: to.clone(),
+                        amount,
+                        after_batch_id,
+                    });
+                }
+            }
             let mut deposits = self.deposits.lock().unwrap();
             if let Some(per_addr) = deposits.get_mut(&rollup_id) {
                 let mut remaining = amount;
@@ -2189,6 +2289,8 @@ mod tests {
         let sov = svc
             .deploy_rollup("sov".into(), RollupType::Sovereign, "seq".into())
             .unwrap();
+        svc.submit_transaction(sov.clone(), "alice".into(), "bob".into(), 0, vec![])
+            .unwrap();
         let sov_batch = svc.create_batch(sov.clone(), 0, String::new(), Some("seq")).unwrap();
         let err = svc
             .submit_fraud_proof(sov, sov_batch, b"proof".to_vec())
@@ -2287,20 +2389,18 @@ mod tests {
     async fn gate3_boundary_batch_sizes_zero_one_and_max() {
         let (_state, svc, rid) = gate3_setup().await;
 
-        // 0-tx honest batch: challenge fails. 0-tx fake-root batch: caught.
-        let empty_honest = svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
-        assert_eq!(svc.get_batch(rid.clone(), empty_honest).unwrap().tx_count, 0);
+        // Batch 52: empty batches are rejected outright (honest or
+        // fake root alike); they only grief exits and bloat state.
+        let root_before = svc.get_rollup(rid.clone()).unwrap().state_root;
         assert!(svc
-            .submit_fraud_proof(rid.clone(), empty_honest, b"proof".to_vec())
-            .is_err());
-        let root_after_empty = svc.get_rollup(rid.clone()).unwrap().state_root;
-        let empty_fake = svc
+            .create_batch(rid.clone(), 0, String::new(), Some("seq"))
+            .unwrap_err()
+            .contains("empty batch"));
+        assert!(svc
             .create_batch(rid.clone(), 0, "fake_empty_root".into(), Some("seq"))
-            .unwrap();
-        assert!(svc
-            .submit_fraud_proof(rid.clone(), empty_fake, b"proof".to_vec())
-            .is_ok());
-        assert_eq!(svc.get_rollup(rid.clone()).unwrap().state_root, root_after_empty);
+            .is_err());
+        assert_eq!(svc.get_rollup(rid.clone()).unwrap().state_root, root_before);
+        assert!(svc.get_rollup(rid.clone()).unwrap().batches.is_empty());
 
         // 1-tx honest batch stands; 1-tx fake batch is caught.
         svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 1, vec![])
@@ -2351,6 +2451,80 @@ mod tests {
             .filter(|tx| tx.batch_id == 0 && tx.reverted_pending)
             .count();
         assert_eq!(repended, MAX_BATCH_TXS);
+    }
+
+    #[tokio::test]
+    async fn batch52_pending_data_caps_and_withdraw_log_replay() {
+        let (state, svc, rid) = gate3_setup().await;
+
+        // Data cap + system-address rejection.
+        assert!(svc
+            .submit_transaction(
+                rid.clone(),
+                "alice".into(),
+                "bob".into(),
+                0,
+                vec![0u8; MAX_TX_DATA_BYTES + 1],
+            )
+            .unwrap_err()
+            .contains("data exceeds"));
+        assert!(svc
+            .submit_transaction(
+                rid.clone(),
+                "alice".into(),
+                "system:rollup:x".into(),
+                0,
+                vec![],
+            )
+            .is_err());
+
+        // Pending pool cap: fill with zero-value txs, next is rejected.
+        for _ in 0..MAX_PENDING_TXS {
+            svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 0, vec![])
+                .unwrap();
+        }
+        assert!(svc
+            .submit_transaction(rid.clone(), "alice".into(), "bob".into(), 0, vec![])
+            .unwrap_err()
+            .contains("Pending transaction pool full"));
+
+        // Withdraw-log replay: fake batch, then a withdrawal recorded
+        // after it (injected via snapshot, as a racing/restored
+        // withdrawal would appear) must be debited back on revert,
+        // not resurrect for a second exit.
+        let (_s2, svc2, rid2) = gate3_setup().await;
+        svc2.submit_transaction(rid2.clone(), "alice".into(), "bob".into(), 100, vec![])
+            .unwrap();
+        let bad = svc2
+            .create_batch(rid2.clone(), 1, "fake_root".into(), Some("seq"))
+            .unwrap();
+        let mut snap = svc2.snapshot();
+        snap["rollups"][&rid2]["withdraw_log"] = serde_json::json!([{
+            "address": "alice", "amount": 200, "after_batch_id": bad
+        }]);
+        svc2.restore(snap).unwrap();
+        svc2.submit_fraud_proof(rid2.clone(), bad, b"proof".to_vec())
+            .unwrap();
+        // Alice deposited 1_000, tx re-pended, withdrawal of 200
+        // already paid on L1: restored L2 must be 800, not 1_000.
+        assert_eq!(svc2.get_l2_balance(&rid2, "alice"), 800);
+        assert_eq!(svc2.get_l2_balance(&rid2, "bob"), 0);
+
+        // Real withdrawal records a withdraw_log entry.
+        let svc3 = RollupService::new(state.clone());
+        let rid3 = svc3
+            .deploy_rollup("sov".into(), RollupType::Sovereign, "seq".into())
+            .unwrap();
+        svc3.bridge_deposit(rid3.clone(), "alice".into(), 300)
+            .await
+            .unwrap();
+        svc3.bridge_withdraw(rid3.clone(), "alice".into(), 120)
+            .await
+            .unwrap();
+        let r3 = svc3.get_rollup(rid3.clone()).unwrap();
+        assert_eq!(r3.withdraw_log.len(), 1);
+        assert_eq!(r3.withdraw_log[0].amount, 120);
+        assert_eq!(svc3.get_l2_balance(&rid3, "alice"), 180);
     }
 
     #[tokio::test]
