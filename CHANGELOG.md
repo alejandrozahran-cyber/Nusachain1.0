@@ -4,11 +4,24 @@ All notable changes to NUSA Chain.
 
 ## [Unreleased]
 
+### Batch 65 (22 Dec 2026) — see CHANGES-BATCH65-22DES.md
+- DEX/marketplace escrow-vs-ledger coverage at restore (completing batches 59+64): pool reserves per leg must not exceed the `system:dex:{pool_id}` escrow balance (native or token; locked minimum liquidity and LP positions are claims on the reserves, exact check, no rounding tolerance), alias token pairs (`TOK` vs `0xTOKEN_TOK`) rejected, active auction highest bids must not exceed `system:marketplace:escrow` (listings escrow nothing; royalty/fee are carved out of the winning bid), zero-start active auctions rejected; phantom snapshots fail closed before live state is touched. README/CHANGELOG test counts synced (777 passed / 0 failed / 15 ignored); remote CI observed via public Actions page, not claimed green while in progress
+
+### Batch 64 (22 Dec 2026) — see CHANGES-BATCH64-22DES.md
+- Bridge/stablecoin/token/lending restore invariants incl. escrow-vs-ledger checks (phantom locked/minted/collateral/supply rejected at restore), token address/symbol binding and reserved-token allowance guards, stablecoin bad-debt persistence, explicit validity-proof size cap (512 KiB) on submit and stored-proof restore paths
+
+### Batch 63 (22 Dec 2026) — see CHANGES-BATCH63-22DES.md
+- Safe rollup history retention, default OFF, config-hash bound: only aged irreversible batch prefixes prune, anchors/pending kept, pruned ids answer 410, restore never prunes
+
 ### Batch 62 (22 Dec 2026) — see CHANGES-BATCH62-22DES.md
 - Compose static verification (`scripts/verify_compose_static.py`, stdlib-only, new CI job `compose-static`): fixed mainnet stack never booting (compose dropped `NUSA_UPGRADE_ADMIN_PUBKEY`/`VALIDATORS`/snapshot-MAC/genesis/operator/oracle vars), VPS env template missing required `GO_EVENT_TOKEN`, unpinned Prometheus/Grafana/Alpine images, `.env` leak into l1-core/l3-ai images (no `.dockerignore`), root containers in sidecar/L3, trading-bot empty-default secrets, stale `EXPOSE 8546`, README `RPC_BIND` format that silently dead-ends the published port, and DOCKER_QUICKSTART drift. Live Docker build/up still unverified (no Docker on dev VM); remote CI for batch 61 observed in-progress via public Actions page, not claimed green
 
 ### Batch 61 (22 Dec 2026) — see CHANGES-BATCH61-22DES.md
 - True websocket tip stream `GET /events/ws` for explorer live updates (minimal RFC 6455 in `src/rpc/websocket.rs`, upgrade intercepted in the hyper layer before body-collect; session/frame caps, ping/idle/write timeouts, API-key gate when `RPC_API_KEY` is configured, origin allowlist when `RPC_CORS_ORIGINS` is configured). Batch-46 long-poll `/events/poll` kept as fallback; explorer uses websocket first with bounded reconnect backoff
+
+### Batches 47–60 (22 Dec 2026) — see CHANGES-BATCH*.md
+- Hard caps on RPC resource and replicated env parameters bound into the config hash (47–48, 50), L3 dry-run unsigned/redacted + web/CLI wallet guards (49), bridge-relayer multi-header continuity and atomic restart state (51), rollup empty-batch/pending/data caps + withdraw_log fraud-revert replay (52), WASM caller_len/caller_read threaded signer and strict params decode (53), DEX slippage guards (min_shares/min_amounts), 256-bit LP transfer math and position merge (54), marketplace cancel listing/auction with escrow refund and auction duration bounds (55), GameFi restore key/id invariants (56), lending interest on chain time with deterministic accrual clock (57), explorer history pagination (58), DEX/marketplace restore invariants (59), Postgres Merkle root dirty-tracking SQL triggers with fail-closed full-scan fallback (60; live Postgres path not yet verified on a deployment host)
+- Honest state unchanged: public testnet OFF, no external audit yet, gates 1–2 in-process only, measured finalized TPS ~149
 
 ### Batches 22–46 (21–22 Dec 2026) — see CHANGES-BATCH*.md
 - Consensus config hash binding env parameters (22), supply cap 19M fail-closed on all mint paths + KV per-record keys (27–28), Merkle state root/proofs consensus-committed with scheme/chain/genesis binding (34, snapshot v2), dirty-tracking KV persist, incremental Merkle root + proof cache, copy-on-write sharded in-memory state (35–39), fail-closed corrupt-vs-absent reads and checked height/sequence conversions (40–44), hard caps on security env parameters — peer limits, auth replay window, oracle staleness/deviation, active validators, round timeout (42–43)

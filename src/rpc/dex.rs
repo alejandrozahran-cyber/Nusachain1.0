@@ -410,6 +410,12 @@ impl DEX {
             if pool.token_a.is_empty()
                 || pool.token_b.is_empty()
                 || pool.token_a.eq_ignore_ascii_case(&pool.token_b)
+                // Batch 65: alias forms of one asset ("TOK" vs
+                // "0xTOKEN_TOK") are the same leg; create_pool
+                // rejects them via base_symbol, and a restored
+                // alias pair would double-count one escrow
+                // balance against two reserves.
+                || base_symbol(&pool.token_a) == base_symbol(&pool.token_b)
             {
                 return Err(format!(
                     "DEX snapshot pool {} has invalid token pair {}/{}",
@@ -444,6 +450,72 @@ impl DEX {
                     "DEX snapshot pool {} position shares {} exceed total_shares {}",
                     pool_id, total, pools[*pool_id].total_shares
                 ));
+            }
+        }
+        // Batch 65 escrow-vs-ledger coverage, checked here in
+        // the public restore() before live state is touched.
+        // Every production restore path (boot load_module_states,
+        // speculative rollback restore_module_states_from_snapshots,
+        // state-sync import via that same hook) restores the token
+        // registry first and account balances are final or already
+        // rolled back, exactly as batch 64 established for
+        // bridge/stablecoin/lending. Unlike lending there is no
+        // internal DEX restore path with a different order (no
+        // flash-loan-style revert), so no restore_inner split is
+        // needed. Obligation per pool leg is the reserve itself:
+        // add/swap debit the full leg into `system:dex:{pool_id}`
+        // before reserves move, remove/swap pay out of it before
+        // reserves move, and the locked MINIMUM_LIQUIDITY shares
+        // and every LP position are claims ON the reserves, not
+        // obligations beyond them. No rounding tolerance: every
+        // live leg moves the exact reserve delta, so escrow >=
+        // reserve holds exactly (stray transfers into escrow only
+        // raise the balance). A zero reserve needs no token to
+        // exist yet (empty bootstrapped pool); a nonzero reserve
+        // in an unknown token is phantom and fails closed.
+        for (pool_id, pool) in &pools {
+            let escrow = escrow_account(pool_id);
+            for (asset, reserve) in [
+                (pool.token_a.as_str(), pool.reserve_a),
+                (pool.token_b.as_str(), pool.reserve_b),
+            ] {
+                if reserve == 0 {
+                    continue;
+                }
+                let balance = if is_native(asset) {
+                    self.state
+                        .try_get_balance(&escrow)
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "DEX snapshot pool {} escrow unavailable: {}",
+                                pool_id, e
+                            )
+                        })?
+                        .unwrap_or(0)
+                } else {
+                    let addr = self.tokens.resolve_erc20(asset).await.map_err(|e| {
+                        format!(
+                            "DEX snapshot pool {} reserve asset {} escrow unavailable: {}",
+                            pool_id, asset, e
+                        )
+                    })?;
+                    self.tokens
+                        .erc20_balance_amount(&addr, &escrow)
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "DEX snapshot pool {} reserve asset {} escrow unavailable: {}",
+                                pool_id, asset, e
+                            )
+                        })?
+                };
+                if balance < reserve {
+                    return Err(format!(
+                        "DEX snapshot pool {} {} reserve {} exceeds escrow {} balance {} (phantom reserve rejected)",
+                        pool_id, asset, reserve, escrow, balance
+                    ));
+                }
             }
         }
         // Fully parsed: swap in (lock order pools -> positions, as everywhere).
@@ -1496,8 +1568,11 @@ mod tests {
         let snap = dex.snapshot().await;
         assert_eq!(snap["v"], 1);
 
-        // Restore into a fresh DEX (sharing the same WorldState/escrow).
-        let dex2 = DEX::new(state.clone());
+        // Restore into a fresh DEX sharing the same WorldState
+        // AND token registry (batch 65: escrow coverage is
+        // checked against the real ledger, so a fresh registry
+        // without the TOK escrow balance is a phantom restore).
+        let dex2 = DEX::with_tokens(state.clone(), dex.tokens.clone());
         dex2.restore(snap.clone()).await.unwrap();
         assert_eq!(dex2.snapshot().await, snap);
         let pool = dex2.get_pool("NUSA-TOK".to_string()).await.unwrap();
@@ -1856,8 +1931,10 @@ mod tests {
         assert!(out_nusd > out_nusa); // stablecoin pair pays less fee so returns more output
 
         // Snapshot/restore preserves fee tiers accurately.
+        // Batch 65: restore against the same ledger (escrow
+        // balances live in this state/registry).
         let snap = dex.snapshot().await;
-        let (_s2, dex2) = setup().await;
+        let dex2 = DEX::with_tokens(state.clone(), dex.tokens.clone());
         dex2.restore(snap).await.unwrap();
         assert_eq!(dex2.get_pool("NUSD-USDC".to_string()).await.unwrap()["fee_bps"], "5");
         assert_eq!(dex2.get_pool("NUSA-USDC".to_string()).await.unwrap()["fee_bps"], "30");
@@ -2057,5 +2134,72 @@ mod tests {
         assert_eq!(dex.snapshot().await, snap);
         // Clean snapshot restores fine.
         dex.restore(snap).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch65_restore_rejects_phantom_escrow_reserves() {
+        let (state, dex) = setup().await;
+        state.set_balance("provider", 100_000).await;
+        dex.add_liquidity(AddLiquidityRequest {
+            pool_id: "NUSA-TOK".to_string(),
+            provider: "provider".to_string(),
+            amount_a: 10_000,
+            amount_b: 10_000,
+            min_shares: 0,
+            deadline: None,
+        })
+        .await
+        .unwrap();
+        let snap = dex.snapshot().await;
+        // Phantom native reserve above escrow balance.
+        let mut bad = snap.clone();
+        bad["pools"]["NUSA-TOK"]["reserve_a"] = json!("10001");
+        let err = dex.restore(bad).await.unwrap_err();
+        assert!(err.contains("phantom reserve"), "unexpected: {err}");
+        assert_eq!(dex.snapshot().await, snap, "live state untouched");
+        // Phantom token reserve above escrow token balance.
+        let mut bad = snap.clone();
+        bad["pools"]["NUSA-TOK"]["reserve_b"] = json!("999999999");
+        assert!(dex.restore(bad).await.is_err());
+        assert_eq!(dex.snapshot().await, snap);
+        // Nonzero reserve in a token that does not exist.
+        let mut bad = snap.clone();
+        bad["pools"]["NUSA-NOPE"] = json!({
+            "token_a": "NUSA", "token_b": "NOPE",
+            "reserve_a": "0", "reserve_b": "1",
+            "total_shares": "0", "fee": "30"
+        });
+        assert!(dex.restore(bad).await.is_err());
+        assert_eq!(dex.snapshot().await, snap);
+        // Alias pair (same asset, two spellings) rejected:
+        // it would double-count one escrow balance.
+        let mut bad = snap.clone();
+        bad["pools"]["TOK-0xTOKEN_TOK"] = json!({
+            "token_a": "TOK", "token_b": "0xTOKEN_TOK",
+            "reserve_a": "0", "reserve_b": "0",
+            "total_shares": "0", "fee": "30"
+        });
+        assert!(dex.restore(bad).await.is_err());
+        assert_eq!(dex.snapshot().await, snap);
+        // Same snapshot into a fresh registry (no TOK escrow
+        // balance) is a phantom restore and is rejected...
+        let fresh = DEX::new(state.clone());
+        assert!(fresh.restore(snap.clone()).await.is_err());
+        // ...while the valid snapshot restores against the
+        // real ledger, and liquidity is still removable.
+        dex.restore(snap).await.unwrap();
+        let removed = dex
+            .remove_liquidity(RemoveLiquidityRequest {
+                pool_id: "NUSA-TOK".to_string(),
+                provider: "provider".to_string(),
+                shares: 9_000,
+                min_amount_a: 0,
+                min_amount_b: 0,
+                deadline: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(removed["amount_a_returned"], "9000");
+        assert_eq!(removed["amount_b_returned"], "9000");
     }
 }

@@ -166,11 +166,13 @@ impl Clone for NFTMarketplace {
 //   "collections": { "<name>": "<value>", ... }
 // }
 //
-// NOTE: a snapshot does NOT include native balances. Restoring it into
-// a WorldState whose escrow account does not hold the active auctions'
-// bids will make refunds/payouts fail (safely, state unchanged) until
-// escrow is funded. Coordinator restores module state against the same
-// Postgres accounts, so this is consistent in normal operation.
+// NOTE: a snapshot does NOT include native balances. Batch 65:
+// restore() checks escrow-vs-ledger coverage and rejects a snapshot
+// whose active auctions' highest bids exceed the escrow account's
+// actual balance (phantom bids), leaving live state untouched.
+// Coordinator restores module state against the same accounts
+// (balances final or already rolled back), so this is consistent in
+// normal operation.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -500,7 +502,11 @@ impl NFTMarketplace {
                         auction.seller, auction.nft_id
                     ));
                 }
-                if auction.current_bid < auction.starting_bid
+                // Batch 65: create_auction requires starting_bid
+                // > 0; a zero-start active auction with a bidder
+                // would settle the NFT for 0 at end_auction.
+                if auction.starting_bid == 0
+                    || auction.current_bid < auction.starting_bid
                     || auction.highest_bidder == auction.seller
                     || (auction.highest_bidder.is_empty()
                         && auction.current_bid != auction.starting_bid)
@@ -510,6 +516,45 @@ impl NFTMarketplace {
                         auction.nft_id
                     ));
                 }
+            }
+        }
+        // Batch 65 escrow-vs-ledger coverage, checked here in
+        // the public restore() before live state is touched.
+        // Every production restore path (boot load_module_states,
+        // speculative rollback, state-sync import via the same
+        // hook) has native account balances final or already
+        // rolled back, as batch 64 established; there is no
+        // internal marketplace restore path with a different
+        // order, so no restore_inner split is needed. The only
+        // escrow obligation is the sum of current_bid over
+        // ACTIVE auctions with a highest bidder: place_bid
+        // escrows the full bid and refunds the outbid bidder, so
+        // escrow holds exactly that sum (stray transfers in only
+        // raise it — no rounding anywhere, amounts are exact).
+        // Listings escrow nothing (buyer pays at buy time) and
+        // royalty/fee are carved out of the winning bid at
+        // settlement, not owed on top of it. Inactive auctions
+        // are settled/cancelled history with no obligation.
+        let mut escrow_obligation: u128 = 0;
+        for auction in new_auctions.values() {
+            if auction.active && !auction.highest_bidder.is_empty() {
+                escrow_obligation = escrow_obligation
+                    .checked_add(auction.current_bid)
+                    .ok_or("marketplace snapshot escrow obligation overflow")?;
+            }
+        }
+        if escrow_obligation > 0 {
+            let escrow_balance = self
+                .state
+                .try_get_balance(MARKETPLACE_ESCROW_ACCOUNT)
+                .await
+                .map_err(|e| format!("marketplace snapshot escrow unavailable: {}", e))?
+                .unwrap_or(0);
+            if escrow_balance < escrow_obligation {
+                return Err(format!(
+                    "marketplace snapshot active auction bids {} exceed escrow {} balance {} (phantom bids rejected)",
+                    escrow_obligation, MARKETPLACE_ESCROW_ACCOUNT, escrow_balance
+                ));
             }
         }
         // Mint counter must stay ahead of every restored
@@ -1746,5 +1791,69 @@ mod tests {
             creator: "seller".into(), royalty_percentage: 0.0,
         }).await.unwrap();
         assert_ne!(minted["token_id"].as_str().unwrap(), nft_id);
+    }
+
+    #[tokio::test]
+    async fn batch65_restore_rejects_phantom_escrow_bids() {
+        let (state, market, nft_id) = setup().await;
+        state.set_balance("alice", 10 * NUSA).await;
+        market
+            .create_auction(CreateAuctionRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                starting_bid: NUSA,
+                duration: 3600,
+            })
+            .await
+            .unwrap();
+        market
+            .place_bid(PlaceBidRequest {
+                nft_id: nft_id.clone(),
+                bidder: "alice".into(),
+                bid_amount: 2 * NUSA,
+            })
+            .await
+            .unwrap();
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 2 * NUSA);
+        let snap = market.snapshot().await;
+        // Phantom inflated highest bid above escrow balance.
+        let mut bad = snap.clone();
+        bad["auctions"][&nft_id]["current_bid"] = json!((3 * NUSA).to_string());
+        let err = market.restore(bad).await.unwrap_err();
+        assert!(err.contains("phantom bids"), "unexpected: {err}");
+        assert_eq!(market.snapshot().await, snap, "live state untouched");
+        // Zero-start active auction would settle for 0.
+        let mut bad = snap.clone();
+        bad["auctions"][&nft_id]["starting_bid"] = json!("0");
+        bad["auctions"][&nft_id]["current_bid"] = json!("0");
+        assert!(market.restore(bad).await.is_err());
+        assert_eq!(market.snapshot().await, snap);
+        // Valid snapshot against a drained escrow is phantom.
+        state.set_balance(MARKETPLACE_ESCROW_ACCOUNT, 0).await;
+        assert!(market.restore(snap.clone()).await.is_err());
+        assert_eq!(market.snapshot().await, snap);
+        // Escrow funded again: valid snapshot restores and the
+        // auction still settles out of escrow.
+        state.set_balance(MARKETPLACE_ESCROW_ACCOUNT, 2 * NUSA).await;
+        let mut expired = snap.clone();
+        expired["auctions"][&nft_id]["end_time"] = json!("1");
+        market.restore(expired).await.unwrap();
+        market.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
+        assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 0);
+        assert_eq!(market.get_nft(nft_id).await.unwrap()["owner"], json!("alice"));
+        // A listing-only snapshot carries no escrow obligation
+        // and restores with an empty escrow account.
+        let (_s2, market2, nft2) = setup().await;
+        market2
+            .list_nft(ListNFTRequest {
+                nft_id: nft2,
+                seller: "seller".into(),
+                price: 5 * NUSA,
+                currency: "NUSA".into(),
+            })
+            .await
+            .unwrap();
+        let listing_snap = market2.snapshot().await;
+        market2.restore(listing_snap).await.unwrap();
     }
 }
