@@ -2113,6 +2113,7 @@ impl RpcServer {
         if let Some(v) = self.state.load_module_state("gamefi").await? {
             self.gamefi
                 .restore(v)
+                .await
                 .map_err(|e| format!("restore gamefi failed: {}", e))?;
             println!("💾 Restored module state: gamefi");
         }
@@ -2235,6 +2236,7 @@ impl RpcServer {
         };
         self.gamefi
             .restore(gamefi_v)
+            .await
             .map_err(|e| format!("rollback restore gamefi failed: {}", e))?;
 
         let shielded_v = match by_name.remove("shielded") {

@@ -4,6 +4,9 @@ All notable changes to NUSA Chain.
 
 ## [Unreleased]
 
+### Batch 67 (22 Dec 2026) — see CHANGES-BATCH67-22DES.md
+- GameFi escrow-vs-ledger coverage at restore (async restore, phantom rejected before live state touched): staking principal escrow >= total_staked == sum of stakers, active tournament escrow >= entry_fee × entrants, unclaimed lootbox pool >= sum price_paid, completed-tournament winner/rank/prize invariants, pending-lootbox key/commitment/reveal invariants, unsold listing seller-owns-NFT; reward-escrow pending_rewards and mint/upgrade/rewards sinks documented as non-derivable coverage. 782 passed / 0 failed / 15 ignored
+
 ### Batch 66 (22 Dec 2026) — see CHANGES-BATCH66-22DES.md
 - Allocation LOCKED by Founder Zahran and implemented: cap 19,000,000 = dev fund 2,000,000 + Founder 1,000,000 + public emission 16,000,000 (dev 950k superseded); genesis buckets in `system:dev-fund`/`system:founder-vesting` counted in `total_minted`, 6-month cliff + 24 monthly vesting releases enforced, only spend path is multisig co-signed replicated `POST /vesting/release` (threshold distinct Ed25519, release_id replay guard, transfer not mint); signer sets/thresholds/Founder address from env only (no hardcoded personal address), production boot fails closed unconfigured, Founder payout only to `NUSA_FOUNDER_ADDRESS`, extra genesis allocations refused in production, allocation+schedule+multisig bound into config hash, pre-batch-66 tokenomics snapshots fail closed on load; reward schedule unchanged, cap truncates era 2 so emission ends height 520,000 (98/2 = 15,680,000/320,000); TOKENOMICS/README/explorer/compose/env templates synced. 781 passed / 0 failed / 15 ignored
 
