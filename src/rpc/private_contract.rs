@@ -161,6 +161,14 @@ const OUTPUT_K3: u64 = 999_999_937;
 /// keys; real blobs are larger.
 const MIN_BLOB_BYTES: usize = 46;
 const MAX_CONTRACT_ID_LEN: usize = 128;
+/// Batch 68: blob/wrapped-key size cap. Deploys arrive as
+/// module ops (256 KiB body cap), so a larger stored blob can
+/// only come from a tampered snapshot; cap restore/deploy at
+/// the same bound. Registry/nullifier count caps bound
+/// state-root computation on restore.
+const MAX_BLOB_BYTES: usize = 256 * 1024;
+const MAX_PRIVATE_CONTRACTS: usize = 10_000;
+const MAX_PRIVATE_NULLIFIERS: usize = 1_000_000;
 
 const DISABLED_MSG: &str = "Private contracts are disabled by default (experimental ZK; set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing)";
 
@@ -871,6 +879,14 @@ fn canonical_hex(field: &str, value: &str, min_bytes: usize) -> Result<String, S
             min_bytes
         ));
     }
+    if bytes.len() > MAX_BLOB_BYTES {
+        return Err(format!(
+            "{} is {} bytes, maximum is {}",
+            field,
+            bytes.len(),
+            MAX_BLOB_BYTES
+        ));
+    }
     Ok(hex::encode(bytes))
 }
 
@@ -1251,6 +1267,9 @@ impl PrivateContractRegistry {
             .get("contracts")
             .and_then(|x| x.as_array())
             .ok_or_else(|| "private-contract snapshot missing contracts".to_string())?;
+        if contract_entries.len() > MAX_PRIVATE_CONTRACTS {
+            return Err("private-contract snapshot exceeds contract cap".to_string());
+        }
         let mut contracts: BTreeMap<String, PrivateContractRecord> = BTreeMap::new();
         for entry in contract_entries {
             let get_str = |key: &str| -> Result<&str, String> {
@@ -1319,6 +1338,9 @@ impl PrivateContractRegistry {
             .get("nullifiers")
             .and_then(|x| x.as_array())
             .ok_or_else(|| "private-contract snapshot missing nullifiers".to_string())?;
+        if nullifier_entries.len() > MAX_PRIVATE_NULLIFIERS {
+            return Err("private-contract snapshot exceeds nullifier cap".to_string());
+        }
         let mut nullifiers = BTreeSet::new();
         for entry in nullifier_entries {
             let null: u64 = entry

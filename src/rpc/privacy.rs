@@ -882,10 +882,37 @@ impl ShieldedPool {
         })
     }
 
+    /// Escrow obligation of the current pool state: every
+    /// unspent note (leaf without a used nullifier) is backed
+    /// by exactly `denomination` in `system:shielded-pool`
+    /// (deposit debits before the leaf exists, withdraw pays
+    /// from escrow atomically with the nullifier).
+    pub fn escrow_obligation(&self) -> u128 {
+        (self.leaves.len().saturating_sub(self.nullifiers.len()) as u128)
+            .saturating_mul(self.denomination)
+    }
+
     /// Restore a snapshot, fully replacing state. Validates field
     /// elements, uniqueness, capacity, and recomputes roots from
     /// leaves (stored roots must match the recomputed history).
+    /// Ledger-unchecked variant for tests/local use; production
+    /// restore paths must use `restore_with_escrow_balance`.
     pub fn restore(&mut self, v: serde_json::Value) -> Result<(), String> {
+        self.restore_with_escrow_balance(v, u128::MAX)
+    }
+
+    /// Batch 68: restore with escrow-vs-ledger coverage — the
+    /// snapshot's unspent-note obligation must not exceed the
+    /// actual `system:shielded-pool` balance, checked before
+    /// live state is touched (phantom leaves would otherwise
+    /// withdraw other depositors' escrow). Also rejects
+    /// nullifiers outnumbering leaves and denominations above
+    /// the supply cap, neither of which a real pool can reach.
+    pub fn restore_with_escrow_balance(
+        &mut self,
+        v: serde_json::Value,
+        escrow_balance: u128,
+    ) -> Result<(), String> {
         let parse_u64s = |key: &str| -> Result<Vec<u64>, String> {
             let arr = v
                 .get(key)
@@ -974,6 +1001,27 @@ impl ShieldedPool {
             if null >= zkvm_real::MODULUS || !null_set.insert(null) {
                 return Err("shielded snapshot nullifier invalid or duplicate".to_string());
             }
+        }
+        if null_set.len() > leaves.len() {
+            return Err(format!(
+                "shielded snapshot nullifiers {} exceed leaves {}",
+                null_set.len(),
+                leaves.len()
+            ));
+        }
+        // Literal MAX_SUPPLY (19M * 1e12): this file is also
+        // compiled into the zkvm_prove bin crate without core.
+        if denomination > 19_000_000_000_000_000_000u128 {
+            return Err("shielded snapshot denomination exceeds MAX_SUPPLY".to_string());
+        }
+        let obligation = ((leaves.len() - null_set.len()) as u128)
+            .checked_mul(denomination)
+            .ok_or_else(|| "shielded snapshot obligation overflow".to_string())?;
+        if obligation > escrow_balance {
+            return Err(format!(
+                "shielded snapshot unspent obligation {} exceeds escrow {} balance {} (phantom leaves)",
+                obligation, SHIELDED_ESCROW_ACCOUNT, escrow_balance
+            ));
         }
         self.denomination = denomination;
         self.leaves = leaves;
@@ -1277,5 +1325,31 @@ mod shielded_tests {
         let secret = derive_secret(b"round-trip");
         assert_eq!(secret_from_hex(&secret_to_hex(secret)).unwrap(), secret);
         assert!(secret_from_hex("abcd").is_err());
+    }
+
+    #[test]
+    fn batch68_restore_escrow_coverage_and_nullifier_bound() {
+        let (pool, _secrets) = test_pool_with_secrets();
+        let denom = DEFAULT_SHIELDED_DENOMINATION;
+        // 5 leaves, 0 nullifiers: obligation 5 * denomination.
+        assert_eq!(pool.escrow_obligation(), 5 * denom);
+        let snap = pool.snapshot();
+        // Escrow short by one denomination: phantom leaves rejected.
+        assert!(ShieldedPool::new(1)
+            .restore_with_escrow_balance(snap.clone(), 5 * denom - 1)
+            .is_err());
+        // Exact coverage restores.
+        let mut restored = ShieldedPool::new(1);
+        restored.restore_with_escrow_balance(snap.clone(), 5 * denom).unwrap();
+        assert_eq!(restored.escrow_obligation(), 5 * denom);
+        // More nullifiers than leaves can never be a real pool.
+        let mut bad = snap.clone();
+        bad["nullifiers"] = serde_json::json!(["1", "2", "3", "4", "5", "6"]);
+        assert!(ShieldedPool::new(1).restore(bad).is_err());
+        // Denomination above supply cap rejected.
+        let mut bad = snap;
+        bad["denomination"] =
+            serde_json::json!((19_000_000_000_000_000_000u128 + 1).to_string());
+        assert!(ShieldedPool::new(1).restore(bad).is_err());
     }
 }

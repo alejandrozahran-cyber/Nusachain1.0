@@ -4,6 +4,9 @@ All notable changes to NUSA Chain.
 
 ## [Unreleased]
 
+### Batch 68 (22 Dec 2026) — see CHANGES-BATCH68-22DES.md
+- Shielded escrow-vs-ledger coverage at restore (unspent-note obligation <= `system:shielded-pool` balance on boot + rollback/state-sync paths; nullifiers>leaves and denomination>cap rejected), oracle restore invariants (asset alias collision, oracle key/timestamp validation, deviation evidence_id hash binding + dedupe, pending key/entry binding, size caps), private-contract blob/registry/nullifier caps. 785 passed / 0 failed / 15 ignored
+
 ### Batch 67 (22 Dec 2026) — see CHANGES-BATCH67-22DES.md
 - GameFi escrow-vs-ledger coverage at restore (async restore, phantom rejected before live state touched): staking principal escrow >= total_staked == sum of stakers, active tournament escrow >= entry_fee × entrants, unclaimed lootbox pool >= sum price_paid, completed-tournament winner/rank/prize invariants, pending-lootbox key/commitment/reveal invariants, unsold listing seller-owns-NFT; reward-escrow pending_rewards and mint/upgrade/rewards sinks documented as non-derivable coverage. 782 passed / 0 failed / 15 ignored
 

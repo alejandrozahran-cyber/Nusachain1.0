@@ -433,26 +433,53 @@ impl OracleService {
             .get("submissions")
             .and_then(|x| x.as_object())
             .ok_or("oracle snapshot missing 'submissions'")?;
+        // Batch 68 restore invariants: asset keys that normalize
+        // to the same symbol ("NUSA" vs "0xTOKEN_NUSA" vs "nusa")
+        // must not silently overwrite each other, oracle keys
+        // must be plausible submitter addresses, and snapshot
+        // size is capped (a tampered snapshot must not install
+        // an unbounded feed/evidence set). Timestamps are NOT
+        // freshness-checked here: boot restore legitimately
+        // carries stale observations, filtered on read.
+        const MAX_ORACLE_ASSETS: usize = 256;
+        const MAX_ORACLES_PER_ASSET: usize = 256;
+        const MAX_DEVIATIONS: usize = 10_000;
+        if assets.len() > MAX_ORACLE_ASSETS {
+            return Err("oracle snapshot exceeds asset cap".to_string());
+        }
         let mut parsed: HashMap<String, HashMap<String, Observation>> = HashMap::new();
         for (asset, per_oracle) in assets {
+            let asset_norm = normalize_asset(asset)?;
+            if parsed.contains_key(&asset_norm) {
+                return Err(format!(
+                    "oracle snapshot asset {} collides after normalization",
+                    asset
+                ));
+            }
             let per_oracle = per_oracle
                 .as_object()
                 .ok_or("oracle snapshot asset entry must be an object")?;
+            if per_oracle.len() > MAX_ORACLES_PER_ASSET {
+                return Err("oracle snapshot exceeds oracles-per-asset cap".to_string());
+            }
             let mut map = HashMap::new();
             for (oracle, obs) in per_oracle {
+                if oracle.trim().is_empty() || oracle.starts_with("system:") || oracle.len() > 128 {
+                    return Err(format!("oracle snapshot invalid oracle address {:?}", oracle));
+                }
                 let price = obs
                     .get("price_usd")
                     .and_then(|x| x.as_f64())
                     .ok_or("oracle snapshot observation missing price_usd")?;
-                let asset_norm = normalize_asset(asset)?;
                 validate_price_for(&asset_norm, price)?;
                 let timestamp = obs
                     .get("timestamp")
                     .and_then(|x| x.as_i64())
-                    .ok_or("oracle snapshot observation missing timestamp")?;
+                    .filter(|t| *t >= 0)
+                    .ok_or("oracle snapshot observation missing/invalid timestamp")?;
                 map.insert(oracle.clone(), Observation { price_usd: price, timestamp });
             }
-            parsed.insert(normalize_asset(asset)?, map);
+            parsed.insert(asset_norm, map);
         }
         // Phase 6 deviations (absent in phase 5 snapshots).
         let deviations: Vec<OracleSlashEvidence> = match obj.get("deviations") {
@@ -468,9 +495,47 @@ impl OracleService {
                 })?,
                 None => HashMap::new(),
             };
+        if deviations.len() > MAX_DEVIATIONS {
+            return Err("oracle snapshot exceeds deviations cap".to_string());
+        }
+        {
+            let mut seen_evidence = std::collections::HashSet::new();
+            for d in &deviations {
+                let asset_norm = normalize_asset(&d.asset)?;
+                validate_price_for(&asset_norm, d.submitted_price_usd)?;
+                if !d.median_price_usd.is_finite() || d.median_price_usd <= 0.0
+                    || !d.deviation_pct.is_finite() || d.deviation_pct < 0.0
+                    || d.oracle.trim().is_empty() || d.evidence_id.trim().is_empty()
+                {
+                    return Err("oracle snapshot deviation record invalid".to_string());
+                }
+                // Evidence id is a deterministic hash of the
+                // record; a forged id breaks slash dedupe binding.
+                if d.evidence_id
+                    != slash_evidence_id(&d.oracle, &asset_norm, d.submitted_price_usd, d.median_price_usd, d.timestamp)
+                {
+                    return Err("oracle snapshot deviation evidence_id mismatch".to_string());
+                }
+                if !seen_evidence.insert(d.evidence_id.clone()) {
+                    return Err("oracle snapshot duplicate deviation evidence".to_string());
+                }
+            }
+        }
+        if pending.len() > MAX_ORACLE_ASSETS {
+            return Err("oracle snapshot exceeds pending asset cap".to_string());
+        }
         for (asset, per_oracle) in &pending {
             let asset_norm = normalize_asset(asset)?;
-            for entry in per_oracle.values() {
+            if per_oracle.len() > MAX_ORACLES_PER_ASSET {
+                return Err("oracle snapshot exceeds pending oracles-per-asset cap".to_string());
+            }
+            for (oracle_key, entry) in per_oracle {
+                // Key/entry binding: corroboration logic keys by
+                // (asset, oracle); a mismatched entry could
+                // corroborate as a different oracle.
+                if oracle_key != &entry.oracle || normalize_asset(&entry.asset)? != asset_norm {
+                    return Err("oracle snapshot pending deviation key/entry mismatch".to_string());
+                }
                 validate_price_for(&asset_norm, entry.price_usd)?;
             }
         }
@@ -1130,5 +1195,45 @@ mod tests {
         assert_eq!(resolve_deviation_min_observations(Some("999999")), 32);
         assert_eq!(resolve_crash_band_pct(Some("1e308"), 10.0), 100.0);
         assert_eq!(resolve_crash_band_pct(None, 10.0), 5.0);
+    }
+
+    #[tokio::test]
+    async fn batch68_restore_rejects_alias_collision_and_forged_evidence() {
+        let oracle = OracleService::new();
+        // Alias keys normalizing to the same asset must not
+        // silently overwrite each other.
+        let alias = serde_json::json!({"v": 1, "submissions": {
+            "NUSA": {"nusa1ora": {"price_usd": 1.0, "timestamp": 100}},
+            "0xTOKEN_NUSA": {"nusa1orb": {"price_usd": 2.0, "timestamp": 100}}
+        }});
+        assert!(oracle.restore(alias).await.is_err());
+        // Invalid oracle key / negative timestamp.
+        let bad_key = serde_json::json!({"v": 1, "submissions": {
+            "NUSA": {"system:treasury": {"price_usd": 1.0, "timestamp": 100}}
+        }});
+        assert!(oracle.restore(bad_key).await.is_err());
+        let bad_ts = serde_json::json!({"v": 1, "submissions": {
+            "NUSA": {"nusa1ora": {"price_usd": 1.0, "timestamp": -5}}
+        }});
+        assert!(oracle.restore(bad_ts).await.is_err());
+        // Forged evidence_id (not the deterministic hash).
+        let forged = serde_json::json!({"v": 1, "submissions": {}, "deviations": [{
+            "evidence_id": "0xdeadbeef", "oracle": "nusa1ora", "asset": "NUSA",
+            "submitted_price_usd": 50.0, "median_price_usd": 1.0,
+            "deviation_pct": 4900.0, "max_deviation_pct": 10.0,
+            "observations": 2, "timestamp": 100, "judged_at": 100
+        }]});
+        assert!(oracle.restore(forged).await.is_err());
+        // Pending key/entry mismatch.
+        let mismatch = serde_json::json!({"v": 1, "submissions": {}, "pending_deviations": {
+            "NUSA": {"nusa1ora": {"oracle": "nusa1orb", "asset": "NUSA",
+                "price_usd": 50.0, "timestamp": 100, "evidence_id": "0xabc"}}
+        }});
+        assert!(oracle.restore(mismatch).await.is_err());
+        // Valid snapshot still restores.
+        let good = serde_json::json!({"v": 1, "submissions": {
+            "NUSA": {"nusa1ora": {"price_usd": 1.0, "timestamp": 100}}
+        }});
+        oracle.restore(good).await.unwrap();
     }
 }

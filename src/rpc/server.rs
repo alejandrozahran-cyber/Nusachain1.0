@@ -2086,8 +2086,13 @@ impl RpcServer {
         // over env (warn on mismatch — validators must agree).
         if let Some(v) = self.state.load_module_state("shielded").await? {
             let env_denomination = crate::rpc::privacy::denomination_from_env();
+            let escrow_bal = self
+                .state
+                .try_get_balance(crate::rpc::privacy::SHIELDED_ESCROW_ACCOUNT)
+                .await?
+                .unwrap_or(0);
             let mut pool = self.shielded.lock().await;
-            pool.restore(v)
+            pool.restore_with_escrow_balance(v, escrow_bal)
                 .map_err(|e| format!("restore shielded failed: {}", e))?;
             println!("💾 Restored module state: shielded");
             if pool.denomination() != env_denomination {
@@ -2245,11 +2250,18 @@ impl RpcServer {
                 ShieldedPool::new(crate::rpc::privacy::denomination_from_env()).snapshot()
             }
         };
-        self.shielded
-            .lock()
-            .await
-            .restore(shielded_v)
-            .map_err(|e| format!("rollback restore shielded failed: {}", e))?;
+        {
+            let escrow_bal = self
+                .state
+                .try_get_balance(crate::rpc::privacy::SHIELDED_ESCROW_ACCOUNT)
+                .await?
+                .unwrap_or(0);
+            self.shielded
+                .lock()
+                .await
+                .restore_with_escrow_balance(shielded_v, escrow_bal)
+                .map_err(|e| format!("rollback restore shielded failed: {}", e))?;
+        }
 
         let private_v = match by_name.remove("private-contracts") {
             Some(v) => v,
