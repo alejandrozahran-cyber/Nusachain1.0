@@ -2005,6 +2005,14 @@ pub async fn execute_vesting_op(
 ///   `verify_oracle_slash_evidence` for exactly what is checked).
 ///   Any signer may report; same slash/suspend as equivocation,
 ///   deduped by `evidence_id`.
+/// - `POST /validator/delegate`   `{"validator": ...,
+///   "delegator": <signer>, "amount": N}` (batch 76) signer
+///   must be the delegator; funds enter the validator's
+///   locked stake, ownership/rewards/slash share stay with
+///   the delegator pro-rata. Self-delegation rejected.
+/// - `POST /validator/undelegate` same shape; moves the
+///   delegation to unbonding, credited back to the delegator
+///   after `UNBONDING_BLOCKS`.
 /// - `POST /validator/unsuspend` `{"validator": ...,
 ///   "operator": <signer>}` (phase 6) operator-only (admission
 ///   role check + core re-check); requires suspended status,
@@ -2057,6 +2065,27 @@ pub async fn execute_validator_op(
                     Err(e) => err(e),
                 }
             } else {
+                // Batch 76: delegated stake belongs to the
+                // delegators; the validator may only unstake
+                // its own remainder.
+                let delegated = match state.delegated_active_total(&validator).await {
+                    Ok(d) => d,
+                    Err(e) => return err(e),
+                };
+                if delegated > 0 {
+                    let total = match state.validator_stake_record(&validator).await {
+                        Ok(Some((stake, _))) => stake,
+                        Ok(None) => 0,
+                        Err(e) => return err(e),
+                    };
+                    let own = total.saturating_sub(delegated);
+                    if amount > own {
+                        return err(format!(
+                            "unstake {amount} exceeds validator own stake {own} \
+                             (total {total}, delegated {delegated})"
+                        ));
+                    }
+                }
                 match state
                     .validator_unstake_apply(&validator, amount, height, unbonding_blocks())
                     .await
@@ -2068,6 +2097,66 @@ pub async fn execute_validator_op(
                             "unbonding": amount.to_string(),
                             "remaining_stake": remaining.to_string(),
                             "release_height": release_height, "height": height,
+                        }),
+                    ),
+                    Err(e) => err(e),
+                }
+            }
+        }
+        "validator/delegate" | "validator/undelegate" => {
+            let delegator = match body.get("delegator").and_then(|v| v.as_str()) {
+                Some(d) if !d.is_empty() => d.to_string(),
+                _ => return err("missing delegator field".to_string()),
+            };
+            if op.signer != delegator {
+                return (
+                    403,
+                    serde_json::json!({"error": format!(
+                        "signer {} does not match delegator {}",
+                        op.signer, delegator
+                    )}),
+                );
+            }
+            let amount = match body_amount(&body) {
+                Some(a) if a > 0 => a,
+                _ => return err("amount must be a positive integer (base units)".to_string()),
+            };
+            if path == "validator/delegate" {
+                match state
+                    .delegate_stake_apply(&validator, &delegator, amount, height)
+                    .await
+                {
+                    Ok(total_stake) => (
+                        200,
+                        serde_json::json!({
+                            "success": true, "validator": validator,
+                            "delegator": delegator,
+                            "delegated": amount.to_string(),
+                            "total_stake": total_stake.to_string(),
+                            "height": height,
+                        }),
+                    ),
+                    Err(e) => err(e),
+                }
+            } else {
+                match state
+                    .undelegate_stake_apply(
+                        &validator,
+                        &delegator,
+                        amount,
+                        height,
+                        unbonding_blocks(),
+                    )
+                    .await
+                {
+                    Ok(release_height) => (
+                        200,
+                        serde_json::json!({
+                            "success": true, "validator": validator,
+                            "delegator": delegator,
+                            "unbonding": amount.to_string(),
+                            "release_height": release_height,
+                            "height": height,
                         }),
                     ),
                     Err(e) => err(e),
@@ -2096,20 +2185,42 @@ pub async fn execute_validator_op(
                     Ok(h) => h,
                     Err(e) => return err(format!("invalid equivocation evidence: {}", e)),
                 };
+            let stake_before = state
+                .validator_stake_record(&validator)
+                .await
+                .ok()
+                .flatten()
+                .map(|(stake, _)| stake)
+                .unwrap_or(0);
             match state
                 .validator_slash_apply(&validator, slash_percent(), height, &evidence_hash)
                 .await
             {
-                Ok((slashed, remaining)) => (
-                    200,
-                    serde_json::json!({
-                        "success": true, "validator": validator,
-                        "slashed": slashed.to_string(),
-                        "remaining_stake": remaining.to_string(),
-                        "status": "suspended",
-                        "evidence_hash": evidence_hash, "height": height,
-                    }),
-                ),
+                Ok((slashed, remaining)) => {
+                    // Batch 76: delegation records share the slash.
+                    let stake_slashed = stake_before.saturating_sub(remaining);
+                    if let Err(e) = state
+                        .slash_delegations_apply(
+                            &validator,
+                            slash_percent(),
+                            stake_before,
+                            stake_slashed,
+                        )
+                        .await
+                    {
+                        return err(e);
+                    }
+                    (
+                        200,
+                        serde_json::json!({
+                            "success": true, "validator": validator,
+                            "slashed": slashed.to_string(),
+                            "remaining_stake": remaining.to_string(),
+                            "status": "suspended",
+                            "evidence_hash": evidence_hash, "height": height,
+                        }),
+                    )
+                }
                 Err(e) => err(e),
             }
         }
@@ -2136,23 +2247,44 @@ pub async fn execute_validator_op(
                         return err(format!("invalid oracle slash evidence: {}", e))
                     }
                 };
+            let stake_before = state
+                .validator_stake_record(&validator)
+                .await
+                .ok()
+                .flatten()
+                .map(|(stake, _)| stake)
+                .unwrap_or(0);
             match state
                 .validator_slash_apply(&validator, slash_percent(), height, &evidence_id)
                 .await
             {
-                Ok((slashed, remaining)) => (
-                    200,
-                    serde_json::json!({
-                        "success": true, "validator": validator,
-                        "slashed": slashed.to_string(),
-                        "remaining_stake": remaining.to_string(),
-                        "status": "suspended",
-                        "evidence_id": evidence_id,
-                        "asset": asset,
-                        "deviation_pct": deviation,
-                        "height": height,
-                    }),
-                ),
+                Ok((slashed, remaining)) => {
+                    let stake_slashed = stake_before.saturating_sub(remaining);
+                    if let Err(e) = state
+                        .slash_delegations_apply(
+                            &validator,
+                            slash_percent(),
+                            stake_before,
+                            stake_slashed,
+                        )
+                        .await
+                    {
+                        return err(e);
+                    }
+                    (
+                        200,
+                        serde_json::json!({
+                            "success": true, "validator": validator,
+                            "slashed": slashed.to_string(),
+                            "remaining_stake": remaining.to_string(),
+                            "status": "suspended",
+                            "evidence_id": evidence_id,
+                            "asset": asset,
+                            "deviation_pct": deviation,
+                            "height": height,
+                        }),
+                    )
+                }
                 Err(e) => err(e),
             }
         }

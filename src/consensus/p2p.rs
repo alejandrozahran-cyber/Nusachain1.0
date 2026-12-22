@@ -760,6 +760,22 @@ impl ConsensusConfig {
             "evm_scheme={}\n",
             crate::core::state::EVM_SCHEME
         ));
+        // Batch 76: module-state storage format + delegation
+        // scheme are consensus identity. A pre-76 peer (no
+        // EIP-2930 access lists, no delegation reward split)
+        // computes a different hash and is rejected at
+        // handshake instead of diverging on those transactions;
+        // a future per-account-rows format change bumps
+        // MODULE_STATE_FORMAT and separates old nodes the
+        // same way.
+        material.push_str(&format!(
+            "module_state_format={}\n",
+            crate::core::state::MODULE_STATE_FORMAT
+        ));
+        material.push_str(&format!(
+            "delegation_scheme={}\n",
+            crate::core::state::DELEGATION_SCHEME
+        ));
         for bucket in ["dev", "founder"] {
             let cfg = crate::core::auth::resolve_vesting_multisig(bucket, get, production)
                 .unwrap_or(crate::core::auth::VestingMultisigConfig {

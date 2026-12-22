@@ -36,6 +36,16 @@ pub const ETH_TRANSFER_GAS: u128 = 21_000;
 pub const MAX_EVM_GAS_LIMIT: u128 = 30_000_000;
 pub const MAX_ETH_DATA_BYTES: usize = 128 * 1024;
 pub const MAX_ETH_INITCODE_BYTES: usize = 49_152;
+/// Batch 76 (EIP-2930): access-list bounds. The RLP input cap
+/// already bounds wire size; these caps bound intrinsic-gas
+/// arithmetic and gossip encoding deterministically.
+pub const MAX_ACCESS_LIST_ADDRESSES: usize = 1_024;
+pub const MAX_ACCESS_LIST_STORAGE_KEYS: usize = 8_192;
+/// EIP-2930 intrinsic charges.
+pub const ACCESS_LIST_ADDRESS_GAS: u128 = 2_400;
+pub const ACCESS_LIST_STORAGE_KEY_GAS: u128 = 1_900;
+/// One access-list entry: address + storage keys to pre-warm.
+pub type EthAccessList = Vec<([u8; 20], Vec<[u8; 32]>)>;
 /// ceil(WALLET_FIXED_FEE_NATIVE * WEI_PER_NATIVE_BASE_UNIT / 21000).
 /// eth_gasPrice / eth_maxPriorityFeePerGas report this so a wallet's
 /// displayed estimate covers the fixed fee.
@@ -93,6 +103,11 @@ pub struct NusaTxV1 {
     /// then holds the zero account as a placeholder; the real
     /// contract address derives from sender + sequence.
     pub eth_create: bool,
+    /// Batch 76 (EIP-2930): access list for tx type 1 and
+    /// type 2; empty for legacy and all v1/v2 txs. Bound into
+    /// the Ethereum signing payload and the native gossip
+    /// encoding, so it cannot be swapped after signing.
+    pub eth_access_list: EthAccessList,
     pub hash: String,
 }
 
@@ -376,7 +391,7 @@ impl NusaTxV1 {
             return Err(format!("Gas limit too low: {}, minimum {}", gas_limit, ETH_TRANSFER_GAS));
         }
         match self.eth_tx_type {
-            Some(0) => {
+            Some(0) | Some(1) => {
                 let gas_price = self.eth_gas_price.ok_or("Missing eth gas price")?;
                 if gas_price < WALLET_GAS_PRICE_WEI {
                     return Err(format!(
@@ -400,9 +415,61 @@ impl NusaTxV1 {
                     ));
                 }
             }
-            _ => return Err("Unsupported Ethereum tx type (only legacy and EIP-1559)".to_string()),
+            _ => {
+                return Err(
+                    "Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)"
+                        .to_string(),
+                )
+            }
+        }
+        if self.eth_tx_type == Some(0) && !self.eth_access_list.is_empty() {
+            return Err("Legacy transaction cannot carry an access list".to_string());
+        }
+        if self.eth_access_list.len() > MAX_ACCESS_LIST_ADDRESSES {
+            return Err(format!(
+                "Access list too large: {} addresses, maximum {}",
+                self.eth_access_list.len(),
+                MAX_ACCESS_LIST_ADDRESSES
+            ));
+        }
+        let storage_keys: usize = self.eth_access_list.iter().map(|(_, k)| k.len()).sum();
+        if storage_keys > MAX_ACCESS_LIST_STORAGE_KEYS {
+            return Err(format!(
+                "Access list too large: {} storage keys, maximum {}",
+                storage_keys, MAX_ACCESS_LIST_STORAGE_KEYS
+            ));
+        }
+        // Intrinsic gas (incl. EIP-2930 charges) must fit the
+        // limit: on Ethereum such a tx is invalid, not merely
+        // out-of-gas, so it is rejected before admission.
+        let intrinsic = self.intrinsic_gas();
+        if gas_limit < intrinsic {
+            return Err(format!(
+                "Gas limit below intrinsic gas: limit {}, intrinsic {}",
+                gas_limit, intrinsic
+            ));
         }
         Ok(())
+    }
+
+    /// Intrinsic transaction gas: 21000 + 4/16 per calldata
+    /// byte + creation (32000 + 2/initcode word) + EIP-2930
+    /// access-list charges (2400/address + 1900/storage key).
+    /// Mirrors `vm::evm::intrinsic_gas_with_access_list`.
+    pub fn intrinsic_gas(&self) -> u128 {
+        let calldata: u128 = self
+            .eth_data
+            .iter()
+            .map(|b| if *b == 0 { 4 } else { 16 })
+            .sum();
+        let mut total = 21_000 + calldata;
+        if self.eth_create {
+            total += 32_000 + 2 * (self.eth_data.len() as u128).div_ceil(32);
+        }
+        total += ACCESS_LIST_ADDRESS_GAS * self.eth_access_list.len() as u128;
+        total += ACCESS_LIST_STORAGE_KEY_GAS
+            * self.eth_access_list.iter().map(|(_, k)| k.len()).sum::<usize>() as u128;
+        total
     }
 
     /// True when this tx must execute through the EVM rather
@@ -411,13 +478,27 @@ impl NusaTxV1 {
     /// EVM execution (receive/fallback) — the executor checks
     /// code presence separately.
     pub fn is_evm_tx(&self) -> bool {
-        self.version == VERSION_SECP256K1 && (self.eth_create || !self.eth_data.is_empty())
+        self.version == VERSION_SECP256K1
+            && (self.eth_create || !self.eth_data.is_empty() || !self.eth_access_list.is_empty())
     }
 
     fn eth_value_wei(&self) -> Result<u128, String> {
         self.amount
             .checked_mul(WEI_PER_NATIVE_BASE_UNIT)
             .ok_or_else(|| "Amount overflow in wei scaling".to_string())
+    }
+
+    fn rlp_access_list(&self) -> Vec<u8> {
+        let entries: Vec<Vec<u8>> = self
+            .eth_access_list
+            .iter()
+            .map(|(addr, keys)| {
+                let key_items: Vec<Vec<u8>> =
+                    keys.iter().map(|k| Self::rlp_bytes(k)).collect();
+                Self::rlp_list(&[Self::rlp_bytes(addr), Self::rlp_list(&key_items)])
+            })
+            .collect();
+        Self::rlp_list(&entries)
     }
 
     /// Canonical Ethereum unsigned payload the wallet signed.
@@ -446,6 +527,27 @@ impl NusaTxV1 {
                     Self::rlp_u128(0),
                 ]))
             }
+            Some(1) => {
+                // EIP-2930: [chainId, nonce, gasPrice, gasLimit,
+                // to, value, data, accessList]
+                let gas_price = self.eth_gas_price.ok_or("Missing eth gas price")?;
+                let mut out = vec![0x01u8];
+                out.extend_from_slice(&Self::rlp_list(&[
+                    Self::rlp_u128(self.chain_id as u128),
+                    Self::rlp_u128(self.sequence as u128),
+                    Self::rlp_u128(gas_price),
+                    Self::rlp_u128(gas_limit),
+                    if self.eth_create {
+                        Self::rlp_bytes(&[])
+                    } else {
+                        Self::rlp_bytes(&to_bytes)
+                    },
+                    Self::rlp_u128(value),
+                    Self::rlp_bytes(&self.eth_data),
+                    self.rlp_access_list(),
+                ]));
+                Ok(out)
+            }
             Some(2) => {
                 let priority = self
                     .eth_max_priority_fee_per_gas
@@ -465,11 +567,13 @@ impl NusaTxV1 {
                     },
                     Self::rlp_u128(value),
                     Self::rlp_bytes(&self.eth_data),
-                    Self::rlp_list(&[]),
+                    self.rlp_access_list(),
                 ]));
                 Ok(out)
             }
-            _ => Err("Unsupported Ethereum tx type (only legacy and EIP-1559)".to_string()),
+            _ => Err(
+                "Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)".to_string(),
+            ),
         }
     }
 
@@ -506,6 +610,28 @@ impl NusaTxV1 {
                     s_bytes,
                 ]))
             }
+            Some(1) => {
+                let gas_price = self.eth_gas_price.ok_or("Missing eth gas price")?;
+                let mut out = vec![0x01u8];
+                out.extend_from_slice(&Self::rlp_list(&[
+                    Self::rlp_u128(self.chain_id as u128),
+                    Self::rlp_u128(self.sequence as u128),
+                    Self::rlp_u128(gas_price),
+                    Self::rlp_u128(gas_limit),
+                    if self.eth_create {
+                        Self::rlp_bytes(&[])
+                    } else {
+                        Self::rlp_bytes(&to_bytes)
+                    },
+                    Self::rlp_u128(value),
+                    Self::rlp_bytes(&self.eth_data),
+                    self.rlp_access_list(),
+                    Self::rlp_u128(sig[64] as u128),
+                    r,
+                    s_bytes,
+                ]));
+                Ok(out)
+            }
             Some(2) => {
                 let priority = self
                     .eth_max_priority_fee_per_gas
@@ -525,14 +651,16 @@ impl NusaTxV1 {
                     },
                     Self::rlp_u128(value),
                     Self::rlp_bytes(&self.eth_data),
-                    Self::rlp_list(&[]),
+                    self.rlp_access_list(),
                     Self::rlp_u128(sig[64] as u128),
                     r,
                     s_bytes,
                 ]));
                 Ok(out)
             }
-            _ => Err("Unsupported Ethereum tx type (only legacy and EIP-1559)".to_string()),
+            _ => Err(
+                "Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)".to_string(),
+            ),
         }
     }
 
@@ -767,6 +895,7 @@ impl NusaTxV1 {
             secp256k1_signature: None,
             eth_data: Vec::new(),
             eth_create: false,
+            eth_access_list: Vec::new(),
             hash: String::new(),
         };
         tx.hash = tx.calculate_hash();
@@ -824,8 +953,8 @@ impl NusaTxV1 {
         // Batch 73 extension: eth_create flag + data length +
         // data. Absent in pre-batch-73 encodings (plain
         // transfers), which therefore still decode identically.
-        let (eth_create, eth_data) = if cursor == raw.len() {
-            (false, Vec::new())
+        let (eth_create, eth_data, eth_access_list) = if cursor == raw.len() {
+            (false, Vec::new(), Vec::new())
         } else {
             let flag = take(raw, &mut cursor, 1, "eth_create flag")?[0];
             if flag > 1 {
@@ -840,15 +969,56 @@ impl NusaTxV1 {
                 return Err("Raw v3 tx eth_data exceeds maximum".to_string());
             }
             let data = take(raw, &mut cursor, data_len, "eth_data")?.to_vec();
-            (flag == 1, data)
+            // Batch 76 extension: access list after eth_data —
+            // addr_count u16, then per entry addr(20) +
+            // key_count u16 + keys(32 each). Absent in
+            // pre-batch-76 encodings, which decode identically.
+            let mut access_list: EthAccessList = Vec::new();
+            if cursor != raw.len() {
+                let addr_count = u16::from_be_bytes(
+                    take(raw, &mut cursor, 2, "access list address count")?
+                        .try_into()
+                        .map_err(|_| "bad access list count".to_string())?,
+                ) as usize;
+                if addr_count > MAX_ACCESS_LIST_ADDRESSES {
+                    return Err("Raw v3 tx access list exceeds maximum".to_string());
+                }
+                let mut total_keys = 0usize;
+                for _ in 0..addr_count {
+                    let mut addr = [0u8; ADDR_LEN];
+                    addr.copy_from_slice(take(raw, &mut cursor, ADDR_LEN, "access list address")?);
+                    let key_count = u16::from_be_bytes(
+                        take(raw, &mut cursor, 2, "access list key count")?
+                            .try_into()
+                            .map_err(|_| "bad access list key count".to_string())?,
+                    ) as usize;
+                    total_keys += key_count;
+                    if total_keys > MAX_ACCESS_LIST_STORAGE_KEYS {
+                        return Err("Raw v3 tx access list exceeds maximum".to_string());
+                    }
+                    let mut keys = Vec::with_capacity(key_count);
+                    for _ in 0..key_count {
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(take(raw, &mut cursor, 32, "access list storage key")?);
+                        keys.push(key);
+                    }
+                    access_list.push((addr, keys));
+                }
+            }
+            (flag == 1, data, access_list)
         };
         if cursor != raw.len() {
             return Err("Raw v3 tx has trailing bytes".to_string());
         }
         let (eth_gas_price, eth_max_priority_fee_per_gas, eth_max_fee_per_gas) = match eth_tx_type {
-            0 => (Some(gas_price), None, None),
+            0 | 1 => (Some(gas_price), None, None),
             2 => (None, Some(max_priority), Some(max_fee)),
-            _ => return Err("Unsupported Ethereum tx type (only legacy and EIP-1559)".to_string()),
+            _ => {
+                return Err(
+                    "Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)"
+                        .to_string(),
+                )
+            }
         };
         let mut tx = NusaTxV1 {
             version,
@@ -871,6 +1041,7 @@ impl NusaTxV1 {
             secp256k1_signature: Some(sig),
             eth_data,
             eth_create,
+            eth_access_list,
             hash: String::new(),
         };
         tx.hash = tx.calculate_hash();
@@ -896,10 +1067,22 @@ impl NusaTxV1 {
             out.extend_from_slice(&memo_len.to_be_bytes());
             out.extend_from_slice(&self.memo[..memo_len as usize]);
             out.extend_from_slice(&self.secp256k1_signature.unwrap_or([0u8; 65]));
-            if self.eth_create || !self.eth_data.is_empty() {
+            if self.eth_create || !self.eth_data.is_empty() || !self.eth_access_list.is_empty() {
                 out.push(self.eth_create as u8);
                 out.extend_from_slice(&(self.eth_data.len() as u32).to_be_bytes());
                 out.extend_from_slice(&self.eth_data);
+                if !self.eth_access_list.is_empty() {
+                    out.extend_from_slice(
+                        &(self.eth_access_list.len() as u16).to_be_bytes(),
+                    );
+                    for (addr, keys) in &self.eth_access_list {
+                        out.extend_from_slice(addr);
+                        out.extend_from_slice(&(keys.len() as u16).to_be_bytes());
+                        for key in keys {
+                            out.extend_from_slice(key);
+                        }
+                    }
+                }
             }
             return out;
         }
@@ -978,6 +1161,7 @@ pub fn sign_nusa_tx(
         secp256k1_signature: None,
         eth_data: Vec::new(),
         eth_create: false,
+        eth_access_list: Vec::new(),
         hash: String::new(),
     };
     let unsigned = tx.encode_unsigned();
@@ -1023,6 +1207,7 @@ pub fn sign_nusa_tx_pq(
         secp256k1_signature: None,
         eth_data: Vec::new(),
         eth_create: false,
+        eth_access_list: Vec::new(),
         hash: String::new(),
     };
     let unsigned = tx.encode_unsigned();
@@ -1083,6 +1268,7 @@ mod wallet_v3_tests {
             secp256k1_signature: None,
             eth_data: Vec::new(),
             eth_create: false,
+            eth_access_list: Vec::new(),
             hash: String::new(),
         };
         let signing_hash = tx.eth_signing_hash().unwrap();

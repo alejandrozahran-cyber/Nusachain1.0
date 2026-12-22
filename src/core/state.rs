@@ -201,7 +201,24 @@ pub const EVM_STATE_KEY: &str = "evm-state-v1";
 /// diverging. (Batch 73's EVM was never bound; this also
 /// separates pre-73 nodes.)
 pub const EVM_SCHEME: &str =
-    "evm-v3:zarax-zrax-zraxd-identity-pairing-eip197-blake2f-cancun-gas-sstore-refunds-warm-cold-eip2929-intrinsic-gas-kzg-bls-fail-closed";
+    "evm-v4:zarax-zrax-zraxd-identity-pairing-eip197-blake2f-cancun-gas-sstore-refunds-warm-cold-eip2929-intrinsic-gas-access-list-eip2930-kzg-bls-fail-closed";
+/// Batch 76: generic module-state storage format, bound into
+/// the consensus `config_hash`. Today each module persists one
+/// canonical JSON value (EVM accounts are parsed/mutated
+/// per-account inside that value since batch 74). Moving to
+/// per-account module-state rows changes the Merkle leaf set
+/// and therefore the state-root format; when that coordinated
+/// upgrade is taken this constant changes, so old nodes are
+/// rejected at handshake instead of diverging silently.
+pub const MODULE_STATE_FORMAT: &str = "module-state-v1:json-blob-per-module";
+/// Batch 76: stake delegation scheme, bound into `config_hash`.
+pub const DELEGATION_SCHEME: &str =
+    "delegation-v1:pro-rata-reward-slash-unbonding-no-commission";
+/// Replicated delegation records (batch 76), stored as one
+/// canonical JSON value like other module state, so they are
+/// bound into `module_state_hash`/Merkle root and snapshot/
+/// restore with the rest of replicated state.
+pub const DELEGATIONS_STATE_KEY: &str = "validator-delegations-v1";
 pub const LOCAL_ONLY_MODULE_STATE_KEYS: &[&str] = &[WASM_STORAGE_STATE_KEY];
 
 /// Batch 23: UBI self-verification is OFF by default. A claimant
@@ -1947,6 +1964,33 @@ pub struct ValidatorStake {
     pub jailed_at_height: Option<u64>,
     pub signed_blocks_window: u64,
     pub missed_blocks_window: u64,
+}
+
+/// Batch 76: one stake-delegation record. `status` is
+/// "active" (counts inside the validator's locked stake and
+/// epoch weight, earns a pro-rata share of the proposer's
+/// reward+fees, slashable) or "unbonding" (removed from
+/// stake, credited back to the delegator at
+/// `release_height`, still slashable until release).
+/// Amounts serialize as decimal strings (u128 > JSON number
+/// precision). Invariant: sum of active records for a
+/// validator <= that validator's locked stake; the
+/// validator's own stake is the remainder.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DelegationEntry {
+    pub validator: String,
+    pub delegator: String,
+    pub amount: String,
+    pub status: String,
+    pub release_height: u64,
+}
+
+impl DelegationEntry {
+    pub fn amount_u128(&self) -> Result<u128, String> {
+        self.amount
+            .parse::<u128>()
+            .map_err(|_| format!("delegation amount unparseable: {}", self.amount))
+    }
 }
 
 /// Phase 6: epoch validator-set snapshot recorded deterministically
@@ -5711,7 +5755,40 @@ impl WorldState {
 
         let validator_credit = validator_reward.saturating_add(validator_fees);
         if validator_credit > 0 && !proposer.trim().is_empty() {
-            self.add_balance(proposer, validator_credit).await?;
+            // Batch 76: delegators earn a pro-rata share of
+            // the proposer's credit by active delegated stake
+            // over total locked stake; the proposer keeps the
+            // remainder (own-stake share + rounding dust), so
+            // the split sums exactly to validator_credit and
+            // supply accounting is unchanged. No commission.
+            let delegations = self.load_delegations().await?;
+            let active: Vec<&DelegationEntry> = delegations
+                .iter()
+                .filter(|d| d.validator == proposer && d.status == "active")
+                .collect();
+            let total_stake = self
+                .validator_stake_record(proposer)
+                .await?
+                .map(|(stake, _)| stake)
+                .unwrap_or(0);
+            let mut paid: u128 = 0;
+            if total_stake > 0 {
+                for entry in &active {
+                    let amount = entry.amount_u128()?;
+                    let share = validator_credit
+                        .checked_mul(amount)
+                        .map(|v| v / total_stake)
+                        .unwrap_or(0);
+                    if share > 0 {
+                        self.add_balance(&entry.delegator, share).await?;
+                        paid = paid.saturating_add(share);
+                    }
+                }
+            }
+            let proposer_share = validator_credit.saturating_sub(paid.min(validator_credit));
+            if proposer_share > 0 {
+                self.add_balance(proposer, proposer_share).await?;
+            }
         }
         let ubi_credit = ubi_reward.saturating_add(ubi_fees);
         if ubi_credit > 0 {
@@ -10477,6 +10554,385 @@ impl WorldState {
     /// Debit `amount` from the validator's account into locked stake.
     /// Returns the new total stake. A suspended validator may top up
     /// but stays suspended.
+
+    /// Batch 76: load replicated delegation records
+    /// (fail-closed on malformed state).
+    pub async fn load_delegations(&self) -> Result<Vec<DelegationEntry>, String> {
+        match self.load_module_state(DELEGATIONS_STATE_KEY).await? {
+            None => Ok(Vec::new()),
+            Some(v) => serde_json::from_value(v)
+                .map_err(|e| format!("delegations state malformed: {e}")),
+        }
+    }
+
+    /// Persist delegation records canonically: sorted by
+    /// (validator, delegator, status, release_height), zero
+    /// amounts pruned, identical records merged.
+    pub async fn save_delegations(&self, entries: Vec<DelegationEntry>) -> Result<(), String> {
+        let mut merged: std::collections::BTreeMap<(String, String, String, u64), u128> =
+            std::collections::BTreeMap::new();
+        for entry in entries {
+            let amount = entry.amount_u128()?;
+            if amount == 0 {
+                continue;
+            }
+            *merged
+                .entry((
+                    entry.validator,
+                    entry.delegator,
+                    entry.status,
+                    entry.release_height,
+                ))
+                .or_default() += amount;
+        }
+        let canonical: Vec<DelegationEntry> = merged
+            .into_iter()
+            .map(|((validator, delegator, status, release_height), amount)| DelegationEntry {
+                validator,
+                delegator,
+                amount: amount.to_string(),
+                status,
+                release_height,
+            })
+            .collect();
+        self.save_module_state(
+            DELEGATIONS_STATE_KEY,
+            &serde_json::to_value(&canonical).map_err(|e| e.to_string())?,
+        )
+        .await
+    }
+
+    /// (locked stake, status) for a validator, if a stake
+    /// row exists.
+    pub async fn validator_stake_record(
+        &self,
+        validator: &str,
+    ) -> Result<Option<(u128, String)>, String> {
+        if let Some(db) = self.mem() {
+            let db = db.lock().unwrap();
+            return Ok(db
+                .validator_stakes
+                .get(validator)
+                .map(|e| (e.stake, e.status.clone())));
+        }
+        let validator = validator.to_string();
+        self.with_db_unit(move |conn| {
+            Box::pin(async move {
+                let row: Option<(String, String)> = sqlx::query_as(
+                    "SELECT stake::text, status FROM validator_stakes WHERE validator = $1",
+                )
+                .bind(&validator)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| e.to_string())?;
+                match row {
+                    Some((stake, status)) => {
+                        Ok(Some((pg_u128_str("validator_stakes.stake", &stake)?, status)))
+                    }
+                    None => Ok(None),
+                }
+            })
+        })
+        .await
+    }
+
+    /// Sum of active delegated stake for a validator.
+    pub async fn delegated_active_total(&self, validator: &str) -> Result<u128, String> {
+        let mut total: u128 = 0;
+        for entry in self.load_delegations().await? {
+            if entry.validator == validator && entry.status == "active" {
+                total = total
+                    .checked_add(entry.amount_u128()?)
+                    .ok_or("delegated total overflow")?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Batch 76: delegate stake to an active validator. The
+    /// delegator's funds move into the validator's locked
+    /// stake (epoch weight and slash collateral include them);
+    /// ownership stays with the delegator in the delegation
+    /// record. Self-delegation is rejected (own stake already
+    /// earns directly; counting it twice would double-pay).
+    pub async fn delegate_stake_apply(
+        &self,
+        validator: &str,
+        delegator: &str,
+        amount: u128,
+        height: u64,
+    ) -> Result<u128, String> {
+        if amount == 0 {
+            return Err("delegate amount must be > 0".to_string());
+        }
+        if validator == delegator {
+            return Err(
+                "self-delegation is not allowed; stake directly as validator".to_string(),
+            );
+        }
+        match self.validator_stake_record(validator).await? {
+            Some((_, status)) if status == "active" => {}
+            Some((_, status)) => {
+                return Err(format!(
+                    "validator {validator} is {status}; delegation rejected"
+                ))
+            }
+            None => return Err(format!("no stake record for validator {validator}")),
+        }
+        self.transfer_balance(delegator, validator, amount).await?;
+        let total_stake = self.validator_stake_apply(validator, amount, height).await?;
+        let mut entries = self.load_delegations().await?;
+        entries.push(DelegationEntry {
+            validator: validator.to_string(),
+            delegator: delegator.to_string(),
+            amount: amount.to_string(),
+            status: "active".to_string(),
+            release_height: 0,
+        });
+        self.save_delegations(entries).await?;
+        Ok(total_stake)
+    }
+
+    /// Batch 76: undelegate: move `amount` of the delegator's
+    /// active delegation out of the validator's locked stake
+    /// into an unbonding record credited back at
+    /// `height + unbonding_blocks`. Rejected while the
+    /// validator is suspended (stake locked, same rule as
+    /// validator unstake).
+    pub async fn undelegate_stake_apply(
+        &self,
+        validator: &str,
+        delegator: &str,
+        amount: u128,
+        height: u64,
+        unbonding_blocks: u64,
+    ) -> Result<u64, String> {
+        if amount == 0 {
+            return Err("undelegate amount must be > 0".to_string());
+        }
+        let release_height = height
+            .checked_add(unbonding_blocks)
+            .ok_or("unbonding release height overflow")?;
+        let mut entries = self.load_delegations().await?;
+        let active = entries
+            .iter()
+            .filter(|e| {
+                e.validator == validator && e.delegator == delegator && e.status == "active"
+            })
+            .map(|e| e.amount_u128())
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .sum::<u128>();
+        if active < amount {
+            return Err(format!(
+                "insufficient active delegation: has {active}, needs {amount}"
+            ));
+        }
+        // Reduce locked stake first (suspended check inside);
+        // the funds now back the unbonding record.
+        self.validator_stake_reduce_apply(validator, amount, height)
+            .await?;
+        let mut remaining = amount;
+        for entry in entries.iter_mut() {
+            if remaining == 0 {
+                break;
+            }
+            if entry.validator == validator
+                && entry.delegator == delegator
+                && entry.status == "active"
+            {
+                let current = entry.amount_u128()?;
+                let cut = current.min(remaining);
+                entry.amount = (current - cut).to_string();
+                remaining -= cut;
+            }
+        }
+        entries.push(DelegationEntry {
+            validator: validator.to_string(),
+            delegator: delegator.to_string(),
+            amount: amount.to_string(),
+            status: "unbonding".to_string(),
+            release_height,
+        });
+        self.save_delegations(entries).await?;
+        Ok(release_height)
+    }
+
+    /// Reduce a validator's locked stake without creating an
+    /// unbonding-table entry (the caller holds the liability,
+    /// e.g. a delegation unbonding record). Suspended stake
+    /// stays locked.
+    pub async fn validator_stake_reduce_apply(
+        &self,
+        validator: &str,
+        amount: u128,
+        height: u64,
+    ) -> Result<u128, String> {
+        self.invalidate_cache_if_not_ambient();
+        if let Some(db) = self.mem() {
+            let mut db = db.lock().unwrap();
+            let entry = db
+                .validator_stakes
+                .get_mut(validator)
+                .ok_or_else(|| format!("no stake for validator {validator}"))?;
+            if entry.status == "suspended" {
+                return Err(format!(
+                    "validator {validator} is suspended; stake is locked until unsuspended"
+                ));
+            }
+            if entry.stake < amount {
+                return Err(format!(
+                    "insufficient stake: has {}, needs {amount}",
+                    entry.stake
+                ));
+            }
+            entry.stake -= amount;
+            entry.updated_height = height;
+            return Ok(entry.stake);
+        }
+        let validator = validator.to_string();
+        self.with_db_unit(move |conn| {
+            Box::pin(async move {
+                let row: Option<(String, String)> = sqlx::query_as(
+                    "SELECT stake::text, status FROM validator_stakes WHERE validator = $1 FOR UPDATE",
+                )
+                .bind(&validator)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|e| e.to_string())?;
+                let (stake, status) = match row {
+                    Some((s, status)) => (pg_u128_str("validator_stakes.stake", &s)?, status),
+                    None => return Err(format!("no stake for validator {validator}")),
+                };
+                if status == "suspended" {
+                    return Err(format!(
+                        "validator {validator} is suspended; stake is locked until unsuspended"
+                    ));
+                }
+                if stake < amount {
+                    return Err(format!(
+                        "insufficient stake: has {stake}, needs {amount}"
+                    ));
+                }
+                sqlx::query(
+                    "UPDATE validator_stakes SET stake = stake - $2::numeric, \
+                     updated_height = $3 WHERE validator = $1",
+                )
+                .bind(&validator)
+                .bind(amount.to_string())
+                .bind(pg_i64("height", height)?)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| e.to_string())?;
+                Ok(stake - amount)
+            })
+        })
+        .await
+    }
+
+    /// Batch 76: after `validator_slash_apply` cut the locked
+    /// stake from `stake_before` by `stake_slashed`, reduce
+    /// delegation records consistently: active records share
+    /// the delegated portion of the actual stake cut pro-rata
+    /// (exact total, dust to the largest record), unbonding
+    /// records are cut by `percent` with the cut credited to
+    /// `system:treasury` (those funds are outside the stake
+    /// table, so the slash did not collect them). Returns
+    /// (active_cut, unbonding_cut).
+    pub async fn slash_delegations_apply(
+        &self,
+        validator: &str,
+        percent: u64,
+        stake_before: u128,
+        stake_slashed: u128,
+    ) -> Result<(u128, u128), String> {
+        let mut entries = self.load_delegations().await?;
+        if !entries.iter().any(|e| e.validator == validator) {
+            return Ok((0, 0));
+        }
+        let pct = percent.min(100) as u128;
+        let percent_cut = |total: u128| (total / 100) * pct + (total % 100) * pct / 100;
+        // Active: delegated share of the actual stake cut.
+        let active_total: u128 = entries
+            .iter()
+            .filter(|e| e.validator == validator && e.status == "active")
+            .map(|e| e.amount_u128())
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .sum();
+        let active_cut_total = if stake_before > 0 && active_total > 0 {
+            stake_slashed
+                .checked_mul(active_total)
+                .map(|v| v / stake_before)
+                .unwrap_or(0)
+                .min(active_total)
+        } else {
+            0
+        };
+        let unbonding_total: u128 = entries
+            .iter()
+            .filter(|e| e.validator == validator && e.status == "unbonding")
+            .map(|e| e.amount_u128())
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .sum();
+        let unbonding_cut_total = percent_cut(unbonding_total).min(unbonding_total);
+        // Distribute exact totals pro-rata; dust to the
+        // largest record of each class (deterministic order:
+        // entries are stored canonically sorted).
+        for (status, class_total, cut_total) in [
+            ("active", active_total, active_cut_total),
+            ("unbonding", unbonding_total, unbonding_cut_total),
+        ] {
+            if class_total == 0 || cut_total == 0 {
+                continue;
+            }
+            let mut cuts: Vec<u128> = entries
+                .iter()
+                .map(|e| {
+                    if e.validator == validator && e.status == status {
+                        e.amount_u128()
+                            .map(|a| a.checked_mul(cut_total).map(|v| v / class_total).unwrap_or(0))
+                    } else {
+                        Ok(0)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut dust = cut_total - cuts.iter().sum::<u128>();
+            // Largest record first for dust.
+            let mut order: Vec<usize> = (0..entries.len())
+                .filter(|&i| entries[i].validator == validator && entries[i].status == status)
+                .collect();
+            order.sort_by(|&a, &b| {
+                entries[b]
+                    .amount_u128()
+                    .unwrap_or(0)
+                    .cmp(&entries[a].amount_u128().unwrap_or(0))
+                    .then(a.cmp(&b))
+            });
+            for i in order {
+                if dust == 0 {
+                    break;
+                }
+                let room = entries[i].amount_u128()? - cuts[i];
+                let add = room.min(dust);
+                cuts[i] += add;
+                dust -= add;
+            }
+            for (entry, cut) in entries.iter_mut().zip(cuts) {
+                if cut > 0 {
+                    entry.amount = (entry.amount_u128()? - cut).to_string();
+                }
+            }
+        }
+        self.save_delegations(entries).await?;
+        if unbonding_cut_total > 0 {
+            self.add_balance("system:treasury", unbonding_cut_total)
+                .await?;
+        }
+        Ok((active_cut_total, unbonding_cut_total))
+    }
+
     pub async fn validator_stake_apply(
         &self,
         validator: &str,
@@ -10814,7 +11270,7 @@ impl WorldState {
         height: u64,
     ) -> Result<Vec<(String, u128)>, String> {
         self.invalidate_cache_if_not_ambient();
-        if let Some(db) = self.mem() {
+        let mut released = if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             let mut released = Vec::new();
             let mut keep = Vec::new();
@@ -10830,10 +11286,33 @@ impl WorldState {
                 }
             }
             db.unbonding.replace_all(keep);
-            return Ok(released);
+            released
+        } else {
+            self.with_db_unit(move |conn| Box::pin(process_unbonding_pg(conn, height)))
+                .await?
+        };
+        // Batch 76: matured delegation unbonding records are
+        // credited back to their delegators.
+        let delegations = self.load_delegations().await?;
+        if delegations
+            .iter()
+            .any(|d| d.status == "unbonding" && d.release_height <= height)
+        {
+            let mut keep = Vec::new();
+            for entry in delegations {
+                if entry.status == "unbonding" && entry.release_height <= height {
+                    let amount = entry.amount_u128()?;
+                    if amount > 0 {
+                        self.add_balance(&entry.delegator, amount).await?;
+                        released.push((entry.delegator.clone(), amount));
+                    }
+                } else {
+                    keep.push(entry);
+                }
+            }
+            self.save_delegations(keep).await?;
         }
-        self.with_db_unit(move |conn| Box::pin(process_unbonding_pg(conn, height)))
-            .await
+        Ok(released)
     }
 
     /// C1-2: Persist consensus WAL outside any ambient block transaction
@@ -11544,6 +12023,71 @@ mod phase5_state_tests {
             .validator_slash_apply("nusa1val", 50, 21, "0xevidence")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn batch76_delegation_reward_unbonding_slash() {
+        let state = WorldState::new_in_memory();
+        state.create_account("nusa1val".to_string(), 10_000).await;
+        state.create_account("nusa1del".to_string(), 10_000).await;
+        state.validator_stake_apply("nusa1val", 4_000, 1).await.unwrap();
+        // Self-delegation and unknown validator rejected.
+        assert!(state.delegate_stake_apply("nusa1val", "nusa1val", 1, 1).await.is_err());
+        assert!(state.delegate_stake_apply("nusa1ghost", "nusa1del", 1, 1).await.is_err());
+        // Delegate 6000: total stake 10000, delegator owns 60%.
+        assert_eq!(
+            state.delegate_stake_apply("nusa1val", "nusa1del", 6_000, 1).await.unwrap(),
+            10_000
+        );
+        assert_eq!(state.get_balance("nusa1del").await, Some(4_000));
+        assert_eq!(state.delegated_active_total("nusa1val").await.unwrap(), 6_000);
+        // Block reward 5 ZRAX: 98% validator credit split
+        // 60/40 delegator/proposer, 2% UBI pool.
+        let receipt = state.apply_block_economics(1, 1_700_000_000, "nusa1val", 0).await.unwrap();
+        assert_eq!(receipt.validator_reward, 4_900_000_000_000);
+        assert_eq!(
+            state.get_balance("nusa1del").await,
+            Some(4_000 + 2_940_000_000_000)
+        );
+        assert_eq!(
+            state.get_balance("nusa1val").await,
+            Some(6_000 + 1_960_000_000_000)
+        );
+        // Undelegate 2000 -> unbonding until height 12.
+        assert_eq!(
+            state.undelegate_stake_apply("nusa1val", "nusa1del", 2_000, 2, 10).await.unwrap(),
+            12
+        );
+        assert_eq!(state.validator_stake_record("nusa1val").await.unwrap().unwrap().0, 8_000);
+        assert_eq!(state.delegated_active_total("nusa1val").await.unwrap(), 4_000);
+        assert!(state.process_unbonding(11).await.unwrap().is_empty());
+        assert_eq!(
+            state.process_unbonding(12).await.unwrap(),
+            vec![("nusa1del".to_string(), 2_000)]
+        );
+        // Over-undelegate rejected.
+        assert!(state.undelegate_stake_apply("nusa1val", "nusa1del", 4_001, 3, 10).await.is_err());
+        // Slash 50%: stake 8000 -> 4000, active delegation
+        // 4000 -> 2000 (delegated share of the actual cut).
+        let (slashed, remaining) = state
+            .validator_slash_apply("nusa1val", 50, 20, "0xevidence76")
+            .await
+            .unwrap();
+        assert_eq!((slashed, remaining), (4_000, 4_000));
+        let (active_cut, unbonding_cut) = state
+            .slash_delegations_apply("nusa1val", 50, 8_000, 4_000)
+            .await
+            .unwrap();
+        assert_eq!((active_cut, unbonding_cut), (2_000, 0));
+        assert_eq!(state.delegated_active_total("nusa1val").await.unwrap(), 2_000);
+        assert_eq!(state.get_balance("system:treasury").await, Some(4_000));
+        // Suspended: delegate/undelegate locked.
+        assert!(state.delegate_stake_apply("nusa1val", "nusa1del", 1, 21).await.is_err());
+        assert!(state.undelegate_stake_apply("nusa1val", "nusa1del", 1, 21, 10).await.is_err());
+        // Supply invariant: accounts + locked stake ==
+        // initial 20000 + minted block reward 5 ZRAX.
+        let accounts = state.total_account_balances().await.unwrap();
+        assert_eq!(accounts + 4_000, 20_000 + 5_000_000_000_000);
     }
 
     #[tokio::test]
@@ -12266,6 +12810,7 @@ mod phase6_state_tests {
                 secp256k1_signature: None,
                 eth_data: Vec::new(),
                 eth_create: false,
+                eth_access_list: Vec::new(),
                 hash: format!("0xtx{:04}", i),
             };
             tx.hash = format!("0xtx{:04}", i);

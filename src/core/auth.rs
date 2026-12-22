@@ -568,6 +568,8 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         // the validator handlers; binding lives here).
         "oracle/price" => "oracle",
         "validator/stake" | "validator/unstake" | "validator/unjail" => "validator",
+        // Batch 76: delegator debits/undelegates its own funds.
+        "validator/delegate" | "validator/undelegate" => "delegator",
         // Any signer may report (evidence is checked by the handler).
         "validator/slash" | "validator/slash-oracle" => "reporter",
         // Phase 6: unsuspend is an operator action; the named

@@ -39,8 +39,10 @@
 //! CALL/SELFDESTRUCT, EIP-2929 warm/cold account and storage
 //! access (cold account 2600, cold slot 2100, warm 100;
 //! sender, recipient/created account, coinbase and
-//! precompiles 0x01..=0x09 pre-warmed; no EIP-2930 access
-//! lists in the tx format yet), and intrinsic transaction
+//! precompiles 0x01..=0x09 pre-warmed; batch 76 adds
+//! EIP-2930 access lists in tx types 1/2, charged 2400 per
+//! address + 1900 per storage key intrinsic and pre-warmed),
+//! and intrinsic transaction
 //! gas (21000 + 4/16 per calldata byte + 32000 and initcode
 //! word cost on create) charged in `execute_top_level`.
 //! The transaction fee remains the existing fixed wallet
@@ -698,17 +700,39 @@ impl Shared {
             self.accessed_accounts.insert(a);
         }
     }
+    /// EIP-2930: every access-list address and storage key
+    /// starts warm, so first SLOAD/SSTORE/account access to
+    /// them pays the warm price (100), not cold (2100/2600).
+    fn prewarm_access_list(&mut self, access_list: &[([u8; 20], Vec<[u8; 32]>)]) {
+        for (addr, keys) in access_list {
+            self.accessed_accounts.insert(*addr);
+            for key in keys {
+                self.accessed_slots.insert((*addr, *key));
+            }
+        }
+    }
 }
+
+/// EIP-2930 access list: (address, storage keys) entries.
+pub type AccessList = Vec<([u8; 20], Vec<[u8; 32]>)>;
 
 /// Intrinsic transaction gas (batch 75): 21000 base, 4 per
 /// zero calldata byte, 16 per non-zero byte; contract
 /// creation adds 32000 + 2 per initcode word (EIP-3860).
 pub fn intrinsic_gas(data: &[u8], create: bool) -> u64 {
+    intrinsic_gas_with_access_list(data, create, &[])
+}
+
+/// Intrinsic gas including EIP-2930 access-list charges:
+/// 2400 per address + 1900 per storage key (batch 76).
+pub fn intrinsic_gas_with_access_list(data: &[u8], create: bool, access_list: &[([u8; 20], Vec<[u8; 32]>)]) -> u64 {
     let calldata: u64 = data.iter().map(|b| if *b == 0 { 4 } else { 16 }).sum();
     let mut total = 21_000 + calldata;
     if create {
         total += 32_000 + 2 * (data.len() as u64).div_ceil(32);
     }
+    total += 2_400 * access_list.len() as u64;
+    total += 1_900 * access_list.iter().map(|(_, k)| k.len()).sum::<usize>() as u64;
     total
 }
 
@@ -1751,13 +1775,35 @@ pub fn execute_top_level(
     data: Vec<u8>,
     gas_limit: u64,
 ) -> TopOutcome {
+    execute_top_level_with_access_list(
+        world, tx, sender, sender_sequence, kind, value_native, data, gas_limit, &[],
+    )
+}
+
+/// Batch 76: top-level execution with an EIP-2930 access
+/// list. Intrinsic gas includes the access-list charges and
+/// listed addresses/slots are pre-warmed (EIP-2929 warm
+/// prices on first access).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_top_level_with_access_list(
+    world: &mut EvmWorld,
+    tx: &TxContext,
+    sender: [u8; 20],
+    sender_sequence: u64,
+    kind: TopKind,
+    value_native: u128,
+    data: Vec<u8>,
+    gas_limit: u64,
+    access_list: &[([u8; 20], Vec<[u8; 32]>)],
+) -> TopOutcome {
     let snapshot_world = world.clone();
     let mut shared = Shared::default();
     let mut gas = gas_limit;
     // Batch 75: intrinsic gas first; a limit below intrinsic
     // is out-of-gas consuming the whole limit (receipt
     // semantics; fee/sequence handled by the bridge).
-    let intrinsic = intrinsic_gas(&data, matches!(kind, TopKind::Create));
+    let intrinsic =
+        intrinsic_gas_with_access_list(&data, matches!(kind, TopKind::Create), access_list);
     if gas < intrinsic {
         return TopOutcome {
             status: EvmStatus::OutOfGas,
@@ -1815,6 +1861,7 @@ pub fn execute_top_level(
                 return finish(world, shared, EvmStatus::Reverted, vec![], None, 0);
             }
             shared.prewarm(tx, sender, Some(to));
+            shared.prewarm_access_list(access_list);
             let code = world.code(&to).to_vec();
             if code.is_empty() && precompiles::is_precompile(&to) {
                 let cost = precompiles::precompile_gas(&to, &data);
@@ -1894,6 +1941,7 @@ pub fn execute_top_level(
             world.known_accounts.insert(new_address);
             shared.created.insert(new_address);
             shared.prewarm(tx, sender, Some(new_address));
+            shared.prewarm_access_list(access_list);
             let frame = FrameCtx {
                 address: new_address,
                 caller: sender,
@@ -1939,6 +1987,22 @@ pub fn simulate_call(
     data: Vec<u8>,
     gas_limit: u64,
 ) -> TopOutcome {
+    simulate_call_with_access_list(world, tx, from, to, value_wei, data, gas_limit, &[])
+}
+
+/// Batch 76: `eth_call`/`eth_estimateGas` simulation honoring
+/// a caller-supplied EIP-2930 access list.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_call_with_access_list(
+    world: &mut EvmWorld,
+    tx: &TxContext,
+    from: [u8; 20],
+    to: [u8; 20],
+    value_wei: U256,
+    data: Vec<u8>,
+    gas_limit: u64,
+    access_list: &[([u8; 20], Vec<[u8; 32]>)],
+) -> TopOutcome {
     let Some(value_native) = wei_to_native(&value_wei) else {
         return TopOutcome {
             status: EvmStatus::Reverted,
@@ -1958,7 +2022,17 @@ pub fn simulate_call(
         world.balances_native.insert(from, value_native);
         world.absent.remove(&from);
     }
-    execute_top_level(world, tx, from, 0, TopKind::Call { to }, value_native, data, gas_limit)
+    execute_top_level_with_access_list(
+        world,
+        tx,
+        from,
+        0,
+        TopKind::Call { to },
+        value_native,
+        data,
+        gas_limit,
+        access_list,
+    )
 }
 
 /// Standalone stage-1 helper: execute `code` against a fresh
@@ -2522,6 +2596,101 @@ mod tests {
         // Below intrinsic: out of gas, whole limit consumed.
         let out = execute_top_level(
             &mut world, &tx, sender, 1, TopKind::Call { to }, 5, vec![1], 21_000,
+        );
+        assert_eq!(out.status, EvmStatus::OutOfGas);
+        assert_eq!(out.gas_used, 21_000);
+    }
+
+    #[test]
+    fn batch76_access_list_intrinsic_and_prewarm() {
+        let contract = [0x33; 20];
+        let slot0 = [0u8; 32];
+        let al: AccessList = vec![(contract, vec![slot0])];
+        // Intrinsic: 21000 + 2400/address + 1900/key.
+        assert_eq!(intrinsic_gas_with_access_list(&[], false, &al), 21_000 + 2_400 + 1_900);
+        assert_eq!(
+            intrinsic_gas_with_access_list(&[1], true, &al),
+            21_000 + 16 + 32_000 + 2 + 2_400 + 1_900
+        );
+
+        // Contract: PUSH1 0 SLOAD POP STOP.
+        // Cold slot: 3 + 2100 + 2 = 2105 execution.
+        // Pre-warmed by access list: 3 + 100 + 2 = 105.
+        let code = vec![0x60, 0, 0x54, 0x50, 0x00];
+        let sender = [0x11; 20];
+        let tx = TxContext { origin: sender, ..Default::default() };
+        let run = |access_list: &[([u8; 20], Vec<[u8; 32]>)]| {
+            let mut world = EvmWorld::default();
+            world.balances_native.insert(sender, 1_000_000);
+            world.balances_native.insert(contract, 0);
+            world.accounts.insert(
+                contract,
+                EvmAccount { nonce: 1, code: code.clone(), storage: BTreeMap::new() },
+            );
+            world.known_accounts.insert(contract);
+            execute_top_level_with_access_list(
+                &mut world,
+                &tx,
+                sender,
+                0,
+                TopKind::Call { to: contract },
+                0,
+                vec![],
+                1_000_000,
+                access_list,
+            )
+        };
+        let cold = run(&[]);
+        assert_eq!(cold.status, EvmStatus::Success);
+        assert_eq!(cold.gas_used, 21_000 + 2_105);
+        let warm = run(&al);
+        assert_eq!(warm.status, EvmStatus::Success);
+        // Intrinsic pays 4300 extra, execution saves 2000.
+        assert_eq!(warm.gas_used, 21_000 + 4_300 + 105);
+
+        // SSTORE fresh slot: cold surcharge 2100 disappears
+        // when the slot is pre-warmed.
+        // PUSH1 1 PUSH1 0 SSTORE STOP: 3+3+20000 (+2100 cold).
+        let code2 = vec![0x60, 1, 0x60, 0, 0x55, 0x00];
+        let run2 = |access_list: &[([u8; 20], Vec<[u8; 32]>)]| {
+            let mut world = EvmWorld::default();
+            world.balances_native.insert(sender, 1_000_000);
+            world.balances_native.insert(contract, 0);
+            world.accounts.insert(
+                contract,
+                EvmAccount { nonce: 1, code: code2.clone(), storage: BTreeMap::new() },
+            );
+            world.known_accounts.insert(contract);
+            execute_top_level_with_access_list(
+                &mut world,
+                &tx,
+                sender,
+                0,
+                TopKind::Call { to: contract },
+                0,
+                vec![],
+                1_000_000,
+                access_list,
+            )
+        };
+        assert_eq!(run2(&[]).gas_used, 21_000 + 6 + 20_000 + 2_100);
+        assert_eq!(run2(&al).gas_used, 21_000 + 4_300 + 6 + 20_000);
+
+        // Gas limit below intrinsic incl. access list: OOG,
+        // whole limit consumed.
+        let mut world = EvmWorld::default();
+        world.balances_native.insert(sender, 1_000_000);
+        world.absent.insert(contract);
+        let out = execute_top_level_with_access_list(
+            &mut world,
+            &tx,
+            sender,
+            0,
+            TopKind::Call { to: contract },
+            0,
+            vec![],
+            21_000,
+            &al,
         );
         assert_eq!(out.status, EvmStatus::OutOfGas);
         assert_eq!(out.gas_used, 21_000);

@@ -39,6 +39,7 @@ mod tests {
                 secp256k1_signature: None,
                 eth_data: Vec::new(),
                 eth_create: false,
+                eth_access_list: Vec::new(),
             };
             txs.push(tx);
         }
@@ -188,6 +189,7 @@ mod tests {
                 secp256k1_signature: None,
                 eth_data: Vec::new(),
                 eth_create: false,
+                eth_access_list: Vec::new(),
             });
         }
         

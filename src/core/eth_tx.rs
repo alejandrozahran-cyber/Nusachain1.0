@@ -1,18 +1,72 @@
 //! Ethereum signed-transaction decoding for wallet compatibility.
 //!
 //! Accepts what MetaMask / Trust Wallet / Rabby send: legacy
-//! EIP-155 or EIP-1559 (type 2) RLP for native transfers,
+//! EIP-155, EIP-2930 (type 1, access list) or EIP-1559
+//! (type 2, optional access list) RLP for native transfers,
 //! contract calls (`data` non-empty) and contract deployments
 //! (`to` empty, `data` = initcode) — batch 73 wired the EVM
-//! into replicated state, so all three execute. Still rejected
-//! with a clear error: non-empty access lists (gas-schedule
-//! semantics not implemented; accepting-and-ignoring would
-//! misprice execution), other tx types, and value below native
+//! into replicated state, so all three execute. Batch 76:
+//! access lists are parsed, validated, charged intrinsic gas
+//! (2400/address + 1900/storage key) and pre-warmed per
+//! EIP-2929. Still rejected with a clear error: malformed
+//! access lists, other tx types, and value below native
 //! precision.
 
 use super::nusa_tx::{
-    NusaTxV1, VERSION_SECP256K1, WALLET_FIXED_FEE_NATIVE, WEI_PER_NATIVE_BASE_UNIT,
+    EthAccessList, NusaTxV1, MAX_ACCESS_LIST_ADDRESSES, MAX_ACCESS_LIST_STORAGE_KEYS,
+    VERSION_SECP256K1, WALLET_FIXED_FEE_NATIVE, WEI_PER_NATIVE_BASE_UNIT,
 };
+
+/// Parse an EIP-2930 access list: [[address, [storageKey...]], ...].
+/// Fail-closed on any malformed entry: wrong arity, address not
+/// 20 bytes, storage key not 32 bytes, caps exceeded.
+fn parse_access_list(item: &RlpItem) -> Result<EthAccessList, String> {
+    let entries = item.as_list("accessList")?;
+    if entries.len() > MAX_ACCESS_LIST_ADDRESSES {
+        return Err(format!(
+            "Access list too large: {} addresses, maximum {}",
+            entries.len(),
+            MAX_ACCESS_LIST_ADDRESSES
+        ));
+    }
+    let mut out: EthAccessList = Vec::with_capacity(entries.len());
+    let mut total_keys = 0usize;
+    for entry in entries {
+        let pair = entry.as_list("accessList entry")?;
+        if pair.len() != 2 {
+            return Err(format!(
+                "Invalid access list entry: expected [address, storageKeys], got {} fields",
+                pair.len()
+            ));
+        }
+        let addr_bytes = pair[0].as_bytes("accessList address")?;
+        if addr_bytes.len() != 20 {
+            return Err("Invalid access list address length".to_string());
+        }
+        let mut addr = [0u8; 20];
+        addr.copy_from_slice(addr_bytes);
+        let key_items = pair[1].as_list("accessList storageKeys")?;
+        total_keys += key_items.len();
+        if total_keys > MAX_ACCESS_LIST_STORAGE_KEYS {
+            return Err(format!(
+                "Access list too large: over {} storage keys",
+                MAX_ACCESS_LIST_STORAGE_KEYS
+            ));
+        }
+        let mut keys = Vec::with_capacity(key_items.len());
+        for key_item in key_items {
+            let key_bytes = key_item.as_bytes("accessList storage key")?;
+            if key_bytes.len() != 32 {
+                return Err("Invalid access list storage key length".to_string());
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(key_bytes);
+            keys.push(key);
+        }
+        out.push((addr, keys));
+    }
+    Ok(out)
+}
 
 /// Batch 24: hard caps so a hostile `eth_sendRawTransaction`
 /// payload cannot stack-overflow the recursive decoder or force
@@ -252,7 +306,10 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
         ));
     }
     let first = *raw.first().ok_or("Empty raw transaction")?;
-    let (tx_type, fields): (u8, Vec<RlpItem>) = if first == 0x02 {
+    let (tx_type, fields): (u8, Vec<RlpItem>) = if first == 0x01 {
+        let item = decode_rlp(&raw[1..])?;
+        (1, item.as_list("EIP-2930 transaction")?.to_vec())
+    } else if first == 0x02 {
         let item = decode_rlp(&raw[1..])?;
         (2, item.as_list("EIP-1559 transaction")?.to_vec())
     } else if first >= 0xc0 {
@@ -260,12 +317,12 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
         (0, item.as_list("legacy transaction")?.to_vec())
     } else {
         return Err(format!(
-            "Unsupported Ethereum tx type 0x{:02x} (only legacy and EIP-1559 transfers)",
+            "Unsupported Ethereum tx type 0x{:02x} (only legacy, EIP-2930 and EIP-1559 transfers)",
             first
         ));
     };
 
-    let (chain_id, sequence, gas_limit, gas_price, priority, max_fee, to, value_wei, data, signature) =
+    let (chain_id, sequence, gas_limit, gas_price, priority, max_fee, to, value_wei, data, access_list, signature) =
         if tx_type == 0 {
             if fields.len() != 9 {
                 return Err(format!(
@@ -304,6 +361,47 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
                 to,
                 value_wei,
                 data,
+                Vec::new(),
+                signature,
+            )
+        } else if tx_type == 1 {
+            // EIP-2930: [chainId, nonce, gasPrice, gasLimit, to,
+            // value, data, accessList, yParity, r, s]
+            if fields.len() != 11 {
+                return Err(format!(
+                    "EIP-2930 transaction must have 11 fields, got {}",
+                    fields.len()
+                ));
+            }
+            let chain_id = fields[0].as_u64("chainId")?;
+            let sequence = fields[1].as_u64("nonce")?;
+            let gas_price = fields[2].as_u128("gasPrice")?;
+            let gas_limit = fields[3].as_u128("gasLimit")?;
+            let to = transfer_to(&fields[4])?;
+            let value_wei = fields[5].as_u128("value")?;
+            let data = call_data(&fields[6])?;
+            let access_list = parse_access_list(&fields[7])?;
+            let y_parity = fields[8].as_u128("yParity")?;
+            if y_parity > 1 {
+                return Err("Invalid EIP-2930 yParity".to_string());
+            }
+            let r = fields[9].as_signature_part("r")?;
+            let s = fields[10].as_signature_part("s")?;
+            let mut signature = [0u8; 65];
+            signature[..32].copy_from_slice(&r);
+            signature[32..64].copy_from_slice(&s);
+            signature[64] = y_parity as u8;
+            (
+                chain_id,
+                sequence,
+                gas_limit,
+                Some(gas_price),
+                None,
+                None,
+                to,
+                value_wei,
+                data,
+                access_list,
                 signature,
             )
         } else {
@@ -321,12 +419,7 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
             let to = transfer_to(&fields[5])?;
             let value_wei = fields[6].as_u128("value")?;
             let data = call_data(&fields[7])?;
-            if !fields[8].as_list("accessList")?.is_empty() {
-                return Err(
-                    "Access lists not yet supported (batch 73 EVM has no warm/cold gas schedule)"
-                        .to_string(),
-                );
-            }
+            let access_list = parse_access_list(&fields[8])?;
             let y_parity = fields[9].as_u128("yParity")?;
             if y_parity > 1 {
                 return Err("Invalid EIP-1559 yParity".to_string());
@@ -347,6 +440,7 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
                 to,
                 value_wei,
                 data,
+                access_list,
                 signature,
             )
         };
@@ -379,6 +473,7 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
         eth_max_fee_per_gas: max_fee,
         secp256k1_signature: Some(signature),
         eth_create: to.is_none(),
+        eth_access_list: access_list,
         eth_data: data,
         hash: String::new(),
     };
@@ -419,7 +514,7 @@ mod tests {
             pq_signature: None,
             eth_tx_type: Some(tx_type),
             eth_gas_limit: Some(21_000),
-            eth_gas_price: if tx_type == 0 {
+            eth_gas_price: if tx_type == 0 || tx_type == 1 {
                 Some(WALLET_GAS_PRICE_WEI)
             } else {
                 None
@@ -437,6 +532,7 @@ mod tests {
             secp256k1_signature: None,
             eth_data: Vec::new(),
             eth_create: false,
+            eth_access_list: Vec::new(),
             hash: String::new(),
         };
         let signing_hash = tx.eth_signing_hash().unwrap();
@@ -612,27 +708,57 @@ mod tests {
         assert!(decode_eth_transfer(&raw, MAINNET_CHAIN_ID)
             .unwrap_err()
             .contains("precision"));
-        // EIP-1559 with non-empty access list.
-        let mut raw = vec![0x02u8];
+        // Batch 76: malformed access lists are rejected
+        // fail-closed (valid ones decode; see batch76 test).
+        for bad_list in [
+            // Entry arity 1.
+            rlp_list(&[rlp_list(&[rlp_str(&to)])]),
+            // Address 19 bytes.
+            rlp_list(&[rlp_list(&[rlp_str(&to[..19]), rlp_list(&[])])]),
+            // Storage key 31 bytes.
+            rlp_list(&[rlp_list(&[
+                rlp_str(&to),
+                rlp_list(&[rlp_str(&[7u8; 31])]),
+            ])]),
+            // Entry not a list.
+            rlp_list(&[rlp_str(&to)]),
+        ] {
+            let mut raw = vec![0x02u8];
+            raw.extend_from_slice(&rlp_list(&[
+                rlp_int(MAINNET_CHAIN_ID as u128),
+                rlp_int(0),
+                rlp_int(WALLET_GAS_PRICE_WEI),
+                rlp_int(WALLET_GAS_PRICE_WEI),
+                rlp_int(100_000),
+                rlp_str(&to),
+                rlp_int(1_000_000),
+                rlp_str(&[]),
+                bad_list,
+                rlp_int(0),
+                sig_r.clone(),
+                sig_s.clone(),
+            ]));
+            let err = decode_eth_transfer(&raw, MAINNET_CHAIN_ID).unwrap_err();
+            assert!(err.to_lowercase().contains("access"), "unexpected error: {err}");
+        }
+        // Access list itself not a list.
+        let mut raw = vec![0x01u8];
         raw.extend_from_slice(&rlp_list(&[
             rlp_int(MAINNET_CHAIN_ID as u128),
             rlp_int(0),
             rlp_int(WALLET_GAS_PRICE_WEI),
-            rlp_int(WALLET_GAS_PRICE_WEI),
-            rlp_int(21_000),
+            rlp_int(100_000),
             rlp_str(&to),
             rlp_int(1_000_000),
             rlp_str(&[]),
-            rlp_list(&[rlp_list(&[rlp_str(&to), rlp_list(&[])])]),
+            rlp_str(&to),
             rlp_int(0),
             sig_r.clone(),
             sig_s.clone(),
         ]));
-        assert!(decode_eth_transfer(&raw, MAINNET_CHAIN_ID)
-            .unwrap_err()
-            .contains("Access lists"));
-        // Other typed tx (EIP-2930 type 1).
-        assert!(decode_eth_transfer(&[0x01, 0xc0], MAINNET_CHAIN_ID)
+        assert!(decode_eth_transfer(&raw, MAINNET_CHAIN_ID).is_err());
+        // Other typed tx (type 3) still unsupported.
+        assert!(decode_eth_transfer(&[0x03, 0xc0], MAINNET_CHAIN_ID)
             .unwrap_err()
             .contains("Unsupported Ethereum tx type"));
         // Gas price below fixed-fee floor.
@@ -696,5 +822,64 @@ mod tests {
         let big = vec![0xc0u8; MAX_RLP_INPUT_BYTES + 1];
         let err = decode_eth_transfer(&big, MAINNET_CHAIN_ID).unwrap_err();
         assert!(err.contains("size"), "{}", err);
+    }
+
+    #[test]
+    fn batch76_eip2930_and_1559_access_list_round_trip() {
+        let contract = [0x35u8; 20];
+        let slot = {
+            let mut k = [0u8; 32];
+            k[31] = 7;
+            k
+        };
+        for tx_type in [1u8, 2u8] {
+            let mut tx = signed_v3(tx_type, MAINNET_CHAIN_ID, 3);
+            tx.eth_access_list = vec![(contract, vec![slot, [9u8; 32]]), ([0x42; 20], vec![])];
+            tx.eth_gas_limit = Some(100_000);
+            tx.eth_data = vec![0xa9, 0x05];
+            // Intrinsic: 21000 + 32 calldata + 2*2400 + 2*1900.
+            assert_eq!(tx.intrinsic_gas(), 21_000 + 32 + 4_800 + 3_800);
+            let mut key = [0u8; 32];
+            key[31] = 1;
+            let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
+            let signing_hash = tx.eth_signing_hash().unwrap();
+            let (sig, recovery_id) =
+                signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+            let mut signature = [0u8; 65];
+            signature[..64].copy_from_slice(&sig.to_bytes());
+            signature[64] = recovery_id.to_byte();
+            tx.secp256k1_signature = Some(signature);
+            tx.from = tx.expected_from().unwrap();
+            tx.hash = tx.calculate_hash();
+            let raw = tx.eth_signed_payload().unwrap();
+            assert_eq!(raw[0], tx_type);
+            let decoded = decode_eth_transfer(&raw, MAINNET_CHAIN_ID).unwrap();
+            assert_eq!(decoded.hash, tx.hash);
+            assert_eq!(decoded.eth_tx_type, Some(tx_type));
+            assert_eq!(decoded.eth_access_list, tx.eth_access_list);
+            assert!(decoded.is_evm_tx());
+            // Native gossip round-trip preserves the list.
+            let back = NusaTxV1::decode_raw(&tx.encode_signed()).unwrap();
+            assert_eq!(back.hash, tx.hash);
+            assert_eq!(back.eth_access_list, tx.eth_access_list);
+            back.verify_signature().unwrap();
+            // Tampering with the list breaks signature recovery.
+            let mut tampered = decoded.clone();
+            tampered.eth_access_list[0].1[0][31] = 8;
+            assert!(tampered.verify_signature().is_err());
+            // Gas limit below intrinsic incl. access list is
+            // rejected before admission.
+            let mut low = tx.clone();
+            low.eth_gas_limit = Some(21_000);
+            assert!(low
+                .validate_wallet_fee_params()
+                .unwrap_err()
+                .contains("intrinsic"));
+        }
+        // Legacy tx carrying an access list is invalid.
+        let mut legacy = signed_v3(0, MAINNET_CHAIN_ID, 0);
+        legacy.eth_access_list = vec![(contract, vec![])];
+        legacy.eth_gas_limit = Some(100_000);
+        assert!(legacy.validate_wallet_fee_params().is_err());
     }
 }

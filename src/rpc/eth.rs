@@ -158,7 +158,10 @@ pub fn format_pending_tx(tx: &NusaTxV1) -> Value {
         "input": format!("0x{}", hex::encode(&tx.eth_data)),
         "chainId": hex_quantity(tx.chain_id as u128),
         "type": hex_quantity(tx.eth_tx_type.unwrap_or(2) as u128),
-        "accessList": [],
+        "accessList": tx.eth_access_list.iter().map(|(addr, keys)| json!({
+            "address": format!("0x{}", hex::encode(addr)),
+            "storageKeys": keys.iter().map(|k| format!("0x{}", hex::encode(k))).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
         "v": v,
         "r": r,
         "s": s,
@@ -229,6 +232,7 @@ pub struct EthCallObject {
     pub value_wei: u128,
     pub data: Vec<u8>,
     pub gas: Option<u64>,
+    pub access_list: crate::core::nusa_tx::EthAccessList,
 }
 
 pub fn parse_call_object(value: &Value) -> Result<EthCallObject, String> {
@@ -270,7 +274,53 @@ pub fn parse_call_object(value: &Value) -> Result<EthCallObject, String> {
         Some(v) => Some(parse_hex_quantity(v)?.min(u64::MAX as u128) as u64),
         None => None,
     };
-    Ok(EthCallObject { from, to, value_wei, data, gas })
+    // Batch 76: EIP-2930 accessList [{address, storageKeys}].
+    let access_list = match obj.get("accessList") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(entries)) => {
+            if entries.len() > crate::core::nusa_tx::MAX_ACCESS_LIST_ADDRESSES {
+                return Err("accessList too large".to_string());
+            }
+            let mut out = Vec::with_capacity(entries.len());
+            let mut total_keys = 0usize;
+            for entry in entries {
+                let entry = entry.as_object().ok_or("accessList entry must be an object")?;
+                let addr_value = entry.get("address").ok_or("accessList entry missing address")?;
+                let native = parse_account_address(addr_value)?;
+                let addr = NusaTxV1::address_to_bytes(&native)?;
+                let mut keys = Vec::new();
+                if let Some(key_values) = entry.get("storageKeys") {
+                    let key_values = key_values
+                        .as_array()
+                        .ok_or("accessList storageKeys must be an array")?;
+                    total_keys += key_values.len();
+                    if total_keys > crate::core::nusa_tx::MAX_ACCESS_LIST_STORAGE_KEYS {
+                        return Err("accessList too large".to_string());
+                    }
+                    for key_value in key_values {
+                        let key_hex = key_value
+                            .as_str()
+                            .ok_or("accessList storage key must be a hex string")?;
+                        let clean = key_hex.strip_prefix("0x").unwrap_or(key_hex);
+                        let bytes = hex::decode(clean)
+                            .map_err(|_| "Invalid accessList storage key hex".to_string())?;
+                        if bytes.len() != 32 {
+                            return Err(
+                                "accessList storage key must be 32 bytes".to_string()
+                            );
+                        }
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(&bytes);
+                        keys.push(key);
+                    }
+                }
+                out.push((addr, keys));
+            }
+            out
+        }
+        Some(_) => return Err("accessList must be an array".to_string()),
+    };
+    Ok(EthCallObject { from, to, value_wei, data, gas, access_list })
 }
 
 /// Ethereum log object from a replicated EVM log record.

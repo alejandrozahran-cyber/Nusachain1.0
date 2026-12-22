@@ -570,6 +570,7 @@ impl RpcServer {
             secp256k1_signature: None,
             eth_data: Vec::new(),
             eth_create: false,
+            eth_access_list: Vec::new(),
             hash: String::new(),
         };
         tx.hash = tx.calculate_hash();
@@ -782,7 +783,16 @@ impl RpcServer {
                     if let Some(to) = call.to {
                         match crate::core::evm_state::evm_get_code(&state, to).await {
                             Ok(code) if code.is_empty() => {
-                                return (json!(hex_quantity(ETH_TRANSFER_GAS)), None);
+                                return (
+                                    json!(hex_quantity(
+                                        crate::vm::evm::intrinsic_gas_with_access_list(
+                                            &[],
+                                            false,
+                                            &call.access_list,
+                                        ) as u128
+                                    )),
+                                    None,
+                                );
                             }
                             Ok(_) => {}
                             Err(e) => return err(-32603, e),
@@ -792,7 +802,7 @@ impl RpcServer {
                 let gas_cap = call.gas.unwrap_or(30_000_000).min(30_000_000);
                 let outcome = match call.to {
                     Some(to) => {
-                        crate::core::evm_state::simulate_eth_call(
+                        crate::core::evm_state::simulate_eth_call_with_access_list(
                             &state,
                             call.from,
                             to,
@@ -800,17 +810,19 @@ impl RpcServer {
                             call.data.clone(),
                             gas_cap,
                             self.chain_id,
+                            &call.access_list,
                         )
                         .await
                     }
                     None => {
-                        crate::core::evm_state::simulate_eth_deploy(
+                        crate::core::evm_state::simulate_eth_deploy_with_access_list(
                             &state,
                             call.from,
                             crate::vm::evm::U256::from_u128(call.value_wei),
                             call.data.clone(),
                             gas_cap,
                             self.chain_id,
+                            &call.access_list,
                         )
                         .await
                     }
@@ -1031,7 +1043,7 @@ impl RpcServer {
                     }
                 }
                 let gas_cap = call.gas.unwrap_or(30_000_000).min(30_000_000);
-                match crate::core::evm_state::simulate_eth_call(
+                match crate::core::evm_state::simulate_eth_call_with_access_list(
                     &state,
                     call.from,
                     to,
@@ -1039,6 +1051,7 @@ impl RpcServer {
                     call.data.clone(),
                     gas_cap,
                     self.chain_id,
+                    &call.access_list,
                 )
                 .await
                 {
@@ -1126,7 +1139,7 @@ impl RpcServer {
             }
             "eth_createAccessList" => err(
                 -32000,
-                "Access lists not yet supported (batch 73 EVM has no warm/cold gas schedule)"
+                "eth_createAccessList tracing is not implemented; access lists are accepted in EIP-2930/EIP-1559 transactions and eth_call/eth_estimateGas (batch 76)"
                     .to_string(),
             ),
             _ => err(-32601, format!("Method not found: {}", req.method)),
@@ -7207,6 +7220,7 @@ mod eth_wallet_tests {
             secp256k1_signature: None,
             eth_data: Vec::new(),
             eth_create: false,
+            eth_access_list: Vec::new(),
             hash: String::new(),
         };
         let signing_hash = tx.eth_signing_hash().unwrap();

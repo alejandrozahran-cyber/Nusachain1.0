@@ -415,6 +415,12 @@ class Bench:
                 "MODULE_OP_WAIT_SECS": "60",
                 "CONSENSUS_ROUND_TIMEOUT_MS": "3000",
                 "EPOCH_BLOCKS": "100",
+                # Batch 76: production-mode nodes (VALIDATORS
+                # set) refuse to boot without an upgrade admin
+                # pubkey; use the local sandbox alice test key's
+                # public key (never a real admin key).
+                "NUSA_UPGRADE_ADMIN_PUBKEY":
+                    "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
             }
             if tamper_val1 and i == 1:
                 env["NUSA_TAMPER_POST_STATE_HASH"] = "1"

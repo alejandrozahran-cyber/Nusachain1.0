@@ -47,7 +47,8 @@ use super::nusa_tx::{NusaTxReceipt, NusaTxV1, VERSION_SECP256K1, WALLET_GAS_PRIC
 use super::nusa_tx::{MAINNET_CHAIN_ID, WALLET_FIXED_FEE_NATIVE};
 use super::state::{WorldState, EVM_STATE_KEY};
 use crate::vm::evm::{
-    execute_top_level, simulate_call, EvmAccount, EvmLog, EvmStatus, EvmWorld, TopKind,
+    execute_top_level_with_access_list, simulate_call_with_access_list, EvmAccount, EvmLog,
+    EvmStatus, EvmWorld, TopKind,
     TopOutcome, TxContext, U256,
 };
 
@@ -689,7 +690,7 @@ pub async fn apply_tx_full(
         } else {
             TopKind::Call { to }
         };
-        let outcome = execute_top_level(
+        let outcome = execute_top_level_with_access_list(
             &mut world,
             &ctx,
             sender,
@@ -698,6 +699,7 @@ pub async fn apply_tx_full(
             tx.amount,
             tx.eth_data.clone(),
             gas_limit,
+            &tx.eth_access_list,
         );
         if let EvmStatus::NeedAccount(addr) = outcome.status {
             load_account(state, &mut loaded, addr).await?;
@@ -804,6 +806,22 @@ pub async fn simulate_eth_call(
     gas_limit: u64,
     chain_id: u32,
 ) -> Result<TopOutcome, String> {
+    simulate_eth_call_with_access_list(state, from, to, value_wei, data, gas_limit, chain_id, &[])
+        .await
+}
+
+/// Batch 76: eth_call/estimate simulation with access list.
+#[allow(clippy::too_many_arguments)]
+pub async fn simulate_eth_call_with_access_list(
+    state: &WorldState,
+    from: [u8; 20],
+    to: [u8; 20],
+    value_wei: U256,
+    data: Vec<u8>,
+    gas_limit: u64,
+    chain_id: u32,
+    access_list: &[([u8; 20], Vec<[u8; 32]>)],
+) -> Result<TopOutcome, String> {
     let mut evm_data = load_evm_state(state).await?;
     let (block_number, block_ts) = match state.try_latest_block().await? {
         Some(tip) => (tip.height as u64, tip.ts),
@@ -815,7 +833,16 @@ pub async fn simulate_eth_call(
     load_account(state, &mut loaded, to).await?;
     loop {
         let mut world = seed_world(&mut evm_data, &loaded)?;
-        let outcome = simulate_call(&mut world, &ctx, from, to, value_wei, data.clone(), gas_limit);
+        let outcome = simulate_call_with_access_list(
+            &mut world,
+            &ctx,
+            from,
+            to,
+            value_wei,
+            data.clone(),
+            gas_limit,
+            access_list,
+        );
         if let EvmStatus::NeedAccount(addr) = outcome.status {
             load_account(state, &mut loaded, addr).await?;
             continue;
@@ -930,6 +957,7 @@ pub(crate) fn signed_evm_tx(
         secp256k1_signature: None,
         eth_data: data,
         eth_create: create,
+        eth_access_list: Vec::new(),
         hash: String::new(),
     };
     let signing_hash = tx.eth_signing_hash().unwrap();
@@ -1294,6 +1322,21 @@ pub async fn simulate_eth_deploy(
     gas_limit: u64,
     chain_id: u32,
 ) -> Result<TopOutcome, String> {
+    simulate_eth_deploy_with_access_list(state, from, value_wei, initcode, gas_limit, chain_id, &[])
+        .await
+}
+
+/// Batch 76: deployment estimate with access list.
+#[allow(clippy::too_many_arguments)]
+pub async fn simulate_eth_deploy_with_access_list(
+    state: &WorldState,
+    from: [u8; 20],
+    value_wei: U256,
+    initcode: Vec<u8>,
+    gas_limit: u64,
+    chain_id: u32,
+    access_list: &[([u8; 20], Vec<[u8; 32]>)],
+) -> Result<TopOutcome, String> {
     let Some(value_native) = crate::vm::evm::wei_to_native(&value_wei) else {
         return Ok(TopOutcome {
             status: EvmStatus::Reverted,
@@ -1325,7 +1368,7 @@ pub async fn simulate_eth_deploy(
             world.balances_native.insert(from, value_native);
             world.absent.remove(&from);
         }
-        let outcome = execute_top_level(
+        let outcome = execute_top_level_with_access_list(
             &mut world,
             &ctx,
             from,
@@ -1334,6 +1377,7 @@ pub async fn simulate_eth_deploy(
             value_native,
             initcode.clone(),
             gas_limit,
+            access_list,
         );
         if let EvmStatus::NeedAccount(addr) = outcome.status {
             load_account(state, &mut loaded, addr).await?;
