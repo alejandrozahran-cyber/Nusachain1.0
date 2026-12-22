@@ -2593,6 +2593,25 @@ pub struct WorldState {
     /// served. Bounded entries + bytes; see
     /// `state_merkle_proof_for_root`.
     merkle_cache: Arc<std::sync::Mutex<MerkleProofCache>>,
+    /// Batch 60: serializes Postgres Merkle root/proof
+    /// computation within this process, so two concurrent
+    /// roots cannot both consume the same dirty set against
+    /// the shared `pg_tree` base. Held across the dirty
+    /// read + point queries + conditional dirty delete;
+    /// never held while taking any other lock except the
+    /// brief per-query ambient `inner` lock inside the
+    /// `*_on` helpers (no path takes this lock while
+    /// holding `inner`).
+    pg_merkle_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Batch 60: this process's dirty-tracking owner token
+    /// (Postgres only; `None` on memory/KV). Stored in
+    /// `merkle_dirty_meta` at boot and re-checked on every
+    /// PG root: if another process booted against the same
+    /// DB and claimed ownership (consuming dirty rows this
+    /// process never saw), the check fails and the root
+    /// falls back to a full scan + re-claim instead of
+    /// trusting a stale incremental base.
+    pg_merkle_owner: Option<String>,
 }
 
 /// Batch 37: one cached proof tree for one root. Batch 38:
@@ -2629,6 +2648,16 @@ struct MerkleProofCache {
     /// until the first PG build, and never stored when
     /// values were dropped for size (diff needs them).
     pg_tree: Option<Arc<super::merkle::IncrementalTree>>,
+    /// Batch 60: whether the Postgres dirty-tracking
+    /// schema (table + triggers + owner row) was verified
+    /// present and owned by this process. Incremental PG
+    /// roots require `pg_tree.is_some() && pg_tracking_trusted`;
+    /// any doubt (missing/corrupt dirty schema, owner
+    /// mismatch, unknown dirty key, TRUNCATE sentinel)
+    /// forces an explicit full-scan root, which re-proves
+    /// the base before trust is restored. Fail-closed:
+    /// doubt costs a scan, never a wrong root.
+    pg_tracking_trusted: bool,
 }
 
 /// Batch 37 proof-cache bounds: a handful of recent roots
@@ -2776,6 +2805,252 @@ fn merkle_entries_from_db(db: &MemoryDb) -> Vec<(String, Vec<u8>)> {
     }
     entries
 }
+
+/// Batch 60: Postgres dirty-tracking for the Merkle root.
+///
+/// Until batch 59 the PG root scanned every account /
+/// module snapshot / proposal / vote on every call
+/// (O(state) rows + canonicalization; only the tree step
+/// was incremental, batch 41). Now SQL triggers on every
+/// table that feeds a Merkle leaf record the changed
+/// entry's dirty key in `merkle_dirty`, in the SAME
+/// transaction as the write itself:
+///
+/// - every write path is captured (WorldState methods,
+///   governance raw SQL, manual operator SQL, COPY),
+///   because the trigger lives in the database, not in
+///   one code path;
+/// - a rolled-back transaction (ambient block rollback,
+///   savepoint, crash) rolls its dirty rows back with it,
+///   so no stale dirty survives a rollback;
+/// - each upsert bumps a monotonic `revision`, and the
+///   root consumer deletes a dirty row only if its
+///   revision is unchanged since it was read — a writer
+///   committing mid-root bumps the revision, the delete
+///   no-ops, and the next root re-derives that key
+///   (idempotent), so no committed change can be lost
+///   between the dirty read and the delete;
+/// - TRUNCATE (which fires no row triggers) records a
+///   full-rebuild sentinel via statement triggers.
+///
+/// The root then re-derives ONLY the dirty entries (point
+/// / ANY queries through the same canonical constructors
+/// as the full scan) and folds them into the previous
+/// tree with `apply_updates` — byte-identical root to
+/// the full scan, equivalence-tested. The `validators`
+/// leaf is one leaf over three small tables, so any
+/// validator-table write re-derives that one leaf
+/// (O(validators), not O(state)).
+///
+/// Fail-closed rules: no base tree (boot), untrusted
+/// tracking, owner mismatch (another process claimed the
+/// DB), the TRUNCATE sentinel, or ANY unparseable dirty
+/// key all force an explicit full-scan root; the scan
+/// captures the dirty set BEFORE reading state and
+/// conditionally deletes exactly that capture, so writes
+/// racing the scan survive as dirty for the next root.
+/// Schema migration is additive (`IF NOT EXISTS` /
+/// `CREATE OR REPLACE`), safe on a pre-batch-60 database;
+/// the first root after upgrade full-scans (no base tree
+/// in memory yet), so pre-trigger history is never
+/// trusted incrementally. Leaf scheme, genesis binding
+/// and config hash are untouched — this changes only how
+/// the same root is computed, never what it commits to.
+const PG_MERKLE_FULL_REBUILD_KEY: &str = "__full_rebuild__";
+
+/// One parsed dirty key: which Merkle entry to re-derive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PgDirtyKey {
+    Account(String),
+    Module(String),
+    Proposal(i64),
+    Vote(i64, String),
+    Validators,
+    FullRebuild,
+}
+
+/// Parse + validate one `merkle_dirty.dirty_key`. `None`
+/// = corrupt/foreign row: the caller must full-scan
+/// (fail-closed), never guess. Keys are the internal
+/// dirty encoding written by the triggers below, NOT
+/// Merkle leaf keys (a vote's voter is stored raw here;
+/// the leaf constructor applies its escaping).
+fn parse_pg_dirty_key(key: &str) -> Option<PgDirtyKey> {
+    if key == PG_MERKLE_FULL_REBUILD_KEY {
+        return Some(PgDirtyKey::FullRebuild);
+    }
+    if key == "validators" {
+        return Some(PgDirtyKey::Validators);
+    }
+    if let Some(addr) = key.strip_prefix("account/") {
+        return (!addr.is_empty())
+            .then(|| PgDirtyKey::Account(addr.to_string()));
+    }
+    if let Some(module) = key.strip_prefix("module/") {
+        return (!module.is_empty())
+            .then(|| PgDirtyKey::Module(module.to_string()));
+    }
+    if let Some(id) = key.strip_prefix("proposal/") {
+        return id.parse::<i64>().ok().map(PgDirtyKey::Proposal);
+    }
+    if let Some(rest) = key.strip_prefix("vote/") {
+        let (id, voter) = rest.split_once('/')?;
+        if voter.is_empty() {
+            return None;
+        }
+        return id
+            .parse::<i64>()
+            .ok()
+            .map(|id| PgDirtyKey::Vote(id, voter.to_string()));
+    }
+    None
+}
+
+/// Batch 60 additive DDL: dirty table + revision sequence
+/// + owner meta + trigger functions + row/TRUNCATE
+/// triggers on every table feeding a Merkle leaf
+/// (accounts, module_state, governance_proposals,
+/// governance_votes, validator_stakes,
+/// validator_unbonding, slashed_evidence). Idempotent:
+/// safe to run on every boot and as a repair step.
+/// Primary-key renames record BOTH the old key (leaf
+/// delete) and the new key (leaf upsert).
+const PG_MERKLE_DIRTY_DDL: &[&str] = &[
+    "CREATE SEQUENCE IF NOT EXISTS merkle_dirty_revision_seq",
+    "CREATE TABLE IF NOT EXISTS merkle_dirty (\
+       dirty_key TEXT PRIMARY KEY, \
+       revision BIGINT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS merkle_dirty_meta (\
+       id INT PRIMARY KEY CHECK (id = 1), \
+       owner TEXT NOT NULL)",
+    "CREATE OR REPLACE FUNCTION merkle_dirty_mark(p_key TEXT) \
+     RETURNS void LANGUAGE sql AS $$ \
+       INSERT INTO merkle_dirty (dirty_key, revision) \
+       VALUES (p_key, nextval('merkle_dirty_revision_seq')) \
+       ON CONFLICT (dirty_key) DO UPDATE \
+       SET revision = nextval('merkle_dirty_revision_seq') $$",
+    "CREATE OR REPLACE FUNCTION merkle_dirty_account() \
+     RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+       IF TG_OP = 'DELETE' THEN \
+         PERFORM merkle_dirty_mark('account/' || OLD.address); \
+         RETURN OLD; \
+       END IF; \
+       IF TG_OP = 'UPDATE' AND OLD.address <> NEW.address THEN \
+         PERFORM merkle_dirty_mark('account/' || OLD.address); \
+       END IF; \
+       PERFORM merkle_dirty_mark('account/' || NEW.address); \
+       RETURN NEW; END $$",
+    "CREATE OR REPLACE FUNCTION merkle_dirty_module() \
+     RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+       IF TG_OP = 'DELETE' THEN \
+         PERFORM merkle_dirty_mark('module/' || OLD.module); \
+         RETURN OLD; \
+       END IF; \
+       IF TG_OP = 'UPDATE' AND OLD.module <> NEW.module THEN \
+         PERFORM merkle_dirty_mark('module/' || OLD.module); \
+       END IF; \
+       PERFORM merkle_dirty_mark('module/' || NEW.module); \
+       RETURN NEW; END $$",
+    "CREATE OR REPLACE FUNCTION merkle_dirty_proposal() \
+     RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+       IF TG_OP = 'DELETE' THEN \
+         PERFORM merkle_dirty_mark('proposal/' || OLD.id::text); \
+         RETURN OLD; \
+       END IF; \
+       IF TG_OP = 'UPDATE' AND OLD.id <> NEW.id THEN \
+         PERFORM merkle_dirty_mark('proposal/' || OLD.id::text); \
+       END IF; \
+       PERFORM merkle_dirty_mark('proposal/' || NEW.id::text); \
+       RETURN NEW; END $$",
+    "CREATE OR REPLACE FUNCTION merkle_dirty_vote() \
+     RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+       IF TG_OP = 'DELETE' THEN \
+         PERFORM merkle_dirty_mark( \
+           'vote/' || OLD.proposal_id::text || '/' || OLD.voter); \
+         RETURN OLD; \
+       END IF; \
+       IF TG_OP = 'UPDATE' AND (OLD.proposal_id <> NEW.proposal_id \
+           OR OLD.voter <> NEW.voter) THEN \
+         PERFORM merkle_dirty_mark( \
+           'vote/' || OLD.proposal_id::text || '/' || OLD.voter); \
+       END IF; \
+       PERFORM merkle_dirty_mark( \
+         'vote/' || NEW.proposal_id::text || '/' || NEW.voter); \
+       RETURN NEW; END $$",
+    "CREATE OR REPLACE FUNCTION merkle_dirty_validators() \
+     RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+       PERFORM merkle_dirty_mark('validators'); \
+       IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; \
+       RETURN NEW; END $$",
+    "CREATE OR REPLACE FUNCTION merkle_dirty_truncate() \
+     RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+       PERFORM merkle_dirty_mark('__full_rebuild__'); \
+       RETURN NULL; END $$",
+    "DROP TRIGGER IF EXISTS merkle_dirty_accounts ON accounts",
+    "CREATE TRIGGER merkle_dirty_accounts \
+     AFTER INSERT OR UPDATE OR DELETE ON accounts \
+     FOR EACH ROW EXECUTE FUNCTION merkle_dirty_account()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_accounts_truncate ON accounts",
+    "CREATE TRIGGER merkle_dirty_accounts_truncate \
+     AFTER TRUNCATE ON accounts \
+     FOR EACH STATEMENT EXECUTE FUNCTION merkle_dirty_truncate()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_module_state ON module_state",
+    "CREATE TRIGGER merkle_dirty_module_state \
+     AFTER INSERT OR UPDATE OR DELETE ON module_state \
+     FOR EACH ROW EXECUTE FUNCTION merkle_dirty_module()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_module_state_truncate \
+     ON module_state",
+    "CREATE TRIGGER merkle_dirty_module_state_truncate \
+     AFTER TRUNCATE ON module_state \
+     FOR EACH STATEMENT EXECUTE FUNCTION merkle_dirty_truncate()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_proposals \
+     ON governance_proposals",
+    "CREATE TRIGGER merkle_dirty_proposals \
+     AFTER INSERT OR UPDATE OR DELETE ON governance_proposals \
+     FOR EACH ROW EXECUTE FUNCTION merkle_dirty_proposal()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_proposals_truncate \
+     ON governance_proposals",
+    "CREATE TRIGGER merkle_dirty_proposals_truncate \
+     AFTER TRUNCATE ON governance_proposals \
+     FOR EACH STATEMENT EXECUTE FUNCTION merkle_dirty_truncate()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_votes ON governance_votes",
+    "CREATE TRIGGER merkle_dirty_votes \
+     AFTER INSERT OR UPDATE OR DELETE ON governance_votes \
+     FOR EACH ROW EXECUTE FUNCTION merkle_dirty_vote()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_votes_truncate \
+     ON governance_votes",
+    "CREATE TRIGGER merkle_dirty_votes_truncate \
+     AFTER TRUNCATE ON governance_votes \
+     FOR EACH STATEMENT EXECUTE FUNCTION merkle_dirty_truncate()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_stakes ON validator_stakes",
+    "CREATE TRIGGER merkle_dirty_stakes \
+     AFTER INSERT OR UPDATE OR DELETE ON validator_stakes \
+     FOR EACH ROW EXECUTE FUNCTION merkle_dirty_validators()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_stakes_truncate \
+     ON validator_stakes",
+    "CREATE TRIGGER merkle_dirty_stakes_truncate \
+     AFTER TRUNCATE ON validator_stakes \
+     FOR EACH STATEMENT EXECUTE FUNCTION merkle_dirty_truncate()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_unbonding \
+     ON validator_unbonding",
+    "CREATE TRIGGER merkle_dirty_unbonding \
+     AFTER INSERT OR UPDATE OR DELETE ON validator_unbonding \
+     FOR EACH ROW EXECUTE FUNCTION merkle_dirty_validators()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_unbonding_truncate \
+     ON validator_unbonding",
+    "CREATE TRIGGER merkle_dirty_unbonding_truncate \
+     AFTER TRUNCATE ON validator_unbonding \
+     FOR EACH STATEMENT EXECUTE FUNCTION merkle_dirty_truncate()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_evidence ON slashed_evidence",
+    "CREATE TRIGGER merkle_dirty_evidence \
+     AFTER INSERT OR UPDATE OR DELETE ON slashed_evidence \
+     FOR EACH ROW EXECUTE FUNCTION merkle_dirty_validators()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_evidence_truncate \
+     ON slashed_evidence",
+    "CREATE TRIGGER merkle_dirty_evidence_truncate \
+     AFTER TRUNCATE ON slashed_evidence \
+     FOR EACH STATEMENT EXECUTE FUNCTION merkle_dirty_truncate()",
+];
 
 
 pub struct AmbientTxGuard {
@@ -4543,6 +4818,8 @@ impl WorldState {
             tx_ctx: Arc::new(TxContext::default()),
             account_cache: Arc::new(super::state_cache::AccountReadCache::from_env()),
             merkle_cache: Arc::new(std::sync::Mutex::new(MerkleProofCache::default())),
+            pg_merkle_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pg_merkle_owner: None,
         };
         state.ensure_genesis_block().await;
         state.check_no_partial_block().await;
@@ -4786,11 +5063,55 @@ impl WorldState {
                 .expect("Gagal memastikan schema phase6");
         }
 
+        // Batch 60: additive dirty-tracking schema +
+        // triggers (idempotent; safe on a pre-60 database)
+        // and this process's owner claim. A failure here
+        // must not brick boot: the root path detects the
+        // missing schema, full-scans, and retries repair —
+        // fail-closed on correctness, never on liveness.
+        // The first root after boot full-scans regardless
+        // (no in-memory base tree), so writes that predate
+        // the triggers are never trusted incrementally.
+        let pg_merkle_owner = format!(
+            "pid{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        );
+        for ddl in PG_MERKLE_DIRTY_DDL {
+            if let Err(e) = sqlx::query(ddl).execute(&db).await {
+                eprintln!(
+                    "⚠️ merkle dirty-tracking DDL gagal (root akan \
+                     full-scan + repair): {}",
+                    e
+                );
+                break;
+            }
+        }
+        if let Err(e) = sqlx::query(
+            "INSERT INTO merkle_dirty_meta (id, owner) VALUES (1, $1) \
+             ON CONFLICT (id) DO UPDATE SET owner = EXCLUDED.owner",
+        )
+        .bind(&pg_merkle_owner)
+        .execute(&db)
+        .await
+        {
+            eprintln!(
+                "⚠️ merkle dirty owner claim gagal (root akan \
+                 full-scan + repair): {}",
+                e
+            );
+        }
+
         let state = Self {
             backend: Backend::Pg(db),
             tx_ctx: Arc::new(TxContext::default()),
             account_cache: Arc::new(super::state_cache::AccountReadCache::from_env()),
             merkle_cache: Arc::new(std::sync::Mutex::new(MerkleProofCache::default())),
+            pg_merkle_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pg_merkle_owner: Some(pg_merkle_owner),
         };
         state.ensure_genesis_block().await;
         state.check_no_partial_block().await;
@@ -5596,18 +5917,14 @@ impl WorldState {
         if let Some((root, _tree)) = self.merkle_tree_current() {
             return Ok(root);
         }
-        // Postgres: no dirty tracking over SQL tables, so
-        // the full entry scan remains (honest limit; the
-        // default KV backend is fully incremental). Batch
-        // 41: the TREE step is incremental — diff the scan
-        // against the last PG tree and apply only changed
-        // leaves (O(dirty·log n) hashing instead of
-        // re-hashing every leaf+node), root byte-identical
-        // to the full build. Scan + canonicalization stay
-        // O(state); that is the remaining PG cost, stated
-        // plainly rather than hidden.
-        let entries = self.state_merkle_entries().await?;
-        let (root, tree) = self.pg_merkle_tree_from_entries(&entries);
+        // Postgres (batch 60): SQL-trigger dirty tracking —
+        // only entries changed since the last root are
+        // re-derived and folded into the previous tree;
+        // any doubt about the tracking state forces an
+        // explicit full-scan root (see
+        // `pg_merkle_tree_current`). Root byte-identical
+        // to the old full scan either way.
+        let (root, tree) = self.pg_merkle_tree_current().await?;
         self.cache_proof_tree(&root, tree);
         Ok(root)
     }
@@ -5673,6 +5990,459 @@ impl WorldState {
             cache.pg_tree = tree.has_values().then(|| tree.clone());
         }
         (root, tree)
+    }
+
+    /// Batch 60: the `validators` leaf JSON from Postgres,
+    /// shared verbatim by the full scan and the dirty
+    /// re-derivation so both build identical leaf bytes.
+    async fn pg_validators_hash_json(
+        &self,
+    ) -> Result<serde_json::Value, String> {
+        let mut stakes = self.list_validator_stakes().await?;
+        stakes.sort_by(|a, b| a.validator.as_bytes().cmp(b.validator.as_bytes()));
+        let mut unbonding = self.list_unbonding().await?;
+        unbonding.sort_by(|a, b| {
+            a.validator
+                .as_bytes()
+                .cmp(b.validator.as_bytes())
+                .then_with(|| a.release_height.cmp(&b.release_height))
+                .then_with(|| a.amount.cmp(&b.amount))
+        });
+        let mut evidence: Vec<String> = sqlx::query_scalar(
+            "SELECT evidence_hash FROM slashed_evidence ORDER BY evidence_hash COLLATE \"C\" ASC",
+        )
+        .fetch_all_on(self)
+        .await
+        .map_err(|e| format!("pg_validators_hash_json evidence: {}", e))?;
+        evidence.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        Ok(validators_hash_json(
+            &stakes,
+            unbonding.iter().collect(),
+            &evidence,
+        ))
+    }
+
+    /// Batch 60: read `(owner, dirty rows)` from the
+    /// dirty-tracking tables. Joins the ambient block
+    /// transaction when one is open, so a speculative root
+    /// sees the block's own uncommitted dirty rows (and
+    /// its conditional deletes roll back with the block).
+    async fn pg_merkle_dirty_snapshot(
+        &self,
+    ) -> Result<(Option<String>, Vec<(String, i64)>), String> {
+        let owner: Option<(String,)> = sqlx::query_as(
+            "SELECT owner FROM merkle_dirty_meta WHERE id = 1",
+        )
+        .fetch_optional_on(self)
+        .await
+        .map_err(|e| format!("merkle dirty owner: {}", e))?;
+        let dirty: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT dirty_key, revision FROM merkle_dirty",
+        )
+        .fetch_all_on(self)
+        .await
+        .map_err(|e| format!("merkle dirty read: {}", e))?;
+        Ok((owner.map(|o| o.0), dirty))
+    }
+
+    /// Batch 60: delete exactly the captured dirty rows
+    /// whose revision is unchanged. A row bumped by a
+    /// writer that committed after the capture survives
+    /// and is re-derived by the next root — the mechanism
+    /// that makes dirty consumption race-safe without
+    /// locking writers out.
+    async fn pg_merkle_dirty_consume(
+        &self,
+        captured: &[(String, i64)],
+    ) -> Result<(), String> {
+        if captured.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<String> =
+            captured.iter().map(|(k, _)| k.clone()).collect();
+        let revisions: Vec<i64> =
+            captured.iter().map(|(_, r)| *r).collect();
+        sqlx::query(
+            "DELETE FROM merkle_dirty WHERE (dirty_key, revision) IN \
+             (SELECT * FROM unnest($1::text[], $2::bigint[]))",
+        )
+        .bind(&keys)
+        .bind(&revisions)
+        .exec_on(self)
+        .await
+        .map_err(|e| format!("merkle dirty consume: {}", e))?;
+        Ok(())
+    }
+
+    /// Batch 60: re-derive Merkle leaf updates for parsed
+    /// dirty keys with point/ANY queries through the same
+    /// canonical constructors as the full scan. A key
+    /// whose row no longer exists becomes a leaf delete;
+    /// a local-only module key produces no update (it
+    /// never enters the tree). Any query failure is an
+    /// `Err` — fail-closed, never a guessed leaf.
+    async fn pg_merkle_dirty_updates(
+        &self,
+        keys: &[PgDirtyKey],
+    ) -> Result<Vec<(String, Option<Vec<u8>>)>, String> {
+        let mut updates: std::collections::BTreeMap<
+            String,
+            Option<Vec<u8>>,
+        > = std::collections::BTreeMap::new();
+        let mut accounts: Vec<String> = Vec::new();
+        let mut modules: Vec<String> = Vec::new();
+        let mut proposals: Vec<i64> = Vec::new();
+        let mut votes: Vec<(i64, String)> = Vec::new();
+        let mut validators = false;
+        for key in keys {
+            match key {
+                PgDirtyKey::Account(addr) => accounts.push(addr.clone()),
+                PgDirtyKey::Module(module) => {
+                    if !LOCAL_ONLY_MODULE_STATE_KEYS
+                        .contains(&module.as_str())
+                    {
+                        modules.push(module.clone());
+                    }
+                }
+                PgDirtyKey::Proposal(id) => proposals.push(*id),
+                PgDirtyKey::Vote(id, voter) => {
+                    votes.push((*id, voter.clone()))
+                }
+                PgDirtyKey::Validators => validators = true,
+                // Caller routes the sentinel to a full scan;
+                // reaching here would be a logic bug, and a
+                // wrong incremental root is worse than an
+                // error.
+                PgDirtyKey::FullRebuild => {
+                    return Err(
+                        "merkle dirty: full-rebuild sentinel in \
+                         incremental path"
+                            .to_string(),
+                    )
+                }
+            }
+        }
+        if !accounts.is_empty() {
+            let rows: Vec<(String, String, String, i64)> =
+                sqlx::query_as(
+                    "SELECT address, balance::text, nonce::text, sequence \
+                     FROM accounts WHERE address = ANY($1)",
+                )
+                .bind(&accounts)
+                .fetch_all_on(self)
+                .await
+                .map_err(|e| format!("merkle dirty accounts: {}", e))?;
+            let found: std::collections::HashMap<
+                &str,
+                &(String, String, String, i64),
+            > = rows.iter().map(|r| (r.0.as_str(), r)).collect();
+            for addr in &accounts {
+                match found.get(addr.as_str()) {
+                    Some((_, balance, nonce, sequence)) => {
+                        let (k, v) = merkle_account_entry(
+                            addr, balance, nonce, *sequence,
+                        );
+                        updates.insert(k, Some(v));
+                    }
+                    None => {
+                        updates
+                            .insert(format!("account/{}", addr), None);
+                    }
+                }
+            }
+        }
+        if !modules.is_empty() {
+            let rows: Vec<(String, serde_json::Value)> =
+                sqlx::query_as(
+                    "SELECT module, state FROM module_state \
+                     WHERE module = ANY($1)",
+                )
+                .bind(&modules)
+                .fetch_all_on(self)
+                .await
+                .map_err(|e| format!("merkle dirty modules: {}", e))?;
+            let found: std::collections::HashMap<
+                &str,
+                &serde_json::Value,
+            > = rows.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for module in &modules {
+                match found.get(module.as_str()) {
+                    Some(value) => {
+                        let (k, v) = merkle_module_entry(module, value);
+                        updates.insert(k, Some(v));
+                    }
+                    None => {
+                        updates
+                            .insert(format!("module/{}", module), None);
+                    }
+                }
+            }
+        }
+        if !proposals.is_empty() {
+            #[derive(FromRow)]
+            struct ProposalHashRow {
+                id: i64,
+                title: String,
+                description: String,
+                proposer: String,
+                amount: String,
+                recipient: Option<String>,
+                votes_for: i64,
+                votes_against: i64,
+                status: String,
+                created_epoch: i64,
+                ends_epoch: i64,
+                executed_epoch: Option<i64>,
+            }
+            // Same column list / epoch canonicalization as
+            // the full scan in `state_merkle_entries`.
+            let rows: Vec<ProposalHashRow> = sqlx::query_as(
+                "SELECT id, title, description, proposer, amount::text AS amount, \
+                 recipient, votes_for, votes_against, status, \
+                 EXTRACT(EPOCH FROM created_at)::bigint AS created_epoch, \
+                 EXTRACT(EPOCH FROM voting_ends_at)::bigint AS ends_epoch, \
+                 EXTRACT(EPOCH FROM executed_at)::bigint AS executed_epoch \
+                 FROM governance_proposals WHERE id = ANY($1)",
+            )
+            .bind(&proposals)
+            .fetch_all_on(self)
+            .await
+            .map_err(|e| format!("merkle dirty proposals: {}", e))?;
+            let found: std::collections::HashMap<i64, &ProposalHashRow> =
+                rows.iter().map(|r| (r.id, r)).collect();
+            for id in &proposals {
+                match found.get(id) {
+                    Some(p) => {
+                        let json = serde_json::json!({
+                            "id": p.id, "title": p.title,
+                            "description": p.description,
+                            "proposer": p.proposer, "amount": p.amount,
+                            "recipient": p.recipient,
+                            "votes_for": p.votes_for,
+                            "votes_against": p.votes_against,
+                            "status": p.status,
+                            "created_at": p.created_epoch,
+                            "voting_ends_at": p.ends_epoch,
+                            "executed_at": p.executed_epoch,
+                        });
+                        let (k, v) = merkle_proposal_entry(&json);
+                        updates.insert(k, Some(v));
+                    }
+                    None => {
+                        updates.insert(
+                            format!("governance/proposal/{}", id),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        if !votes.is_empty() {
+            let ids: Vec<i64> = votes.iter().map(|(id, _)| *id).collect();
+            let rows: Vec<(i64, String, bool)> = sqlx::query_as(
+                "SELECT proposal_id, voter, vote_for FROM governance_votes \
+                 WHERE proposal_id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all_on(self)
+            .await
+            .map_err(|e| format!("merkle dirty votes: {}", e))?;
+            let found: std::collections::HashMap<(i64, &str), bool> =
+                rows.iter()
+                    .map(|(id, voter, vote_for)| {
+                        ((*id, voter.as_str()), *vote_for)
+                    })
+                    .collect();
+            for (id, voter) in &votes {
+                // Leaf key via the shared constructor (it
+                // owns the voter escaping); value replaced
+                // by a delete when the row is gone.
+                let (k, v) = merkle_vote_entry(
+                    *id,
+                    voter,
+                    found
+                        .get(&(*id, voter.as_str()))
+                        .copied()
+                        .unwrap_or(false),
+                );
+                let value = found
+                    .contains_key(&(*id, voter.as_str()))
+                    .then_some(v);
+                updates.insert(k, value);
+            }
+        }
+        if validators {
+            let json = self.pg_validators_hash_json().await?;
+            let (k, v) = merkle_validators_entry(&json);
+            updates.insert(k, Some(v));
+        }
+        Ok(updates.into_iter().collect())
+    }
+
+    /// Batch 60: bring the Postgres Merkle tree up to
+    /// date and return `(root, tree)`.
+    ///
+    /// Fast path (base tree + trusted tracking + owner
+    /// match + all dirty keys parseable + no sentinel):
+    /// re-derive only dirty entries, `apply_updates`,
+    /// conditionally consume the captured dirty rows.
+    /// Cost O(dirty) queries + O(dirty·log n) hashing
+    /// instead of the old O(state) scan.
+    ///
+    /// Slow path (any doubt): explicit full scan. The
+    /// dirty capture is taken BEFORE the scan and
+    /// conditionally deleted after, so a write racing
+    /// the scan either lands in the scan or survives as
+    /// dirty for the next root — never neither. If the
+    /// dirty schema itself is unreadable, one repair
+    /// attempt (additive DDL + owner re-claim, outside an
+    /// ambient tx only) precedes the scan; if repair
+    /// fails, the scan still returns the correct root
+    /// but tracking stays untrusted, so every root
+    /// full-scans until repair succeeds. Doubt costs a
+    /// scan, never a wrong root.
+    async fn pg_merkle_tree_current(
+        &self,
+    ) -> Result<(String, Arc<super::merkle::IncrementalTree>), String>
+    {
+        let _guard = self.pg_merkle_lock.lock().await;
+        let mut snapshot = self.pg_merkle_dirty_snapshot().await;
+        if snapshot.is_err() && !self.ambient_tx_active() {
+            // Repair: schema dropped/never installed (e.g.
+            // boot DDL failed). Additive DDL on the pool,
+            // then re-claim ownership and re-read.
+            if let Some(pool) = self.pg() {
+                let mut repaired = true;
+                for ddl in PG_MERKLE_DIRTY_DDL {
+                    if sqlx::query(ddl).execute(pool).await.is_err() {
+                        repaired = false;
+                        break;
+                    }
+                }
+                if repaired {
+                    if let Some(owner) = &self.pg_merkle_owner {
+                        let _ = sqlx::query(
+                            "INSERT INTO merkle_dirty_meta (id, owner) \
+                             VALUES (1, $1) ON CONFLICT (id) DO UPDATE \
+                             SET owner = EXCLUDED.owner",
+                        )
+                        .bind(owner)
+                        .execute(pool)
+                        .await;
+                    }
+                    snapshot = self.pg_merkle_dirty_snapshot().await;
+                }
+            }
+        }
+        let (owner, dirty) = match snapshot {
+            Ok(pair) => pair,
+            Err(_) => {
+                // Tracking unreadable even after repair:
+                // correct root via full scan, trust stays
+                // off, nothing consumed.
+                let entries = self.state_merkle_entries().await?;
+                let (root, tree) =
+                    self.pg_merkle_tree_from_entries(&entries);
+                self.merkle_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pg_tracking_trusted = false;
+                return Ok((root, tree));
+            }
+        };
+        let owner_ok = owner.is_some()
+            && owner.as_deref() == self.pg_merkle_owner.as_deref();
+        let parsed: Option<Vec<PgDirtyKey>> = dirty
+            .iter()
+            .map(|(key, revision)| {
+                // Revisions come from a sequence starting
+                // at 1; anything else is foreign/corrupt.
+                if *revision <= 0 {
+                    return None;
+                }
+                parse_pg_dirty_key(key)
+            })
+            .collect();
+        let (base, trusted) = {
+            let cache = self
+                .merkle_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (cache.pg_tree.clone(), cache.pg_tracking_trusted)
+        };
+        let incremental_ok = owner_ok
+            && trusted
+            && base.is_some()
+            && parsed.as_ref().is_some_and(|keys| {
+                !keys.contains(&PgDirtyKey::FullRebuild)
+            });
+        if incremental_ok {
+            let base = base.unwrap();
+            let mut updates =
+                self.pg_merkle_dirty_updates(&parsed.unwrap()).await?;
+            // Scheme leaf is env-bound; checked every root
+            // exactly like the memory/KV path.
+            let (scheme_key, scheme_value) = merkle_scheme_entry();
+            if base.value(&scheme_key) != Some(scheme_value.as_slice()) {
+                updates.push((scheme_key, Some(scheme_value)));
+            }
+            // Copy-on-write: the proof cache may share this
+            // Arc under its old root.
+            let mut arc = base;
+            let stats = Arc::make_mut(&mut arc).apply_updates(updates);
+            let root = format!("0x{}", arc.root_hex());
+            // Consume only after the tree reflects the
+            // capture; a consume failure leaves the rows
+            // for an idempotent re-derive next root, but
+            // the in-memory tree already advanced — that
+            // is safe precisely because re-deriving the
+            // same keys against current state converges to
+            // the same tree.
+            self.pg_merkle_dirty_consume(&dirty).await?;
+            {
+                let mut cache = self
+                    .merkle_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.incremental_updates += 1;
+                cache.leaves_changed += stats.leaves_changed as u64;
+                cache.nodes_recomputed +=
+                    stats.nodes_recomputed as u64;
+                cache.pg_tree =
+                    arc.has_values().then(|| arc.clone());
+            }
+            return Ok((root, arc));
+        }
+        // Full-scan path. Claim ownership first when it is
+        // not ours, so the next root can go incremental
+        // (the claim joins the ambient tx when open; a
+        // rollback un-claims, and the next root simply
+        // full-scans again — correct either way).
+        if !owner_ok {
+            if let Some(owner) = &self.pg_merkle_owner {
+                sqlx::query(
+                    "INSERT INTO merkle_dirty_meta (id, owner) \
+                     VALUES (1, $1) ON CONFLICT (id) DO UPDATE \
+                     SET owner = EXCLUDED.owner",
+                )
+                .bind(owner)
+                .exec_on(self)
+                .await
+                .map_err(|e| {
+                    format!("merkle dirty owner claim: {}", e)
+                })?;
+            }
+        }
+        // `dirty` was captured before this scan; consume
+        // exactly that capture (revision-conditional).
+        let entries = self.state_merkle_entries().await?;
+        let (root, tree) = self.pg_merkle_tree_from_entries(&entries);
+        self.pg_merkle_dirty_consume(&dirty).await?;
+        self.merkle_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pg_tracking_trusted = true;
+        Ok((root, tree))
     }
 
     /// Batch 38: bring the in-`MemoryDb` incremental tree
@@ -6039,14 +6809,29 @@ impl WorldState {
             }
             // Oversized state (values dropped): fall through
             // to the full-entry rebuild below.
+        } else {
+            // Batch 60: Postgres dirty-tracking tree — no
+            // O(state) scan unless tracking is in doubt or
+            // the state is oversized (values dropped).
+            let (current, tree) = self
+                .pg_merkle_tree_current()
+                .await
+                .map_err(ProofForRootError::Internal)?;
+            if current != root {
+                return Err(ProofForRootError::Diverged { current });
+            }
+            if tree.has_values() {
+                let out = Self::proof_from_tree(&tree, key)
+                    .map_err(ProofForRootError::Internal)?;
+                self.cache_proof_tree(root, tree);
+                return Ok(out);
+            }
+            // Oversized: full-entry rebuild below.
         }
         let entries = self
             .state_merkle_entries()
             .await
             .map_err(ProofForRootError::Internal)?;
-        // Batch 41: diff-incremental tree step (PG path;
-        // memory only reaches here oversized, where the
-        // helper full-builds exactly as before).
         let (current, tree) = self.pg_merkle_tree_from_entries(&entries);
         if current != root {
             return Err(ProofForRootError::Diverged { current });
@@ -6109,8 +6894,9 @@ impl WorldState {
         if let Some((_root, tree)) = self.merkle_tree_current() {
             return Ok(tree.proof(key));
         }
-        let entries = self.state_merkle_entries().await?;
-        let (_root, tree) = self.pg_merkle_tree_from_entries(&entries);
+        // Batch 60: dirty-tracking tree (proof needs only
+        // hashes, so even an oversized tree serves it).
+        let (_root, tree) = self.pg_merkle_tree_current().await?;
         Ok(tree.proof(key))
     }
 
@@ -6136,6 +6922,15 @@ impl WorldState {
         if let Some((root, tree)) = self.merkle_tree_current() {
             if tree.has_values() {
                 let found = Self::proof_from_tree(&tree, key)?;
+                return Ok((root, found));
+            }
+            // Oversized: full-entry fallback below.
+        } else {
+            // Batch 60: dirty-tracking tree.
+            let (root, tree) = self.pg_merkle_tree_current().await?;
+            if tree.has_values() {
+                let found = Self::proof_from_tree(&tree, key)?;
+                self.cache_proof_tree(&root, tree);
                 return Ok((root, found));
             }
             // Oversized: full-entry fallback below.
@@ -6228,24 +7023,7 @@ impl WorldState {
             .fetch_all_on(self)
             .await
             .map_err(|e| format!("state_merkle_entries accounts: {}", e))?;
-            let mut stakes = self.list_validator_stakes().await?;
-            stakes.sort_by(|a, b| a.validator.as_bytes().cmp(b.validator.as_bytes()));
-            let mut unbonding = self.list_unbonding().await?;
-            unbonding.sort_by(|a, b| {
-                a.validator
-                    .as_bytes()
-                    .cmp(b.validator.as_bytes())
-                    .then_with(|| a.release_height.cmp(&b.release_height))
-                    .then_with(|| a.amount.cmp(&b.amount))
-            });
-            let mut evidence: Vec<String> = sqlx::query_scalar(
-                "SELECT evidence_hash FROM slashed_evidence ORDER BY evidence_hash COLLATE \"C\" ASC",
-            )
-            .fetch_all_on(self)
-            .await
-            .map_err(|e| format!("state_merkle_entries evidence: {}", e))?;
-            evidence.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-            validators = validators_hash_json(&stakes, unbonding.iter().collect(), &evidence);
+            validators = self.pg_validators_hash_json().await?;
         }
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
         entries.push(merkle_scheme_entry());
@@ -6359,6 +7137,8 @@ impl WorldState {
             tx_ctx: Arc::new(TxContext::default()),
             account_cache: Arc::new(super::state_cache::AccountReadCache::from_env()),
             merkle_cache: Arc::new(std::sync::Mutex::new(MerkleProofCache::default())),
+            pg_merkle_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pg_merkle_owner: None,
         };
         // Genesis block, height 0 (insert_block validation allows only this
         // height on an empty chain).
@@ -13534,5 +14314,518 @@ mod batch38_tests {
         println!("incremental 1 insert / 50k: {:?}", t.elapsed());
         assert_eq!(root3, full_root(&state).await);
         println!("stats: {:?}", state.merkle_root_stats());
+    }
+}
+
+#[cfg(test)]
+mod batch60_tests {
+    use super::*;
+
+    #[test]
+    fn batch60_dirty_key_parse_validation() {
+        assert_eq!(
+            parse_pg_dirty_key("account/nusa1abc"),
+            Some(PgDirtyKey::Account("nusa1abc".into()))
+        );
+        // Addresses/module names may contain slashes: the
+        // remainder after the prefix is the raw name.
+        assert_eq!(
+            parse_pg_dirty_key("module/dex/v2"),
+            Some(PgDirtyKey::Module("dex/v2".into()))
+        );
+        assert_eq!(
+            parse_pg_dirty_key("proposal/42"),
+            Some(PgDirtyKey::Proposal(42))
+        );
+        // Voter is raw (unescaped) and may contain slashes.
+        assert_eq!(
+            parse_pg_dirty_key("vote/7/nusa1a/b"),
+            Some(PgDirtyKey::Vote(7, "nusa1a/b".into()))
+        );
+        assert_eq!(
+            parse_pg_dirty_key("validators"),
+            Some(PgDirtyKey::Validators)
+        );
+        assert_eq!(
+            parse_pg_dirty_key(PG_MERKLE_FULL_REBUILD_KEY),
+            Some(PgDirtyKey::FullRebuild)
+        );
+        // Corrupt/foreign rows must not parse: caller
+        // full-scans (fail-closed), never guesses.
+        for bad in [
+            "",
+            "account/",
+            "module/",
+            "proposal/",
+            "proposal/abc",
+            "proposal/1.5",
+            "vote/",
+            "vote/1",
+            "vote/1/",
+            "vote/x/nusa1a",
+            "validators/extra",
+            "unknown/thing",
+            "__full_rebuild__/x",
+        ] {
+            assert_eq!(parse_pg_dirty_key(bad), None, "key {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn batch60_dirty_ddl_covers_every_leaf_table() {
+        let ddl = PG_MERKLE_DIRTY_DDL.join("\n");
+        // Additive/idempotent migration on a pre-60 DB.
+        assert!(ddl.contains("CREATE TABLE IF NOT EXISTS merkle_dirty"));
+        assert!(ddl.contains("CREATE TABLE IF NOT EXISTS merkle_dirty_meta"));
+        assert!(ddl.contains("CREATE SEQUENCE IF NOT EXISTS"));
+        // Revision bump on conflict: the race-safety core.
+        assert!(ddl.contains("ON CONFLICT (dirty_key) DO UPDATE"));
+        assert!(ddl.contains("nextval('merkle_dirty_revision_seq')"));
+        // Row + TRUNCATE triggers on every table feeding a
+        // Merkle leaf; a missing one would silently stale
+        // the incremental root.
+        for table in [
+            "accounts",
+            "module_state",
+            "governance_proposals",
+            "governance_votes",
+            "validator_stakes",
+            "validator_unbonding",
+            "slashed_evidence",
+        ] {
+            assert!(
+                ddl.contains(&format!(
+                    "AFTER INSERT OR UPDATE OR DELETE ON {}",
+                    table
+                )),
+                "row trigger missing for {}",
+                table
+            );
+            assert!(
+                ddl.contains(&format!("AFTER TRUNCATE ON {}", table)),
+                "truncate trigger missing for {}",
+                table
+            );
+        }
+        // PK renames record the old key too (leaf delete).
+        for old in [
+            "OLD.address",
+            "OLD.module",
+            "OLD.id::text",
+            "OLD.proposal_id",
+            "OLD.voter",
+        ] {
+            assert!(ddl.contains(old), "rename handling missing {}", old);
+        }
+    }
+
+    /// Simulated Postgres state: canonical entries in a
+    /// map + a dirty-key set, re-derived exactly the way
+    /// `pg_merkle_dirty_updates` derives from SQL rows
+    /// (present row = upsert via shared constructor,
+    /// absent row = leaf delete, local-only module = no
+    /// update). Proves the dirty->apply_updates composition
+    /// is byte-identical to the full-scan build over mixed
+    /// mutations, including renames and deletes. The SQL
+    /// half is covered by the ignored PG test below.
+    #[test]
+    fn batch60_dirty_incremental_root_matches_full_build() {
+        use std::collections::{BTreeMap, BTreeSet};
+        // Model rows.
+        let mut accounts: BTreeMap<String, (String, String, i64)> =
+            BTreeMap::new();
+        let mut modules: BTreeMap<String, serde_json::Value> =
+            BTreeMap::new();
+        let mut proposals: BTreeMap<i64, serde_json::Value> =
+            BTreeMap::new();
+        let mut votes: BTreeMap<(i64, String), bool> = BTreeMap::new();
+        let mut validators = serde_json::json!({"stakes": []});
+
+        let full_entries = |accounts: &BTreeMap<
+            String,
+            (String, String, i64),
+        >,
+                            modules: &BTreeMap<
+            String,
+            serde_json::Value,
+        >,
+                            proposals: &BTreeMap<
+            i64,
+            serde_json::Value,
+        >,
+                            votes: &BTreeMap<(i64, String), bool>,
+                            validators: &serde_json::Value|
+         -> Vec<(String, Vec<u8>)> {
+            let mut entries = vec![merkle_scheme_entry()];
+            for (addr, (bal, nonce, seq)) in accounts {
+                entries.push(merkle_account_entry(addr, bal, nonce, *seq));
+            }
+            for (k, v) in modules {
+                if LOCAL_ONLY_MODULE_STATE_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                entries.push(merkle_module_entry(k, v));
+            }
+            entries.push(merkle_validators_entry(validators));
+            for p in proposals.values() {
+                entries.push(merkle_proposal_entry(p));
+            }
+            for ((id, voter), vote_for) in votes {
+                entries.push(merkle_vote_entry(*id, voter, *vote_for));
+            }
+            entries
+        };
+
+        // Seed + first full build (the boot root).
+        for i in 0..40 {
+            accounts.insert(
+                format!("nusa1acct{:03}", i),
+                (format!("{}", 1000 + i), "0".into(), 0),
+            );
+        }
+        modules.insert("token".into(), serde_json::json!({"supply": "5"}));
+        proposals.insert(
+            1,
+            serde_json::json!({"id": 1, "title": "t", "votes_for": 0}),
+        );
+        votes.insert((1, "nusa1acct000".into()), true);
+        let entries =
+            full_entries(&accounts, &modules, &proposals, &votes, &validators);
+        let mut tree = super::super::merkle::IncrementalTree::build(&entries);
+
+        // Deterministic pseudo-random mutation rounds; each
+        // round records dirty keys the way the triggers do.
+        let mut rng: u64 = 0x60_60_60_60;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for round in 0..60 {
+            let mut dirty: BTreeSet<String> = BTreeSet::new();
+            for _ in 0..12 {
+                match next() % 9 {
+                    0 => {
+                        // Balance change / new account.
+                        let addr =
+                            format!("nusa1acct{:03}", next() % 48);
+                        accounts.insert(
+                            addr.clone(),
+                            (format!("{}", next() % 99999), "1".into(), 3),
+                        );
+                        dirty.insert(format!("account/{}", addr));
+                    }
+                    1 => {
+                        // Account delete.
+                        let addr =
+                            format!("nusa1acct{:03}", next() % 48);
+                        accounts.remove(&addr);
+                        dirty.insert(format!("account/{}", addr));
+                    }
+                    2 => {
+                        // Account rename: old + new dirty.
+                        let old =
+                            format!("nusa1acct{:03}", next() % 48);
+                        let new =
+                            format!("nusa1renamed{:03}", next() % 8);
+                        if let Some(row) = accounts.remove(&old) {
+                            accounts.insert(new.clone(), row);
+                        }
+                        dirty.insert(format!("account/{}", old));
+                        dirty.insert(format!("account/{}", new));
+                    }
+                    3 => {
+                        let module = ["token", "dex", "lending"]
+                            [(next() % 3) as usize];
+                        modules.insert(
+                            module.into(),
+                            serde_json::json!({"round": round, "v": next() % 100}),
+                        );
+                        dirty.insert(format!("module/{}", module));
+                    }
+                    4 => {
+                        // Local-only module write: dirty row
+                        // exists, leaf must never appear.
+                        let local = LOCAL_ONLY_MODULE_STATE_KEYS[0];
+                        modules.insert(
+                            local.into(),
+                            serde_json::json!({"local": round}),
+                        );
+                        dirty.insert(format!("module/{}", local));
+                    }
+                    5 => {
+                        let id = (next() % 5) as i64 + 1;
+                        proposals.insert(
+                            id,
+                            serde_json::json!({
+                                "id": id, "title": "t",
+                                "votes_for": next() % 10,
+                            }),
+                        );
+                        dirty.insert(format!("proposal/{}", id));
+                    }
+                    6 => {
+                        let id = (next() % 5) as i64 + 1;
+                        let voter =
+                            format!("nusa1voter/{:02}", next() % 6);
+                        if next() % 4 == 0 {
+                            votes.remove(&(id, voter.clone()));
+                        } else {
+                            votes.insert(
+                                (id, voter.clone()),
+                                next() % 2 == 0,
+                            );
+                        }
+                        dirty.insert(format!("vote/{}/{}", id, voter));
+                    }
+                    7 => {
+                        validators = serde_json::json!({
+                            "stakes": [{"validator": "nusa1val",
+                                        "stake": format!("{}", next() % 5000)}]
+                        });
+                        dirty.insert("validators".into());
+                    }
+                    _ => {
+                        // Module delete.
+                        let module = ["token", "dex", "lending"]
+                            [(next() % 3) as usize];
+                        modules.remove(module);
+                        dirty.insert(format!("module/{}", module));
+                    }
+                }
+            }
+            // Re-derive updates from dirty keys (mirror of
+            // pg_merkle_dirty_updates semantics).
+            let mut updates: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+            for key in &dirty {
+                match parse_pg_dirty_key(key).expect("simulated dirty key") {
+                    PgDirtyKey::Account(addr) => {
+                        match accounts.get(&addr) {
+                            Some((bal, nonce, seq)) => {
+                                let (k, v) = merkle_account_entry(
+                                    &addr, bal, nonce, *seq,
+                                );
+                                updates.push((k, Some(v)));
+                            }
+                            None => updates
+                                .push((format!("account/{}", addr), None)),
+                        }
+                    }
+                    PgDirtyKey::Module(module) => {
+                        if LOCAL_ONLY_MODULE_STATE_KEYS
+                            .contains(&module.as_str())
+                        {
+                            continue;
+                        }
+                        match modules.get(&module) {
+                            Some(value) => {
+                                let (k, v) =
+                                    merkle_module_entry(&module, value);
+                                updates.push((k, Some(v)));
+                            }
+                            None => updates
+                                .push((format!("module/{}", module), None)),
+                        }
+                    }
+                    PgDirtyKey::Proposal(id) => {
+                        match proposals.get(&id) {
+                            Some(p) => {
+                                let (k, v) = merkle_proposal_entry(p);
+                                updates.push((k, Some(v)));
+                            }
+                            None => updates.push((
+                                format!("governance/proposal/{}", id),
+                                None,
+                            )),
+                        }
+                    }
+                    PgDirtyKey::Vote(id, voter) => {
+                        let (k, v) = merkle_vote_entry(
+                            id,
+                            &voter,
+                            votes
+                                .get(&(id, voter.clone()))
+                                .copied()
+                                .unwrap_or(false),
+                        );
+                        let value = votes
+                            .contains_key(&(id, voter))
+                            .then_some(v);
+                        updates.push((k, value));
+                    }
+                    PgDirtyKey::Validators => {
+                        let (k, v) = merkle_validators_entry(&validators);
+                        updates.push((k, Some(v)));
+                    }
+                    PgDirtyKey::FullRebuild => {
+                        panic!("sentinel not simulated here")
+                    }
+                }
+            }
+            tree.apply_updates(updates);
+            let entries = full_entries(
+                &accounts, &modules, &proposals, &votes, &validators,
+            );
+            let full =
+                super::super::merkle::IncrementalTree::build(&entries);
+            assert_eq!(
+                tree.root_hex(),
+                full.root_hex(),
+                "round {}: dirty-incremental root != full-scan root",
+                round
+            );
+            assert_eq!(tree.leaf_count(), full.leaf_count());
+        }
+    }
+
+    /// Postgres dirty-tracking integration test. Ignored by
+    /// default; run against a scratch DB:
+    ///   NUSA_TEST_DATABASE_URL=postgres://... \
+    ///     cargo test pg_merkle_dirty -- --ignored --nocapture
+    /// Proves: incremental root == full-scan root after
+    /// API + raw-SQL writes, dirty rows are consumed,
+    /// ambient rollback restores dirty + root, a corrupt
+    /// dirty row and a TRUNCATE both fall back to a
+    /// correct full-scan root, and an owner steal forces
+    /// a full scan instead of trusting a stale base.
+    #[tokio::test]
+    #[ignore]
+    async fn pg_merkle_dirty_tracking_root_equivalence() {
+        let url = std::env::var("NUSA_TEST_DATABASE_URL")
+            .expect("set NUSA_TEST_DATABASE_URL to a scratch Postgres DB");
+        std::env::set_var("DATABASE_URL", &url);
+        std::env::set_var("NUSA_STORAGE", "postgres");
+        let state = WorldState::new_postgres().await;
+        let pool = state.pool().expect("postgres pool");
+        let full_root = |state: &WorldState| {
+            let state = state.clone();
+            async move {
+                let entries = state.state_merkle_entries().await.unwrap();
+                format!(
+                    "0x{}",
+                    super::super::merkle::IncrementalTree::build(&entries)
+                        .root_hex()
+                )
+            }
+        };
+        let dirty_count = |pool: &PgPool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM merkle_dirty",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        state.create_account("nusa1dirtya".to_string(), 1000).await;
+        state.create_account("nusa1dirtyb".to_string(), 2000).await;
+        // First root: full scan (boot), consumes capture.
+        assert_eq!(
+            state.state_merkle_root().await.unwrap(),
+            full_root(&state).await
+        );
+        assert_eq!(dirty_count(&pool).await, 0);
+
+        // API write + raw-SQL write (trigger must catch
+        // both), then incremental root == full scan.
+        state.set_balance("nusa1dirtya", 777).await;
+        sqlx::query(
+            "INSERT INTO accounts (address, balance, nonce, sequence) \
+             VALUES ('nusa1rawsql', 42, 0, 0) \
+             ON CONFLICT (address) DO UPDATE SET balance = 42",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "DELETE FROM accounts WHERE address = 'nusa1dirtyb'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(dirty_count(&pool).await > 0);
+        let (full_before, incr_before, _, _) = state.merkle_root_stats();
+        assert_eq!(
+            state.state_merkle_root().await.unwrap(),
+            full_root(&state).await
+        );
+        let (full_after, incr_after, _, _) = state.merkle_root_stats();
+        assert_eq!(full_after, full_before, "must not full-build");
+        assert_eq!(incr_after, incr_before + 1, "must go incremental");
+        assert_eq!(dirty_count(&pool).await, 0);
+
+        // Ambient rollback: speculative root inside the tx,
+        // then rollback restores dirty rows and the root.
+        let root_committed = state.state_merkle_root().await.unwrap();
+        state.begin_ambient_tx().await.unwrap();
+        state.set_balance("nusa1dirtya", 1).await;
+        let speculative = state.state_merkle_root().await.unwrap();
+        assert_ne!(speculative, root_committed);
+        state.rollback_ambient_tx().await.unwrap();
+        assert_eq!(
+            state.state_merkle_root().await.unwrap(),
+            root_committed
+        );
+        assert_eq!(dirty_count(&pool).await, 0);
+
+        // Corrupt dirty row: explicit full-scan fallback,
+        // correct root, row consumed.
+        sqlx::query(
+            "INSERT INTO merkle_dirty (dirty_key, revision) \
+             VALUES ('bogus/key', 999999) \
+             ON CONFLICT (dirty_key) DO UPDATE SET revision = 999999",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        state.set_balance("nusa1dirtya", 555).await;
+        assert_eq!(
+            state.state_merkle_root().await.unwrap(),
+            full_root(&state).await
+        );
+        assert_eq!(dirty_count(&pool).await, 0);
+
+        // TRUNCATE sentinel: full rebuild, correct root.
+        sqlx::query("TRUNCATE governance_votes")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.state_merkle_root().await.unwrap(),
+            full_root(&state).await
+        );
+        assert_eq!(dirty_count(&pool).await, 0);
+
+        // Owner steal (another process claimed the DB and
+        // may have consumed dirty rows): next root must
+        // full-scan + re-claim, never trust the stale base.
+        sqlx::query(
+            "UPDATE merkle_dirty_meta SET owner = 'other-process' \
+             WHERE id = 1",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE accounts SET balance = 31337 \
+             WHERE address = 'nusa1dirtya'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Simulate the other process consuming the dirty
+        // row this process never saw.
+        sqlx::query("DELETE FROM merkle_dirty")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.state_merkle_root().await.unwrap(),
+            full_root(&state).await
+        );
     }
 }
