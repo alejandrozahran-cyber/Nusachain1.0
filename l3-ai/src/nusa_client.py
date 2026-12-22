@@ -659,6 +659,25 @@ class NusaClient:
         dry_run: Optional[bool] = None,
     ) -> Dict[str, Any]:
         normalized = path if path.startswith("/") else f"/{path}"
+        # Monotonic dry_run: HTTP/callers may force dry_run=True, never False when client is dry_run=True.
+        effective_dry_run = self.dry_run or bool(dry_run)
+        if effective_dry_run:
+            # Batch 49: a dry run must never produce a usable signature.
+            # Previously this returned the signed headers + full payload,
+            # i.e. a ready-to-replay request anyone holding the dry-run
+            # response could POST for real. Do not sign at all; return
+            # only an unsigned, redacted description (field names, no
+            # values, no nonce/timestamp/signature).
+            return {
+                "dry_run": True,
+                "unsigned": True,
+                "method": "POST",
+                "path": normalized,
+                "signer": self.keypair.address,
+                "chain_id": self.chain_id,
+                "payload_keys": sorted(str(k) for k in payload.keys()),
+                "payload_redacted": True,
+            }
         body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         nonce = self.next_nonce()
         timestamp = int(time.time())
@@ -672,20 +691,6 @@ class NusaClient:
             chain_id=self.chain_id,
         )
         headers["content-type"] = "application/json"
-
-        # Monotonic dry_run: HTTP/callers may force dry_run=True, never False when client is dry_run=True.
-        effective_dry_run = self.dry_run or bool(dry_run)
-        if effective_dry_run:
-            return {
-                "dry_run": True,
-                "method": "POST",
-                "path": normalized,
-                "signer": self.keypair.address,
-                "nonce": nonce,
-                "timestamp": timestamp,
-                "payload": payload,
-                "headers": {k: v for k, v in headers.items() if k != "x-api-key"},
-            }
 
         _require_http()
         with httpx.Client(timeout=self.timeout) as client:
@@ -726,6 +731,24 @@ class NusaClient:
         seq = 0 if (effective_dry_run and sequence is None) else (
             self.get_sequence() if sequence is None else int(sequence)
         )
+        if effective_dry_run:
+            # Batch 49: never sign in dry-run. The old return carried
+            # raw_hex, a fully signed tx anyone could broadcast via
+            # nusa_sendRawTx, defeating the dry run. Validate the same
+            # bounds signing would, then return the unsigned intent only.
+            if int(amount) < 0 or int(fee) < 0 or int(seq) < 0:
+                raise ValueError("amount/fee/sequence must be non-negative")
+            return {
+                "dry_run": True,
+                "unsigned": True,
+                "from": self.keypair.address,
+                "to": to_addr,
+                "amount": int(amount),
+                "fee": int(fee),
+                "sequence": int(seq),
+                "chain_id": self.chain_id,
+                "memo_len": len(memo or b""),
+            }
         signed_tx = self.keypair.sign_native_tx(
             to_addr=to_addr,
             amount=amount,
@@ -734,18 +757,6 @@ class NusaClient:
             memo=memo,
             chain_id=self.chain_id,
         )
-        if effective_dry_run:
-            return {
-                "dry_run": True,
-                "tx_hash": signed_tx.tx_hash,
-                "from": signed_tx.from_addr,
-                "to": signed_tx.to_addr,
-                "amount": signed_tx.amount,
-                "fee": signed_tx.fee,
-                "sequence": signed_tx.sequence,
-                "chain_id": signed_tx.chain_id,
-                "raw_hex": signed_tx.raw_hex,
-            }
         tx_hash = self.json_rpc("nusa_sendRawTx", [signed_tx.raw_hex])
         return {"dry_run": False, "tx_hash": tx_hash}
 

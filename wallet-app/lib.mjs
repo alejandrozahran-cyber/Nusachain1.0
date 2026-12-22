@@ -622,6 +622,74 @@ export function signedModuleHeaders(keypair, path, bodyString, nonce, timestamp,
   };
 }
 
+// ---------------------------------------------------------------- chain id + BigInt JSON (batch 49)
+
+/** Parse a configured chain id (env/CLI): a u32 integer, nothing else.
+ * The old `Number(process.env.NUSA_CHAIN_ID || DEFAULT)` silently
+ * turned garbage into NaN/0 via `>>> 0` at signing time. */
+export function parseChainId(raw, fallback = DEFAULT_CHAIN_ID) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const t = String(raw).trim();
+  if (!/^\d+$/.test(t)) throw new Error(`chain id tidak valid: ${raw} (harus integer u32)`);
+  const n = Number(t);
+  if (!Number.isSafeInteger(n) || n <= 0 || n > 0xffffffff) {
+    throw new Error(`chain id di luar rentang u32: ${raw}`);
+  }
+  return n;
+}
+
+/** Parse an eth_chainId result (hex quantity / decimal / number). */
+export function parseNodeChainId(result) {
+  if (typeof result === "number" && Number.isSafeInteger(result) && result > 0) return result;
+  if (typeof result === "string") {
+    const t = result.trim().toLowerCase();
+    const n = t.startsWith("0x") ? Number.parseInt(t.slice(2), 16)
+      : /^\d+$/.test(t) ? Number(t) : NaN;
+    if (Number.isSafeInteger(n) && n > 0) return n;
+  }
+  return null;
+}
+
+/** Fail closed unless the node reports exactly the configured chain.
+ * Signing for a chain the node is not on (or vice versa) must never
+ * proceed on assumption. */
+export function assertNodeChainId(reported, expectedChainId) {
+  const actual = parseNodeChainId(reported);
+  if (actual !== expectedChainId) {
+    throw new Error(
+      `node berada di chain ID ${actual === null ? "tidak dapat dibaca" : actual}, ` +
+      `bukan ${expectedChainId} (NUSA_CHAIN_ID). Dibatalkan — periksa NUSA_RPC_URL/NUSA_CHAIN_ID.`);
+  }
+  return actual;
+}
+
+/** JSON.stringify that emits BigInt values as raw integer literals.
+ * Token amounts/supply are u128 on-chain; routing them through Number
+ * (the old token-create/token-transfer) silently rounded anything
+ * above 2^53. Negative BigInts are rejected: amounts are unsigned. */
+export function stringifyWithBigInt(value) {
+  if (value === null) return "null";
+  if (typeof value === "bigint") {
+    if (value < 0n) throw new Error("BigInt negatif tidak boleh di JSON amount");
+    return value.toString();
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error("number tidak finite di JSON");
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(stringifyWithBigInt).join(",") + "]";
+  if (typeof value === "object") {
+    const parts = [];
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      parts.push(JSON.stringify(k) + ":" + stringifyWithBigInt(v));
+    }
+    return "{" + parts.join(",") + "}";
+  }
+  throw new Error(`tipe tidak didukung di JSON: ${typeof value}`);
+}
+
 // ---------------------------------------------------------------- BIP39
 // BIP39 mnemonic (English wordlist only) + deterministic Ed25519
 // derivation (phase 6). Zero dependencies: SHA-256 / PBKDF2-HMAC-SHA512 /

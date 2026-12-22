@@ -26,6 +26,7 @@ import {
   generateKeypair, keypairFromSeed, addressToBytes, addressFromHybridPubkeys,
   buildSignedTx, buildHybridSignedTx,
   signedModuleHeaders, DEFAULT_CHAIN_ID,
+  parseChainId, assertNodeChainId, stringifyWithBigInt,
   encryptKeyfile, plaintextKeyfile, isEncryptedKeyfile,
   keypairFromKeyfile, decryptKeyfile, keyfileIdentity,
   generateMnemonic, keypairFromMnemonic, normalizeMnemonic,
@@ -33,7 +34,9 @@ import {
 } from "./lib.mjs";
 
 const RPC_URL = (process.env.NUSA_RPC_URL || "http://127.0.0.1:8545").replace(/\/$/, "");
-const CHAIN_ID = Number(process.env.NUSA_CHAIN_ID || DEFAULT_CHAIN_ID);
+let CHAIN_ID;
+try { CHAIN_ID = parseChainId(process.env.NUSA_CHAIN_ID); }
+catch (e) { console.error(`error: ${e.message}`); process.exit(1); }
 const DEFAULT_KEYFILE = process.env.NUSA_KEYFILE || "nusa-wallet-key.json";
 let RPC_API_KEY = process.env.RPC_API_KEY || "";
 
@@ -206,6 +209,19 @@ async function rpc(method, params) {
   return body.result;
 }
 
+// Batch 49: verify the node's chain id once per process before any
+// signing/broadcast (and before trusting read results). A wallet
+// configured for mainnet pointed at a testnet node (or the reverse)
+// must fail closed, not sign and hope.
+let chainVerified = false;
+async function verifyNodeChain() {
+  if (chainVerified) return;
+  const reported = await rpc("eth_chainId", []);
+  try { assertNodeChainId(reported, CHAIN_ID); }
+  catch (e) { fail(e.message); }
+  chainVerified = true;
+}
+
 function optionalPqSigner(opts) {
   const pqPubHex = opts["pq-pubkey"] || process.env.NUSA_PQ_PUBKEY;
   const pqSignCmd = opts["pq-sign-cmd"] || process.env.NUSA_PQ_SIGN_CMD;
@@ -247,7 +263,8 @@ function effectiveSignerAddress(kp, opts) {
 }
 
 async function signedModulePost(kp, pathName, bodyObj, opts) {
-  const body = JSON.stringify(bodyObj);
+  await verifyNodeChain();
+  const body = typeof bodyObj === "string" ? bodyObj : stringifyWithBigInt(bodyObj);
   const nonce = opts.nonce !== undefined ? BigInt(opts.nonce)
     : BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
   const timestamp = Math.floor(Date.now() / 1000);
@@ -504,6 +521,7 @@ async function main() {
       break;
     }
     case "balance": {
+      await verifyNodeChain();
       const address = opts.address || loadIdentity(opts).address;
       addressToBytes(address); // validate locally before asking the node
       const [balance, sequence] = await Promise.all([
@@ -512,6 +530,7 @@ async function main() {
       break;
     }
     case "faucet": {
+      await verifyNodeChain();
       const { address } = loadIdentity(opts);
       const params = opts.amount !== undefined
         ? [address, amountArg(opts.amount, "amount").toString()] : [address];
@@ -528,6 +547,7 @@ async function main() {
       const senderAddr = pq
         ? addressFromHybridPubkeys(kp.publicKeyBytes, pq.publicKeyBytes)
         : kp.address;
+      await verifyNodeChain();
       const sequence = opts.sequence !== undefined ? Number(opts.sequence)
         : Number(await rpc("nusa_getSequence", [senderAddr]));
       const txParams = {
@@ -558,7 +578,7 @@ async function main() {
       // can actually sign (phase 3); actor check binds signer == creator.
       await signedModulePost(kp, "/token/create", {
         creator: effectiveSignerAddress(kp, opts), name: String(opts.name), symbol: String(opts.symbol),
-        total_supply: Number(amountArg(opts.supply, "supply")),
+        total_supply: amountArg(opts.supply, "supply"),
         token_type: String(opts.type || "ERC20"),
       }, opts);
       break;
@@ -568,11 +588,12 @@ async function main() {
       if (!opts.token || !opts.to) fail("token-transfer needs --token <token_address> and --to <nusa1...>");
       await signedModulePost(kp, "/token/transfer", {
         token_address: String(opts.token), from: effectiveSignerAddress(kp, opts), to: String(opts.to),
-        amount: Number(amountArg(opts.amount, "amount")),
+        amount: amountArg(opts.amount, "amount"),
       }, opts);
       break;
     }
     case "token-balance": {
+      await verifyNodeChain();
       if (!opts.token) fail("token-balance needs --token <token_address>");
       const address = opts.address || loadIdentity(opts).address;
       const res = await fetch(`${RPC_URL}/token/balance/${encodeURIComponent(opts.token)}/${address}`);
@@ -585,17 +606,20 @@ async function main() {
     case "module": {
       const kp = await loadKeypair(opts);
       if (!opts.path || !opts.body) fail("module needs --path /... and --body '<json>'");
-      let bodyObj;
-      try { bodyObj = JSON.parse(opts.body); } catch { fail("--body is not valid JSON"); }
-      await signedModulePost(kp, String(opts.path), bodyObj, opts);
+      try { JSON.parse(opts.body); } catch { fail("--body is not valid JSON"); }
+      // Pass the raw string through: re-serializing a parsed object
+      // would round any u128 amount above 2^53 (batch 49).
+      await signedModulePost(kp, String(opts.path), String(opts.body), opts);
       break;
     }
     case "tx": {
+      await verifyNodeChain();
       if (!opts.hash) fail("tx needs --hash 0x...");
       print(await rpc("nusa_getTx", [String(opts.hash)]));
       break;
     }
     case "latest": {
+      await verifyNodeChain();
       print(await rpc("nusa_getLatestBlock", []));
       break;
     }

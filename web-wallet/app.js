@@ -88,6 +88,60 @@ export function evaluateNodeChainId(result) {
   };
 }
 
+// ---------------------------------------------------------------- Swap quote safety (batch 49)
+
+/** Slippage select values are fractions (0.005 = 0.5%). Hard cap 50%:
+ * anything above that (or NaN/negative, e.g. a tampered DOM value)
+ * would let min_amount_out collapse toward zero. Returns bps. */
+export const MAX_SLIPPAGE_BPS = 5000;
+export function parseSlippageBps(raw) {
+  const v = Number(raw);
+  if (!Number.isFinite(v) || v < 0 || v > MAX_SLIPPAGE_BPS / 10_000) {
+    throw new Error(`Slippage tidak valid: ${raw}. Pilih 0%–50%.`);
+  }
+  return Math.round(v * 10_000);
+}
+
+/** min_amount_out from a quote, exact BigInt math; never silently 1. */
+export function minAmountOut(outUnits, slippageBps) {
+  const out = BigInt(outUnits);
+  const bps = Number(slippageBps);
+  if (out <= 0n) throw new Error("Quote swap nol/kosong — swap dibatalkan.");
+  if (!Number.isInteger(bps) || bps < 0 || bps > MAX_SLIPPAGE_BPS) {
+    throw new Error(`Slippage bps tidak valid: ${slippageBps}`);
+  }
+  const min = (out * BigInt(10_000 - bps)) / 10_000n;
+  if (min <= 0n) throw new Error("Quote terlalu kecil untuk slippage ini — swap dibatalkan.");
+  return min;
+}
+
+export const QUOTE_MAX_AGE_MS = 30_000;
+/** A cached quote is only usable for the exact pair/direction/amount
+ * it was fetched for, and only while fresh. */
+export function quoteMatches(quote, { pair, from, to, amountInUnits, now = Date.now() } = {}) {
+  if (!quote) return false;
+  return quote.pair === pair && quote.from === from && quote.to === to &&
+    quote.amountInUnits === BigInt(amountInUnits) &&
+    typeof quote.at === "number" && now - quote.at >= 0 && now - quote.at <= QUOTE_MAX_AGE_MS;
+}
+
+/**
+ * Batch 49 chain-change gate: when the node reports a different known
+ * chain than the one the wallet was configured/verified on, the first
+ * signing action must be blocked until the user explicitly confirms
+ * the new chain. Returns the pending-confirmation object to store, or
+ * null when no confirmation is needed. An already-pending confirmation
+ * for the same target chain stays pending (re-verifying must not
+ * silently clear it).
+ */
+export function chainChangePending(previousChainId, actualChainId, existingPending = null) {
+  if (actualChainId === previousChainId) {
+    return existingPending && existingPending.to === actualChainId ? existingPending : null;
+  }
+  if (existingPending && existingPending.to === actualChainId) return existingPending;
+  return { from: previousChainId, to: actualChainId };
+}
+
 /**
  * Turn a settled balance fetch into an honest state: a failed/invalid fetch
  * is an error, never a zero balance. A real zero stays { ok: true, value: 0n }.
@@ -313,6 +367,8 @@ const state = {
   swapFlipped: false,
   poolsCache: {},
   lastQuote: null,
+  quoteSeq: 0,
+  chainChangePending: null,
   modalMode: null,
   importMode: "json",
   ethAccount: null, // connected injected-wallet 0x address, if any
@@ -513,14 +569,36 @@ async function verifyChainId() {
     state.networkName = evaluated.networkName;
     state.chainIdVerified = true;
     state.chainIdError = null;
+    // Batch 49: a chain change blocks the first signing action until
+    // the user explicitly confirms (button in the notice). Merely
+    // showing a notice while the next click signs on the new chain
+    // is how funds end up on the wrong network.
+    state.chainChangePending = chainChangePending(
+      previousChainId, evaluated.actual, state.chainChangePending,
+    );
     updateNetworkUI();
     const noticeEl = $("chainIdNotice");
-    if (noticeEl && evaluated.actual !== previousChainId) {
+    if (noticeEl && state.chainChangePending) {
+      const pending = state.chainChangePending;
       showNotice(
         noticeEl,
-        `Node terhubung ke ${evaluated.networkName} (chain ID ${evaluated.actual}), bukan chain ID sebelumnya ${previousChainId}. Wallet memakai chain ID node ini untuk signing — periksa jaringan sebelum mengirim.`,
+        `Node terhubung ke ${evaluated.networkName} (chain ID ${pending.to}), bukan chain ID sebelumnya ${pending.from}. ` +
+          `Pengiriman pertama diblokir sampai kamu mengonfirmasi jaringan ini.`,
         "err",
       );
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn";
+      btn.textContent = `Saya paham, pakai chain ID ${pending.to}`;
+      btn.addEventListener("click", () => {
+        if (state.chainChangePending && state.chainChangePending.to === pending.to) {
+          state.chainChangePending = null;
+          saveSettings();
+          hideNotice(noticeEl);
+        }
+      });
+      noticeEl.appendChild(document.createTextNode(" "));
+      noticeEl.appendChild(btn);
     } else if (noticeEl && !wasVerified) {
       hideNotice(noticeEl);
     }
@@ -543,6 +621,12 @@ async function assertVerifiedChainId() {
   if (!state.chainIdVerified) {
     throw new Error(state.chainIdError || "Chain ID node belum terverifikasi; pengiriman diblokir.");
   }
+  if (state.chainChangePending) {
+    throw new Error(
+      `Chain berubah ${state.chainChangePending.from} → ${state.chainChangePending.to}. ` +
+        `Konfirmasi dulu lewat tombol di pemberitahuan jaringan sebelum mengirim.`,
+    );
+  }
 }
 
 // ---------------------------------------------------------------- Settings & Keystore
@@ -556,6 +640,14 @@ function loadSavedSettings() {
       const ubi = resolveStoredEndpoint(parsed.ubiUrl);
       if (rpc) state.rpcUrl = rpc;
       if (ubi) state.ubiUrl = ubi;
+      // Previously confirmed chain (batch 49): only a known Nusa id is
+      // restored; verifyChainId still re-checks the node and blocks
+      // the first action if the node now reports a different chain.
+      const savedChain = parseNodeChainId(parsed.confirmedChainId);
+      if (savedChain !== null && KNOWN_CHAIN_IDS.includes(savedChain)) {
+        state.chainId = savedChain;
+        state.networkName = savedChain === MAINNET_CHAIN_ID ? MAINNET_NETWORK_ID : TESTNET_NETWORK_ID;
+      }
     }
     const ksRaw = localStorage.getItem(KEYSTORE_STORAGE_KEY);
     if (ksRaw) {
@@ -590,7 +682,7 @@ function saveSettings() {
   try {
     localStorage.setItem(
       SETTINGS_STORAGE_KEY,
-      JSON.stringify({ rpcUrl: state.rpcUrl, ubiUrl: state.ubiUrl }),
+      JSON.stringify({ rpcUrl: state.rpcUrl, ubiUrl: state.ubiUrl, confirmedChainId: state.chainChangePending ? state.chainChangePending.from : state.chainId }),
     );
   } catch {
     // ignore
@@ -705,8 +797,12 @@ function showMnemonicPane(mnemonic, address) {
 
 async function handleWalletModalConfirm() {
   const pwd = $("walletPassword").value;
+  // Capture before try: the finally block referenced an undefined
+  // `mode` (ReferenceError on every create/unlock attempt, masking
+  // the real result). state.modalMode may also change mid-await.
+  const mode = state.modalMode;
   try {
-    if (state.modalMode === "create") {
+    if (mode === "create") {
       const pqHex = $("pqPubkeyInput").value.trim();
       const { keystore, keypair, mnemonic } = await createEncryptedWallet(pwd, pqHex ? { pqPubkeyHex: pqHex } : {});
       state.keystore = keystore;
@@ -718,7 +814,7 @@ async function handleWalletModalConfirm() {
       updateWalletChrome();
       showMnemonicPane(mnemonic, keypair.address);
       showNotice($("globalNotice"), `Wallet created & encrypted locally: ${keypair.address}`, "ok");
-    } else if (state.modalMode === "unlock") {
+    } else if (mode === "unlock") {
       if (!state.keystore) throw new Error("No local keystore saved");
       state.unlocked = await decryptKeystore(state.keystore, pwd);
       updateWalletChrome();
@@ -1127,30 +1223,42 @@ function updateSwapSideUI() {
   }
 }
 
+async function fetchSwapQuote(pair, from, to, amountInUnits) {
+  const quote = await rpcGet(
+    `/dex/quote/${encodeURIComponent(pair)}/${encodeURIComponent(from)}/${amountInUnits.toString()}`,
+  );
+  const outUnits = BigInt(quote.amount_out ?? "0");
+  if (outUnits <= 0n) throw new Error("Quote swap nol/kosong dari node — swap dibatalkan.");
+  return { pair, from, to, amountInUnits, outUnits, at: Date.now(), priceImpact: quote.price_impact || "-" };
+}
+
 async function updateSwapQuote() {
   const { from, to } = swapLegSymbols();
+  const pair = state.swapPair;
   const rawInput = $("swapAmountIn").value.trim();
+  // Invalidate immediately: a quote for a previous amount/pair must
+  // never be executable while a new one is in flight (batch 49).
+  state.lastQuote = null;
+  const seq = ++state.quoteSeq;
   if (!rawInput) {
     $("swapAmountOut").value = "";
     $("swapImpactLabel").textContent = "-";
     $("swapMinOutLabel").textContent = "-";
-    state.lastQuote = null;
     return;
   }
   try {
     const amountInUnits = parseDecimalUnits(rawInput, ASSETS[from].decimals);
     if (amountInUnits <= 0n) return;
-    const quote = await rpcGet(
-      `/dex/quote/${encodeURIComponent(state.swapPair)}/${encodeURIComponent(from)}/${amountInUnits.toString()}`,
-    );
-    const outUnits = BigInt(quote.amount_out || "0");
-    state.lastQuote = { amountInUnits, outUnits, from, to };
-    $("swapAmountOut").value = formatDecimalUnits(outUnits, ASSETS[to].decimals, 6);
-    $("swapImpactLabel").textContent = quote.price_impact || "-";
-    const slip = Number($("swapSlippage").value || "0.005");
-    const minOut = (outUnits * BigInt(Math.round((1 - slip) * 10_000))) / 10_000n;
+    const slipBps = parseSlippageBps($("swapSlippage").value || "0.005");
+    const quote = await fetchSwapQuote(pair, from, to, amountInUnits);
+    if (seq !== state.quoteSeq) return; // superseded by a newer input
+    state.lastQuote = quote;
+    $("swapAmountOut").value = formatDecimalUnits(quote.outUnits, ASSETS[to].decimals, 6);
+    $("swapImpactLabel").textContent = quote.priceImpact;
+    const minOut = minAmountOut(quote.outUnits, slipBps);
     $("swapMinOutLabel").textContent = `${formatDecimalUnits(minOut, ASSETS[to].decimals, 6)} ${to}`;
   } catch (err) {
+    if (seq !== state.quoteSeq) return;
     $("swapAmountOut").value = "0";
     $("swapImpactLabel").textContent = err.message;
     $("swapMinOutLabel").textContent = "-";
@@ -1222,18 +1330,35 @@ async function onExecuteSwap() {
   hideNotice(notice);
   try {
     if (!state.unlocked) throw new Error("Unlock your wallet first");
-    const { from } = swapLegSymbols();
+    await assertVerifiedChainId();
+    const { from, to } = swapLegSymbols();
+    const pair = state.swapPair;
     const amountInUnits = parseDecimalUnits($("swapAmountIn").value.trim(), ASSETS[from].decimals);
     if (amountInUnits <= 0n) throw new Error("Enter positive amount");
-    const slip = Number($("swapSlippage").value || "0.005");
-    const estOut = state.lastQuote?.outUnits ?? 1n;
-    const minOut = estOut > 1n
-      ? (estOut * BigInt(Math.round((1 - slip) * 10_000))) / 10_000n || 1n
-      : 1n;
+    const slipBps = parseSlippageBps($("swapSlippage").value || "0.005");
+    // Batch 49 quote guard: never execute on a missing/stale/mismatched
+    // cached quote (the old code fell back to min_amount_out=1, i.e.
+    // effectively no slippage protection). Always re-quote fresh; if a
+    // displayed quote exists for this exact input and the fresh quote
+    // moved beyond the slippage tolerance, abort for re-confirmation
+    // instead of silently accepting the worse price.
+    const displayed = quoteMatches(state.lastQuote, { pair, from, to, amountInUnits })
+      ? state.lastQuote : null;
+    const fresh = await fetchSwapQuote(pair, from, to, amountInUnits);
+    if (displayed && fresh.outUnits < minAmountOut(displayed.outUnits, slipBps)) {
+      state.lastQuote = fresh;
+      $("swapAmountOut").value = formatDecimalUnits(fresh.outUnits, ASSETS[to].decimals, 6);
+      throw new Error(
+        "Harga bergerak melebihi toleransi slippage sejak quote ditampilkan. " +
+          "Quote diperbarui — periksa jumlah diterima lalu klik Execute lagi.",
+      );
+    }
+    state.lastQuote = fresh;
+    const minOut = minAmountOut(fresh.outUnits, slipBps);
 
     const body = jsonWithBigU128(
       {
-        pool_id: state.swapPair,
+        pool_id: pair,
         trader: state.unlocked.address,
         token_in: from,
         amount_in: amountInUnits.toString(),
@@ -1248,6 +1373,7 @@ async function onExecuteSwap() {
       `Swapped ${formatDecimalUnits(res.amount_in, ASSETS[from].decimals)} ${from} -> ${formatDecimalUnits(res.amount_out, outDec)} ${res.token_out}`,
       "ok",
     );
+    state.lastQuote = null;
     await refreshAll();
   } catch (err) {
     showNotice(notice, err.message || String(err), "err");

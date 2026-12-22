@@ -31,6 +31,10 @@ import {
   parseNodeChainId,
   sanitizeSafeOrigin,
   resolveStoredEndpoint,
+  parseSlippageBps,
+  minAmountOut,
+  quoteMatches,
+  chainChangePending,
   LEGACY_DEFAULT_RPC_URL,
   NO_PUBLIC_RPC_NOTICE,
 } from "./app.js";
@@ -531,5 +535,37 @@ describe("batch 26 keystore password + mnemonic create flow", () => {
       mnemonic, "another-long-password");
     assert.equal(recovered.keypair.address, keypair.address);
     assert.equal(recovered.keystore.address, keystore.address);
+  });
+});
+
+describe("batch 49 swap quote + chain-change safety", () => {
+  it("validates slippage and computes min-out exactly, never 1-by-default", () => {
+    assert.equal(parseSlippageBps("0.005"), 50);
+    assert.equal(parseSlippageBps("0"), 0);
+    assert.throws(() => parseSlippageBps("-0.01"));
+    assert.throws(() => parseSlippageBps("0.51"));
+    assert.throws(() => parseSlippageBps("abc"));
+    assert.equal(minAmountOut(10000n, 50), 9950n);
+    assert.throws(() => minAmountOut(0n, 50));
+    assert.throws(() => minAmountOut(1n, 5000));
+  });
+  it("quote only matches exact pair/direction/amount while fresh", () => {
+    const q = { pair: "NUSA-NUSD", from: "NUSA", to: "NUSD", amountInUnits: 100n, outUnits: 90n, at: 1000 };
+    assert.equal(quoteMatches(q, { pair: "NUSA-NUSD", from: "NUSA", to: "NUSD", amountInUnits: 100n, now: 2000 }), true);
+    assert.equal(quoteMatches(q, { pair: "NUSA-NUSD", from: "NUSA", to: "NUSD", amountInUnits: 101n, now: 2000 }), false);
+    assert.equal(quoteMatches(q, { pair: "NUSD-USDC", from: "NUSA", to: "NUSD", amountInUnits: 100n, now: 2000 }), false);
+    assert.equal(quoteMatches(q, { pair: "NUSA-NUSD", from: "NUSA", to: "NUSD", amountInUnits: 100n, now: 1000 + 30001 }), false);
+    assert.equal(quoteMatches(null, { pair: "NUSA-NUSD", from: "NUSA", to: "NUSD", amountInUnits: 100n }), false);
+  });
+  it("chain change stays pending until confirmed; re-verify does not clear it", () => {
+    const pending = chainChangePending(MAINNET_CHAIN_ID, TESTNET_CHAIN_ID, null);
+    assert.deepEqual(pending, { from: MAINNET_CHAIN_ID, to: TESTNET_CHAIN_ID });
+    // Next verify: previous == actual == testnet, pending must survive.
+    assert.deepEqual(chainChangePending(TESTNET_CHAIN_ID, TESTNET_CHAIN_ID, pending), pending);
+    // Confirmed (null) + same chain: no block.
+    assert.equal(chainChangePending(TESTNET_CHAIN_ID, TESTNET_CHAIN_ID, null), null);
+    // Switching back creates a fresh pending for the new target.
+    assert.deepEqual(chainChangePending(TESTNET_CHAIN_ID, MAINNET_CHAIN_ID, pending),
+      { from: TESTNET_CHAIN_ID, to: MAINNET_CHAIN_ID });
   });
 });

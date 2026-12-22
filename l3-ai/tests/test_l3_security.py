@@ -246,6 +246,31 @@ class L3SecurityTests(unittest.TestCase):
                 to_address=kp_evil.address,
             )
 
+    def test_batch49_dry_run_returns_no_usable_signature(self):
+        # A dry-run response must not be replayable/broadcastable: no
+        # signed headers, no payload values, no raw signed tx.
+        client = nusa_client.NusaClient(
+            keypair=nusa_client.NusaKeypair.from_hex("09" * 32), dry_run=True
+        )
+        res = client.post_signed(
+            "/dex/swap", {"amount_in": 12345, "secret_note": "do-not-leak"}
+        )
+        self.assertTrue(res["dry_run"])
+        self.assertTrue(res["unsigned"])
+        self.assertNotIn("headers", res)
+        self.assertNotIn("payload", res)
+        self.assertNotIn("nonce", res)
+        self.assertEqual(res["payload_keys"], ["amount_in", "secret_note"])
+        self.assertNotIn("do-not-leak", str(res))
+        self.assertNotIn("12345", str(res))
+
+        tx = client.send_native_tx(client.keypair.address, 100, sequence=0)
+        self.assertTrue(tx["dry_run"])
+        self.assertTrue(tx["unsigned"])
+        self.assertNotIn("raw_hex", tx)
+        self.assertNotIn("tx_hash", tx)
+        self.assertEqual(tx["amount"], 100)
+
     def test_c5_2_risk_limits_slippage_and_oracle_circuit_breaker(self):
         client = nusa_client.NusaClient(
             keypair=nusa_client.NusaKeypair.from_hex("06" * 32), dry_run=True

@@ -17,7 +17,9 @@ import { blake3, bech32Decode, keypairFromSeed, addressToBytes,
          keypairFromKeyfile, keyfileIdentity, isEncryptedKeyfile,
          BIP39_WORDLIST, entropyToMnemonic, mnemonicToEntropy,
          mnemonicToSeed, generateMnemonic, isValidMnemonic,
-         keypairFromMnemonic, nusaDerivationPath } from "./lib.mjs";
+         keypairFromMnemonic, nusaDerivationPath,
+         parseChainId, parseNodeChainId, assertNodeChainId,
+         stringifyWithBigInt } from "./lib.mjs";
 
 // BLAKE3 empty-input test vector from the BLAKE3 spec.
 assert.equal(blake3(Buffer.alloc(0)).toString("hex"),
@@ -365,5 +367,20 @@ try {
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
+
+// Batch 49: chain-id parsing/verification + BigInt token amounts.
+assert.equal(parseChainId(undefined), DEFAULT_CHAIN_ID);
+assert.equal(parseChainId("1313376901"), 1313376901);
+assert.throws(() => parseChainId("abc"));
+assert.throws(() => parseChainId("-1"));
+assert.throws(() => parseChainId("4294967296"));
+assert.equal(parseNodeChainId("0x" + DEFAULT_CHAIN_ID.toString(16)), DEFAULT_CHAIN_ID);
+assert.equal(assertNodeChainId("0x" + DEFAULT_CHAIN_ID.toString(16), DEFAULT_CHAIN_ID), DEFAULT_CHAIN_ID);
+assert.throws(() => assertNodeChainId("0x1", DEFAULT_CHAIN_ID));
+assert.throws(() => assertNodeChainId(null, DEFAULT_CHAIN_ID));
+const big = 2n ** 70n + 12345n;
+assert.equal(stringifyWithBigInt({ amount: big }), `{"amount":${big.toString()}}`);
+assert.equal(JSON.parse(stringifyWithBigInt({ a: [1n, "x"] })).a[0], 1);
+assert.throws(() => stringifyWithBigInt({ amount: -1n }));
 
 console.log("wallet self-test: all assertions passed");
