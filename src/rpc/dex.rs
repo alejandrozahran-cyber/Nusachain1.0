@@ -91,8 +91,24 @@ fn check_deadline(deadline: Option<i64>) -> Result<(), String> {
 }
 
 /// Human-readable percent for a fee in bps (30 -> "0.3%", 5 -> "0.05%").
+/// Batch 45: integer formatting — the f64 form lost exactness
+/// for a restored snapshot fee above 2^53 bps.
 fn fee_percent_string(fee_bps: u128) -> String {
-    format!("{}%", fee_bps as f64 / 100.0)
+    let whole = fee_bps / 100;
+    let frac = fee_bps % 100;
+    if frac == 0 {
+        format!("{}%", whole)
+    } else if frac % 10 == 0 {
+        format!("{}.{}%", whole, frac / 10)
+    } else {
+        format!("{}.{:02}%", whole, frac)
+    }
+}
+
+/// Batch 45: percent string from exact basis points
+/// (1234 -> "12.34%"), same 2-decimal shape as before.
+fn bps_percent_string(bps: u128) -> String {
+    format!("{}.{:02}%", bps / 100, bps % 100)
 }
 
 /// Global liquidity pairs bootstrapped by the operator.
@@ -474,6 +490,73 @@ impl DEX {
         }
         let amount_out = Self::mul_div_u128(reserve_out, amount_in_with_fee, denominator)?;
         Ok((amount_out, amount_in_with_fee))
+    }
+
+    /// Batch 45: exact price impact in basis points,
+    /// `1 - ((reserve_out-amount_out)/(reserve_in+amount_in))
+    ///      / (reserve_out/reserve_in)`, computed in 256-bit
+    /// integer arithmetic at any reserve magnitude. The old
+    /// f64 form lost precision above 2^53 base units, and the
+    /// quote path used a DIFFERENT formula
+    /// (`amount_in/reserve_in`) than the swap path, so a quote
+    /// could promise a materially different impact than the
+    /// executed swap reported. Both paths now call this.
+    fn price_impact_bps(
+        reserve_in: u128,
+        reserve_out: u128,
+        amount_in: u128,
+        amount_out: u128,
+    ) -> u128 {
+        if reserve_in == 0 || reserve_out == 0 || amount_out >= reserve_out {
+            return 10_000;
+        }
+        let new_reserve_in = match reserve_in.checked_add(amount_in) {
+            Some(v) => v,
+            None => return 10_000,
+        };
+        // ratio = num/denom as 256-bit (hi, lo) pairs.
+        let num = Self::mul_u128_to_u256(reserve_out - amount_out, reserve_in);
+        let denom = Self::mul_u128_to_u256(new_reserve_in, reserve_out);
+        // floor(num * 10_000 / denom) by decimal long division:
+        // rem < denom invariant, rem*10 needs a small carry.
+        let mut rem = num;
+        let mut ratio_bps: u128 = 0;
+        for _ in 0..4 {
+            // rem *= 10, tracking overflow beyond 256 bits.
+            let (hi, lo) = rem;
+            let lo10 = lo.wrapping_mul(10);
+            let carry_lo = Self::mul_u128_to_u256(lo, 10).0;
+            let hi10 = hi.wrapping_mul(10).wrapping_add(carry_lo);
+            let mut overflow = Self::mul_u128_to_u256(hi, 10).0;
+            rem = (hi10, lo10);
+            ratio_bps *= 10;
+            // Subtract denom while rem >= denom (digit <= 9,
+            // plus the overflow carries each worth 2^256).
+            while overflow > 0 || rem.0 > denom.0 || (rem.0 == denom.0 && rem.1 >= denom.1) {
+                if overflow > 0 {
+                    overflow -= 1;
+                    // rem += 2^256 - denom (wrapping 256-bit).
+                    let (nhi, nlo) = Self::sub_u256((0, 0), denom);
+                    rem = Self::add_u256(rem, (nhi, nlo));
+                } else {
+                    rem = Self::sub_u256(rem, denom);
+                }
+                ratio_bps += 1;
+            }
+        }
+        10_000u128.saturating_sub(ratio_bps.min(10_000))
+    }
+
+    fn sub_u256(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+        let (lo, borrow) = a.1.overflowing_sub(b.1);
+        let hi = a.0.wrapping_sub(b.0).wrapping_sub(borrow as u128);
+        (hi, lo)
+    }
+
+    fn add_u256(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+        let (lo, carry) = a.1.overflowing_add(b.1);
+        let hi = a.0.wrapping_add(b.0).wrapping_add(carry as u128);
+        (hi, lo)
     }
 
     /// Create new liquidity pool
@@ -947,11 +1030,10 @@ impl DEX {
             )
         };
 
-        // Calculate price impact using overflow-checked post-swap reserve_in.
-        let new_reserve_in = if token_in_is_a { new_reserve_a } else { new_reserve_b };
-        let price_before = reserve_out as f64 / reserve_in as f64;
-        let price_after = (reserve_out - amount_out) as f64 / new_reserve_in as f64;
-        let price_impact = ((price_before - price_after) / price_before * 100.0).abs();
+        // Batch 45: exact integer price impact (bps), shared
+        // with the quote path so quote == execution report.
+        let price_impact_bps =
+            Self::price_impact_bps(reserve_in, reserve_out, req.amount_in, amount_out);
 
         let escrow = escrow_account(&req.pool_id);
         let native_debit = if is_native(&req.token_in) { req.amount_in } else { 0 };
@@ -980,7 +1062,8 @@ impl DEX {
             "token_out": token_out,
             "amount_in": req.amount_in.to_string(),
             "amount_out": amount_out.to_string(),
-            "price_impact": format!("{:.2}%", price_impact),
+            "price_impact": bps_percent_string(price_impact_bps),
+            "price_impact_bps": price_impact_bps.to_string(),
             "fee_paid": (req.amount_in - amount_in_with_fee).to_string(),
             "escrow": escrow,
             "native_debited": native_debit.to_string(),
@@ -1094,11 +1177,10 @@ impl DEX {
         let (amount_out, amount_in_with_fee) =
             Self::swap_amount_out(amount_in, reserve_in, reserve_out, pool.fee)?;
         
-        let price_impact = if reserve_in > 0 {
-            (amount_in as f64 / reserve_in as f64) * 100.0
-        } else {
-            0.0
-        };
+        // Batch 45: same exact formula as execution (was
+        // amount_in/reserve_in, a different and larger number).
+        let price_impact_bps =
+            Self::price_impact_bps(reserve_in, reserve_out, amount_in, amount_out);
 
         let dec_in = self.tokens.asset_decimals_or_default(&token_in).await;
         let dec_out = self.tokens.asset_decimals_or_default(&token_out).await;
@@ -1113,7 +1195,8 @@ impl DEX {
             "decimals_out": dec_out,
             "amount_in": amount_in.to_string(),
             "amount_out": amount_out.to_string(),
-            "price_impact": format!("{:.2}%", price_impact),
+            "price_impact": bps_percent_string(price_impact_bps),
+            "price_impact_bps": price_impact_bps.to_string(),
             "fee": (amount_in - amount_in_with_fee).to_string(),
             "rate": if whole_in > 0.0 { whole_out / whole_in } else { 0.0 }
         }))
@@ -1758,5 +1841,26 @@ mod tests {
         let paid: u128 = removed["native_credited"].as_str().unwrap().parse().unwrap();
         assert!(paid > 0);
         assert_eq!(state.get_balance("trader").await, Some(10_000 + paid));
+    }
+
+    #[test]
+    fn batch45_price_impact_exact_bps_quote_equals_swap_formula() {
+        // 10k/10k pool, 1000 in (30bps fee) -> 906 out.
+        // Exact impact 17.33%; the old quote formula
+        // (amount_in/reserve_in) reported 10.00%.
+        let (amount_out, _) = DEX::swap_amount_out(1_000, 10_000, 10_000, 30).unwrap();
+        assert_eq!(amount_out, 906);
+        assert_eq!(DEX::price_impact_bps(10_000, 10_000, 1_000, amount_out), 1_733);
+        assert_eq!(bps_percent_string(1_733), "17.33%");
+        // Exact at magnitudes where f64 has no integer precision.
+        let r = 1u128 << 100;
+        let (out, _) = DEX::swap_amount_out(1u128 << 90, r, r, 30).unwrap();
+        assert_eq!(DEX::price_impact_bps(r, r, 1u128 << 90, out), 20);
+        // Degenerate pools fail closed at 100% impact.
+        assert_eq!(DEX::price_impact_bps(0, 10_000, 1, 0), 10_000);
+        assert_eq!(DEX::price_impact_bps(10_000, 10_000, 1, 10_000), 10_000);
+        assert_eq!(fee_percent_string(30), "0.3%");
+        assert_eq!(fee_percent_string(5), "0.05%");
+        assert_eq!(fee_percent_string(250), "2.5%");
     }
 }
