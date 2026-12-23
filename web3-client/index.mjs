@@ -4,10 +4,13 @@
 // §4). This is a real client for the node's actual JSON-RPC surface
 // (src/rpc/server.rs), not a generic Ethereum client:
 //
-//   * Native transfers only. Zarax has no EVM: eth_call,
-//     eth_getStorageAt and eth_createAccessList return the node's honest
-//     JSON-RPC error, and there is no contract deployment, no
-//     eth_sendTransaction and no unlocked-account signing.
+//   * Native transfers plus EVM (batch 72-77): eth_call,
+//     eth_estimateGas (incl. deployment without `to`),
+//     eth_getCode, eth_getStorageAt, eth_getLogs and
+//     eth_createAccessList (real tracing, batch 77) are live.
+//     Still no eth_sendTransaction and no unlocked-account
+//     signing; contract txs are signed locally and submitted
+//     via eth_sendRawTransaction.
 //   * Two local signing paths, both producing raw txs the node accepts:
 //       1. Ed25519 (native v1): reuses wallet-app/lib.mjs primitives
 //          (buildSignedTx) and submits via nusa_sendRawTx.
@@ -656,9 +659,10 @@ export class NusaClient {
       "eth_getTransactionCount");
   }
   /**
-   * Gas estimate for a native transfer: always 21000. A call object with
-   * non-empty data, or no `to` (deployment), gets the node's no-EVM error.
-   * Accepts { to, from?, valueWei?/value? (BigInt wei), data? }.
+   * Gas estimate: 21000 for a plain transfer; contract calls and
+   * deployment (no `to`) are simulated by the node, intrinsic gas
+   * included. Accepts { to?, from?, valueWei?/value?, data?,
+   * accessList? }.
    */
   async estimateGas(tx = {}) {
     const call = {};
@@ -667,6 +671,7 @@ export class NusaClient {
     const value = tx.valueWei ?? tx.value;
     if (value !== undefined) call.value = toHexQuantity(value, "value");
     if (tx.data !== undefined) call.data = assertHexData(tx.data, "data");
+    if (tx.accessList !== undefined) call.accessList = tx.accessList;
     return parseHexQuantity(await this.call("eth_estimateGas", [call]), "eth_estimateGas");
   }
   /**
@@ -693,16 +698,12 @@ export class NusaClient {
   async getBlockByHash(hash, fullTransactions = false) {
     return this.call("eth_getBlockByHash", [assertHexData(hash, "block hash"), Boolean(fullTransactions)]);
   }
-  /** Always "0x": no contracts exist, every account is an EOA. */
+  /** Contract bytecode hex, or "0x" for an EOA. */
   async getCode(address, blockTag = "latest") {
     accountBytes(address);
     return this.call("eth_getCode", [address, blockTagParam(blockTag)]);
   }
-  /**
-   * No EVM: this always throws the node's RpcError (-32000,
-   * "Zarax has no EVM: ..."). Kept so callers get the honest error
-   * from the node instead of a client-side invention.
-   */
+  /** Simulated contract call; returns returndata hex. Reverts throw RpcError code 3 with data. */
   async ethCall(tx = {}, blockTag = "latest") {
     const call = { ...tx };
     if (call.value !== undefined && typeof call.value !== "string") {
@@ -710,15 +711,26 @@ export class NusaClient {
     }
     return this.call("eth_call", [call, blockTagParam(blockTag)]);
   }
-  /** No EVM: always throws the node's RpcError. See ethCall. */
+  /** Storage slot value (32-byte hex). */
   async getStorageAt(address, position, blockTag = "latest") {
     accountBytes(address);
     return this.call("eth_getStorageAt",
       [address, toHexQuantity(position, "position"), blockTagParam(blockTag)]);
   }
-  /** No EVM: always throws the node's RpcError. See ethCall. */
+  /**
+   * Batch 77: trace a call and return { accessList, gasUsed }
+   * (gasUsed with the list applied; `error` present on revert).
+   */
   async createAccessList(tx = {}, blockTag = "latest") {
-    return this.call("eth_createAccessList", [tx, blockTagParam(blockTag)]);
+    const call = { ...tx };
+    if (call.value !== undefined && typeof call.value !== "string") {
+      call.value = toHexQuantity(call.value, "value");
+    }
+    return this.call("eth_createAccessList", [call, blockTagParam(blockTag)]);
+  }
+  /** EVM logs matching { fromBlock?, toBlock?, address?, topics? }. */
+  async getLogs(filter = {}) {
+    return this.call("eth_getLogs", [filter]);
   }
 
   // ---- nusa_* native surface ----

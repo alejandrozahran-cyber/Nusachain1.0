@@ -1344,6 +1344,7 @@ pub async fn simulate_eth_deploy_with_access_list(
             gas_used: 0,
             logs: Vec::new(),
             contract_address: None,
+            access_list: Vec::new(),
         });
     };
     let mut evm_data = load_evm_state(state).await?;

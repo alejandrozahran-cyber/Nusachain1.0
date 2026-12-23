@@ -7,11 +7,12 @@ stale methods like `nusa_tokenInfo`, a fake `deploy-contract`) are gone;
 this is a single ESM library, `index.mjs`, using only Node built-ins and
 `fetch`. Native Ed25519 signing reuses `../wallet-app/lib.mjs`.
 
-**Native transfers only.** Zarax has no EVM. There is no contract
-deployment or contract call support, no `eth_sendTransaction`, and no
-unlocked accounts (`eth_accounts` is always `[]`). `eth_call`,
-`eth_getStorageAt` and `eth_createAccessList` surface the node's honest
-JSON-RPC error (`-32000`, "Zarax has no EVM: ...").
+**Native transfers plus EVM.** Contract deployment/calls work via
+locally signed raw txs (`eth_sendRawTransaction`); `eth_call`,
+`eth_estimateGas`, `eth_getCode`, `eth_getStorageAt`, `eth_getLogs`
+and `eth_createAccessList` (tracing, batch 77) are live. Still no
+`eth_sendTransaction` and no unlocked accounts (`eth_accounts` is
+always `[]`).
 
 ## Units
 

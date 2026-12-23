@@ -155,8 +155,13 @@ const baseHandlers = {
   eth_getTransactionReceipt: () => null,
   eth_getBlockByNumber: () => ({ number: "0x2a", transactions: [] }),
   eth_getBlockByHash: () => null,
-  eth_call: () => ({ error: { code: -32000, message:
-    "Zarax has no EVM: eth_call / contract interactions are not supported, native ZRAX transfers only" } }),
+  eth_call: () => "0x" + "00".repeat(31) + "2a",
+  eth_getStorageAt: () => "0x" + "00".repeat(31) + "2a",
+  eth_createAccessList: (params) => ({
+    accessList: [{ address: params[0].to, storageKeys: ["0x" + "00".repeat(32)] }],
+    gasUsed: "0x61a8",
+  }),
+  eth_getLogs: () => [],
   nusa_getBalance: () => BALANCE_NATIVE.toString(),
   nusa_getSequence: () => "7",
   nusa_getMempoolSize: () => "3",
@@ -190,6 +195,12 @@ const baseHandlers = {
   const estimateReq = requests.find((r) => r.method === "eth_estimateGas");
   assert.deepEqual(estimateReq.params, [{ to: kp.address, value: "0x4c4b40" }]);
   assert.equal(await client.getCode(kp.address), "0x");
+  assert.equal(await client.ethCall({ to: kp.address, data: "0x1234" }), "0x" + "00".repeat(31) + "2a");
+  assert.equal(await client.getStorageAt(kp.address, 0), "0x" + "00".repeat(31) + "2a");
+  const traced = await client.createAccessList({ to: kp.address, data: "0x1234" });
+  assert.deepEqual(traced.accessList, [{ address: kp.address, storageKeys: ["0x" + "00".repeat(32)] }]);
+  assert.equal(traced.gasUsed, "0x61a8");
+  assert.deepEqual(await client.getLogs({ address: kp.address }), []);
   assert.equal(await client.getTransactionByHash("0x" + "00".repeat(32)), null);
   assert.equal(await client.getTransactionReceipt("0x" + "00".repeat(32)), null);
   assert.equal((await client.getBlockByNumber(42)).number, "0x2a");
@@ -207,15 +218,13 @@ const baseHandlers = {
   ok("RPC encoding + balance scaling against mock node");
 }
 
-// Error surfacing: code/message/method preserved, incl. the no-EVM error.
+// Error surfacing: code/message/method preserved.
 {
   const { fetchImpl } = mockNode(baseHandlers);
   const client = new NusaClient({ fetchImpl });
-  await assert.rejects(() => client.ethCall({ to: kp.address, data: "0x1234" }), (err) => {
+  await assert.rejects(() => client.call("eth_noSuchMethod", []), (err) => {
     assert.ok(err instanceof RpcError);
-    assert.equal(err.code, -32000);
-    assert.match(err.message, /no EVM/);
-    assert.equal(err.method, "eth_call");
+    assert.equal(err.method, "eth_noSuchMethod");
     return true;
   });
   await assert.rejects(() => client.call("nusa_tokenInfo"), (err) => {

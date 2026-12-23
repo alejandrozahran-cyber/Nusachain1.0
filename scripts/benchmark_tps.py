@@ -139,7 +139,10 @@ class Bench:
                 jobs.append((0, seq0 + i))
             else:
                 idx = i % SENDER_POOL
-                jobs.append((idx, self.sender_seq.get(idx, 0)))
+                # Batch 77: count may exceed the pool (sustained
+                # multi-block runs); each sender's sequence must
+                # advance per reuse, not repeat.
+                jobs.append((idx, self.sender_seq.get(idx, 0) + i // SENDER_POOL))
         # advance local seq view; corrected after scenario by outcome
         for idx, _ in jobs:
             self.sender_seq[idx] = self.sender_seq.get(idx, 0) + 1
@@ -251,7 +254,9 @@ class Bench:
             # Sequential scenario submits to one node: admission checks
             # sequence against that node's applied state, and a lagging
             # peer would reject a valid next-sequence tx.
-            port = ports[0] if conc == 1 else ports[i % len(ports)]
+            # Sustained waves also admit via one node: peers lag
+            # the sequence bump and would reject valid next txs.
+            port = ports[0] if conc == 1 or count > SENDER_POOL else ports[i % len(ports)]
             t0 = time.time()
             try:
                 body = h.rpc(port, "nusa_sendRawTx", [raw])
@@ -309,8 +314,32 @@ class Bench:
                         break
                     time.sleep(0.02)
         else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
-                list(ex.map(submit, range(count)))
+            # Batch 77 sustained mode: admission requires the
+            # exact current sequence, so one sender contributes
+            # at most one admitted tx per block. Submit in
+            # waves of SENDER_POOL and wait for each wave to
+            # finalize before the next, measuring finalized TPS
+            # across multiple canonical 12s blocks instead of a
+            # single-block burst.
+            for wave_start in range(0, count, SENDER_POOL):
+                wave = range(wave_start, min(count, wave_start + SENDER_POOL))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
+                    list(ex.map(submit, wave))
+                # Balance can observe finalization before the
+                # sequence bump commits on the admission node;
+                # a real client retries the same signed tx.
+                for _attempt in range(40):
+                    failed = [i for i in wave if not results[i]["ok"]]
+                    if not failed:
+                        break
+                    time.sleep(0.25)
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
+                        list(ex.map(submit, failed))
+                deadline = time.time() + 180
+                while time.time() < deadline:
+                    if h.balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
+                        break
+                    time.sleep(0.05)
         t_submitted = time.time()
         # Wait until bob delta == admitted (all admitted finalized) or timeout.
         deadline = time.time() + 180

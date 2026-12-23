@@ -39,7 +39,9 @@
 //! CALL/SELFDESTRUCT, EIP-2929 warm/cold account and storage
 //! access (cold account 2600, cold slot 2100, warm 100;
 //! sender, recipient/created account, coinbase and
-//! precompiles 0x01..=0x09 pre-warmed; batch 76 adds
+//! precompiles 0x01..=0x09 pre-warmed; batch 77 adds
+//! eth_createAccessList tracing of actual accesses;
+//! batch 76 adds
 //! EIP-2930 access lists in tx types 1/2, charged 2400 per
 //! address + 1900 per storage key intrinsic and pre-warmed),
 //! and intrinsic transaction
@@ -680,16 +682,40 @@ struct Shared {
     /// not state), matching Ethereum semantics.
     accessed_accounts: BTreeSet<[u8; 20]>,
     accessed_slots: BTreeSet<([u8; 20], [u8; 32])>,
+    /// Batch 77: actual accesses for eth_createAccessList
+    /// tracing. Distinct from the warm sets above: pre-warmed
+    /// sender/coinbase/precompiles/access-list entries are NOT
+    /// recorded unless execution actually touches them.
+    traced_accounts: BTreeSet<[u8; 20]>,
+    traced_slots: BTreeSet<([u8; 20], [u8; 32])>,
 }
 
 impl Shared {
     /// Charge EIP-2929 account access: 100 warm / 2600 cold.
     fn account_access_cost(&mut self, addr: [u8; 20]) -> u64 {
+        self.traced_accounts.insert(addr);
         if self.accessed_accounts.insert(addr) { 2_600 } else { 100 }
     }
     /// Charge EIP-2929 slot access: 100 warm / 2100 cold.
     fn slot_access_cost(&mut self, addr: [u8; 20], slot: [u8; 32]) -> u64 {
+        self.traced_accounts.insert(addr);
+        self.traced_slots.insert((addr, slot));
         if self.accessed_slots.insert((addr, slot)) { 2_100 } else { 100 }
+    }
+    /// Batch 77: traced access list for eth_createAccessList,
+    /// sorted (BTree), sender and precompiles 0x01..=0x09
+    /// excluded (implicitly warm, listing them only wastes
+    /// intrinsic gas).
+    fn traced_access_list(&self, sender: [u8; 20]) -> AccessList {
+        let mut out: AccessList = Vec::new();
+        for addr in &self.traced_accounts {
+            if *addr == sender { continue; }
+            if addr[..19] == [0u8; 19] && (1..=9).contains(&addr[19]) { continue; }
+            let keys: Vec<[u8; 32]> = self.traced_slots.iter()
+                .filter(|(a, _)| a == addr).map(|(_, k)| *k).collect();
+            out.push((*addr, keys));
+        }
+        out
     }
     fn prewarm(&mut self, tx: &TxContext, sender: [u8; 20], target: Option<[u8; 20]>) {
         self.accessed_accounts.insert(sender);
@@ -1123,6 +1149,7 @@ fn do_create(
     }
     world.deleted_accounts.remove(&new_address);
     world.known_accounts.insert(new_address);
+    shared.traced_accounts.insert(new_address);
     let child_frame = FrameCtx {
         address: new_address,
         caller: frame.address,
@@ -1438,6 +1465,8 @@ impl<'a> Machine<'a> {
                         .or_insert(current);
                     // EIP-2200 pricing, EIP-3529 refunds; a cold
                     // slot adds the EIP-2929 2100 surcharge.
+                    shared.traced_accounts.insert(self.frame.address);
+                    shared.traced_slots.insert((self.frame.address, slot));
                     let cold_surcharge =
                         if shared.accessed_slots.insert((self.frame.address, slot)) {
                             2_100
@@ -1701,6 +1730,7 @@ impl<'a> Machine<'a> {
                         halt!(EvmStatus::StaticViolation);
                     }
                     let beneficiary = pop!().to_address();
+                    shared.traced_accounts.insert(beneficiary);
                     if shared.accessed_accounts.insert(beneficiary) {
                         charge!(2_600);
                     }
@@ -1757,6 +1787,10 @@ pub struct TopOutcome {
     pub gas_used: u64,
     pub logs: Vec<EvmLog>,
     pub contract_address: Option<[u8; 20]>,
+    /// Batch 77: accesses actually traced during execution
+    /// (eth_createAccessList); empty when execution never
+    /// started (intrinsic OOG / invalid value precision).
+    pub access_list: AccessList,
 }
 
 pub enum TopKind {
@@ -1811,6 +1845,7 @@ pub fn execute_top_level_with_access_list(
             gas_used: gas_limit,
             logs: Vec::new(),
             contract_address: None,
+            access_list: Vec::new(),
         };
     }
     gas -= intrinsic;
@@ -1838,6 +1873,7 @@ pub fn execute_top_level_with_access_list(
             status,
             return_data,
             gas_used: gas_used - refund,
+            access_list: shared.traced_access_list(sender),
             logs: if success { shared.logs } else { Vec::new() },
             contract_address: if success { contract_address } else { None },
         }
@@ -1862,6 +1898,7 @@ pub fn execute_top_level_with_access_list(
             }
             shared.prewarm(tx, sender, Some(to));
             shared.prewarm_access_list(access_list);
+            shared.traced_accounts.insert(to);
             let code = world.code(&to).to_vec();
             if code.is_empty() && precompiles::is_precompile(&to) {
                 let cost = precompiles::precompile_gas(&to, &data);
@@ -1942,6 +1979,7 @@ pub fn execute_top_level_with_access_list(
             shared.created.insert(new_address);
             shared.prewarm(tx, sender, Some(new_address));
             shared.prewarm_access_list(access_list);
+            shared.traced_accounts.insert(new_address);
             let frame = FrameCtx {
                 address: new_address,
                 caller: sender,
@@ -2010,6 +2048,7 @@ pub fn simulate_call_with_access_list(
             gas_used: 0,
             logs: Vec::new(),
             contract_address: None,
+            access_list: Vec::new(),
         };
     };
     // eth_call does not require the sender to actually hold the
@@ -2694,5 +2733,69 @@ mod tests {
         );
         assert_eq!(out.status, EvmStatus::OutOfGas);
         assert_eq!(out.gas_used, 21_000);
+    }
+
+    #[test]
+    fn batch77_create_access_list_tracing() {
+        let sender = [0x11u8; 20];
+        let contract = [0xaau8; 20];
+        let other = [0xbbu8; 20];
+        // SLOAD 0; SSTORE slot1=1; BALANCE other; BALANCE
+        // sender (excluded); BALANCE precompile 0x01
+        // (excluded); STOP.
+        let mut code = vec![0x60, 0, 0x54, 0x50, 0x60, 1, 0x60, 1, 0x55];
+        code.push(0x73); code.extend_from_slice(&other); code.extend([0x31, 0x50]);
+        code.push(0x73); code.extend_from_slice(&sender); code.extend([0x31, 0x50]);
+        code.extend([0x60, 1, 0x31, 0x50, 0x00]);
+        let tx = TxContext { origin: sender, ..Default::default() };
+        let run = |code: Vec<u8>| {
+            let mut world = EvmWorld::default();
+            world.balances_native.insert(sender, 1_000_000);
+            world.balances_native.insert(contract, 0);
+            world.balances_native.insert(other, 5);
+            world.accounts.insert(
+                contract,
+                EvmAccount { nonce: 1, code, storage: BTreeMap::new() },
+            );
+            world.known_accounts.insert(contract);
+            world.known_accounts.insert(other);
+            let mut precompile = [0u8; 20]; precompile[19] = 1;
+            world.balances_native.insert(precompile, 0);
+            world.known_accounts.insert(precompile);
+            execute_top_level(
+                &mut world, &tx, sender, 0,
+                TopKind::Call { to: contract }, 0, vec![], 1_000_000,
+            )
+        };
+        let out = run(code);
+        assert_eq!(out.status, EvmStatus::Success);
+        let mut slot0 = [0u8; 32];
+        let mut slot1 = [0u8; 32]; slot1[31] = 1;
+        assert_eq!(slot0, [0u8; 32]);
+        assert_eq!(
+            out.access_list,
+            vec![(contract, vec![slot0, slot1]), (other, vec![])],
+            "traced list must exclude sender/precompiles and include slots"
+        );
+        // Reverted execution still reports what it touched.
+        let out = run(vec![0x60, 0, 0x54, 0x50, 0x60, 0, 0x60, 0, 0xfd]);
+        assert_eq!(out.status, EvmStatus::Reverted);
+        assert_eq!(out.access_list, vec![(contract, vec![[0u8; 32]])]);
+        // Applying the traced list: warm prices, intrinsic
+        // charges apply (exact gas checked in batch 76 test).
+        let mut world = EvmWorld::default();
+        world.balances_native.insert(sender, 1_000_000);
+        world.balances_native.insert(contract, 0);
+        world.accounts.insert(
+            contract,
+            EvmAccount { nonce: 1, code: vec![0x60, 0, 0x54, 0x50, 0x00], storage: BTreeMap::new() },
+        );
+        world.known_accounts.insert(contract);
+        let out = execute_top_level_with_access_list(
+            &mut world, &tx, sender, 0,
+            TopKind::Call { to: contract }, 0, vec![], 1_000_000,
+            &[(contract, vec![[0u8; 32]])],
+        );
+        assert_eq!(out.gas_used, 21_000 + 4_300 + 105);
     }
 }

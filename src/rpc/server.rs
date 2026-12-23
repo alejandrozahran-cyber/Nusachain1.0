@@ -1137,11 +1137,115 @@ impl RpcServer {
                     Err(e) => err(-32603, e),
                 }
             }
-            "eth_createAccessList" => err(
-                -32000,
-                "eth_createAccessList tracing is not implemented; access lists are accepted in EIP-2930/EIP-1559 transactions and eth_call/eth_estimateGas (batch 76)"
-                    .to_string(),
-            ),
+            "eth_createAccessList" => {
+                // Batch 77: real tracing. Pass 1 simulates with
+                // the caller-supplied list (if any) and records
+                // actual account/slot accesses; pass 2 re-runs
+                // with the merged list so gasUsed is the cost
+                // WITH the list applied (geth semantics).
+                let call = match params.get(0) {
+                    Some(value) => match parse_call_object(value) {
+                        Ok(call) => call,
+                        Err(e) => return err(-32602, e),
+                    },
+                    None => return err(-32602, "Missing call object".to_string()),
+                };
+                if let BlockTag::Number(n) = parse_block_tag(params, 1) {
+                    let latest = match state.try_latest_block().await {
+                        Ok(tip) => tip.map(|b| b.height).unwrap_or(0),
+                        Err(e) => return err(-32603, e),
+                    };
+                    if n < latest {
+                        return err(
+                            -32000,
+                            "Historical eth_createAccessList is not available (no archive state); use latest"
+                                .to_string(),
+                        );
+                    }
+                }
+                let gas_cap = call.gas.unwrap_or(30_000_000).min(30_000_000);
+                let simulate = |list: crate::core::nusa_tx::EthAccessList| {
+                    let state = state.clone();
+                    let call = call.clone();
+                    let chain_id = self.chain_id;
+                    async move {
+                        match call.to {
+                            Some(to) => {
+                                crate::core::evm_state::simulate_eth_call_with_access_list(
+                                    &state,
+                                    call.from,
+                                    to,
+                                    crate::vm::evm::U256::from_u128(call.value_wei),
+                                    call.data.clone(),
+                                    gas_cap,
+                                    chain_id,
+                                    &list,
+                                )
+                                .await
+                            }
+                            None => {
+                                crate::core::evm_state::simulate_eth_deploy_with_access_list(
+                                    &state,
+                                    call.from,
+                                    crate::vm::evm::U256::from_u128(call.value_wei),
+                                    call.data.clone(),
+                                    gas_cap,
+                                    chain_id,
+                                    &list,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                };
+                let merge = |a: &crate::core::nusa_tx::EthAccessList,
+                             b: &crate::core::nusa_tx::EthAccessList|
+                 -> crate::core::nusa_tx::EthAccessList {
+                    let mut map: std::collections::BTreeMap<
+                        [u8; 20],
+                        std::collections::BTreeSet<[u8; 32]>,
+                    > = std::collections::BTreeMap::new();
+                    for (addr, keys) in a.iter().chain(b.iter()) {
+                        map.entry(*addr).or_default().extend(keys.iter().copied());
+                    }
+                    map.into_iter()
+                        .map(|(addr, keys)| (addr, keys.into_iter().collect()))
+                        .collect()
+                };
+                let first = match simulate(call.access_list.clone()).await {
+                    Ok(outcome) => outcome,
+                    Err(e) => return err(-32603, e),
+                };
+                let merged = merge(&call.access_list, &first.access_list);
+                if merged.len() > crate::core::nusa_tx::MAX_ACCESS_LIST_ADDRESSES
+                    || merged.iter().map(|(_, k)| k.len()).sum::<usize>()
+                        > crate::core::nusa_tx::MAX_ACCESS_LIST_STORAGE_KEYS
+                {
+                    return err(-32000, "traced access list exceeds size caps".to_string());
+                }
+                let second = match simulate(merged.clone()).await {
+                    Ok(outcome) => outcome,
+                    Err(e) => return err(-32603, e),
+                };
+                let final_list = merge(&merged, &second.access_list);
+                let mut result = json!({
+                    "accessList": final_list.iter().map(|(addr, keys)| json!({
+                        "address": format!("0x{}", hex::encode(addr)),
+                        "storageKeys": keys.iter()
+                            .map(|k| format!("0x{}", hex::encode(k)))
+                            .collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>(),
+                    "gasUsed": hex_quantity(second.gas_used as u128),
+                });
+                if second.status != crate::vm::evm::EvmStatus::Success {
+                    result["error"] = json!(format!(
+                        "execution reverted: {:?} 0x{}",
+                        second.status,
+                        hex::encode(&second.return_data)
+                    ));
+                }
+                (result, None)
+            }
             _ => err(-32601, format!("Method not found: {}", req.method)),
         }
     }
@@ -7379,6 +7483,25 @@ mod eth_wallet_tests {
             resp.result,
             json!(format!("0x{}", hex::encode(U256::from_u64(7).to_be_bytes())))
         );
+
+        // Batch 77: eth_createAccessList traces the same call.
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_createAccessList",
+            json!([{"from": sender_eth, "to": contract, "data": format!("0x{}", hex::encode(U256::from_u64(7).to_be_bytes()))}, "latest"]),
+        )
+        .await;
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        assert_eq!(
+            resp.result["accessList"],
+            json!([{
+                "address": contract,
+                "storageKeys": [format!("0x{}", "00".repeat(32))],
+            }])
+        );
+        assert!(resp.result["gasUsed"].as_str().unwrap().starts_with("0x"));
+        assert!(resp.result.get("error").is_none());
 
         let resp = rpc(
             &server,
