@@ -144,10 +144,10 @@ export function formatTimestampUtc(tsSec) {
 
 /**
  * Deterministic ZRAX block reward for a given height (batch 71,
- * option A): 5 ZRAX halving every 1,600,000 blocks, BFT
+ * option A): 5 ZRAX halving every 1,400,000 blocks, BFT
  * validators only (PoW mining disabled). Display value; the
  * node schedule is exact to the base unit (floored-cumulative
- * era emission + 24-unit final sweep, total exactly 16M).
+ * era emission + 26-unit final sweep, total exactly 14M).
  */
 export function computeBlockRewardNusa(height) {
   const h = Math.max(1, Number(height) || 1);

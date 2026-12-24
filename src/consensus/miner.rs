@@ -13,7 +13,7 @@ use crate::core::{Block, Mempool, TransactionExecutor, WorldState};
 const DEFAULT_DIFFICULTY_BITS: u32 = 16;
 // Batch 71: PoW mining is DISABLED fail-closed by Founder
 // Zahran's decision — BFT validators are the only emission
-// path (5 ZRAX, halving every 1,600,000 blocks, 12s). The
+// path (5 ZRAX, halving every 1,400,000 blocks, 12s). The
 // miner code below is retained as documented history (not
 // silently deleted), but every entry point that could mint,
 // credit a reward, distribute a pool payout or produce a
@@ -461,7 +461,7 @@ impl Miner {
     }
 
     /// Canonical BFT schedule reference only (5 ZRAX,
-    /// halving every 1,600,000 blocks): the miner cannot
+    /// halving every 1,400,000 blocks): the miner cannot
     /// claim this reward since batch 71.
     fn calculate_block_reward(&self, block_number: u128) -> u128 {
         let height = u64::try_from(block_number).unwrap_or(u64::MAX);
@@ -495,7 +495,7 @@ mod tests {
     }
 
     /// Batch 71: canonical BFT schedule reference (5 ZRAX,
-    /// halving every 1,600,000 blocks) — the miner cannot
+    /// halving every 1,400,000 blocks) — the miner cannot
     /// claim it, reward_ops are always zero.
     #[test]
     fn miner_reward_ops_zero_and_schedule_is_bft_canonical() {
@@ -505,11 +505,11 @@ mod tests {
         let unit = crate::core::state::NUSA_UNIT;
         assert_eq!(miner.calculate_block_reward(0), 0);
         assert_eq!(miner.calculate_block_reward(1), 5 * unit);
-        assert_eq!(miner.calculate_block_reward(1_600_000), 5 * unit);
+        assert_eq!(miner.calculate_block_reward(1_400_000), 5 * unit);
         assert_eq!(miner.calculate_block_reward(1_600_001), 25 * unit / 10);
         assert_eq!(BLOCK_REWARD, 5 * unit);
-        assert_eq!(HALVING_INTERVAL, 1_600_000);
-        for h in [0u128, 1, 1_600_000, 1_600_001, 100_800_000] {
+        assert_eq!(HALVING_INTERVAL, 1_400_000);
+        for h in [0u128, 1, 1_400_000, 1_600_001, 88_200_000] {
             let ops = miner.reward_ops(h);
             assert_eq!(ops.total_reward, 0);
             assert_eq!(ops.miner_amount, 0);

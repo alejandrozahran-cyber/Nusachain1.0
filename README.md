@@ -5,7 +5,7 @@
 > previous name/tickers were found to collide with live projects
 > (NusaCoin/NUX, Nusa Finance NUSA, Neutrl/Nexus NUSD). Chain IDs
 > and economics are unchanged (cap 19M = dev 2M + Founder 1M +
-> public 16M, BFT-only). Historical `CHANGES-*.md` records keep
+> community 2M + public 14M, BFT-only). Historical `CHANGES-*.md` records keep
 > the old name; the GitHub repository and domains are not renamed
 > yet; `nusa1...` addresses and `NUSA_*` env vars remain as legacy
 > protocol identifiers. See `CHANGES-BATCH75-23DES.md`.
@@ -16,7 +16,7 @@ Experimental **3-Layer blockchain architecture** (pre-mainnet, not production-ha
 
 ---
 
-**Tokenomics:** ZRAX hard cap is **19,000,000 ZRAX**, allocation **locked by Founder Zahran (22 Dec 2026, batch 66)**: dev fund **2,000,000** + Founder **1,000,000** (both genesis, inside the cap, 6-month cliff + 24 monthly vesting releases, spendable only via multisig co-signed `POST /vesting/release`; signer sets/thresholds/Founder address from env, production boot fails closed unconfigured, no personal address hardcoded) + public emission **16,000,000** via block rewards (98% producer = 15,680,000 / 2% UBI pool = 320,000). Enforced on every native mint path (genesis, BFT validator reward, dev-only faucet forced off in production/mainnet/testnet) via gate-4 `total_minted <= MAX_SUPPLY`; extra genesis allocations refused in production. **Batch 71: PoW miner disabled fail-closed (Founder decision — BFT only; `MINING_MODE`/`MINING_POOL_ENABLED` refuse startup in every environment). Emission retuned (option A): reward 5 ZRAX, halving every 1,600,000 blocks, canonical 12s block time (production floor 12s); era 0 emits 8,000,000 and the schedule totals exactly 16,000,000 to the base unit, so the cap never truncates a scheduled reward (99.2% emitted after era 6, ~4.3 years; dust tail to height 100,800,000).** 5 ZRAX/day UBI is deficit-bound beyond ~144 claimants/day in era 0 at 12s. Full math: [`TOKENOMICS.md`](TOKENOMICS.md).
+**Tokenomics:** ZRAX hard cap is **19,000,000 ZRAX**, allocation **locked by Founder Zahran (22 Dec 2026, batch 66)**: dev fund **2,000,000** + Founder **1,000,000** (both genesis, inside the cap, 6-month cliff + 24 monthly vesting releases, spendable only via multisig co-signed `POST /vesting/release`; signer sets/thresholds/Founder address from env, production boot fails closed unconfigured, no personal address hardcoded) + community airdrop **2,000,000** + public emission **14,000,000** via block rewards (98% producer = 13,720,000 / 2% UBI pool = 280,000). Enforced on every native mint path (genesis, BFT validator reward, dev-only faucet forced off in production/mainnet/testnet) via gate-4 `total_minted <= MAX_SUPPLY`; extra genesis allocations refused in production. **Batch 71: PoW miner disabled fail-closed (Founder decision — BFT only; `MINING_MODE`/`MINING_POOL_ENABLED` refuse startup in every environment). Emission retuned (option A): reward 5 ZRAX, halving every 1,400,000 blocks, canonical 12s block time (production floor 12s); era 0 emits 7,000,000 and the schedule totals exactly 14,000,000 to the base unit, so the cap never truncates a scheduled reward (99.2% emitted after era 6, ~4.3 years; dust tail to height 88,200,000).** 5 ZRAX/day UBI is deficit-bound beyond ~144 claimants/day in era 0 at 12s. Full math: [`TOKENOMICS.md`](TOKENOMICS.md).
 
 ## 3-Layer Architecture
 

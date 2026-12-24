@@ -29,7 +29,7 @@ async fn async_main() {
     dotenv().ok();
 
     // Batch 66: genesis allocation locked (19M = dev 2M +
-    // Founder 1M + public emission 16M). In production the
+    // Founder 1M + public emission 14M). In production the
     // vesting multisig must be fully configured before boot
     // (signers/threshold/Founder address from env, never
     // invented in code) and extra GENESIS_ALLOCATIONS are
@@ -59,7 +59,7 @@ async fn async_main() {
         if production {
             if let Ok(spec) = std::env::var("GENESIS_ALLOCATIONS") {
                 if !spec.trim().is_empty() {
-                    eprintln!("❌ GENESIS_ALLOCATIONS refused in production: allocation is locked (dev 2M + Founder 1M + public emission 16M = 19M cap); extra genesis mints would eat public emission");
+                    eprintln!("❌ GENESIS_ALLOCATIONS refused in production: allocation is locked (dev 2M + Founder 1M + community airdrop 2M + public emission 14M = 19M cap); extra genesis mints would eat public emission");
                     std::process::exit(1);
                 }
             }
@@ -160,7 +160,7 @@ async fn async_main() {
     // `POST /vesting/release` module ops. No personal address
     // is hardcoded; Founder payout goes only to
     // NUSA_FOUNDER_ADDRESS once configured.
-    println!("💼 Creating genesis vesting accounts (dev 2M + Founder 1M)...");
+    println!("💼 Creating genesis vesting accounts (dev 2M + Founder 1M + community airdrop 2M)...");
     state
         .create_account(
             core::state::DEV_FUND_ACCOUNT.to_string(),
@@ -173,10 +173,17 @@ async fn async_main() {
             core::state::FOUNDER_GENESIS_ALLOCATION,
         )
         .await;
+    state
+        .create_account(
+            core::state::COMMUNITY_AIRDROP_ACCOUNT.to_string(),
+            core::state::COMMUNITY_AIRDROP_ALLOCATION,
+        )
+        .await;
     println!("✅ Genesis vesting accounts created");
     println!("   💰 Dev Fund: 2,000,000 ZRAX (multisig + vesting)");
     println!("   👤 Founder: 1,000,000 ZRAX (multisig + vesting)");
-    println!("   🌐 Public emission: 16,000,000 ZRAX via BFT validator block rewards (5 ZRAX, halving every 1,600,000 blocks, 12s; cap 19,000,000; PoW mining disabled)");
+    println!("   🎁 Community airdrop: 2,000,000 ZRAX (multisig + vesting)");
+    println!("   🌐 Public emission: 14,000,000 ZRAX via BFT validator block rewards (5 ZRAX, halving every 1,400,000 blocks, 12s; cap 19,000,000; PoW mining disabled)");
 
     // 🌍 Initialize Sustainable UBI Pool (no pre-allocation, funded by block-reward share)
     println!("🌍 Creating Sustainable UBI Pool account...");

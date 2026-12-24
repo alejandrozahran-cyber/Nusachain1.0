@@ -60,6 +60,16 @@ pub const MAX_EVM_RECEIPTS: usize = 10_000;
 /// (and from a fresh state, which is row format from birth).
 pub const EVM_ACCOUNT_ROW_PREFIX: &str = "evm-account-v2:";
 pub const EVM_RECEIPTS_KEY: &str = "evm-receipts-v2";
+/// Batch 79: one row per receipt (`evm-receipt-v3:<hash>`)
+/// plus a small order row (hashes only, pruned to
+/// MAX_EVM_RECEIPTS); recording a receipt no longer rewrites
+/// every retained receipt. The batch-78 combined row under
+/// EVM_RECEIPTS_KEY migrates on the first EVM save.
+pub const EVM_RECEIPT_ROW_PREFIX: &str = "evm-receipt-v3:";
+pub const EVM_RECEIPT_ORDER_KEY: &str = "evm-receipt-order-v3";
+pub fn evm_receipt_row_key(hash: &str) -> String {
+    format!("{EVM_RECEIPT_ROW_PREFIX}{hash}")
+}
 pub const EVM_FORMAT_MARKER_KEY: &str = "evm-state-format-v2";
 
 pub fn evm_account_row_key(addr: &[u8; 20]) -> String {
@@ -406,7 +416,20 @@ impl EvmStateData {
             return Ok(());
         }
         if self.row_backed {
-            if let Some(value) = state.load_module_state(EVM_RECEIPTS_KEY).await? {
+            if let Some(value) = state.load_module_state(EVM_RECEIPT_ORDER_KEY).await? {
+                let order = value.get("order").and_then(|v| v.as_array())
+                    .ok_or("evm state: receipt order row missing order")?;
+                for entry in order {
+                    let hash = entry.as_str().ok_or("evm state: bad receipt order entry")?.to_string();
+                    if self.receipts.contains_key(&hash) { continue; }
+                    let row = state.load_module_state(&evm_receipt_row_key(&hash)).await?
+                        .ok_or("evm state: receipt row missing for ordered hash")?;
+                    let (row_hash, record) = parse_receipt_entry(&row)?;
+                    if row_hash != hash { return Err("evm state: receipt row hash mismatch".to_string()); }
+                    self.receipts.insert(hash.clone(), record);
+                    self.receipt_order.push(hash);
+                }
+            } else if let Some(value) = state.load_module_state(EVM_RECEIPTS_KEY).await? {
                 let receipts = value.get("receipts").and_then(|v| v.as_array())
                     .ok_or("evm state: receipts row missing receipts")?;
                 for entry in receipts {
@@ -437,6 +460,14 @@ impl EvmStateData {
         json!({ "version": 2, "receipts": receipts })
     }
 
+    fn receipt_order_json(&self) -> Value {
+        let start = self.receipt_order.len().saturating_sub(MAX_EVM_RECEIPTS);
+        json!({ "version": 3, "order": self.receipt_order[start..].to_vec() })
+    }
+    fn pruned_receipt_hashes(&self) -> Vec<String> {
+        let start = self.receipt_order.len().saturating_sub(MAX_EVM_RECEIPTS);
+        self.receipt_order[..start].to_vec()
+    }
     fn record_receipt(&mut self, hash: String, record: EvmReceiptRecord) {
         self.pending_receipt = Some((hash, record));
     }
@@ -531,9 +562,28 @@ async fn save_evm_state(state: &WorldState, data: &mut EvmStateData) -> Result<(
                 _ => deletes.push(evm_account_row_key(addr)),
             }
         }
-        if data.pending_receipt.is_some() {
+        if let Some((hash, record)) = data.pending_receipt.clone() {
             data.ensure_receipts(state).await?;
-            writes.push((EVM_RECEIPTS_KEY.to_string(), data.receipts_row_json()));
+            // Batch 79: write only this receipt's row + the
+            // hash order row; delete pruned rows and any
+            // batch-78 combined row (migrated: ensure_receipts
+            // loaded it, so rewrite its receipts as rows once).
+            let had_combined = state.load_module_state(EVM_RECEIPTS_KEY).await?.is_some()
+                && state.load_module_state(EVM_RECEIPT_ORDER_KEY).await?.is_none();
+            if had_combined {
+                for h in &data.receipt_order {
+                    if let Some(r) = data.receipts.get(h) {
+                        writes.push((evm_receipt_row_key(h), receipt_json(h, r)));
+                    }
+                }
+                deletes.push(EVM_RECEIPTS_KEY.to_string());
+            } else {
+                writes.push((evm_receipt_row_key(&hash), receipt_json(&hash, &record)));
+            }
+            for h in data.pruned_receipt_hashes() {
+                deletes.push(evm_receipt_row_key(&h));
+            }
+            writes.push((EVM_RECEIPT_ORDER_KEY.to_string(), data.receipt_order_json()));
         }
     } else {
         let mut addrs: BTreeSet<[u8; 20]> = data.account_index.keys().copied().collect();
@@ -544,7 +594,12 @@ async fn save_evm_state(state: &WorldState, data: &mut EvmStateData) -> Result<(
             }
         }
         data.parse_all_receipts()?;
-        writes.push((EVM_RECEIPTS_KEY.to_string(), data.receipts_row_json()));
+        for h in &data.receipt_order {
+            if let Some(r) = data.receipts.get(h) {
+                writes.push((evm_receipt_row_key(h), receipt_json(h, r)));
+            }
+        }
+        writes.push((EVM_RECEIPT_ORDER_KEY.to_string(), data.receipt_order_json()));
         deletes.push(EVM_STATE_KEY.to_string());
     }
     state.save_module_states(&writes).await?;
@@ -1228,8 +1283,11 @@ mod tests {
         let row33 = state.load_module_state(&evm_account_row_key(&[0x33; 20])).await.unwrap().unwrap();
         assert_eq!(row33["code"], "0x6001", "untouched account migrated intact");
         assert!(state.load_module_state(&evm_account_row_key(&[0x44; 20])).await.unwrap().is_some());
-        let receipts = state.load_module_state(EVM_RECEIPTS_KEY).await.unwrap().unwrap();
-        assert_eq!(receipts["receipts"].as_array().unwrap().len(), 2);
+        assert_eq!(state.load_module_state(EVM_RECEIPTS_KEY).await.unwrap(), None);
+        let order = state.load_module_state(EVM_RECEIPT_ORDER_KEY).await.unwrap().unwrap();
+        assert_eq!(order["order"].as_array().unwrap().len(), 2);
+        assert!(state.load_module_state(&evm_receipt_row_key("0xaaa")).await.unwrap().is_some());
+        assert!(state.load_module_state(&evm_receipt_row_key("0xbbb")).await.unwrap().is_some());
         assert_eq!(evm_get_code(&state, [0x33; 20]).await.unwrap(), vec![0x60, 0x01]);
         assert!(evm_get_receipt(&state, "0xbbb").await.unwrap().is_some());
         let root_migrated = state.module_state_hash().await.unwrap();

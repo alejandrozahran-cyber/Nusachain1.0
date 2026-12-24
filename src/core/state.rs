@@ -74,20 +74,22 @@ pub const NUSA_UNIT: u128 = 1_000_000_000_000;
 pub const MAX_SUPPLY: u128 = 19_000_000 * NUSA_UNIT;
 pub const DEV_FUND_ACCOUNT: &str = "system:dev-fund";
 pub const FOUNDER_VESTING_ACCOUNT: &str = "system:founder-vesting";
+pub const COMMUNITY_AIRDROP_ACCOUNT: &str = "system:community-airdrop";
 pub const UBI_POOL_ACCOUNT: &str = "system:ubi-pool";
 pub const TREASURY_ACCOUNT: &str = "system:treasury";
 /// Batch 66 — allocation LOCKED by Founder Zahran (22 Dec 2026):
 /// cap 19,000,000 = dev fund 2,000,000 + Founder 1,000,000 +
-/// public emission 16,000,000. No other genesis bucket exists;
+/// public emission 14,000,000. No other genesis bucket exists;
 /// extra `GENESIS_ALLOCATIONS`/faucet mints in production would
 /// eat the public-emission bucket and are refused/forced off
-/// (see `main.rs` / faucet gate), so the three buckets sum to
+/// (see `main.rs` / faucet gate), so the four buckets sum to
 /// the cap exactly.
 pub const DEV_FUND_GENESIS_ALLOCATION: u128 = 2_000_000 * NUSA_UNIT;
 pub const FOUNDER_GENESIS_ALLOCATION: u128 = 1_000_000 * NUSA_UNIT;
 pub const GENESIS_ALLOCATION_TOTAL: u128 =
-    DEV_FUND_GENESIS_ALLOCATION + FOUNDER_GENESIS_ALLOCATION;
-pub const PUBLIC_EMISSION_ALLOCATION: u128 = 16_000_000 * NUSA_UNIT;
+    DEV_FUND_GENESIS_ALLOCATION + FOUNDER_GENESIS_ALLOCATION + COMMUNITY_AIRDROP_ALLOCATION;
+pub const COMMUNITY_AIRDROP_ALLOCATION: u128 = 2_000_000 * NUSA_UNIT;
+pub const PUBLIC_EMISSION_ALLOCATION: u128 = 14_000_000 * NUSA_UNIT;
 /// Safe-default vesting for BOTH genesis buckets (recorded
 /// default, adjustable by Founder before genesis — changing it
 /// is a coordinated upgrade via `config_hash`): 6-month cliff
@@ -103,21 +105,21 @@ pub const VESTING_MONTH_SECS: i64 = 30 * 86_400;
 /// Zahran (22 Dec 2026): BFT validators are the ONLY emission
 /// path; the PoW miner is disabled fail-closed (see
 /// `consensus::miner`). Initial reward 5 ZRAX, halving every
-/// 1,600,000 blocks, canonical block time 12s (production
-/// floor in `consensus::p2p`). Era 0 emits 5 x 1.6M = 8M;
-/// the geometric series sums to exactly the 16M public
+/// 1,400,000 blocks, canonical block time 12s (production
+/// floor in `consensus::p2p`). Era 0 emits 5 x 1.4M = 7M;
+/// the geometric series sums to exactly the 14M public
 /// bucket, so the cap never truncates a scheduled reward:
-/// genesis 3M + scheduled emission 16M = MAX_SUPPLY 19M.
+/// genesis 5M + scheduled emission 14M = MAX_SUPPLY 19M.
 pub const INITIAL_BLOCK_REWARD: u128 = 5 * NUSA_UNIT;
-pub const HALVING_INTERVAL_BLOCKS: u64 = 1_600_000;
+pub const HALVING_INTERVAL_BLOCKS: u64 = 1_400_000;
 /// Canonical block time (seconds) for the emission schedule:
-/// one era = 1.6M x 12s = 222.2 days (~0.61 years).
+/// one era = 1.4M x 12s = 194.4 days (~0.53 years).
 pub const BLOCK_TIME_SECS: i64 = 12;
 /// Emission scheme identifier, bound into the consensus
 /// `config_hash`: a pre-batch-71 node (50 ZRAX / 190k era /
 /// PoW miner mint path) computes a different hash and is
 /// rejected at handshake, fail-closed.
-pub const EMISSION_SCHEME: &str = "bft-only-v1:reward-5-halving-1600000-blocktime-12s";
+pub const EMISSION_SCHEME: &str = "bft-only-v2:reward-5-halving-1400000-blocktime-12s-community-2m-public-14m";
 /// PoW mining mint path: permanently disabled by Founder
 /// decision (batch 71). Kept as a named constant so the
 /// config hash, supply summary and docs all state it
@@ -126,14 +128,14 @@ pub const POW_MINING_ENABLED: bool = false;
 /// Number of emission eras (0..=62). Era 62's ideal total is
 /// 1 base unit; after it the schedule pays exactly 0.
 pub const EMISSION_ERAS: u64 = 63;
-/// Last height that pays a (dust) reward: 63 x 1,600,000.
+/// Last height that pays a (dust) reward: 63 x 1,400,000.
 pub const LAST_EMISSION_HEIGHT: u64 = EMISSION_ERAS * HALVING_INTERVAL_BLOCKS;
 /// Final-block sweep (base units): per-era totals are
 /// `floor(era_ideal)` (see `block_reward_for_height`), which
-/// leaves 24 base units of the 16M bucket unscheduled; they
+/// leaves 26 base units of the 14M bucket unscheduled; they
 /// are paid on the final emission block so scheduled public
-/// emission totals EXACTLY 16,000,000 ZRAX, no more, no less.
-pub const FINAL_EMISSION_SWEEP_UNITS: u128 = 24;
+/// emission totals EXACTLY 14,000,000 ZRAX, no more, no less.
+pub const FINAL_EMISSION_SWEEP_UNITS: u128 = 26;
 pub const DEFLATION_THRESHOLD_SUPPLY: u128 = 9_500_000 * NUSA_UNIT;
 pub const BLOCK_REWARD_UBI_PCT: u128 = 2;
 pub const TX_FEE_UBI_PCT: u128 = 30;
@@ -212,7 +214,7 @@ pub const EVM_SCHEME: &str =
 /// silently. A legacy batch-73..77 EVM blob migrates to rows
 /// deterministically on the first EVM save under this format.
 pub const MODULE_STATE_FORMAT: &str =
-    "module-state-v2:evm-per-account-rows-receipts-row-legacy-blob-migrates-on-first-evm-save";
+    "module-state-v3:evm-per-account-rows-receipt-per-tx-rows-order-row-legacy-migrates-on-first-evm-save";
 /// Batch 76: stake delegation scheme, bound into `config_hash`.
 pub const DELEGATION_SCHEME: &str =
     "delegation-v1:pro-rata-reward-slash-unbonding-no-commission";
@@ -279,13 +281,13 @@ pub fn pct_of(amount: u128, pct: u128) -> u128 {
 }
 
 /// Deterministic halving schedule (batch 71, option A):
-/// 5 ZRAX for heights 1..=1,600,000, halving every
-/// 1,600,000 blocks, 0 at height 0 and after
+/// 5 ZRAX for heights 1..=1,400,000, halving every
+/// 1,400,000 blocks, 0 at height 0 and after
 /// `LAST_EMISSION_HEIGHT`.
 ///
 /// Exactness: a plain `INITIAL >> era` shift truncates from
 /// era 13 (5e12 base units is only divisible by 2^12) and
-/// would strand 22,400,000 base units of the 16M bucket.
+/// would strand base units of the 14M bucket.
 /// Instead each block pays the difference of floored
 /// cumulative era emission,
 /// `floor((t+1)*INITIAL/2^era) - floor(t*INITIAL/2^era)`
@@ -294,8 +296,8 @@ pub fn pct_of(amount: u128, pct: u128) -> u128 {
 ///   (5, 2.5, 1.25, ... ZRAX);
 /// - later eras pay floor/ceil of the ideal per-block
 ///   reward, differing by at most 1 base unit, and each era
-///   total is exactly `floor(1,600,000*INITIAL/2^era)`;
-/// - era totals sum to 16M ZRAX minus 24 base units, paid
+///   total is exactly `floor(1,400,000*INITIAL/2^era)`;
+/// - era totals sum to 14M ZRAX minus 26 base units, paid
 ///   as `FINAL_EMISSION_SWEEP_UNITS` on the last emission
 ///   block. Scheduled total == PUBLIC_EMISSION_ALLOCATION
 ///   exactly; the MAX_SUPPLY cap therefore never truncates
@@ -307,8 +309,8 @@ pub fn block_reward_for_height(height: u64) -> u128 {
     }
     let era = (height - 1) / HALVING_INTERVAL_BLOCKS;
     let t = ((height - 1) % HALVING_INTERVAL_BLOCKS) as u128;
-    // (t+1) <= 1.6M and INITIAL = 5e12, so the product is
-    // <= 8e18: no u128 overflow for any era.
+    // (t+1) <= 1.4M and INITIAL = 5e12, so the product is
+    // <= 7e18: no u128 overflow for any era.
     let cumulative = |blocks: u128| (blocks * INITIAL_BLOCK_REWARD) >> era;
     let mut reward = cumulative(t + 1) - cumulative(t);
     if height == LAST_EMISSION_HEIGHT {
@@ -333,7 +335,7 @@ pub fn public_emission_era_total(era: u64) -> u128 {
 }
 
 /// Total scheduled public emission (base units): exactly
-/// `PUBLIC_EMISSION_ALLOCATION` (16,000,000 ZRAX).
+/// `PUBLIC_EMISSION_ALLOCATION` (14,000,000 ZRAX).
 pub fn scheduled_public_emission_total() -> u128 {
     (0..EMISSION_ERAS).map(public_emission_era_total).sum()
 }
@@ -450,6 +452,7 @@ pub struct TokenomicsState {
     /// a fresh op nonce still cannot release twice).
     pub dev_fund_released: u128,
     pub founder_released: u128,
+    pub community_released: u128,
     pub vesting_release_ids: std::collections::BTreeSet<String>,
 }
 
@@ -466,6 +469,7 @@ impl Default for TokenomicsState {
             last_reward_height: 0,
             dev_fund_released: 0,
             founder_released: 0,
+            community_released: 0,
             vesting_release_ids: std::collections::BTreeSet::new(),
         }
     }
@@ -487,6 +491,7 @@ impl TokenomicsState {
             "last_reward_height": self.last_reward_height,
             "dev_fund_released": self.dev_fund_released.to_string(),
             "founder_released": self.founder_released.to_string(),
+            "community_released": self.community_released.to_string(),
             "vesting_release_ids": self.vesting_release_ids.iter().collect::<Vec<_>>(),
         })
     }
@@ -561,6 +566,7 @@ impl TokenomicsState {
             last_reward_height,
             dev_fund_released: parse_u128("dev_fund_released", 0)?,
             founder_released: parse_u128("founder_released", 0)?,
+            community_released: parse_u128("community_released", 0)?,
             vesting_release_ids,
         };
         // Fail closed on persisted supply state that already breaks
@@ -602,6 +608,7 @@ impl TokenomicsState {
         }
         if state.dev_fund_released > DEV_FUND_GENESIS_ALLOCATION
             || state.founder_released > FOUNDER_GENESIS_ALLOCATION
+            || state.community_released > COMMUNITY_AIRDROP_ALLOCATION
         {
             return Err(
                 "supply invariant violated: vesting released exceeds its genesis allocation"
@@ -5943,6 +5950,7 @@ impl WorldState {
         let (account, allocation) = match bucket {
             "dev" => (DEV_FUND_ACCOUNT, DEV_FUND_GENESIS_ALLOCATION),
             "founder" => (FOUNDER_VESTING_ACCOUNT, FOUNDER_GENESIS_ALLOCATION),
+            "community" => (COMMUNITY_AIRDROP_ACCOUNT, COMMUNITY_AIRDROP_ALLOCATION),
             other => return Err(format!("unknown vesting bucket {}", other)),
         };
         if amount == 0 {
@@ -5961,10 +5969,10 @@ impl WorldState {
         if tok.genesis_timestamp <= 0 {
             return Err("vesting genesis timestamp not set yet".to_string());
         }
-        let released = if bucket == "dev" {
-            tok.dev_fund_released
-        } else {
-            tok.founder_released
+        let released = match bucket {
+            "dev" => tok.dev_fund_released,
+            "founder" => tok.founder_released,
+            _ => tok.community_released,
         };
         let balance = self.try_get_balance(account).await?.unwrap_or(0);
         let (releasable, _locked, vested) = allocation_vesting(
@@ -5986,10 +5994,10 @@ impl WorldState {
         // block execution both sit in the ambient transaction /
         // op savepoint, so failure there is atomic regardless.
         let prev = tok.clone();
-        if bucket == "dev" {
-            tok.dev_fund_released = tok.dev_fund_released.saturating_add(amount);
-        } else {
-            tok.founder_released = tok.founder_released.saturating_add(amount);
+        match bucket {
+            "dev" => tok.dev_fund_released = tok.dev_fund_released.saturating_add(amount),
+            "founder" => tok.founder_released = tok.founder_released.saturating_add(amount),
+            _ => tok.community_released = tok.community_released.saturating_add(amount),
         }
         tok.vesting_release_ids.insert(release_id.to_string());
         self.save_tokenomics_state(&tok).await?;
@@ -6026,6 +6034,7 @@ impl WorldState {
             .try_get_balance(FOUNDER_VESTING_ACCOUNT)
             .await?
             .unwrap_or(0);
+        let community_bal = self.try_get_balance(COMMUNITY_AIRDROP_ACCOUNT).await?.unwrap_or(0);
         let ubi_pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
         let (dev_unlocked, dev_locked, dev_vested) = allocation_vesting(
             DEV_FUND_GENESIS_ALLOCATION,
@@ -6041,10 +6050,14 @@ impl WorldState {
             founder_bal,
             tok.founder_released,
         );
+        let (community_unlocked, community_locked, community_vested) = allocation_vesting(
+            COMMUNITY_AIRDROP_ALLOCATION, genesis_ts, now_ts, community_bal, tok.community_released,
+        );
         let total_supply = tok.total_minted.saturating_sub(tok.total_burned);
         let circulating_supply = total_supply
             .saturating_sub(dev_locked)
             .saturating_sub(founder_locked)
+            .saturating_sub(community_locked)
             .saturating_sub(ubi_pool_bal);
         let next_height = tip_height.saturating_add(1);
         let current_block_reward = capped_block_reward(next_height, tok.total_minted);
@@ -6074,6 +6087,12 @@ impl WorldState {
             "founder_released": tok.founder_released.to_string(),
             "founder_unlocked": founder_unlocked.to_string(),
             "founder_locked": founder_locked.to_string(),
+            "community_airdrop_allocation": COMMUNITY_AIRDROP_ALLOCATION.to_string(),
+            "community_airdrop_balance": community_bal.to_string(),
+            "community_airdrop_vested": community_vested.to_string(),
+            "community_airdrop_released": tok.community_released.to_string(),
+            "community_airdrop_unlocked": community_unlocked.to_string(),
+            "community_airdrop_locked": community_locked.to_string(),
             "genesis_allocation_total": GENESIS_ALLOCATION_TOTAL.to_string(),
             "public_emission_allocation": PUBLIC_EMISSION_ALLOCATION.to_string(),
             "vesting_cliff_months": VESTING_CLIFF_MONTHS,
@@ -13043,18 +13062,18 @@ mod phase6_state_tests {
         assert_eq!(MAX_SUPPLY, 19_000_000 * NUSA_UNIT);
 
         // Batch 71 halving schedule (option A): 5 ZRAX era 0,
-        // halving every 1,600,000 blocks: 5 -> 2.5 -> 1.25.
+        // halving every 1,400,000 blocks: 5 -> 2.5 -> 1.25.
         assert_eq!(INITIAL_BLOCK_REWARD, 5 * NUSA_UNIT);
-        assert_eq!(HALVING_INTERVAL_BLOCKS, 1_600_000);
+        assert_eq!(HALVING_INTERVAL_BLOCKS, 1_400_000);
         assert_eq!(BLOCK_TIME_SECS, 12);
         assert!(!POW_MINING_ENABLED);
         assert_eq!(block_reward_for_height(0), 0);
         assert_eq!(block_reward_for_height(1), 5 * NUSA_UNIT);
-        assert_eq!(block_reward_for_height(1_600_000), 5 * NUSA_UNIT);
+        assert_eq!(block_reward_for_height(1_400_000), 5 * NUSA_UNIT);
         assert_eq!(block_reward_for_height(1_600_001), 25 * NUSA_UNIT / 10);
-        assert_eq!(block_reward_for_height(3_200_000), 25 * NUSA_UNIT / 10);
-        assert_eq!(block_reward_for_height(3_200_001), 125 * NUSA_UNIT / 100);
-        assert_eq!(block_reward_for_height(4_800_001), 625 * NUSA_UNIT / 1000);
+        assert_eq!(block_reward_for_height(2_800_000), 25 * NUSA_UNIT / 10);
+        assert_eq!(block_reward_for_height(2_800_001), 125 * NUSA_UNIT / 100);
+        assert_eq!(block_reward_for_height(4_200_001), 625 * NUSA_UNIT / 1000);
         // Era 13 ideal is 610,351,562.5 base units/block: the
         // floored-cumulative schedule alternates floor/ceil by
         // 1 unit and the era total is exact (no shift dust).
@@ -13065,9 +13084,9 @@ mod phase6_state_tests {
             .map(block_reward_for_height)
             .sum();
         assert_eq!(era13_sum, public_emission_era_total(13));
-        // Final era is clean: last block pays the 24-unit sweep,
+        // Final era is clean: last block pays the 26-unit sweep,
         // the next height pays 0 forever.
-        assert_eq!(LAST_EMISSION_HEIGHT, 100_800_000);
+        assert_eq!(LAST_EMISSION_HEIGHT, 88_200_000);
         assert_eq!(
             block_reward_for_height(LAST_EMISSION_HEIGHT),
             FINAL_EMISSION_SWEEP_UNITS
@@ -13076,31 +13095,32 @@ mod phase6_state_tests {
         assert_eq!(block_reward_for_height(u64::MAX), 0);
 
         // Batch 66 locked allocation + batch 71 retune: cap
-        // 19M = dev 2M + Founder 1M + public emission 16M.
-        // Era 0 emits 5 x 1.6M = 8M; geometric total is
-        // exactly 16M, so the cap never truncates a scheduled
-        // reward. 98/2 split of 16M = 15.68M / 320k UBI
+        // 19M = dev 2M + Founder 1M + public emission 14M.
+        // Era 0 emits 5 x 1.4M = 7M; geometric total is
+        // exactly 14M, so the cap never truncates a scheduled
+        // reward. 98/2 split of 14M = 13.72M / 280k UBI
         // (nominal; per-block 2% floor leaves dust-era UBI
         // shares in the validator share, sum always = reward).
         assert_eq!(DEV_FUND_GENESIS_ALLOCATION, 2_000_000 * NUSA_UNIT);
         assert_eq!(FOUNDER_GENESIS_ALLOCATION, 1_000_000 * NUSA_UNIT);
-        assert_eq!(GENESIS_ALLOCATION_TOTAL, 3_000_000 * NUSA_UNIT);
-        assert_eq!(PUBLIC_EMISSION_ALLOCATION, 16_000_000 * NUSA_UNIT);
+        assert_eq!(COMMUNITY_AIRDROP_ALLOCATION, 2_000_000 * NUSA_UNIT);
+        assert_eq!(GENESIS_ALLOCATION_TOTAL, 5_000_000 * NUSA_UNIT);
+        assert_eq!(PUBLIC_EMISSION_ALLOCATION, 14_000_000 * NUSA_UNIT);
         assert_eq!(
             GENESIS_ALLOCATION_TOTAL + PUBLIC_EMISSION_ALLOCATION,
             MAX_SUPPLY
         );
         let mineable = MAX_SUPPLY - GENESIS_ALLOCATION_TOTAL;
         assert_eq!(mineable, PUBLIC_EMISSION_ALLOCATION);
-        assert_eq!(mineable * 98 / 100, 15_680_000 * NUSA_UNIT);
-        assert_eq!(mineable * 2 / 100, 320_000 * NUSA_UNIT);
-        // Exact scheduled total: era totals sum to the 16M
+        assert_eq!(mineable * 98 / 100, 13_720_000 * NUSA_UNIT);
+        assert_eq!(mineable * 2 / 100, 280_000 * NUSA_UNIT);
+        // Exact scheduled total: era totals sum to the 14M
         // public bucket to the base unit, and walking the
         // eras from genesis minted never hits the cap early
         // (no sudden truncation); it lands exactly on
         // MAX_SUPPLY after the final era.
-        assert_eq!(public_emission_era_total(0), 8_000_000 * NUSA_UNIT);
-        assert_eq!(public_emission_era_total(1), 4_000_000 * NUSA_UNIT);
+        assert_eq!(public_emission_era_total(0), 7_000_000 * NUSA_UNIT);
+        assert_eq!(public_emission_era_total(1), 3_500_000 * NUSA_UNIT);
         assert_eq!(public_emission_era_total(EMISSION_ERAS), 0);
         assert_eq!(
             scheduled_public_emission_total(),
@@ -13580,6 +13600,7 @@ mod gate4_supply_tests {
         let state = WorldState::new_in_memory();
         state.create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION).await;
         state.create_account(FOUNDER_VESTING_ACCOUNT.to_string(), FOUNDER_GENESIS_ALLOCATION).await;
+        state.create_account(COMMUNITY_AIRDROP_ACCOUNT.to_string(), COMMUNITY_AIRDROP_ALLOCATION).await;
         state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
         // Genesis up to exactly the 50% deflation threshold.
         let genesis = DEFLATION_THRESHOLD_SUPPLY - GENESIS_ALLOCATION_TOTAL;
@@ -13624,6 +13645,7 @@ mod gate4_supply_tests {
         let state = WorldState::new_in_memory();
         state.create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION).await;
         state.create_account(FOUNDER_VESTING_ACCOUNT.to_string(), FOUNDER_GENESIS_ALLOCATION).await;
+        state.create_account(COMMUNITY_AIRDROP_ACCOUNT.to_string(), COMMUNITY_AIRDROP_ALLOCATION).await;
         let g = 1_700_000_000i64;
         let mut tok = state.load_tokenomics_state().await.unwrap();
         assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL);
@@ -13671,8 +13693,14 @@ mod gate4_supply_tests {
             .release_vested_allocation("founder", "r-5", "nusa1founder", FOUNDER_GENESIS_ALLOCATION, g + 30 * VESTING_MONTH_SECS)
             .await
             .unwrap();
+        // Batch 79 community airdrop bucket: cliff applies,
+        // month-30 full release is a transfer, not a mint.
+        assert!(state.release_vested_allocation("community", "r-c0", "nusa1payee", 1, g + 6 * VESTING_MONTH_SECS).await.is_err());
+        state.release_vested_allocation("community", "r-c1", "nusa1payee", COMMUNITY_AIRDROP_ALLOCATION, g + 30 * VESTING_MONTH_SECS).await.unwrap();
         let tok = state.load_tokenomics_state().await.unwrap();
         assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL);
+        assert_eq!(tok.community_released, COMMUNITY_AIRDROP_ALLOCATION);
+        assert_eq!(state.get_balance(COMMUNITY_AIRDROP_ACCOUNT).await, Some(0));
         assert_eq!(tok.dev_fund_released, DEV_FUND_GENESIS_ALLOCATION);
         assert_eq!(tok.founder_released, FOUNDER_GENESIS_ALLOCATION);
         assert_eq!(state.get_balance(DEV_FUND_ACCOUNT).await, Some(0));

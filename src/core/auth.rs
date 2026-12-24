@@ -1115,6 +1115,7 @@ pub fn resolve_vesting_multisig(
     let (signers_key, threshold_key) = match bucket {
         "dev" => ("NUSA_DEV_FUND_MULTISIG_SIGNERS", "NUSA_DEV_FUND_MULTISIG_THRESHOLD"),
         "founder" => ("NUSA_FOUNDER_MULTISIG_SIGNERS", "NUSA_FOUNDER_MULTISIG_THRESHOLD"),
+        "community" => ("NUSA_COMMUNITY_MULTISIG_SIGNERS", "NUSA_COMMUNITY_MULTISIG_THRESHOLD"),
         other => return Err(format!("unknown vesting bucket {}", other)),
     };
     let signers = parse_address_list(get(signers_key).as_deref());
@@ -1143,7 +1144,7 @@ pub fn validate_vesting_multisig_config(
     get: &dyn Fn(&str) -> Option<String>,
     production: bool,
 ) -> Result<(), String> {
-    for bucket in ["dev", "founder"] {
+    for bucket in ["dev", "founder", "community"] {
         let cfg = resolve_vesting_multisig(bucket, get, production)?;
         for signer in &cfg.signers {
             if NusaTxV1::address_to_bytes(signer).is_err() {
@@ -1168,10 +1169,10 @@ pub fn validate_vesting_multisig_config(
                     bucket,
                     cfg.signers.len(),
                     cfg.threshold,
-                    if bucket == "dev" {
-                        "NUSA_DEV_FUND_MULTISIG_SIGNERS"
-                    } else {
-                        "NUSA_FOUNDER_MULTISIG_SIGNERS"
+                    match bucket {
+                        "dev" => "NUSA_DEV_FUND_MULTISIG_SIGNERS",
+                        "founder" => "NUSA_FOUNDER_MULTISIG_SIGNERS",
+                        _ => "NUSA_COMMUNITY_MULTISIG_SIGNERS",
                     }
                 ));
             }
@@ -2022,6 +2023,7 @@ mod tests {
         let get = |k: &str| match k {
             "NUSA_DEV_FUND_MULTISIG_SIGNERS" => Some(signers.join(",")),
             "NUSA_FOUNDER_MULTISIG_SIGNERS" => Some(signers.join(",")),
+            "NUSA_COMMUNITY_MULTISIG_SIGNERS" => Some(signers.join(",")),
             "NUSA_FOUNDER_ADDRESS" => Some(founder.clone()),
             _ => None,
         };

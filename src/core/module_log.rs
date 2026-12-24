@@ -1934,8 +1934,8 @@ pub async fn execute_vesting_op(
         );
     }
     let bucket = match field("bucket") {
-        Some(v) if v == "dev" || v == "founder" => v,
-        _ => return err("bucket must be \"dev\" or \"founder\"".to_string()),
+        Some(v) if v == "dev" || v == "founder" || v == "community" => v,
+        _ => return err("bucket must be \"dev\", \"founder\" or \"community\"".to_string()),
     };
     let release_id = match field("release_id") {
         Some(v) => v,

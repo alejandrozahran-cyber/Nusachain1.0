@@ -49,7 +49,7 @@ import acceptance_phase4 as h
 
 ROOT = h.ROOT
 ZRAX = 1_000_000_000_000
-SENDER_POOL = 200
+SENDER_POOL = int(os.environ.get("TPS_SENDER_POOL", "200"))  # batch 79: raise to measure >200/block
 
 
 def pct(values, q):

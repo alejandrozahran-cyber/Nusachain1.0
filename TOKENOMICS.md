@@ -1,6 +1,6 @@
 # 💰 ZRAX CHAIN - TOKENOMICS
 
-> **Status note (22 Dec 2026, batch 66):** Allocation is **LOCKED by Founder Zahran**: cap **19,000,000 ZRAX** = dev fund **2,000,000** + Founder **1,000,000** + public emission **16,000,000**, enforced in code (`MAX_SUPPLY`, gate-4 `total_minted <= MAX_SUPPLY` on every native mint path: genesis buckets, BFT validator block reward — the ONLY production emission path — and the dev-only faucet, forced off in production/mainnet/testnet). Genesis buckets sit in `system:dev-fund` / `system:founder-vesting`, counted in `total_minted` from genesis, and vest with a **6-month cliff + 24 monthly releases** (fully vested month 30); releases happen only via multisig co-signed `POST /vesting/release` module ops. **No personal address is hardcoded**: signer sets/thresholds/Founder payout address come from env (`NUSA_DEV_FUND_MULTISIG_SIGNERS`, `NUSA_DEV_FUND_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_MULTISIG_SIGNERS`, `NUSA_FOUNDER_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_ADDRESS`; 3-of-5 recommended, production threshold floor 2) and production boot **fails closed** until configured; Founder releases can only pay `NUSA_FOUNDER_ADDRESS`. Extra `GENESIS_ALLOCATIONS` are refused in production (no fourth bucket). UBI provider remains pending Founder decision (operator verification required by default, batch 23). **Batch 71 (22 Dec 2026): PoW miner DISABLED fail-closed by Founder decision — BFT validators only; `MINING_MODE`/`MINING_POOL_ENABLED` refuse startup in every environment. Emission retuned (option A): reward 5 ZRAX, halving every 1,600,000 blocks, canonical block time 12s (production floor 12s). Era 0 emits 8,000,000; the geometric schedule totals EXACTLY 16,000,000 (base-unit exact, see Block Rewards), so the cap never truncates a scheduled reward; meaningful emission is ~99.2% done after era 6 (~4.3 years @12s), with a dust tail to height 100,800,000.** **Batch 72: UBI is a dynamic equal daily split (cap 5, floor 0.01, operator-verified claimants; scheme bound into config hash). Min validator stake default 1,000 ZRAX recorded (production floor, batch 22). EVM compatibility is the direction (batch 72 stage-1 core, not yet wired; WASM keeps running).** See `README.md` for current state.
+> **Status note (22 Dec 2026, batch 66):** Allocation is **LOCKED by Founder Zahran**: cap **19,000,000 ZRAX** = dev fund **2,000,000** + Founder **1,000,000** + community airdrop **2,000,000** + public emission **14,000,000**, enforced in code (`MAX_SUPPLY`, gate-4 `total_minted <= MAX_SUPPLY` on every native mint path: genesis buckets, BFT validator block reward — the ONLY production emission path — and the dev-only faucet, forced off in production/mainnet/testnet). Genesis buckets sit in `system:dev-fund` / `system:founder-vesting`, counted in `total_minted` from genesis, and vest with a **6-month cliff + 24 monthly releases** (fully vested month 30); releases happen only via multisig co-signed `POST /vesting/release` module ops. **No personal address is hardcoded**: signer sets/thresholds/Founder payout address come from env (`NUSA_DEV_FUND_MULTISIG_SIGNERS`, `NUSA_DEV_FUND_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_MULTISIG_SIGNERS`, `NUSA_FOUNDER_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_ADDRESS`; 3-of-5 recommended, production threshold floor 2) and production boot **fails closed** until configured; Founder releases can only pay `NUSA_FOUNDER_ADDRESS`. Extra `GENESIS_ALLOCATIONS` are refused in production (no fourth bucket). UBI provider remains pending Founder decision (operator verification required by default, batch 23). **Batch 71 (22 Dec 2026): PoW miner DISABLED fail-closed by Founder decision — BFT validators only; `MINING_MODE`/`MINING_POOL_ENABLED` refuse startup in every environment. Emission retuned (option A): reward 5 ZRAX, halving every 1,400,000 blocks, canonical block time 12s (production floor 12s). Era 0 emits 7,000,000; the geometric schedule totals EXACTLY 14,000,000 (base-unit exact, see Block Rewards), so the cap never truncates a scheduled reward; meaningful emission is ~99.2% done after era 6 (~4.3 years @12s), with a dust tail to height 88,200,000.** **Batch 72: UBI is a dynamic equal daily split (cap 5, floor 0.01, operator-verified claimants; scheme bound into config hash). Min validator stake default 1,000 ZRAX recorded (production floor, batch 22). EVM compatibility is the direction (batch 72 stage-1 core, not yet wired; WASM keeps running).** See `README.md` for current state.
 
 ## 📊 Token Supply Overview
 
@@ -8,9 +8,10 @@
 - **Total Max Supply:** 19,000,000 ZRAX
 - **Genesis — Development Fund:** 2,000,000 ZRAX (10.53%, multisig + vesting)
 - **Genesis — Founder:** 1,000,000 ZRAX (5.26%, multisig + vesting)
-- **Public Emission (block rewards):** 16,000,000 ZRAX (84.21%)
-  - **Direct Producer Rewards:** 15,680,000 ZRAX (98%)
-  - **UBI Pool Funding:** ~320,000 ZRAX (2% of block rewards over the whole emission; per-block floor leaves dust-era fractions in the validator share)
+- **Genesis — Community Airdrop:** 2,000,000 ZRAX (10.53%, multisig + vesting)
+- **Public Emission (block rewards):** 14,000,000 ZRAX (73.68%)
+  - **Direct Producer Rewards:** 13,720,000 ZRAX (98%)
+  - **UBI Pool Funding:** ~280,000 ZRAX (2% of block rewards over the whole emission; per-block floor leaves dust-era fractions in the validator share)
 
 ### Sustainable UBI Model
 - **No UBI Pre-allocation:** 0 ZRAX (funded dynamically!)
@@ -27,7 +28,7 @@
 
 | Allocation | Amount | Percentage | Notes |
 |------------|--------|------------|-------|
-| **Producer Rewards (Direct)** | ~15,680,000 ZRAX | 82.5% | BFT proposer only (PoW miner disabled, batch 71) |
+| **Producer Rewards (Direct)** | ~13,720,000 ZRAX | 72.2% | BFT proposer only (PoW miner disabled, batch 71) |
 | **UBI Pool (reward share)** | ~320,000 ZRAX | 1.7% | 2% of block rewards, accumulated over time |
 | **Development Fund** | 2,000,000 ZRAX | 10.5% | Genesis, multisig + vesting |
 | **Founder** | 1,000,000 ZRAX | 5.3% | Genesis, multisig + vesting |
@@ -63,7 +64,7 @@ phase and a self-balancing equilibrium. **That arithmetic was
 wrong** (it held era-0 income flat for 5 years and called a
 46,300 ZRAX/day deficit "balanced by governance"). The honest
 numbers, from the code constants (batch 71: 5 ZRAX/block era 0,
-halving every 1,600,000 blocks, 12s block time = 7,200
+halving every 1,400,000 blocks, 12s block time = 7,200
 blocks/day, 2% to `system:ubi-pool`, claim 5 ZRAX/day):
 
 **Reward-share income per era** (the only UBI income that is
@@ -72,16 +73,16 @@ usage that does not exist yet):
 
 | Era | Reward | UBI share/day @12s (7,200 blk/day) | People/day it covers @5 ZRAX |
 |-----|--------|--------------------------------------|------------------------------|
-| 0 (1–1,600,000) | 5 | 720 | 144 |
+| 0 (1–1,400,000) | 5 | 720 | 144 |
 | 1 | 2.5 | 360 | 72 |
 | 2 | 1.25 | 180 | 36 |
 | 3 | 0.625 | 90 | 18 |
 
 **Lifetime bound:** total reward-share funding over the entire
-emission is ~2% of the 16,000,000 public emission = **~320,000
-ZRAX = ~64,000 person-days at 5 ZRAX/day** (e.g. 100 people for
-640 days, 1,000 people for 64 days), before any fee income.
-Reward-share income halves every era (~222 days) and is dust
+emission is ~2% of the 14,000,000 public emission = **~280,000
+ZRAX = ~56,000 person-days at 5 ZRAX/day** (e.g. 100 people for
+560 days, 1,000 people for 56 days), before any fee income.
+Reward-share income halves every era (~194 days) and is dust
 after era ~13; only the 30% tx-fee share and 1%
 deploy-fee share remain, and both are transfers from users, not
 new supply.
@@ -150,7 +151,7 @@ curl http://127.0.0.1:8545/supply   # dev_fund_* / founder_* fields
 
 ---
 
-## 🏭 Block Rewards / Public Emission (84.21% = 16M ZRAX)
+## 🏭 Block Rewards / Public Emission (73.68% = 14M ZRAX)
 
 ### Block Rewards (batch 71, option A — Founder-locked)
 - **Producer:** BFT validator proposer ONLY. The PoW miner is
@@ -162,23 +163,23 @@ curl http://127.0.0.1:8545/supply   # dev_fund_* / founder_* fields
   documented history, unreachable for minting.
 - **Initial Reward:** 5 ZRAX per block, split 98% BFT
   proposer (4.9) / 2% `system:ubi-pool` (0.1)
-- **Halving era:** every **1,600,000 blocks** (heights
-  1–1,600,000 pay 5; 1,600,001 pays 2.5; canonical
+- **Halving era:** every **1,400,000 blocks** (heights
+  1–1,400,000 pay 5; 1,400,001 pays 2.5; canonical
   `block_reward_for_height`)
 - **Block time:** canonical **12s** (`NUSA_MIN_BLOCK_TIME_SECS`
   default 12, production floor 12 — env cannot lower it in
-  production; config-hash bound). One era = 222.2 days
-  (~0.61 years); era-0 emission 36,000 ZRAX/day max.
-- **Exact total:** era 0 emits 5 × 1.6M = 8,000,000 and the
-  geometric series sums to exactly 16,000,000. In base units
-  a plain shift would strand 22,400,000 units from era 13,
+  production; config-hash bound). One era = 194.4 days
+  (~0.53 years); era-0 emission 36,000 ZRAX/day max.
+- **Exact total:** era 0 emits 5 × 1.4M = 7,000,000 and the
+  geometric series sums to exactly 14,000,000. In base units
+  a plain shift would strand units from era 13,
   so each block pays the difference of floored cumulative
   era emission (constant reward eras 0–12; ±1 base unit
   after), era totals are `floor(ideal)`, and the remaining
-  24 base units are paid on the final emission block
-  (height 100,800,000). Scheduled total ==
+  26 base units are paid on the final emission block
+  (height 88,200,000). Scheduled total ==
   `PUBLIC_EMISSION_ALLOCATION` to the base unit; with the
-  3,000,000 genesis buckets, `total_minted` lands exactly on
+  5,000,000 genesis buckets, `total_minted` lands exactly on
   the 19,000,000 cap and the cap never truncates a scheduled
   reward. Emission scheme + splits + `pow_mining_enabled=false`
   are bound into the consensus `config_hash`, so pre-batch-71
@@ -186,22 +187,22 @@ curl http://127.0.0.1:8545/supply   # dev_fund_* / founder_* fields
 
 | Block Range | Reward | Era Emission | Cumulative Block Rewards |
 |-------------|--------|--------------|--------------------------|
-| 1 – 1,600,000 | 5 ZRAX | 8,000,000 | 8,000,000 |
-| 1,600,001 – 3,200,000 | 2.5 ZRAX | 4,000,000 | 12,000,000 |
-| 3,200,001 – 4,800,000 | 1.25 ZRAX | 2,000,000 | 14,000,000 |
-| 4,800,001 – 6,400,000 | 0.625 ZRAX | 1,000,000 | 15,000,000 |
-| 6,400,001 – 8,000,000 | 0.3125 ZRAX | 500,000 | 15,500,000 |
-| 8,000,001 – 9,600,000 | 0.15625 ZRAX | 250,000 | 15,750,000 |
-| 9,600,001 – 11,200,000 | 0.078125 ZRAX | 125,000 | 15,875,000 (99.2%) |
-| eras 7–62 (dust tail) | halving | 125,000 total | **16,000,000 = public emission** |
-| 100,800,001 + | 0 (schedule complete) | 0 | 16,000,000 |
+| 1 – 1,400,000 | 5 ZRAX | 7,000,000 | 7,000,000 |
+| 1,400,001 – 2,800,000 | 2.5 ZRAX | 3,500,000 | 10,500,000 |
+| 2,800,001 – 4,200,000 | 1.25 ZRAX | 1,750,000 | 12,250,000 |
+| 4,200,001 – 5,600,000 | 0.625 ZRAX | 875,000 | 13,125,000 |
+| 5,600,001 – 7,000,000 | 0.3125 ZRAX | 437,500 | 13,562,500 |
+| 7,000,001 – 8,400,000 | 0.15625 ZRAX | 218,750 | 13,781,250 |
+| 8,400,001 – 9,800,000 | 0.078125 ZRAX | 109,375 | 13,890,625 (99.2%) |
+| eras 7–62 (dust tail) | halving | 109,375 total | **14,000,000 = public emission** |
+| 88,200,001 + | 0 (schedule complete) | 0 | 14,000,000 |
 
 ### Producer Share Example (arithmetic only)
 **Scenario:** you produce 1% of blocks in era 0 at 12s —
 72 blocks/day × 4.9 ZRAX net (after 2% UBI share) ≈
-**353 ZRAX/day** (~10,600/month), halving every ~222 days.
+**353 ZRAX/day** (~10,600/month), halving every ~194 days.
 Total earnings over the whole emission are bounded by the
-same ~15,680,000 ZRAX producer share. ZRAX has no market,
+same ~13,720,000 ZRAX producer share. ZRAX has no market,
 price, or listing — any fiat figure would be invented, so
 none is quoted.
 
@@ -235,7 +236,7 @@ decreases). No buyback-and-burn or dApp burn program exists.
 
 ## 📈 Long-Term Sustainability
 
-### After Emission Ends (99.2% by era 6, ~4.3 years @12s; dust tail to height 100,800,000)
+### After Emission Ends (99.2% by era 6, ~4.3 years @12s; dust tail to height 88,200,000)
 - **Producer Rewards:** transaction fees only (20% share after
   the 50%-minted threshold; 30% UBI pool, 50% burn)
 - **Fee Structure:** fixed split above. There is **no dynamic /
@@ -255,11 +256,11 @@ decreases). No buyback-and-burn or dApp burn program exists.
 
 | Aspect | Zarax | Bitcoin | Ethereum | Solana |
 |--------|-----------|---------|----------|--------|
-| **Pre-mine** | 15.8% (dev 2M + Founder 1M, vesting+multisig) | 0% | ~72% | ~48% |
-| **Initial Distribution** | BFT block rewards (84.2%, no PoW mining) | Mining (100%) | Presale | Presale |
+| **Pre-mine** | 26.3% (dev 2M + Founder 1M + community airdrop 2M, vesting+multisig) | 0% | ~72% | ~48% |
+| **Initial Distribution** | BFT block rewards (73.7%, no PoW mining) | Mining (100%) | Presale | Presale |
 | **Max Supply** | 19M fixed hard cap (decided 21 Dec 2026, enforced on all native mint paths) | 21M fixed | Unlimited | Inflationary |
-| **Halving** | Every 1.6M blocks @12s | Every 210K blocks | None | None |
-| **Fair Launch (design intent, not live)** | 84.2% public emission by design; no launch has happened | ✅ 100% mineable | ❌ Presale | ❌ Presale |
+| **Halving** | Every 1.4M blocks @12s | Every 210K blocks | None | None |
+| **Fair Launch (design intent, not live)** | 73.7% public emission by design; no launch has happened | ✅ 100% mineable | ❌ Presale | ❌ Presale |
 
 **Zarax = More fair than ETH/SOL, more reasonable than BTC (0% pre-mine is hard for solo dev)**
 

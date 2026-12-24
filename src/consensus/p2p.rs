@@ -118,7 +118,7 @@ pub const MAX_SNAPSHOT_CHUNKS: usize = 64;
 pub const FAST_SYNC_LAG_THRESHOLD: u64 = 50;
 /// Batch 71: canonical block time LOCKED by Founder Zahran
 /// at 12s with the option-A emission retune (5 ZRAX reward,
-/// halving every 1,600,000 blocks; era = 222.2 days). Bounds
+/// halving every 1,400,000 blocks; era = 222.2 days). Bounds
 /// emission to <= 7,200 blocks/day (<= 36,000 ZRAX/day in
 /// era 0) while keeping per-block capacity (2,500 txs) far
 /// above the measured ~149 finalized TPS.
@@ -723,10 +723,11 @@ impl ConsensusConfig {
         // handshake instead of diverging. Resolved via the exact
         // auth resolvers execution uses (production floors in).
         material.push_str(&format!(
-            "allocation_cap={} dev={} founder={} public_emission={} vesting_cliff_months={} vesting_release_months={}\n",
+            "allocation_cap={} dev={} founder={} community={} public_emission={} vesting_cliff_months={} vesting_release_months={}\n",
             crate::core::state::MAX_SUPPLY,
             crate::core::state::DEV_FUND_GENESIS_ALLOCATION,
             crate::core::state::FOUNDER_GENESIS_ALLOCATION,
+            crate::core::state::COMMUNITY_AIRDROP_ALLOCATION,
             crate::core::state::PUBLIC_EMISSION_ALLOCATION,
             crate::core::state::VESTING_CLIFF_MONTHS,
             crate::core::state::VESTING_RELEASE_MONTHS,
@@ -776,7 +777,7 @@ impl ConsensusConfig {
             "delegation_scheme={}\n",
             crate::core::state::DELEGATION_SCHEME
         ));
-        for bucket in ["dev", "founder"] {
+        for bucket in ["dev", "founder", "community"] {
             let cfg = crate::core::auth::resolve_vesting_multisig(bucket, get, production)
                 .unwrap_or(crate::core::auth::VestingMultisigConfig {
                     signers: Vec::new(),
