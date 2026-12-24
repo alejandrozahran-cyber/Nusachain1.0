@@ -1,8 +1,9 @@
-//! Batch 73 — EVM replicated-state bridge.
+//! Batch 73 — EVM replicated-state bridge; batch 78 rows.
 //!
-//! Contract accounts (nonce/code/storage) and EVM receipts
-//! (status/gas/contract address/logs) persist in `module_state`
-//! under [`EVM_STATE_KEY`], so they are bound into
+//! Contract accounts (nonce/code/storage) persist as
+//! per-account `module_state` rows and EVM receipts
+//! (status/gas/contract address/logs) in one receipts row, so
+//! they are bound into
 //! `module_state_hash` and the Merkle state root, snapshot /
 //! restore with the rest of replicated state, and converge on
 //! every validator that executes the same ordered tx log.
@@ -21,16 +22,16 @@
 //! fails exactly like a native transfer failure today.
 //!
 //! Known limits, stated plainly:
-//! - Batch 74: accounts are parsed per-account on demand and
-//!   saving mutates only changed entries of the stored JSON
-//!   (format/root unchanged; see `EvmStateData`). The generic
-//!   module-state layer still clones/canonicalises the whole
-//!   value per save, and call frames snapshot-clone the
-//!   (now touched-accounts-only) world. Per-account
-//!   module-state rows would remove the remaining O(state)
-//!   terms but change the Merkle leaf set/root format — a
-//!   coordinated-upgrade decision for the Founder, not taken
-//!   unilaterally.
+//! - Batch 78: accounts load/save as per-account rows, so an
+//!   EVM tx touches O(touched accounts) module-state leaves,
+//!   not the whole EVM state. Receipts still share one row
+//!   (pruned to [`MAX_EVM_RECEIPTS`]), so recording a receipt
+//!   rewrites that row; call frames snapshot-clone the
+//!   touched-accounts-only world. A legacy batch-73..77 blob
+//!   under [`EVM_STATE_KEY`] migrates to rows on the first EVM
+//!   save; the format is bound into `MODULE_STATE_FORMAT` /
+//!   the consensus config hash, so pre-78 nodes fail the
+//!   handshake instead of diverging on the new leaf set.
 //! - COINBASE returns the zero address (proposer identity is
 //!   not threaded through the executor); PREVRANDAO is the
 //!   previous block hash. Both are deterministic across
@@ -53,6 +54,17 @@ use crate::vm::evm::{
 };
 
 pub const MAX_EVM_RECEIPTS: usize = 10_000;
+/// Batch 78 row keys. Account rows are
+/// `evm-account-v2:0x<40 hex>`; receipts share one row; the
+/// marker row distinguishes row format from a legacy blob
+/// (and from a fresh state, which is row format from birth).
+pub const EVM_ACCOUNT_ROW_PREFIX: &str = "evm-account-v2:";
+pub const EVM_RECEIPTS_KEY: &str = "evm-receipts-v2";
+pub const EVM_FORMAT_MARKER_KEY: &str = "evm-state-format-v2";
+
+pub fn evm_account_row_key(addr: &[u8; 20]) -> String {
+    format!("{EVM_ACCOUNT_ROW_PREFIX}{}", hex_addr(addr))
+}
 const MAX_ACCOUNT_LOADS: usize = 4_096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,29 +97,26 @@ fn parse_addr(s: &str) -> Result<[u8; 20], String> {
         .map_err(|_| format!("evm state: bad address length {s}"))
 }
 
-/// Replicated EVM state, lazily parsed (batch 74).
+/// Replicated EVM state (batch 78 per-account rows).
 ///
-/// The stored format is unchanged from batch 73 (one JSON
-/// value under `EVM_STATE_KEY`, version 1, accounts sorted by
-/// address, receipts in record order), so the Merkle leaf —
-/// and therefore the state root for the same logical state —
-/// is byte-identical to the whole-JSON path. What changed is
-/// the work per transaction: accounts are parsed on demand
-/// (only the ones execution touches), receipts are not parsed
-/// at all on the execution path, and saving mutates the
-/// loaded JSON value in place for changed accounts plus the
-/// new receipt instead of re-serialising every account's
-/// code/storage and every receipt. Remaining O(state) costs
-/// are the generic module-state layer's (value clone on load,
-/// canonicalisation of the dirty Merkle leaf, KV flush);
-/// eliminating those needs per-account module-state rows,
-/// which changes the leaf set and therefore the root format
-/// — a coordinated-upgrade decision, not taken here.
+/// Row format: one module-state row per contract account
+/// (`evm-account-v2:0x…`), one receipts row, one format
+/// marker. Accounts load on demand (only the ones execution
+/// touches, via `ensure_account`), receipts load only for
+/// receipt/log queries or when a new receipt is recorded,
+/// and saving writes only changed account rows (deleting
+/// pruned ones) plus the receipts row. A legacy batch-73..77
+/// blob under `EVM_STATE_KEY` loads read-only in legacy mode
+/// and migrates to rows on the first save, deterministically
+/// on every validator executing the same tx.
 #[derive(Debug, Clone, Default)]
 pub struct EvmStateData {
-    /// Original stored JSON; `None` for a fresh state that
-    /// has never been saved.
+    /// Legacy blob JSON in legacy mode; `None` in row mode.
     source: Option<Value>,
+    /// True when accounts live in per-account rows (fresh
+    /// state or migrated); false for a legacy blob not yet
+    /// migrated by an EVM save.
+    row_backed: bool,
     /// Address -> index into the source accounts array.
     account_index: BTreeMap<[u8; 20], usize>,
     /// Parsed account cache. `None` = known absent/pruned.
@@ -329,17 +338,103 @@ impl EvmStateData {
     }
 
     /// Set the logical account value (`None` prunes it),
-    /// marking it changed only if it actually differs.
+    /// marking it changed only if it actually differs. In row
+    /// mode an uncached account (e.g. a freshly created
+    /// contract) is conservatively marked changed.
     pub fn set_account(
         &mut self,
         addr: [u8; 20],
         value: Option<EvmAccount>,
     ) -> Result<(), String> {
-        if self.account(&addr)? != value {
+        let differs = if self.row_backed && !self.accounts.contains_key(&addr) {
+            value.is_some()
+        } else {
+            self.account(&addr)? != value
+        };
+        if differs {
             self.changed_accounts.insert(addr);
         }
         self.accounts.insert(addr, value);
         Ok(())
+    }
+
+    /// Load one account into the cache: from its row in row
+    /// mode, from the legacy blob otherwise.
+    pub async fn ensure_account(
+        &mut self,
+        state: &WorldState,
+        addr: &[u8; 20],
+    ) -> Result<(), String> {
+        if self.accounts.contains_key(addr) {
+            return Ok(());
+        }
+        if !self.row_backed {
+            self.account(addr)?;
+            return Ok(());
+        }
+        let parsed = match state.load_module_state(&evm_account_row_key(addr)).await? {
+            Some(entry) => {
+                let entry_addr = parse_addr(
+                    entry.get("address").and_then(|v| v.as_str())
+                        .ok_or("evm state: account row missing address")?,
+                )?;
+                if entry_addr != *addr {
+                    return Err("evm state: account row address mismatch".to_string());
+                }
+                Some(parse_account_entry(&entry)?)
+            }
+            None => None,
+        };
+        self.accounts.insert(*addr, parsed);
+        Ok(())
+    }
+
+    pub async fn has_code_in(
+        &mut self,
+        state: &WorldState,
+        addr: &[u8; 20],
+    ) -> Result<bool, String> {
+        if self.row_backed {
+            self.ensure_account(state, addr).await?;
+        }
+        self.has_code(addr)
+    }
+
+    /// Load receipts (row mode: receipts row; legacy: blob).
+    pub async fn ensure_receipts(&mut self, state: &WorldState) -> Result<(), String> {
+        if self.receipts_parsed {
+            return Ok(());
+        }
+        if self.row_backed {
+            if let Some(value) = state.load_module_state(EVM_RECEIPTS_KEY).await? {
+                let receipts = value.get("receipts").and_then(|v| v.as_array())
+                    .ok_or("evm state: receipts row missing receipts")?;
+                for entry in receipts {
+                    let (hash, record) = parse_receipt_entry(entry)?;
+                    if self.receipts.insert(hash.clone(), record).is_none() {
+                        self.receipt_order.push(hash);
+                    }
+                }
+            }
+            if let Some((hash, record)) = &self.pending_receipt {
+                if self.receipts.insert(hash.clone(), record.clone()).is_none() {
+                    self.receipt_order.push(hash.clone());
+                }
+            }
+            self.receipts_parsed = true;
+            Ok(())
+        } else {
+            self.parse_all_receipts()
+        }
+    }
+
+    fn receipts_row_json(&self) -> Value {
+        let start = self.receipt_order.len().saturating_sub(MAX_EVM_RECEIPTS);
+        let receipts: Vec<Value> = self.receipt_order[start..]
+            .iter()
+            .filter_map(|hash| self.receipts.get(hash).map(|r| receipt_json(hash, r)))
+            .collect();
+        json!({ "version": 2, "receipts": receipts })
     }
 
     fn record_receipt(&mut self, hash: String, record: EvmReceiptRecord) {
@@ -381,6 +476,9 @@ impl EvmStateData {
                 return Ok(Some(record.clone()));
             }
         }
+        if let Some(record) = self.receipts.get(&wanted) {
+            return Ok(Some(record.clone()));
+        }
         if let Some(receipts) = self
             .source
             .as_ref()
@@ -396,101 +494,69 @@ impl EvmStateData {
         Ok(None)
     }
 
-    /// Serialise to the stored JSON format. With a source
-    /// value this mutates a clone of it for changed accounts
-    /// and the pending receipt only; the result is identical
-    /// to a full rebuild from the logical state (proven by
-    /// test), so the Merkle leaf/root are unchanged.
-    pub fn to_json(&self) -> Value {
-        let Some(source) = &self.source else {
-            // Fresh state: build from the parsed cache.
-            let accounts: Vec<Value> = self
-                .accounts
-                .iter()
-                .filter_map(|(addr, account)| account.as_ref().map(|a| account_json(addr, a)))
-                .collect();
-            let mut receipts: Vec<Value> = self
-                .receipt_order
-                .iter()
-                .filter_map(|hash| self.receipts.get(hash).map(|r| receipt_json(hash, r)))
-                .collect();
-            if let Some((hash, record)) = &self.pending_receipt {
-                apply_receipt_json(&mut receipts, hash, record);
-            }
-            return json!({ "version": 1, "accounts": accounts, "receipts": receipts });
-        };
-        let mut value = source.clone();
-        if !self.changed_accounts.is_empty() {
-            let accounts = value
-                .get_mut("accounts")
-                .and_then(|v| v.as_array_mut())
-                .expect("source validated by from_json");
-            for addr in &self.changed_accounts {
-                let hex = hex_addr(addr);
-                let position = accounts
-                    .iter()
-                    .position(|e| e.get("address").and_then(|v| v.as_str()) == Some(hex.as_str()));
-                match (position, self.accounts.get(addr)) {
-                    (Some(index), Some(Some(account))) => {
-                        accounts[index] = account_json(addr, account);
-                    }
-                    (Some(index), _) => {
-                        accounts.remove(index);
-                    }
-                    (None, Some(Some(account))) => {
-                        accounts.push(account_json(addr, account));
-                    }
-                    (None, _) => {}
-                }
-            }
-            // Canonical order: address ascending, as the full
-            // rebuild (BTreeMap iteration) emitted.
-            accounts.sort_by(|a, b| {
-                a.get("address")
-                    .and_then(|v| v.as_str())
-                    .cmp(&b.get("address").and_then(|v| v.as_str()))
-            });
-        }
-        if let Some((hash, record)) = &self.pending_receipt {
-            if value.get("receipts").and_then(|v| v.as_array()).is_none() {
-                value["receipts"] = json!([]);
-            }
-            let receipts = value
-                .get_mut("receipts")
-                .and_then(|v| v.as_array_mut())
-                .expect("receipts array just ensured");
-            apply_receipt_json(receipts, hash, record);
-        }
-        value
-    }
-}
-
-/// Insert/replace a receipt entry and prune to the most
-/// recent [`MAX_EVM_RECEIPTS`], matching batch-73 semantics.
-fn apply_receipt_json(receipts: &mut Vec<Value>, hash: &str, record: &EvmReceiptRecord) {
-    let entry = receipt_json(hash, record);
-    match receipts
-        .iter()
-        .position(|e| e.get("hash").and_then(|v| v.as_str()) == Some(hash))
-    {
-        Some(index) => receipts[index] = entry,
-        None => receipts.push(entry),
-    }
-    if receipts.len() > MAX_EVM_RECEIPTS {
-        let excess = receipts.len() - MAX_EVM_RECEIPTS;
-        receipts.drain(..excess);
-    }
 }
 
 pub async fn load_evm_state(state: &WorldState) -> Result<EvmStateData, String> {
+    // Row format wins if the marker exists (a crash between
+    // writing rows and deleting the legacy blob must not
+    // resurrect the stale blob). No marker + legacy blob =
+    // legacy mode until the first EVM save migrates it. No
+    // marker + no blob = fresh state, row format from birth.
+    if state.load_module_state(EVM_FORMAT_MARKER_KEY).await?.is_some() {
+        return Ok(EvmStateData { row_backed: true, ..Default::default() });
+    }
     match state.load_module_state(EVM_STATE_KEY).await? {
         Some(value) => EvmStateData::from_json(value),
-        None => Ok(EvmStateData::default()),
+        None => Ok(EvmStateData { row_backed: true, ..Default::default() }),
     }
 }
 
-async fn save_evm_state(state: &WorldState, data: &EvmStateData) -> Result<(), String> {
-    state.save_module_state(EVM_STATE_KEY, &data.to_json()).await
+/// Persist EVM state as per-account rows (batch 78). Legacy
+/// mode migrates every account + receipts to rows and deletes
+/// the blob; row mode writes only changed account rows
+/// (deleting pruned ones) and, when a receipt was recorded,
+/// the receipts row. Writes go through the ambient block
+/// transaction like every other module-state save, so a block
+/// rollback undoes migration and row writes together.
+async fn save_evm_state(state: &WorldState, data: &mut EvmStateData) -> Result<(), String> {
+    let mut writes: Vec<(String, Value)> =
+        vec![(EVM_FORMAT_MARKER_KEY.to_string(), json!({ "version": 2 }))];
+    let mut deletes: Vec<String> = Vec::new();
+    if data.row_backed {
+        for addr in &data.changed_accounts {
+            match data.accounts.get(addr) {
+                Some(Some(account)) => {
+                    writes.push((evm_account_row_key(addr), account_json(addr, account)));
+                }
+                _ => deletes.push(evm_account_row_key(addr)),
+            }
+        }
+        if data.pending_receipt.is_some() {
+            data.ensure_receipts(state).await?;
+            writes.push((EVM_RECEIPTS_KEY.to_string(), data.receipts_row_json()));
+        }
+    } else {
+        let mut addrs: BTreeSet<[u8; 20]> = data.account_index.keys().copied().collect();
+        addrs.extend(data.accounts.keys().copied());
+        for addr in addrs {
+            if let Some(account) = data.account(&addr)? {
+                writes.push((evm_account_row_key(&addr), account_json(&addr, &account)));
+            }
+        }
+        data.parse_all_receipts()?;
+        writes.push((EVM_RECEIPTS_KEY.to_string(), data.receipts_row_json()));
+        deletes.push(EVM_STATE_KEY.to_string());
+    }
+    state.save_module_states(&writes).await?;
+    for key in deletes {
+        state.delete_module_state(&key).await?;
+    }
+    data.row_backed = true;
+    data.source = None;
+    data.account_index.clear();
+    data.changed_accounts.clear();
+    data.pending_receipt = None;
+    Ok(())
 }
 
 async fn block_context(
@@ -566,9 +632,11 @@ fn seed_world(
 
 async fn load_account(
     state: &WorldState,
+    data: &mut EvmStateData,
     loaded: &mut LoadedAccounts,
     addr: [u8; 20],
 ) -> Result<(), String> {
+    data.ensure_account(state, &addr).await?;
     if loaded.contains_key(&addr) {
         return Ok(());
     }
@@ -600,12 +668,16 @@ pub async fn batch_may_touch_evm(state: &WorldState, txs: &[NusaTxV1]) -> bool {
         return false;
     }
     match load_evm_state(state).await {
-        Ok(mut data) => txs.iter().any(|tx| {
-            tx.version == VERSION_SECP256K1
-                && NusaTxV1::address_to_bytes(&tx.to)
-                    .map(|addr| data.has_code(&addr).unwrap_or(true))
-                    .unwrap_or(false)
-        }),
+        Ok(mut data) => {
+            for tx in txs.iter().filter(|tx| tx.version == VERSION_SECP256K1) {
+                if let Ok(addr) = NusaTxV1::address_to_bytes(&tx.to) {
+                    if data.has_code_in(state, &addr).await.unwrap_or(true) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
         // Corrupt EVM state: force the sequential path, which
         // surfaces the load error deterministically per tx.
         Err(_) => true,
@@ -630,7 +702,7 @@ pub async fn apply_tx_full(
     } else if tx.version == VERSION_SECP256K1 {
         let mut data = load_evm_state(state).await?;
         let to_has_code = match NusaTxV1::address_to_bytes(&tx.to) {
-            Ok(addr) => data.has_code(&addr)?,
+            Ok(addr) => data.has_code_in(state, &addr).await?,
             Err(_) => false,
         };
         evm_data = Some(data);
@@ -678,9 +750,10 @@ pub async fn apply_tx_full(
         .unwrap_or(21_000)
         .min(u64::MAX as u128) as u64;
     let mut loaded: LoadedAccounts = BTreeMap::new();
+    data.ensure_account(state, &sender).await?;
     loaded.insert(sender, Some((sender_balance, sender_sequence)));
     if !tx.eth_create {
-        load_account(state, &mut loaded, to).await?;
+        load_account(state, &mut data, &mut loaded, to).await?;
     }
 
     let (world, outcome) = loop {
@@ -702,7 +775,7 @@ pub async fn apply_tx_full(
             &tx.eth_access_list,
         );
         if let EvmStatus::NeedAccount(addr) = outcome.status {
-            load_account(state, &mut loaded, addr).await?;
+            load_account(state, &mut data, &mut loaded, addr).await?;
             continue;
         }
         break (world, outcome);
@@ -753,7 +826,7 @@ pub async fn apply_tx_full(
                 .collect(),
         },
     );
-    save_evm_state(state, &data).await?;
+    save_evm_state(state, &mut data).await?;
 
     // Commit touched native balances; sender also pays the
     // fixed fee and advances sequence regardless of outcome.
@@ -829,8 +902,8 @@ pub async fn simulate_eth_call_with_access_list(
     };
     let ctx = block_context(state, from, chain_id, block_number, block_ts).await;
     let mut loaded: LoadedAccounts = BTreeMap::new();
-    load_account(state, &mut loaded, from).await?;
-    load_account(state, &mut loaded, to).await?;
+    load_account(state, &mut evm_data, &mut loaded, from).await?;
+    load_account(state, &mut evm_data, &mut loaded, to).await?;
     loop {
         let mut world = seed_world(&mut evm_data, &loaded)?;
         let outcome = simulate_call_with_access_list(
@@ -844,7 +917,7 @@ pub async fn simulate_eth_call_with_access_list(
             access_list,
         );
         if let EvmStatus::NeedAccount(addr) = outcome.status {
-            load_account(state, &mut loaded, addr).await?;
+            load_account(state, &mut evm_data, &mut loaded, addr).await?;
             continue;
         }
         return Ok(outcome);
@@ -853,6 +926,7 @@ pub async fn simulate_eth_call_with_access_list(
 
 pub async fn evm_get_code(state: &WorldState, addr: [u8; 20]) -> Result<Vec<u8>, String> {
     let mut data = load_evm_state(state).await?;
+    data.ensure_account(state, &addr).await?;
     Ok(data.account(&addr)?.map(|a| a.code).unwrap_or_default())
 }
 
@@ -862,6 +936,7 @@ pub async fn evm_get_storage(
     slot: U256,
 ) -> Result<U256, String> {
     let mut data = load_evm_state(state).await?;
+    data.ensure_account(state, &addr).await?;
     Ok(data
         .account(&addr)?
         .and_then(|a| a.storage.get(&slot.to_be_bytes()).copied())
@@ -873,6 +948,7 @@ pub async fn evm_get_receipt(
     hash: &str,
 ) -> Result<Option<EvmReceiptRecord>, String> {
     let mut data = load_evm_state(state).await?;
+    data.ensure_receipts(state).await?;
     data.receipt(hash)
 }
 
@@ -886,7 +962,7 @@ pub async fn evm_get_logs(
     topic0: Option<&str>,
 ) -> Result<Vec<(u64, String, usize, EvmLogRecord)>, String> {
     let mut data = load_evm_state(state).await?;
-    data.parse_all_receipts()?;
+    data.ensure_receipts(state).await?;
     let mut out = Vec::new();
     for hash in &data.receipt_order {
         let Some(receipt) = data.receipts.get(hash) else {
@@ -1069,7 +1145,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch74_incremental_save_equals_full_rebuild_and_root() {
+    async fn batch78_legacy_blob_migrates_to_per_account_rows() {
         // Stored JSON in batch-73 format, built by hand.
         let slot0 = format!("0x{}", "00".repeat(32));
         let val42 = format!("0x{:064x}", 42);
@@ -1089,7 +1165,7 @@ mod tests {
                  "to": null, "logs": []}
             ]
         });
-        let mut data = EvmStateData::from_json(source).unwrap();
+        let mut data = EvmStateData::from_json(source.clone()).unwrap();
         // Touch one account, delete one, add one, record a
         // receipt. The 0x3333 account is never parsed.
         let mut a = data.account(&[0x11; 20]).unwrap().unwrap();
@@ -1113,39 +1189,55 @@ mod tests {
                 logs: vec![],
             },
         );
-        let incremental = data.to_json();
-        // Expected full rebuild, written out independently.
-        let val43 = format!("0x{:064x}", 43);
-        let slot0 = format!("0x{}", "00".repeat(32));
-        let expected = json!({
-            "version": 1,
-            "accounts": [
-                {"address": "0x1111111111111111111111111111111111111111", "nonce": 1,
-                 "code": "0x6000", "storage": [[slot0, val43]]},
-                {"address": "0x3333333333333333333333333333333333333333", "nonce": 1,
-                 "code": "0x6001", "storage": []},
-                {"address": "0x4444444444444444444444444444444444444444", "nonce": 1,
-                 "code": "0x6002", "storage": []}
-            ],
-            "receipts": [
-                {"hash": "0xaaa", "height": 1, "status": true, "gas_used": 100,
-                 "contract_address": null, "from": "0x1111111111111111111111111111111111111111",
-                 "to": null, "logs": []},
-                {"hash": "0xbbb", "height": 2, "status": true, "gas_used": 200,
-                 "contract_address": null, "from": "0x1111111111111111111111111111111111111111",
-                 "to": "0x3333333333333333333333333333333333333333", "logs": []}
-            ]
-        });
-        assert_eq!(incremental, expected);
-        // Same logical state => byte-identical Merkle root,
-        // whichever path produced the stored JSON.
-        let mut roots = Vec::new();
-        for value in [incremental, expected] {
-            let state = WorldState::new_in_memory();
-            state.save_module_state(EVM_STATE_KEY, &value).await.unwrap();
-            roots.push(state.module_state_hash().await.unwrap());
+        // Batch 78: saving migrates the legacy blob to
+        // per-account rows + receipts row + marker, deleting
+        // the blob. Untouched 0x3333 migrates byte-identical,
+        // deleted 0x2222 has no row, added 0x4444 has a row.
+        let state = WorldState::new_in_memory();
+        state.save_module_state(EVM_STATE_KEY, &source).await.unwrap();
+        let mut data = load_evm_state(&state).await.unwrap();
+        assert!(!data.row_backed, "legacy blob loads in legacy mode");
+        let mut a = data.account(&[0x11; 20]).unwrap().unwrap();
+        a.storage.insert([0u8; 32], U256::from_u64(43));
+        data.set_account([0x11; 20], Some(a)).unwrap();
+        data.set_account([0x22; 20], None).unwrap();
+        data.set_account(
+            [0x44; 20],
+            Some(EvmAccount { nonce: 1, code: vec![0x60, 0x02], storage: BTreeMap::new() }),
+        )
+        .unwrap();
+        data.record_receipt(
+            "0xbbb".to_string(),
+            EvmReceiptRecord {
+                height: 2,
+                status: true,
+                gas_used: 200,
+                contract_address: None,
+                from: "0x1111111111111111111111111111111111111111".to_string(),
+                to: Some("0x3333333333333333333333333333333333333333".to_string()),
+                logs: vec![],
+            },
+        );
+        save_evm_state(&state, &mut data).await.unwrap();
+        assert!(data.row_backed);
+        assert_eq!(state.load_module_state(EVM_STATE_KEY).await.unwrap(), None, "blob deleted");
+        assert!(state.load_module_state(EVM_FORMAT_MARKER_KEY).await.unwrap().is_some());
+        let row11 = state.load_module_state(&evm_account_row_key(&[0x11; 20])).await.unwrap().unwrap();
+        assert_eq!(row11["storage"][0][1], format!("0x{:064x}", 43));
+        assert_eq!(state.load_module_state(&evm_account_row_key(&[0x22; 20])).await.unwrap(), None);
+        let row33 = state.load_module_state(&evm_account_row_key(&[0x33; 20])).await.unwrap().unwrap();
+        assert_eq!(row33["code"], "0x6001", "untouched account migrated intact");
+        assert!(state.load_module_state(&evm_account_row_key(&[0x44; 20])).await.unwrap().is_some());
+        let receipts = state.load_module_state(EVM_RECEIPTS_KEY).await.unwrap().unwrap();
+        assert_eq!(receipts["receipts"].as_array().unwrap().len(), 2);
+        assert_eq!(evm_get_code(&state, [0x33; 20]).await.unwrap(), vec![0x60, 0x01]);
+        assert!(evm_get_receipt(&state, "0xbbb").await.unwrap().is_some());
+        let root_migrated = state.module_state_hash().await.unwrap();
+        let fresh = WorldState::new_in_memory();
+        for (k, v) in state.load_all_module_states().await.unwrap() {
+            fresh.save_module_state(&k, &v).await.unwrap();
         }
-        assert_eq!(roots[0], roots[1]);
+        assert_eq!(fresh.module_state_hash().await.unwrap(), root_migrated);
     }
 
     #[tokio::test]
@@ -1172,12 +1264,18 @@ mod tests {
         let deploy = signed_evm_tx(0, true, [0u8; 20], 0, deploy_initcode(&runtime));
         assert!(apply_tx_full(&state, &deploy, 1, 1_700_000_000).await.unwrap().success);
 
-        let stored = state.load_module_state(EVM_STATE_KEY).await.unwrap().unwrap();
-        let accounts = stored["accounts"].as_array().unwrap();
-        assert_eq!(accounts.len(), 51);
-        // Every dummy entry is byte-identical to the seed.
+        // Batch 78: the deploy migrated the seeded blob to
+        // rows; every dummy account row is byte-identical to
+        // its seed entry and the blob is gone.
+        assert_eq!(state.load_module_state(EVM_STATE_KEY).await.unwrap(), None);
         for dummy in seeded["accounts"].as_array().unwrap() {
-            assert!(accounts.contains(dummy), "dummy account changed: {dummy}");
+            let addr = parse_addr(dummy["address"].as_str().unwrap()).unwrap();
+            let row = state
+                .load_module_state(&evm_account_row_key(&addr))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&row, dummy, "dummy account row changed");
         }
 
         // Pairing precompile through eth_call simulation:
@@ -1239,6 +1337,45 @@ mod tests {
         );
         let receipt = evm_get_receipt(&state, &call.hash).await.unwrap().unwrap();
         assert!(!receipt.status);
+    }
+
+    #[tokio::test]
+    async fn batch78_row_mode_prune_deletes_row_and_fresh_state_is_rows() {
+        let state = WorldState::new_in_memory();
+        let mut data = load_evm_state(&state).await.unwrap();
+        assert!(data.row_backed, "fresh state is row format from birth");
+        data.set_account(
+            [0x55; 20],
+            Some(EvmAccount { nonce: 1, code: vec![0x60, 0x00], storage: BTreeMap::new() }),
+        )
+        .unwrap();
+        data.record_receipt(
+            "0xccc".to_string(),
+            EvmReceiptRecord {
+                height: 1, status: true, gas_used: 1, contract_address: None,
+                from: "0x5555555555555555555555555555555555555555".to_string(),
+                to: None, logs: vec![],
+            },
+        );
+        save_evm_state(&state, &mut data).await.unwrap();
+        assert_eq!(state.load_module_state(EVM_STATE_KEY).await.unwrap(), None);
+        assert!(state.load_module_state(&evm_account_row_key(&[0x55; 20])).await.unwrap().is_some());
+        let mut data = load_evm_state(&state).await.unwrap();
+        data.ensure_account(&state, &[0x55; 20]).await.unwrap();
+        data.set_account([0x55; 20], None).unwrap();
+        data.record_receipt(
+            "0xddd".to_string(),
+            EvmReceiptRecord {
+                height: 2, status: true, gas_used: 1, contract_address: None,
+                from: "0x5555555555555555555555555555555555555555".to_string(),
+                to: None, logs: vec![],
+            },
+        );
+        save_evm_state(&state, &mut data).await.unwrap();
+        assert_eq!(state.load_module_state(&evm_account_row_key(&[0x55; 20])).await.unwrap(), None);
+        assert!(evm_get_receipt(&state, "0xccc").await.unwrap().is_some());
+        assert!(evm_get_receipt(&state, "0xddd").await.unwrap().is_some());
+        assert_eq!(evm_get_code(&state, [0x55; 20]).await.unwrap(), Vec::<u8>::new());
     }
 
     #[tokio::test]
@@ -1354,7 +1491,7 @@ pub async fn simulate_eth_deploy_with_access_list(
     };
     let ctx = block_context(state, from, chain_id, block_number, block_ts).await;
     let mut loaded: LoadedAccounts = BTreeMap::new();
-    load_account(state, &mut loaded, from).await?;
+    load_account(state, &mut evm_data, &mut loaded, from).await?;
     let sender_sequence = loaded
         .get(&from)
         .copied()
@@ -1381,7 +1518,7 @@ pub async fn simulate_eth_deploy_with_access_list(
             access_list,
         );
         if let EvmStatus::NeedAccount(addr) = outcome.status {
-            load_account(state, &mut loaded, addr).await?;
+            load_account(state, &mut evm_data, &mut loaded, addr).await?;
             continue;
         }
         return Ok(outcome);

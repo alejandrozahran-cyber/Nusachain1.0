@@ -202,15 +202,17 @@ pub const EVM_STATE_KEY: &str = "evm-state-v1";
 /// separates pre-73 nodes.)
 pub const EVM_SCHEME: &str =
     "evm-v4:zarax-zrax-zraxd-identity-pairing-eip197-blake2f-cancun-gas-sstore-refunds-warm-cold-eip2929-intrinsic-gas-access-list-eip2930-kzg-bls-fail-closed";
-/// Batch 76: generic module-state storage format, bound into
-/// the consensus `config_hash`. Today each module persists one
-/// canonical JSON value (EVM accounts are parsed/mutated
-/// per-account inside that value since batch 74). Moving to
-/// per-account module-state rows changes the Merkle leaf set
-/// and therefore the state-root format; when that coordinated
-/// upgrade is taken this constant changes, so old nodes are
-/// rejected at handshake instead of diverging silently.
-pub const MODULE_STATE_FORMAT: &str = "module-state-v1:json-blob-per-module";
+/// Batch 78: generic module-state storage format, bound into
+/// the consensus `config_hash`. EVM contract accounts persist
+/// as per-account module-state rows (plus one receipts row and
+/// a small format marker); other modules still persist one
+/// canonical JSON value each. This changes the Merkle leaf
+/// set and therefore the state-root format versus batch 76/77,
+/// so old nodes are rejected at handshake instead of diverging
+/// silently. A legacy batch-73..77 EVM blob migrates to rows
+/// deterministically on the first EVM save under this format.
+pub const MODULE_STATE_FORMAT: &str =
+    "module-state-v2:evm-per-account-rows-receipts-row-legacy-blob-migrates-on-first-evm-save";
 /// Batch 76: stake delegation scheme, bound into `config_hash`.
 pub const DELEGATION_SCHEME: &str =
     "delegation-v1:pro-rata-reward-slash-unbonding-no-commission";
@@ -5576,6 +5578,24 @@ impl WorldState {
                 .await
                 .map_err(|e| format!("load_module_state({}): {}", module, e))?;
         Ok(row.map(|r| r.0))
+    }
+
+    /// Delete one module-state row (batch 78: pruned EVM
+    /// account rows and the migrated legacy EVM blob). The
+    /// Merkle dirty tracking (TrackedMap remove / PG trigger)
+    /// records the leaf removal on both backends.
+    pub async fn delete_module_state(&self, module: &str) -> Result<(), String> {
+        if let Some(db) = self.mem() {
+            let mut db = db.lock().unwrap();
+            db.module_state.remove(module);
+            return Ok(());
+        }
+        sqlx::query("DELETE FROM module_state WHERE module = $1")
+            .bind(module)
+            .exec_on(self)
+            .await
+            .map_err(|e| format!("delete_module_state({}): {}", module, e))?;
+        Ok(())
     }
 
     pub async fn load_tokenomics_state(&self) -> Result<TokenomicsState, String> {
