@@ -5467,7 +5467,7 @@ impl WorldState {
             pg_merkle_lock: Arc::new(tokio::sync::Mutex::new(())),
             pg_merkle_owner: None,
         };
-        state.ensure_genesis_block().await;
+        state.ensure_genesis_block().await?;
         state.check_no_partial_block().await;
         state.persist_kv().await?;
         // Background flusher: persists direct mutations made
@@ -5761,7 +5761,10 @@ impl WorldState {
             pg_merkle_lock: Arc::new(tokio::sync::Mutex::new(())),
             pg_merkle_owner: Some(pg_merkle_owner),
         };
-        state.ensure_genesis_block().await;
+        state
+            .ensure_genesis_block()
+            .await
+            .unwrap_or_else(|e| panic!("genesis block initialization refused: {}", e));
         state.check_no_partial_block().await;
         state
     }
@@ -8187,25 +8190,58 @@ impl WorldState {
     }
 
     /// Insert the genesis block (height 0) if the chain is empty. Existing
-    /// chains are left untouched.
-    pub async fn ensure_genesis_block(&self) {
-        // Batch 40: a corrupt/unreadable tip must NOT look
-        // like an empty chain — inserting genesis over it
-        // would fork the stored chain.
-        match self.try_latest_block().await {
-            Ok(Some(_)) => return,
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!(
-                    "⛔ ensure_genesis_block: tip unreadable, refusing genesis insert: {}",
-                    e
-                );
-                return;
+    /// chains are left untouched. A corrupt/unreadable tip or failed write
+    /// is fatal to startup, not an apparently successful initialization.
+    pub async fn ensure_genesis_block(&self) -> Result<(), String> {
+        if self.try_latest_block().await?.is_some() {
+            return Ok(());
+        }
+        self.insert_block(0, &genesis_block_hash(), GENESIS_PREV_HASH, 0, 0)
+            .await
+    }
+
+    /// Startup-only: initialize the fixed, already-accounted genesis
+    /// buckets and zero-funded UBI account in one storage transaction.
+    /// Existing balances (including fully released zero balances) are never
+    /// overwritten. After block 0, a missing system account is corruption,
+    /// not permission to credit the original allocation again.
+    pub async fn initialize_genesis_system_accounts(&self) -> Result<(), String> {
+        let _execution = super::module_log::execution_guard().await;
+        let tx = self.begin_ambient_tx_guard().await?;
+        let result = self.initialize_genesis_system_accounts_in_tx().await;
+        match result {
+            Ok(()) => tx.commit().await,
+            Err(error) => {
+                tx.rollback().await.map_err(|rollback| {
+                    format!("genesis system accounts: {error}; rollback: {rollback}")
+                })?;
+                Err(error)
             }
         }
-        let _ = self
-            .insert_block(0, &genesis_block_hash(), GENESIS_PREV_HASH, 0, 0)
-            .await;
+    }
+
+    async fn initialize_genesis_system_accounts_in_tx(&self) -> Result<(), String> {
+        let tip = self
+            .try_latest_block()
+            .await?
+            .ok_or("missing genesis block")?;
+        for (address, balance) in [
+            (DEV_FUND_ACCOUNT, DEV_FUND_GENESIS_ALLOCATION),
+            (FOUNDER_VESTING_ACCOUNT, FOUNDER_GENESIS_ALLOCATION),
+            (COMMUNITY_AIRDROP_ACCOUNT, COMMUNITY_AIRDROP_ALLOCATION),
+            ("system:ubi-pool", 0),
+        ] {
+            if self.try_get_balance(address).await?.is_none() {
+                if tip.height != 0 {
+                    return Err(format!(
+                        "missing genesis system account {address} at block {}; refusing re-credit",
+                        tip.height
+                    ));
+                }
+                self.create_account_if_absent(address, balance).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Phase 6 startup recovery check: with atomic block apply, a
@@ -13161,8 +13197,37 @@ mod phase5_state_tests {
 
         let state = WorldState::new().await;
         assert!(state.is_postgres());
+        // The boot-test database already has finalized blocks. A fresh
+        // scratch DB can still run this test directly at genesis.
+        state.initialize_genesis_system_accounts().await.unwrap();
         let tok0 = state.load_tokenomics_state().await.unwrap();
         let sum0 = state.total_account_balances().await.unwrap();
+        state.initialize_genesis_system_accounts().await.unwrap();
+        assert_eq!(state.total_account_balances().await.unwrap(), sum0);
+        assert_eq!(state.load_tokenomics_state().await.unwrap(), tok0);
+
+        if state.try_latest_block().await.unwrap().unwrap().height > 0 {
+            // Simulate a missing bucket in a real PG transaction without
+            // ever committing the deletion to the scratch database.
+            let _execution = super::super::module_log::execution_guard().await;
+            let tx = state.begin_ambient_tx_guard().await.unwrap();
+            sqlx::query("DELETE FROM accounts WHERE address = $1")
+                .bind(FOUNDER_VESTING_ACCOUNT)
+                .exec_on(&state)
+                .await
+                .unwrap();
+            let err = state
+                .initialize_genesis_system_accounts_in_tx()
+                .await
+                .unwrap_err();
+            assert!(err.contains("refusing re-credit"));
+            assert_eq!(
+                state.try_get_balance(FOUNDER_VESTING_ACCOUNT).await.unwrap(),
+                None
+            );
+            tx.rollback().await.unwrap();
+            assert_eq!(state.total_account_balances().await.unwrap(), sum0);
+        }
 
         // Accounted mint: counted once, credited once, PG SUM moves
         // by exactly the minted amount.
@@ -14348,6 +14413,70 @@ mod gate4_supply_tests {
         assert_eq!(capped_block_reward(1, MAX_SUPPLY), 0);
         assert_eq!(capped_block_reward(1, MAX_SUPPLY + 1), 0);
         assert_eq!(capped_block_reward(1, MAX_SUPPLY - 1), 1);
+    }
+
+    #[tokio::test]
+    async fn genesis_system_accounts_restart_never_restore_spent_balances() {
+        let state = WorldState::new_in_memory();
+        state.initialize_genesis_system_accounts().await.unwrap();
+        assert_eq!(
+            state.total_account_balances().await.unwrap(),
+            GENESIS_ALLOCATION_TOTAL
+        );
+        assert_eq!(
+            state.load_tokenomics_state().await.unwrap().total_minted,
+            GENESIS_ALLOCATION_TOTAL
+        );
+        assert_eq!(
+            state.try_get_balance("system:ubi-pool").await.unwrap(),
+            Some(0)
+        );
+        state.set_balance(DEV_FUND_ACCOUNT, 0).await;
+        let tip = state.try_latest_block().await.unwrap().unwrap();
+        state
+            .insert_block(1, "test-block-1", &tip.hash, 1, 0)
+            .await
+            .unwrap();
+        state.initialize_genesis_system_accounts().await.unwrap();
+        assert_eq!(
+            state.try_get_balance(DEV_FUND_ACCOUNT).await.unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            state.try_get_balance(FOUNDER_VESTING_ACCOUNT).await.unwrap(),
+            Some(FOUNDER_GENESIS_ALLOCATION)
+        );
+    }
+
+    #[tokio::test]
+    async fn genesis_system_accounts_missing_after_genesis_refuse_recredit() {
+        let state = WorldState::new_in_memory();
+        state.initialize_genesis_system_accounts().await.unwrap();
+        let tip = state.try_latest_block().await.unwrap().unwrap();
+        state
+            .insert_block(1, "test-block-1", &tip.hash, 1, 0)
+            .await
+            .unwrap();
+        state
+            .mem()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .accounts
+            .remove(FOUNDER_VESTING_ACCOUNT);
+        state.invalidate_account_cache();
+        let before = state.total_account_balances().await.unwrap();
+        let err = state
+            .initialize_genesis_system_accounts()
+            .await
+            .unwrap_err();
+        assert!(err.contains("refusing re-credit"));
+        assert!(!state.ambient_tx_active());
+        assert_eq!(
+            state.try_get_balance(FOUNDER_VESTING_ACCOUNT).await.unwrap(),
+            None
+        );
+        assert_eq!(state.total_account_balances().await.unwrap(), before);
     }
 
     #[tokio::test]
