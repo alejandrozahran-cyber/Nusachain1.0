@@ -547,7 +547,7 @@ mod tests {
             hash: String::new(),
         };
         let signing_hash = tx.eth_signing_hash().unwrap();
-        let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+        let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash);
         let mut signature = [0u8; 65];
         signature[..64].copy_from_slice(&sig.to_bytes());
         signature[64] = recovery_id.to_byte();
@@ -673,7 +673,7 @@ mod tests {
             key[31] = 1;
             let signing_key = k256::ecdsa::SigningKey::from_slice(&key).unwrap();
             let signing_hash = tx.eth_signing_hash().unwrap();
-            let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+            let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash);
             let mut signature = [0u8; 65];
             signature[..64].copy_from_slice(&sig.to_bytes());
             signature[64] = recovery_id.to_byte();
@@ -853,7 +853,7 @@ mod tests {
             key[31] = 1;
             let signing_key = k256::ecdsa::SigningKey::from_slice(&key).unwrap();
             let signing_hash = tx.eth_signing_hash().unwrap();
-            let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+            let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash);
             let mut signature = [0u8; 65];
             signature[..64].copy_from_slice(&sig.to_bytes());
             signature[64] = recovery_id.to_byte();
