@@ -20,6 +20,15 @@ import {
   honestTxStatus,
   buildEventsWsUrl,
   nextReconnectDelayMs,
+  parseHashRoute,
+  buildHashRoute,
+  airdropStatusFromSupply,
+  airdropEligibilityVerdict,
+  TOKEN_ALLOCATION,
+  MAX_SUPPLY_NUSA,
+  HALVING_INTERVAL,
+  PUBLIC_EMISSION_NUSA,
+  COMMUNITY_AIRDROP_NUSA,
   UNKNOWN_LABEL,
 } from "./app.js";
 
@@ -50,7 +59,12 @@ test("sanitizeApiBase enforces SSRF/XSS protections", () => {
 test("detectSearchType classifies block height, tx hash, and addresses", () => {
   assert.deepEqual(detectSearchType("0"), { type: "block", value: "0" });
   assert.deepEqual(detectSearchType("190000"), { type: "block", value: "190000" });
-  assert.deepEqual(detectSearchType("  0xabcdef123456 "), { type: "tx", value: "0xabcdef123456" });
+  const txHash = "0x" + "ab".repeat(32);
+  assert.deepEqual(detectSearchType(`  ${txHash} `), { type: "tx", value: txHash });
+  const ethAddr = "0x" + "cd".repeat(20);
+  assert.deepEqual(detectSearchType(ethAddr), { type: "address", value: ethAddr });
+  // Ambiguous 0x lengths are rejected, never guessed as a tx.
+  assert.equal(detectSearchType("0xabcdef123456").type, "invalid");
   assert.deepEqual(detectSearchType("nusa1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"), {
     type: "address",
     value: "nusa1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
@@ -70,13 +84,22 @@ test("formatNusaUnits formats 12-decimal and 6-decimal BigInt values without pre
   assert.equal(formatNusaUnits("1234567", 6, 2), "1.23");
 });
 
-test("computeBlockRewardNusa follows 1,600,000-block halving schedule (batch 71)", () => {
+test("computeBlockRewardNusa follows 1,400,000-block halving schedule (node constants)", () => {
+  assert.equal(HALVING_INTERVAL, 1_400_000);
   assert.equal(computeBlockRewardNusa(1), 5);
-  assert.equal(computeBlockRewardNusa(1_600_000), 5);
-  assert.equal(computeBlockRewardNusa(1_600_001), 2.5);
-  assert.equal(computeBlockRewardNusa(3_200_001), 1.25);
-  assert.equal(computeBlockRewardNusa(4_800_001), 0.625);
-  assert.equal(computeBlockRewardNusa(100_800_001), 0);
+  assert.equal(computeBlockRewardNusa(1_400_000), 5);
+  assert.equal(computeBlockRewardNusa(1_400_001), 2.5);
+  assert.equal(computeBlockRewardNusa(2_800_001), 1.25);
+  assert.equal(computeBlockRewardNusa(4_200_001), 0.625);
+  assert.equal(computeBlockRewardNusa(88_200_001), 0);
+});
+
+test("token allocation sums to the 19M hard cap (dev 2 + Founder 1 + community 2 + emission 14)", () => {
+  const total = TOKEN_ALLOCATION.reduce((n, row) => n + row.amountNusa, 0);
+  assert.equal(total, MAX_SUPPLY_NUSA);
+  assert.equal(MAX_SUPPLY_NUSA, 19_000_000);
+  assert.equal(COMMUNITY_AIRDROP_NUSA, 2_000_000);
+  assert.equal(PUBLIC_EMISSION_NUSA, 14_000_000);
 });
 
 test("computeFeeSplit preserves total fee in pre- and post-deflation modes", () => {
@@ -128,7 +151,7 @@ test("computeNetworkMetrics, buildActivityChartSeries, and buildHalvingSchedule 
   const series = buildActivityChartSeries(blocks, 3);
   assert.deepEqual(series.map((s) => s.height), [10, 11, 12]);
 
-  const schedule = buildHalvingSchedule(1_600_005);
+  const schedule = buildHalvingSchedule(1_400_005);
   assert.equal(schedule[0].status, "completed");
   assert.equal(schedule[1].status, "active");
   assert.equal(schedule[1].reward, 2.5);
@@ -157,8 +180,15 @@ test("HTML, CSS, CSP, and Docker static security & integrity checks", () => {
   // Zero innerHTML usage inside app.js (XSS hygiene)
   assert.doesNotMatch(appJs, /\.innerHTML\s*=/);
 
-  // Required UI landmarks and theme tokens
-  assert.match(html, /href="assets\/nusa\.svg"/);
+  // Required UI landmarks and theme tokens. Batch 82: rejected
+  // logo SVGs and external font CDN are gone; clean ZaraX wordmark.
+  assert.doesNotMatch(html, /assets\/(nusa|nusd)\.svg/);
+  assert.doesNotMatch(html, /fonts\.googleapis|fonts\.gstatic/);
+  assert.doesNotMatch(html, /Zarax/);
+  assert.match(html, /Zara<span class="brand-x">X<\/span>/);
+  assert.match(html, /data-tab="airdrop"/);
+  assert.match(html, /id="airdropCheckForm"/);
+  assert.match(html, /id="allocationList"/);
   assert.match(html, /href="\.\.\/web-wallet\/index\.html"/);
   for (const id of [
     "networkBadge",
@@ -172,14 +202,20 @@ test("HTML, CSS, CSP, and Docker static security & integrity checks", () => {
     "overviewTxsList",
     "validatorsTableBody",
     "halvingScheduleBody",
+    "airdropBalance",
+    "airdropCheckResult",
+    "kpiAirdropLocked",
     "detailDrawer",
     "settingsModal",
   ]) {
     assert.ok(html.includes(`id="${id}"`), `Missing element id="${id}" in index.html`);
   }
 
-  assert.match(css, /#FF2E93/i);
-  assert.match(css, /#09090B/i);
+  assert.match(css, /#F4A6C1/i);
+  assert.match(css, /#D98BA8/i);
+  assert.match(css, /#D6B77A/i);
+  assert.match(css, /#241923/i);
+  assert.doesNotMatch(css, /#FF2E93/i);
   assert.match(css, /Poppins/);
   assert.match(css, /JetBrains Mono/);
   assert.match(css, /tabular-nums/);
@@ -247,4 +283,69 @@ test("nextReconnectDelayMs is bounded exponential backoff", () => {
   assert.equal(nextReconnectDelayMs(100), 30000);
   assert.equal(nextReconnectDelayMs(-3), 1000);
   assert.equal(nextReconnectDelayMs(undefined), 1000);
+});
+
+test("parseHashRoute/buildHashRoute deep links (batch 82)", () => {
+  assert.deepEqual(parseHashRoute("#/block/120"), { kind: "block", value: "120" });
+  const tx = "0x" + "ef".repeat(32);
+  assert.deepEqual(parseHashRoute(buildHashRoute("tx", tx)), { kind: "tx", value: tx });
+  assert.deepEqual(parseHashRoute("#/address/system%3Acommunity-airdrop"), {
+    kind: "address",
+    value: "system:community-airdrop",
+  });
+  assert.deepEqual(parseHashRoute("#/tab/airdrop"), { kind: "tab", value: "airdrop" });
+  assert.equal(parseHashRoute("#/tab/nope"), null);
+  assert.equal(parseHashRoute("#/block/abc"), null);
+  assert.equal(parseHashRoute(""), null);
+  assert.equal(parseHashRoute("#/tx/0x1234"), null);
+});
+
+test("airdrop status is honest: constants known, live figures unknown without API", () => {
+  const offline = airdropStatusFromSupply(null);
+  assert.equal(offline.allocationNusa, 2_000_000);
+  assert.equal(offline.cliffMonths, 6);
+  assert.equal(offline.releaseMonths, 24);
+  assert.equal(offline.hasLiveData, false);
+  assert.equal(offline.balance, null);
+  assert.equal(offline.locked, null);
+  assert.equal(offline.genesisTimestamp, null);
+
+  const live = airdropStatusFromSupply({
+    community_airdrop_allocation: "2000000000000000000",
+    community_airdrop_balance: "2000000000000000000",
+    community_airdrop_vested: "0",
+    community_airdrop_released: "0",
+    community_airdrop_unlocked: "0",
+    community_airdrop_locked: "2000000000000000000",
+    vesting_cliff_months: 6,
+    vesting_release_months: 24,
+    genesis_timestamp: 0,
+  });
+  assert.equal(live.hasLiveData, true);
+  assert.equal(live.locked, "2000000000000000000");
+  assert.equal(live.genesisTimestamp, null); // 0 = not started, not a date
+});
+
+test("airdrop eligibility verdict never promises eligibility or an amount", () => {
+  const invalid = airdropEligibilityVerdict("bukan-alamat", null);
+  assert.equal(invalid.status, "invalid-address");
+  assert.equal(invalid.eligible, null);
+
+  const system = airdropEligibilityVerdict("system:community-airdrop", null);
+  assert.equal(system.status, "invalid-address");
+
+  const addr = "nusa1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+  const unknown = airdropEligibilityVerdict(addr, null);
+  assert.equal(unknown.status, "not-yet-determinable");
+  assert.equal(unknown.eligible, null);
+  assert.match(unknown.message, /belum dapat ditentukan/);
+  assert.match(unknown.message, /bukan janji alokasi/);
+
+  const withFacts = airdropEligibilityVerdict(addr, {
+    balance: "5000000000000",
+    historyCount: 3,
+  });
+  assert.equal(withFacts.eligible, null);
+  assert.match(withFacts.message, /5 ZRAX/);
+  assert.match(withFacts.message, /3 aktivitas/);
 });

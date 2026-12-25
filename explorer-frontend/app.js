@@ -1,15 +1,28 @@
-// ZRAX SCAN — Zarax Block Explorer Frontend (ES Module, Zero Dependencies)
+// ZaraX Scan — ZaraX Block Explorer Frontend (ES Module, Zero Dependencies)
 // Safe DOM rendering only (textContent / createElement / createElementNS). No innerHTML on API data.
 
 export const NUSA_DECIMALS = 12;
 export const NUSA_UNIT = 1_000_000_000_000n;
 export const MAX_SUPPLY_NUSA = 19_000_000;
-export const HALVING_INTERVAL = 1_600_000;
+// Batch 82: aligned with the node constants (src/core/state.rs) —
+// reward 5 ZRAX halving every 1,400,000 blocks over 63 eras, exact
+// public emission 14,000,000; genesis dev 2M + Founder 1M +
+// community airdrop 2M. 2 + 1 + 2 + 14 = 19M hard cap.
+export const HALVING_INTERVAL = 1_400_000;
 export const INITIAL_BLOCK_REWARD_NUSA = 5;
-export const LAST_EMISSION_HEIGHT = 100_800_000;
+export const LAST_EMISSION_HEIGHT = 88_200_000;
 export const DEV_FUND_NUSA = 2_000_000;
 export const FOUNDER_NUSA = 1_000_000;
-export const PUBLIC_EMISSION_NUSA = 16_000_000;
+export const COMMUNITY_AIRDROP_NUSA = 2_000_000;
+export const PUBLIC_EMISSION_NUSA = 14_000_000;
+export const TOKEN_ALLOCATION = Object.freeze([
+  { key: "dev", label: "Dev fund (genesis, vesting)", amountNusa: DEV_FUND_NUSA },
+  { key: "founder", label: "Founder (genesis, vesting)", amountNusa: FOUNDER_NUSA },
+  { key: "community", label: "Community airdrop (genesis, vesting)", amountNusa: COMMUNITY_AIRDROP_NUSA },
+  { key: "emission", label: "Public emission (block rewards)", amountNusa: PUBLIC_EMISSION_NUSA },
+]);
+export const AIRDROP_VESTING_CLIFF_MONTHS = 6;
+export const AIRDROP_VESTING_RELEASE_MONTHS = 24;
 export const UBI_DAILY_CLAIM_NUSA = 5;
 export const CHAIN_ID_MAINNET = "1313376900";
 
@@ -65,8 +78,14 @@ export function detectSearchType(rawQuery) {
   if (/^\d+$/.test(q)) {
     return { type: "block", value: q };
   }
-  if (/^0x[0-9a-fA-F]{6,}$/.test(q)) {
+  // 0x + 64 hex is a tx hash; 0x + 40 hex is an EVM-style
+  // address/contract. Anything else 0x-prefixed is ambiguous and
+  // rejected instead of being guessed as a tx.
+  if (/^0x[0-9a-fA-F]{64}$/.test(q)) {
     return { type: "tx", value: q };
+  }
+  if (/^0x[0-9a-fA-F]{40}$/.test(q)) {
+    return { type: "address", value: q };
   }
   if (/^nusa1[a-z0-9]{6,}$/.test(q) || /^system:[a-z0-9_-]+$/.test(q)) {
     return { type: "address", value: q };
@@ -74,7 +93,7 @@ export function detectSearchType(rawQuery) {
   return {
     type: "invalid",
     value: q,
-    reason: "Unrecognized format. Expected block height (digits), tx hash (0x…), or address (nusa1… / system:…).",
+    reason: "Unrecognized format. Expected block height (digits), tx hash (0x + 64 hex), address (nusa1… / 0x + 40 hex / system:…).",
   };
 }
 
@@ -355,6 +374,104 @@ export function nextReconnectDelayMs(attempt) {
   return Math.min(1000 * 2 ** n, 30000);
 }
 
+export const EXPLORER_TABS = Object.freeze([
+  "overview",
+  "blocks",
+  "transactions",
+  "validators",
+  "tokenomics",
+  "airdrop",
+]);
+
+/**
+ * Batch 82 deep links: #/block/<height>, #/tx/<hash>,
+ * #/address/<addr>, #/tab/<tab>. Unknown hashes return null so the
+ * caller leaves the current view alone instead of guessing.
+ */
+export function parseHashRoute(hash) {
+  const raw = String(hash ?? "").replace(/^#\/?/, "");
+  if (!raw) return null;
+  const [kind, ...rest] = raw.split("/");
+  const value = decodeURIComponent(rest.join("/"));
+  if (kind === "block" && /^\d+$/.test(value)) return { kind: "block", value };
+  if (kind === "tx" && /^0x[0-9a-fA-F]{64}$/.test(value)) return { kind: "tx", value };
+  if (
+    kind === "address" &&
+    (/^nusa1[a-z0-9]{6,}$/.test(value) ||
+      /^0x[0-9a-fA-F]{40}$/.test(value) ||
+      /^system:[a-z0-9_-]+$/.test(value))
+  ) {
+    return { kind: "address", value };
+  }
+  if (kind === "tab" && EXPLORER_TABS.includes(value)) return { kind: "tab", value };
+  return null;
+}
+
+export function buildHashRoute(kind, value) {
+  return `#/${kind}/${encodeURIComponent(String(value))}`;
+}
+
+/**
+ * Community airdrop bucket status from the node /supply payload.
+ * The 2M allocation and the 6+24-month vesting schedule are
+ * protocol constants; every live figure stays null (unknown) when
+ * the API has not provided it — never a fabricated zero presented
+ * as chain state.
+ */
+export function airdropStatusFromSupply(supply) {
+  const field = (name) =>
+    supply && supply[name] !== undefined && supply[name] !== null ? String(supply[name]) : null;
+  const genesisTs = Number(supply?.genesis_timestamp);
+  return {
+    allocationNusa: COMMUNITY_AIRDROP_NUSA,
+    cliffMonths: Number(supply?.vesting_cliff_months) || AIRDROP_VESTING_CLIFF_MONTHS,
+    releaseMonths: Number(supply?.vesting_release_months) || AIRDROP_VESTING_RELEASE_MONTHS,
+    hasLiveData: Boolean(supply),
+    allocation: field("community_airdrop_allocation"),
+    balance: field("community_airdrop_balance"),
+    vested: field("community_airdrop_vested"),
+    released: field("community_airdrop_released"),
+    unlocked: field("community_airdrop_unlocked"),
+    locked: field("community_airdrop_locked"),
+    genesisTimestamp: Number.isFinite(genesisTs) && genesisTs > 0 ? genesisTs : null,
+  };
+}
+
+/**
+ * Honest airdrop eligibility verdict. There is no eligibility
+ * backend yet and the Founder has not decided criteria, snapshot,
+ * or per-person amounts, so the only truthful verdicts are
+ * "invalid address" and "not yet determinable" — with whatever
+ * on-chain facts the lookup actually returned. This function must
+ * never return an eligible/amount promise.
+ */
+export function airdropEligibilityVerdict(address, lookup = null) {
+  const parsed = detectSearchType(address);
+  if (parsed.type !== "address" || parsed.value.startsWith("system:")) {
+    return {
+      status: "invalid-address",
+      eligible: null,
+      message:
+        "Format alamat tidak valid. Gunakan alamat nusa1… (atau 0x… 40 hex) milikmu sendiri — jangan pernah masukkan seed phrase/private key ke halaman mana pun.",
+    };
+  }
+  const facts = [];
+  if (lookup?.balance !== undefined && lookup?.balance !== null) {
+    facts.push(`saldo on-chain saat dicek: ${formatNusaUnits(lookup.balance, NUSA_DECIMALS, 4)} ZRAX`);
+  }
+  if (Number.isFinite(lookup?.historyCount)) {
+    facts.push(`${lookup.historyCount} aktivitas tercatat di indexer`);
+  }
+  return {
+    status: "not-yet-determinable",
+    eligible: null,
+    message:
+      "Kelayakan belum dapat ditentukan: kriteria, snapshot, dan jumlah per orang belum diputuskan Founder, dan backend eligibility belum ada. " +
+      "Hasil ini bukan janji alokasi." +
+      (facts.length ? ` Fakta on-chain yang terbaca — ${facts.join("; ")}.` : " Data on-chain alamat ini belum terbaca (API/indexer tidak terjangkau atau alamat belum punya aktivitas)."),
+  };
+}
+
 // =====================================================================
 // Browser Runtime Controller (guarded so Node tests can import pure helpers)
 // =====================================================================
@@ -571,8 +688,21 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   }
 
   // ---- Tab Navigation ----
-  function switchTab(tabName) {
+  let suppressHashRoute = false;
+  function setHashRoute(route) {
+    if (window.location.hash === route) return;
+    suppressHashRoute = true;
+    window.location.hash = route;
+    // hashchange fires async; release on the next tick.
+    setTimeout(() => {
+      suppressHashRoute = false;
+    }, 0);
+  }
+
+  function switchTab(tabName, updateHash = true) {
+    if (!EXPLORER_TABS.includes(tabName)) tabName = "overview";
     state.activeTab = tabName;
+    if (updateHash) setHashRoute(buildHashRoute("tab", tabName));
     document.querySelectorAll(".nav-tab").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
       btn.classList.toggle("is-active", active);
@@ -856,10 +986,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     grad.setAttribute("y2", "1");
     const s1 = document.createElementNS(svgNS, "stop");
     s1.setAttribute("offset", "0%");
-    s1.setAttribute("stop-color", "#FF2E93");
+    s1.setAttribute("stop-color", "#F4A6C1");
     const s2 = document.createElementNS(svgNS, "stop");
     s2.setAttribute("offset", "100%");
-    s2.setAttribute("stop-color", "rgba(255, 46, 147, 0.25)");
+    s2.setAttribute("stop-color", "rgba(214, 183, 122, 0.35)");
     grad.appendChild(s1);
     grad.appendChild(s2);
     defs.appendChild(grad);
@@ -1180,6 +1310,33 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     });
   }
 
+  function renderAllocationList() {
+    const list = $("allocationList");
+    if (!list) return;
+    clearNode(list);
+    for (const row of TOKEN_ALLOCATION) {
+      const pct = ((row.amountNusa / MAX_SUPPLY_NUSA) * 100).toFixed(2).replace(/\.?0+$/, "");
+      list.appendChild(
+        el("div", { className: "metric-row" }, [
+          el("dt", { textContent: row.label }),
+          el("dd", {
+            className: "mono",
+            textContent: `${row.amountNusa.toLocaleString("en-US")} ZRAX · ${pct}%`,
+          }),
+        ])
+      );
+    }
+    list.appendChild(
+      el("div", { className: "metric-row metric-row-total" }, [
+        el("dt", { textContent: "Hard cap" }),
+        el("dd", {
+          className: "mono",
+          textContent: `${MAX_SUPPLY_NUSA.toLocaleString("en-US")} ZRAX · 100%`,
+        }),
+      ])
+    );
+  }
+
   function renderTokenomicsTab() {
     const sup = state.supply;
     const ubi = state.ubiPool;
@@ -1210,7 +1367,26 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       $("tokDevUnlocked").textContent = `${formatNusaUnits(devUnl, NUSA_DECIMALS, 2)} ZRAX`;
       $("tokDevLocked").textContent = `${formatNusaUnits(devLock, NUSA_DECIMALS, 2)} ZRAX`;
       $("tokDevBalance").textContent = `${formatNusaUnits(devBal, NUSA_DECIMALS, 2)} ZRAX`;
+
+      const bucket = (prefix, unlockedRaw, lockedRaw, balanceRaw) => {
+        const unl = BigInt(unlockedRaw || "0");
+        const bal = BigInt(balanceRaw || "0");
+        const pct = bal > 0n ? Number((unl * 10000n) / bal) / 100 : 0;
+        const barEl = $(`${prefix}VestingBar`);
+        if (barEl) barEl.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+        $(`tok${prefix}Unlocked`).textContent = `${formatNusaUnits(unl, NUSA_DECIMALS, 2)} ZRAX`;
+        $(`tok${prefix}Locked`).textContent = `${formatNusaUnits(BigInt(lockedRaw || "0"), NUSA_DECIMALS, 2)} ZRAX`;
+        $(`tok${prefix}Balance`).textContent = `${formatNusaUnits(bal, NUSA_DECIMALS, 2)} ZRAX`;
+      };
+      bucket("Founder", sup.founder_unlocked, sup.founder_locked, sup.founder_balance);
+      bucket(
+        "Community",
+        sup.community_airdrop_unlocked,
+        sup.community_airdrop_locked,
+        sup.community_airdrop_balance
+      );
     }
+    renderAllocationList();
 
     if (ubi) {
       $("tokUbiBalance").textContent = `${formatNusaUnits(ubi.pool_balance || "0", NUSA_DECIMALS, 2)} ZRAX`;
@@ -1249,6 +1425,72 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     }
   }
 
+  // ---- Community Airdrop Campaign (batch 82) ----
+  // Live bucket figures come from /supply (community_airdrop_*).
+  // Eligibility has no backend yet: the checker validates the
+  // address, reads whatever on-chain facts the API returns, and
+  // says plainly that eligibility is not yet determinable. No
+  // claim button, no per-person amount, no promise.
+  function renderAirdropTab() {
+    const status = airdropStatusFromSupply(state.supply);
+    const fmt = (raw) =>
+      raw === null ? UNKNOWN_LABEL : `${formatNusaUnits(raw, NUSA_DECIMALS, 2)} ZRAX`;
+    const setText = (id, text) => {
+      const node = $(id);
+      if (node) node.textContent = text;
+    };
+    setText("airdropAllocation", `${status.allocationNusa.toLocaleString("en-US")} ZRAX`);
+    setText("airdropBalance", fmt(status.balance));
+    setText("airdropVested", fmt(status.vested));
+    setText("airdropReleased", fmt(status.released));
+    setText("airdropUnlocked", fmt(status.unlocked));
+    setText("airdropLocked", fmt(status.locked));
+    setText(
+      "airdropGenesis",
+      status.genesisTimestamp ? formatTimestampUtc(status.genesisTimestamp) : UNKNOWN_LABEL
+    );
+    setText(
+      "airdropLiveNote",
+      status.hasLiveData
+        ? "Angka bucket di atas dibaca live dari API node (/supply)."
+        : "API node belum terjangkau — angka live bucket belum diketahui, yang ditampilkan hanya alokasi & jadwal vesting protokol."
+    );
+    const bar = $("airdropVestingBar");
+    if (bar) {
+      let pct = 0;
+      if (status.vested !== null && status.allocation !== null && BigInt(status.allocation) > 0n) {
+        pct = Number((BigInt(status.vested) * 10000n) / BigInt(status.allocation)) / 100;
+      }
+      bar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+    }
+    // Overview strip mirrors the same honest figures.
+    setText("kpiAirdropLocked", fmt(status.locked));
+    setText("kpiAirdropReleased", fmt(status.released));
+  }
+
+  async function checkAirdropAddress(rawAddress) {
+    const resultBox = $("airdropCheckResult");
+    const address = String(rawAddress ?? "").trim();
+    const preliminary = airdropEligibilityVerdict(address, null);
+    if (preliminary.status === "invalid-address") {
+      resultBox.textContent = preliminary.message;
+      resultBox.classList.remove("hidden");
+      return;
+    }
+    resultBox.textContent = "Membaca data on-chain alamat…";
+    resultBox.classList.remove("hidden");
+    const enc = encodeURIComponent(address);
+    const [acct, historyResp] = await Promise.all([
+      fetchJsonStrict(`${state.apiBase}/api/address/${enc}`).catch(() => null),
+      fetchJsonStrict(`${state.apiBase}/api/address/${enc}/history`).catch(() => null),
+    ]);
+    const lookup = {
+      balance: acct?.balance ?? historyResp?.balance ?? null,
+      historyCount: Array.isArray(historyResp?.history) ? historyResp.history.length : undefined,
+    };
+    resultBox.textContent = airdropEligibilityVerdict(address, lookup).message;
+  }
+
   // ---- Interactive Detail Drawer ----
   function openDrawer(kindLabel, pillVariant, titleText, copyValue = "") {
     $("drawerKindPill").className = `pill pill-${pillVariant}`;
@@ -1266,6 +1508,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   function closeDrawer() {
     $("drawerBackdrop").classList.add("hidden");
     $("detailDrawer").classList.add("hidden");
+    setHashRoute(buildHashRoute("tab", state.activeTab));
   }
 
   function kvRow(key, valueNode) {
@@ -1276,6 +1519,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   }
 
   async function openBlockDrawer(height) {
+    setHashRoute(buildHashRoute("block", height));
     openDrawer("Block", "rose", `Block #${height}`, String(height));
     const body = $("drawerBody");
     try {
@@ -1414,6 +1658,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   }
 
   async function openTxDrawer(hash) {
+    setHashRoute(buildHashRoute("tx", hash));
     openDrawer("Transaction", "cyan", truncateHash(hash, 14, 10), hash);
     const body = $("drawerBody");
     try {
@@ -1529,6 +1774,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   }
 
   async function openAddressDrawer(addr) {
+    setHashRoute(buildHashRoute("address", addr));
     openDrawer("Address", "emerald", truncateHash(addr, 14, 10), addr);
     const body = $("drawerBody");
     try {
@@ -1564,14 +1810,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const balancesGrid = el("div", { className: "balance-cards" }, [
         el("div", { className: "balance-tile" }, [
           el("div", { className: "balance-asset-row" }, [
-            el("img", { src: "assets/nusa.svg", alt: "ZRAX", className: "token-icon" }),
+            el("span", { className: "coin-badge coin-badge-zrax", textContent: "Z", title: "ZRAX" }),
             el("span", { textContent: "ZRAX Native" }),
           ]),
           el("strong", { className: "mono", textContent: `${nusaBal} ZRAX` }),
         ]),
         el("div", { className: "balance-tile" }, [
           el("div", { className: "balance-asset-row" }, [
-            el("img", { src: "assets/nusd.svg", alt: "ZRAXD", className: "token-icon" }),
+            el("span", { className: "coin-badge coin-badge-zraxd", textContent: "Z$", title: "ZRAXD" }),
             el("span", { textContent: "ZRAXD Stablecoin" }),
           ]),
           el("strong", { className: "mono", textContent: `${nusdBal} ZRAXD` }),
@@ -1686,7 +1932,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
       await aggregateRecentTransactions(state.blocks);
 
-      setNetworkStatus("online", valData && valData.enabled === false ? "Local / Devnet" : "Mainnet Live");
+      setNetworkStatus(
+        "online",
+        valData && valData.enabled === false ? "Terhubung · single-node" : "Terhubung ke node"
+      );
       banner.classList.add("hidden");
 
       renderKpis();
@@ -1696,6 +1945,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       renderTransactionsTable();
       renderValidatorsTab();
       renderTokenomicsTab();
+      renderAirdropTab();
     } catch (err) {
       setNetworkStatus("offline", "Offline");
       bannerText.textContent = `Cannot reach Explorer API (${state.apiBase || "same-origin"}): ${err.message}`;
@@ -1728,6 +1978,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     $("kpiUbiPoolAddr").addEventListener("click", () => openAddressDrawer("system:ubi-pool"));
     $("inspectDevFundBtn").addEventListener("click", () => openAddressDrawer("system:dev-fund"));
     $("inspectUbiPoolBtn").addEventListener("click", () => openAddressDrawer("system:ubi-pool"));
+    $("inspectFounderBtn")?.addEventListener("click", () => openAddressDrawer("system:founder-vesting"));
+    $("inspectCommunityBtn")?.addEventListener("click", () =>
+      openAddressDrawer("system:community-airdrop")
+    );
+    $("airdropCheckForm")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      checkAirdropAddress($("airdropAddressInput").value);
+    });
 
     // Search form
     const searchInput = $("globalSearchInput");
@@ -1969,11 +2227,24 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     }
   }
 
+  function applyHashRoute() {
+    if (suppressHashRoute) return;
+    const route = parseHashRoute(window.location.hash);
+    if (!route) return;
+    if (route.kind === "tab") switchTab(route.value, false);
+    else if (route.kind === "block") openBlockDrawer(route.value);
+    else if (route.kind === "tx") openTxDrawer(route.value);
+    else if (route.kind === "address") openAddressDrawer(route.value);
+  }
+
   // Boot
   initEndpoints();
   loadRecentSearches();
   wireEvents();
   renderTokenomicsTab();
+  renderAirdropTab();
+  window.addEventListener("hashchange", applyHashRoute);
+  applyHashRoute();
   refreshAll();
   startTimers();
 }

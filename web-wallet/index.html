@@ -4,8 +4,10 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; base-uri 'self'; form-action 'self';" />
-  <title>Zarax Web Wallet &amp; dApp Portal</title>
-  <link rel="icon" type="image/svg+xml" href="assets/nusa.svg" />
+  <meta name="theme-color" content="#241923" />
+  <meta name="description" content="ZaraX Web Wallet — wallet non-custodial ZRAX, ZRAXD, WZRAX: kirim, terima (QR lokal), swap, staking, UBI, dan status community airdrop." />
+  <title>ZaraX Web Wallet &amp; dApp Portal</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23241923'/%3E%3Ctext x='32' y='44' font-family='Georgia,serif' font-size='36' fill='%23D6B77A' text-anchor='middle'%3EX%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -13,10 +15,10 @@
     <!-- Top Header & Live RPC Status -->
     <header class="topbar">
       <div class="brand">
-        <img src="assets/nusa.svg" alt="ZRAX" class="coin-icon coin-icon-lg" />
+        <span class="brand-mark" aria-hidden="true">X</span>
         <div>
-          <h1 class="brand-title chrome-text">ZRAX WALLET &amp; dApp PORTAL</h1>
-          <div class="brand-sub">Non-Custodial Browser Keystore · Cyber Rose &amp; Iced Chrome</div>
+          <h1 class="brand-title">Zara<span class="brand-x">X</span> <span class="brand-wallet">Wallet</span></h1>
+          <div class="brand-sub">Non-custodial · ZRAX · ZRAXD · WZRAX — kunci tidak pernah meninggalkan perangkatmu</div>
         </div>
       </div>
 
@@ -62,11 +64,12 @@
     <div class="notice hidden" id="balanceNotice"></div>
 
     <!-- Navigation Tabs -->
-    <nav class="nav-tabs" aria-label="Portal sections">
-      <button type="button" class="tab-btn active" data-tab="wallet">Wallet &amp; UBI</button>
-      <button type="button" class="tab-btn" data-tab="swap">DEX Swap</button>
-      <button type="button" class="tab-btn" data-tab="staking">Staking &amp; Validator</button>
-      <button type="button" class="tab-btn" data-tab="vault">ZRAXD Vault</button>
+    <nav class="nav-tabs" aria-label="Portal sections" role="tablist">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="wallet">Wallet &amp; UBI</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="swap">DEX Swap</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="staking">Staking &amp; Validator</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="vault">ZRAXD Vault</button>
+      <button type="button" class="tab-btn tab-btn-airdrop" role="tab" aria-selected="false" data-tab="airdrop">Airdrop</button>
     </nav>
 
     <!-- TAB 1: WALLET & UBI -->
@@ -75,7 +78,7 @@
         <article class="card card-rose balance-card">
           <div class="balance-head">
             <div class="balance-asset">
-              <img src="assets/nusa.svg" alt="ZRAX" class="coin-icon" />
+              <span class="coin-badge coin-badge-zrax" aria-hidden="true">Z</span>
               <span>ZRAX</span>
             </div>
             <span class="balance-tag">Native · 12 dec</span>
@@ -87,13 +90,25 @@
         <article class="card balance-card">
           <div class="balance-head">
             <div class="balance-asset">
-              <img src="assets/nusd.svg" alt="ZRAXD" class="coin-icon" />
+              <span class="coin-badge coin-badge-zraxd" aria-hidden="true">Z$</span>
               <span>ZRAXD</span>
             </div>
             <span class="balance-tag">Stablecoin · 12 dec</span>
           </div>
           <div class="balance-value chrome-text" id="balNusd">—</div>
           <div class="balance-raw mono">Token: 0xTOKEN_ZRAXD</div>
+        </article>
+
+        <article class="card balance-card">
+          <div class="balance-head">
+            <div class="balance-asset">
+              <span class="coin-badge coin-badge-wzrax" aria-hidden="true">W</span>
+              <span>WZRAX</span>
+            </div>
+            <span class="balance-tag">Wrapped native · 12 dec</span>
+          </div>
+          <div class="balance-value chrome-text" id="balWzrax">—</div>
+          <div class="balance-raw mono">Token: 0xTOKEN_WZRAX</div>
         </article>
 
         <article class="card balance-card">
@@ -169,6 +184,44 @@
         </article>
       </div>
 
+      <div class="grid-2">
+        <!-- Receive ZRAX (QR generated locally, batch 82) -->
+        <article class="card card-rose receive-card">
+          <h2>Terima ZRAX</h2>
+          <p class="muted" id="receiveNote">QR dibuat lokal di perangkatmu — alamat tidak dikirim ke layanan mana pun.</p>
+          <div class="receive-body">
+            <canvas id="receiveQrCanvas" class="receive-qr hidden" width="220" height="220" role="img" aria-label="QR code alamat terima"></canvas>
+            <div class="receive-empty muted" id="receiveEmpty">QR akan muncul setelah wallet dibuat/diimport.</div>
+            <div class="receive-addr-wrap">
+              <span class="muted">Alamat terima (nusa1…)</span>
+              <div class="mono receive-address" id="receiveAddress">—</div>
+              <div class="row">
+                <button type="button" class="btn btn-primary btn-sm" id="copyReceiveBtn" disabled>Salin alamat</button>
+                <a class="btn btn-chrome btn-sm" href="../explorer-frontend/index.html#/tab/airdrop" target="_blank" rel="noopener noreferrer">Status airdrop di explorer ↗</a>
+              </div>
+              <p class="muted">Hanya kirim ZRAX native jaringan ZaraX ke alamat ini. Mengirim aset jaringan lain bisa hilang permanen.</p>
+            </div>
+          </div>
+        </article>
+
+        <!-- History: device-local activity + explorer indexer -->
+        <article class="card">
+          <div class="between">
+            <h2>Riwayat</h2>
+            <button type="button" class="btn btn-chrome btn-sm" id="refreshHistoryBtn">Muat riwayat on-chain</button>
+          </div>
+          <h3>Aktivitas dari browser ini</h3>
+          <ul class="activity-list" id="localActivityList"></ul>
+          <div class="row">
+            <button type="button" class="btn btn-chrome btn-sm" id="clearActivityBtn">Hapus catatan lokal</button>
+          </div>
+          <div class="divider"></div>
+          <h3>Riwayat on-chain (explorer indexer)</h3>
+          <p class="muted" id="onchainHistoryStatus">Belum dimuat.</p>
+          <ul class="activity-list" id="onchainHistoryList"></ul>
+        </article>
+      </div>
+
       <!-- Ethereum wallet compatibility (EIP-3085 Add Network + eth_*) -->
       <article class="card">
         <h2>Ethereum Wallet (MetaMask / Trust / Rabby)</h2>
@@ -178,14 +231,14 @@
           <div>
             <h3>Add Network (EIP-3085)</h3>
             <div class="field">
-              <label for="ethNetworkSelect">Jaringan Zarax</label>
+              <label for="ethNetworkSelect">Jaringan ZaraX</label>
               <select id="ethNetworkSelect">
-                <option value="1313376900" selected>Zarax Mainnet (chain ID 1313376900 / 0x4e488a84)</option>
-                <option value="1313376901">Zarax Testnet (chain ID 1313376901 / 0x4e488a85)</option>
+                <option value="1313376900" selected>ZaraX Mainnet (chain ID 1313376900 / 0x4e488a84)</option>
+                <option value="1313376901">ZaraX Testnet (chain ID 1313376901 / 0x4e488a85)</option>
               </select>
             </div>
             <div class="field">
-              <label for="ethRpcUrlInput">RPC URL node Zarax (isi manual — tidak ada RPC publik bawaan yang diklaim live)</label>
+              <label for="ethRpcUrlInput">RPC URL node ZaraX (isi manual — tidak ada RPC publik bawaan yang diklaim live)</label>
               <input type="text" id="ethRpcUrlInput" placeholder="https://rpc.node-kamu.example (placeholder, ganti dengan RPC kamu)" autocomplete="off" spellcheck="false" />
             </div>
             <div class="row">
@@ -235,17 +288,17 @@
 
           <div class="pair-pills" id="pairSelector">
             <button type="button" class="pair-pill active" data-pair="ZRAX-ZRAXD">
-              <img src="assets/nusa.svg" alt="ZRAX" class="coin-icon coin-icon-sm" />
-              <img src="assets/nusd.svg" alt="ZRAXD" class="coin-icon coin-icon-sm" />
+              <span class="coin-badge coin-badge-sm coin-badge-zrax" aria-hidden="true">Z</span>
+              <span class="coin-badge coin-badge-sm coin-badge-zraxd" aria-hidden="true">Z$</span>
               <span>ZRAX / ZRAXD</span>
             </button>
             <button type="button" class="pair-pill" data-pair="ZRAX-USDC">
-              <img src="assets/nusa.svg" alt="ZRAX" class="coin-icon coin-icon-sm" />
+              <span class="coin-badge coin-badge-sm coin-badge-zrax" aria-hidden="true">Z</span>
               <span class="coin-icon coin-icon-sm usdc-badge">$</span>
               <span>ZRAX / USDC</span>
             </button>
             <button type="button" class="pair-pill" data-pair="ZRAXD-USDC">
-              <img src="assets/nusd.svg" alt="ZRAXD" class="coin-icon coin-icon-sm" />
+              <span class="coin-badge coin-badge-sm coin-badge-zraxd" aria-hidden="true">Z$</span>
               <span class="coin-icon coin-icon-sm usdc-badge">$</span>
               <span>ZRAXD / USDC</span>
             </button>
@@ -257,7 +310,7 @@
               <span class="muted mono" id="swapFromBalance">Bal: —</span>
             </div>
             <div class="row mt-sm">
-              <img src="assets/nusa.svg" alt="" class="coin-icon" id="swapFromIcon" />
+              <span class="coin-badge coin-badge-zrax" id="swapFromIcon" aria-hidden="true">Z</span>
               <span class="coin-icon usdc-badge hidden" id="swapFromUsdc">$</span>
               <strong id="swapFromSymbol">ZRAX</strong>
               <input type="text" id="swapAmountIn" placeholder="0.0" inputmode="decimal" />
@@ -274,7 +327,7 @@
               <span class="muted mono" id="swapToBalance">Bal: —</span>
             </div>
             <div class="row mt-sm">
-              <img src="assets/nusd.svg" alt="" class="coin-icon" id="swapToIcon" />
+              <span class="coin-badge coin-badge-zraxd" id="swapToIcon" aria-hidden="true">Z$</span>
               <span class="coin-icon usdc-badge hidden" id="swapToUsdc">$</span>
               <strong id="swapToSymbol">ZRAXD</strong>
               <input type="text" id="swapAmountOut" readonly placeholder="0.0" />
@@ -339,7 +392,7 @@
         <article class="card card-rose">
           <div class="between">
             <div class="row">
-              <img src="assets/nusa.svg" alt="ZRAX" class="coin-icon coin-icon-sm" />
+              <span class="coin-badge coin-badge-sm coin-badge-zrax" aria-hidden="true">Z</span>
               <h2>Validator Staking &amp; Operator</h2>
             </div>
           </div>
@@ -381,7 +434,7 @@
         <article class="card card-rose">
           <div class="between">
             <div class="row">
-              <img src="assets/nusd.svg" alt="ZRAXD" class="coin-icon" />
+              <span class="coin-badge coin-badge-zraxd" aria-hidden="true">Z$</span>
               <h2>ZRAXD Collateral Vault</h2>
             </div>
             <span class="balance-tag" id="vaultRatioBadge">Target CR: 150%</span>
@@ -472,6 +525,27 @@
           </div>
         </article>
       </div>
+    </section>
+
+    <!-- TAB 5: COMMUNITY AIRDROP (status only, not open yet) -->
+    <section id="tab-airdrop" class="tab-panel hidden">
+      <article class="card card-rose airdrop-card">
+        <p class="eyebrow">COMMUNITY AIRDROP · ZRAX</p>
+        <h2 class="airdrop-title">2,000,000 ZRAX untuk komunitas ZaraX</h2>
+        <p class="muted" id="walletAirdropStatus">Memuat status…</p>
+        <div class="quote-box">
+          <div class="between"><span class="muted">Alokasi komunitas</span><strong class="mono">2,000,000 ZRAX</strong></div>
+          <div class="between"><span class="muted">Vesting bucket</span><strong class="mono">Cliff 6 bulan + 24 rilis bulanan</strong></div>
+          <div class="between"><span class="muted">Rilis</span><strong class="mono">Multisig dari system:community-airdrop</strong></div>
+          <div class="between"><span class="muted">Alamatmu</span><strong class="mono" id="walletAirdropAddress">—</strong></div>
+        </div>
+        <p class="muted" id="walletAirdropFacts">Fakta on-chain alamatmu belum dibaca.</p>
+        <div class="row">
+          <button type="button" class="btn btn-primary" disabled title="Kampanye belum dibuka">Klaim (belum dibuka)</button>
+          <a class="btn btn-chrome" href="../explorer-frontend/index.html#/tab/airdrop" target="_blank" rel="noopener noreferrer">Cek status bucket di ZaraX Scan ↗</a>
+        </div>
+        <p class="muted">Yang bisa kamu lakukan sekarang: jaga seed phrase-mu offline dan jangan percaya pihak yang meminta biaya/seed untuk airdrop. Pengumuman resmi hanya lewat kanal ZaraX.</p>
+      </article>
     </section>
   </div>
 
@@ -572,14 +646,18 @@
 
       <!-- RPC / UBI Settings panel -->
       <div id="modalRpcPane" class="hidden">
-        <p class="muted"><strong>Belum ada RPC publik/mainnet/testnet Zarax yang live.</strong> Default adalah node lokal Anda sendiri (<code class="mono">http://127.0.0.1:8545</code>). Isi endpoint <code class="mono">https://</code> hanya jika itu node Anda sendiri / yang Anda percaya. Permitted endpoints: same-origin relative paths (<code class="mono">/rpc</code>), loopback/LAN (<code class="mono">127.0.0.1</code> / <code class="mono">localhost</code>), or public <code class="mono">https://</code> endpoints you enter yourself.</p>
+        <p class="muted"><strong>Belum ada RPC publik/mainnet/testnet ZaraX yang live.</strong> Default adalah node lokal Anda sendiri (<code class="mono">http://127.0.0.1:8545</code>). Isi endpoint <code class="mono">https://</code> hanya jika itu node Anda sendiri / yang Anda percaya. Permitted endpoints: same-origin relative paths (<code class="mono">/rpc</code>), loopback/LAN (<code class="mono">127.0.0.1</code> / <code class="mono">localhost</code>), or public <code class="mono">https://</code> endpoints you enter yourself.</p>
         <div class="field">
-          <label for="rpcUrlInput">Zarax L1 Node RPC URL</label>
+          <label for="rpcUrlInput">ZaraX L1 Node RPC URL</label>
           <input type="text" id="rpcUrlInput" value="http://127.0.0.1:8545" />
         </div>
         <div class="field">
           <label for="ubiUrlInput">UBI Service Base URL (Unified Rust L1 Node)</label>
           <input type="text" id="ubiUrlInput" value="http://127.0.0.1:8545" />
+        </div>
+        <div class="field">
+          <label for="explorerApiUrlInput">Explorer API URL (opsional — riwayat on-chain &amp; fakta airdrop)</label>
+          <input type="text" id="explorerApiUrlInput" placeholder="Kosongkan bila belum ada — mis. http://127.0.0.1:8090" autocomplete="off" spellcheck="false" />
         </div>
         <div class="field">
           <label for="rpcApiKeyInput">Optional Node x-api-key</label>

@@ -3,13 +3,11 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* https: ws://127.0.0.1:* ws://localhost:* wss:; object-src 'none'; base-uri 'self'; form-action 'none';" />
-  <meta name="theme-color" content="#09090B" />
-  <title>ZRAX SCAN — Zarax Block Explorer</title>
-  <link rel="icon" type="image/svg+xml" href="assets/nusa.svg" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Poppins:wght@400;500;600;700&display=swap" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* https: ws://127.0.0.1:* ws://localhost:* wss:; object-src 'none'; base-uri 'self'; form-action 'none';" />
+  <meta name="theme-color" content="#241923" />
+  <meta name="description" content="ZaraX Scan — block explorer ZaraX: blok, transaksi, alamat, validator, tokenomics ZRAX, dan status community airdrop." />
+  <title>ZaraX Scan — Block Explorer</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23241923'/%3E%3Ctext x='32' y='44' font-family='Georgia,serif' font-size='36' fill='%23D6B77A' text-anchor='middle'%3EX%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="styles.css" />
   <script type="module" src="app.js"></script>
 </head>
@@ -20,11 +18,11 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="topbar-left">
-        <button type="button" class="brand" id="brandHomeBtn" aria-label="ZRAX SCAN Overview">
-          <img src="assets/nusa.svg" alt="ZRAX" class="brand-logo" />
+        <button type="button" class="brand" id="brandHomeBtn" aria-label="ZaraX Scan Overview">
+          <span class="brand-mark" aria-hidden="true">X</span>
           <div class="brand-text">
-            <span class="brand-title">ZRAX SCAN</span>
-            <span class="brand-subtitle">Zarax Explorer</span>
+            <span class="brand-title">Zara<span class="brand-x">X</span> <span class="brand-scan">Scan</span></span>
+            <span class="brand-subtitle">Block Explorer · ZRAX</span>
           </div>
         </button>
 
@@ -41,6 +39,7 @@
         <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="transactions">Transactions</button>
         <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="validators">Validators</button>
         <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="tokenomics">Tokenomics &amp; UBI</button>
+        <button type="button" class="nav-tab nav-tab-airdrop" role="tab" aria-selected="false" data-tab="airdrop">Airdrop</button>
       </nav>
 
       <div class="topbar-actions">
@@ -74,8 +73,8 @@
     <section class="hero-search" aria-label="Universal blockchain search">
       <div class="hero-header">
         <div>
-          <p class="eyebrow">ZRAX L1 · BFT FINALITY · ZERO-GAS UBI &amp; DEFI</p>
-          <h1>Explore the Zarax Ledger</h1>
+          <p class="eyebrow">ZaraX L1 · BFT FINALITY · 19M HARD CAP · UBI</p>
+          <h1>Explore the ZaraX Ledger</h1>
         </div>
         <div class="hero-meta mono" id="heroSyncMeta">Syncing tip…</div>
       </div>
@@ -86,7 +85,7 @@
           type="text"
           id="globalSearchInput"
           class="search-input mono"
-          placeholder="Search by Block Height (e.g. 120), Tx Hash (0x…), Address (nusa1…), or Validator"
+          placeholder="Cari tinggi blok (120), hash tx (0x… 64 hex), alamat nusa1… / 0x… / system:…"
           aria-label="Search blocks, transactions, or addresses"
           spellcheck="false"
         />
@@ -167,6 +166,20 @@
           </div>
         </article>
       </div>
+
+      <!-- Community Airdrop strip (live bucket figures, honest unknowns) -->
+      <section class="glass-card airdrop-strip" aria-label="Community airdrop">
+        <div class="airdrop-strip-main">
+          <span class="pill pill-gold">Community Airdrop</span>
+          <strong>2,000,000 ZRAX</strong>
+          <span class="section-sub">Alokasi komunitas genesis · vesting cliff 6 bulan + 24 rilis bulanan · kampanye belum dibuka</span>
+        </div>
+        <div class="airdrop-strip-stats mono">
+          <span>Terkunci <strong id="kpiAirdropLocked">—</strong></span>
+          <span>Sudah dirilis <strong id="kpiAirdropReleased">—</strong></span>
+        </div>
+        <button type="button" class="btn-primary btn-sm" data-jump-tab="airdrop">Lihat status &amp; cek alamat</button>
+      </section>
 
       <!-- Lightweight Pure SVG Network Activity Chart -->
       <section class="glass-card chart-card" aria-label="Network block activity chart">
@@ -372,6 +385,8 @@
             <div class="metric-row"><dt>Current Block Reward</dt><dd class="mono highlight-rose" id="tokCurrentReward">—</dd></div>
             <div class="metric-row"><dt>Fee Split Mode</dt><dd class="mono" id="tokFeeMode">—</dd></div>
           </dl>
+          <h3 class="allocation-title">Alokasi 19,000,000 ZRAX</h3>
+          <dl class="metric-list" id="allocationList"></dl>
         </article>
 
         <!-- Genesis Dev Fund & UBI Pool -->
@@ -380,7 +395,7 @@
             <div class="section-header">
               <div>
                 <h2>Genesis Dev Fund Vesting</h2>
-                <p class="section-sub">Dev 2,000,000 + Founder 1,000,000 ZRAX genesis · 6-mo cliff + 24 monthly releases · multisig release</p>
+                <p class="section-sub">Dev 2,000,000 ZRAX genesis · cliff 6 bulan + 24 rilis bulanan · rilis multisig</p>
               </div>
               <button type="button" class="btn-ghost-sm mono" id="inspectDevFundBtn">system:dev-fund</button>
             </div>
@@ -400,6 +415,42 @@
                 <span class="kpi-label">Total Balance</span>
                 <strong class="mono" id="tokDevBalance">—</strong>
               </div>
+            </div>
+          </article>
+
+          <article class="glass-card">
+            <div class="section-header">
+              <div>
+                <h2>Founder Vesting</h2>
+                <p class="section-sub">Founder 1,000,000 ZRAX genesis · cliff 6 bulan + 24 rilis bulanan · rilis multisig</p>
+              </div>
+              <button type="button" class="btn-ghost-sm mono" id="inspectFounderBtn">system:founder-vesting</button>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill progress-gold" id="FounderVestingBar"></div>
+            </div>
+            <div class="metric-pair-row">
+              <div><span class="kpi-label">Unlocked</span><strong class="mono" id="tokFounderUnlocked">—</strong></div>
+              <div><span class="kpi-label">Locked (Unvested)</span><strong class="mono" id="tokFounderLocked">—</strong></div>
+              <div><span class="kpi-label">Total Balance</span><strong class="mono" id="tokFounderBalance">—</strong></div>
+            </div>
+          </article>
+
+          <article class="glass-card">
+            <div class="section-header">
+              <div>
+                <h2>Community Airdrop Vesting</h2>
+                <p class="section-sub">Komunitas 2,000,000 ZRAX genesis · cliff 6 bulan + 24 rilis bulanan · rilis multisig</p>
+              </div>
+              <button type="button" class="btn-ghost-sm mono" id="inspectCommunityBtn">system:community-airdrop</button>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill progress-rose-gold" id="CommunityVestingBar"></div>
+            </div>
+            <div class="metric-pair-row">
+              <div><span class="kpi-label">Unlocked</span><strong class="mono" id="tokCommunityUnlocked">—</strong></div>
+              <div><span class="kpi-label">Locked (Unvested)</span><strong class="mono" id="tokCommunityLocked">—</strong></div>
+              <div><span class="kpi-label">Total Balance</span><strong class="mono" id="tokCommunityBalance">—</strong></div>
             </div>
           </article>
 
@@ -459,11 +510,94 @@
         </div>
       </article>
     </section>
+    <!-- TAB 6: COMMUNITY AIRDROP CAMPAIGN -->
+    <section class="tab-panel hidden" id="panel-airdrop" data-panel="airdrop">
+      <article class="glass-card airdrop-hero">
+        <p class="eyebrow">COMMUNITY AIRDROP · ZRAX</p>
+        <h2 class="airdrop-hero-title">2,000,000 ZRAX untuk komunitas ZaraX</h2>
+        <p class="section-sub airdrop-hero-sub">
+          Alokasi komunitas adalah bagian genesis dari hard cap 19,000,000 ZRAX
+          (dev 2M + Founder 1M + komunitas 2M + emisi publik 14M). Bucket ini
+          terkunci vesting — cliff 6 bulan, lalu 24 rilis bulanan — dan hanya
+          bisa dirilis lewat multisig. Kampanye distribusinya
+          <strong>belum dibuka</strong>: kriteria kelayakan, snapshot, dan jumlah
+          per orang belum diputuskan Founder.
+        </p>
+        <div class="airdrop-hero-pills">
+          <span class="pill pill-gold">Status: belum dibuka</span>
+          <span class="pill pill-rose">Vesting cliff 6 bln + 24 bln</span>
+          <span class="pill pill-chrome mono">system:community-airdrop</span>
+        </div>
+      </article>
+
+      <div class="tokenomics-grid">
+        <article class="glass-card">
+          <div class="section-header">
+            <div>
+              <h2>Status bucket (live dari node)</h2>
+              <p class="section-sub" id="airdropLiveNote">Membaca API node…</p>
+            </div>
+          </div>
+          <div class="progress-track" aria-label="Vested progress">
+            <div class="progress-fill progress-rose-gold" id="airdropVestingBar"></div>
+          </div>
+          <dl class="metric-list">
+            <div class="metric-row"><dt>Alokasi komunitas</dt><dd class="mono" id="airdropAllocation">2,000,000 ZRAX</dd></div>
+            <div class="metric-row"><dt>Saldo bucket</dt><dd class="mono" id="airdropBalance">—</dd></div>
+            <div class="metric-row"><dt>Sudah vested</dt><dd class="mono" id="airdropVested">—</dd></div>
+            <div class="metric-row"><dt>Sudah dirilis (multisig)</dt><dd class="mono" id="airdropReleased">—</dd></div>
+            <div class="metric-row"><dt>Unlocked (bisa dirilis)</dt><dd class="mono" id="airdropUnlocked">—</dd></div>
+            <div class="metric-row"><dt>Masih terkunci</dt><dd class="mono" id="airdropLocked">—</dd></div>
+            <div class="metric-row"><dt>Genesis (awal vesting)</dt><dd class="mono" id="airdropGenesis">—</dd></div>
+          </dl>
+        </article>
+
+        <article class="glass-card">
+          <div class="section-header">
+            <div>
+              <h2>Cek alamatmu</h2>
+              <p class="section-sub">
+                Cek ini hanya memvalidasi format alamat dan membaca fakta
+                on-chain (saldo &amp; aktivitas). Karena kriteria belum
+                diputuskan dan backend eligibility belum ada, hasilnya
+                <strong>bukan</strong> penentuan kelayakan dan bukan janji alokasi.
+              </p>
+            </div>
+          </div>
+          <form id="airdropCheckForm" class="airdrop-check-form" autocomplete="off">
+            <label class="field-label" for="airdropAddressInput">Alamat ZaraX kamu (nusa1…)</label>
+            <input type="text" id="airdropAddressInput" class="text-input mono"
+              placeholder="nusa1…" spellcheck="false" autocomplete="off" />
+            <button type="submit" class="btn-primary">Cek status alamat</button>
+          </form>
+          <div class="info-notice hidden" id="airdropCheckResult" role="status"></div>
+          <p class="section-sub airdrop-warn">
+            Keamanan: ZaraX tidak akan pernah meminta seed phrase, private key,
+            atau biaya untuk airdrop. Siapa pun yang meminta itu adalah penipuan.
+          </p>
+        </article>
+      </div>
+
+      <article class="glass-card">
+        <div class="section-header">
+          <div>
+            <h2>Cara kampanye ini akan berjalan</h2>
+            <p class="section-sub">Urutan resmi setelah Founder memutuskan kriteria — belum ada langkah yang bisa dilakukan sekarang selain menjaga alamatmu sendiri.</p>
+          </div>
+        </div>
+        <ol class="airdrop-steps">
+          <li><strong>Kriteria &amp; snapshot diumumkan.</strong> Founder memutuskan siapa yang eligible dan kapan snapshot diambil; pengumuman hanya lewat kanal resmi ZaraX.</li>
+          <li><strong>Cek kelayakan dibuka.</strong> Halaman ini akan menampilkan hasil eligibility dari backend resmi — sampai saat itu, status semua alamat adalah “belum dapat ditentukan”.</li>
+          <li><strong>Klaim dibuka bertahap mengikuti vesting.</strong> Bucket komunitas terikat cliff 6 bulan + 24 rilis bulanan dan rilis multisig, jadi distribusi tidak bisa sekaligus di hari pertama.</li>
+          <li><strong>Verifikasi di explorer.</strong> Setiap rilis tercatat on-chain dari <code class="mono">system:community-airdrop</code> dan bisa diaudit siapa pun di ZaraX Scan.</li>
+        </ol>
+      </article>
+    </section>
   </main>
 
   <footer class="footer">
     <div class="footer-inner">
-      <span>ZRAX SCAN · Read-only stateless Explorer over Zarax L1 RPC</span>
+      <span>ZaraX Scan · Explorer read-only di atas RPC ZaraX L1 · ZRAX / ZRAXD / WZRAX</span>
       <span class="mono" id="footerEndpointDisplay">API: auto</span>
     </div>
   </footer>

@@ -1,4 +1,4 @@
-// Zarax Zero-Friction Web Wallet & dApp Portal Controller
+// ZaraX Web Wallet & dApp Portal Controller (batch 82: receive/QR, history, airdrop)
 // Strict DOM sanitation: uses textContent / createElement only (never innerHTML for data).
 
 import {
@@ -15,12 +15,13 @@ import {
   parseDecimalUnits,
   signedModuleHeaders,
 } from "./crypto.js";
+import { qrMatrix } from "./qr.js";
 
 const $ = (id) => document.getElementById(id);
 
 const SETTINGS_STORAGE_KEY = "nusa_web_wallet_settings_v1";
 const NONCE_STORAGE_KEY = "nusa_web_wallet_nonce_v1";
-// Batch 26 honest default: there is NO live public Zarax RPC /
+// Batch 26 honest default: there is NO live public ZaraX RPC /
 // mainnet / testnet yet, so the wallet defaults to a LOCAL node
 // the user runs themselves (same default as wallet-app,
 // web3-client, bridge-relayer and the explorer). It previously
@@ -32,7 +33,7 @@ export const DEFAULT_RPC_URL = "http://127.0.0.1:8545";
 export const DEFAULT_UBI_URL = DEFAULT_RPC_URL;
 export const LEGACY_DEFAULT_RPC_URL = "https://rpc.zahran.live";
 export const NO_PUBLIC_RPC_NOTICE =
-  "Belum ada RPC publik/mainnet/testnet Zarax yang live. Default wallet ini node lokal " +
+  "Belum ada RPC publik/mainnet/testnet ZaraX yang live. Default wallet ini node lokal " +
   "http://127.0.0.1:8545 (jalankan node Anda sendiri), atau isi endpoint https node Anda " +
   "sendiri di pengaturan RPC.";
 
@@ -56,6 +57,75 @@ export const KNOWN_CHAIN_IDS = Object.freeze([MAINNET_CHAIN_ID, TESTNET_CHAIN_ID
 export const UBI_CLAIM_DISABLED_REASON =
   "Klaim UBI belum tersedia di web wallet: klaim membutuhkan verifikasi manusia eksternal/operator (mis. World ID) yang belum terintegrasi. Wallet tidak mengirim proof buatan sendiri (alamat sendiri bukan proof), jadi tidak ada klaim yang diajukan.";
 
+export const AIRDROP_NOT_OPEN_REASON =
+  "Community airdrop ZaraX (2,000,000 ZRAX) belum dibuka: kriteria kelayakan, snapshot, dan jumlah per orang belum diputuskan Founder, dan backend eligibility belum ada. Tidak ada klaim yang bisa diajukan sekarang — hati-hati penipuan yang meminta seed phrase/private key/biaya.";
+
+/**
+ * Validate the native send form before any signing. Returns
+ * { ok, errors } with friendly per-field messages; address
+ * checksum/format itself is verified by addressToBytes at send
+ * time, this layer catches the common user mistakes early.
+ */
+export function validateSendForm({ to, amount, fee, balanceUnits } = {}) {
+  const errors = [];
+  const recipient = String(to ?? "").trim();
+  if (!recipient) errors.push("Alamat penerima wajib diisi.");
+  else if (!/^nusa1[a-z0-9]{38}$/.test(recipient)) {
+    errors.push("Alamat penerima harus format nusa1… (43 karakter). Untuk alamat 0x… gunakan form Kirim via Injected Wallet.");
+  }
+  let amountUnits = null;
+  try {
+    amountUnits = parseDecimalUnits(String(amount ?? "").trim(), 12);
+    if (amountUnits <= 0n) errors.push("Jumlah harus lebih dari 0 ZRAX.");
+  } catch {
+    errors.push("Jumlah tidak valid — gunakan angka desimal, mis. 10.5.");
+  }
+  let feeUnits = null;
+  try {
+    feeUnits = BigInt(String(fee ?? "").trim() || "1");
+    if (feeUnits < 0n) errors.push("Fee tidak boleh negatif.");
+  } catch {
+    errors.push("Fee harus bilangan bulat base units, mis. 1.");
+  }
+  if (
+    amountUnits !== null && feeUnits !== null &&
+    balanceUnits !== null && balanceUnits !== undefined &&
+    amountUnits + feeUnits > BigInt(balanceUnits)
+  ) {
+    errors.push("Saldo ZRAX tidak cukup untuk jumlah + fee (saldo diketahui dari node).");
+  }
+  return { ok: errors.length === 0, errors, amountUnits, feeUnits };
+}
+
+// ---- Device-local activity log (batch 82) ----
+// Honest scope: this records only actions broadcast from THIS
+// browser, labelled as such in the UI. On-chain history comes
+// from the explorer indexer when the user configures its API.
+export const ACTIVITY_STORAGE_KEY = "zarax_web_wallet_activity_v1";
+export const ACTIVITY_MAX_ENTRIES = 50;
+
+export function sanitizeActivityEntry(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const kind = String(entry.kind ?? "").trim().slice(0, 32);
+  const label = String(entry.label ?? "").trim().slice(0, 160);
+  if (!kind || !label) return null;
+  const at = Number(entry.at);
+  return {
+    kind,
+    label,
+    hash: typeof entry.hash === "string" ? entry.hash.slice(0, 128) : "",
+    address: typeof entry.address === "string" ? entry.address.slice(0, 64) : "",
+    at: Number.isFinite(at) && at > 0 ? at : Date.now(),
+  };
+}
+
+export function appendActivity(list, entry, max = ACTIVITY_MAX_ENTRIES) {
+  const clean = sanitizeActivityEntry(entry);
+  const base = Array.isArray(list) ? list.map(sanitizeActivityEntry).filter(Boolean) : [];
+  if (!clean) return base.slice(0, max);
+  return [clean, ...base].slice(0, max);
+}
+
 /** Parse an eth_chainId result (hex quantity, decimal string, or number). */
 export function parseNodeChainId(result) {
   if (typeof result === "number" && Number.isSafeInteger(result) && result > 0) return result;
@@ -68,7 +138,7 @@ export function parseNodeChainId(result) {
 }
 
 /**
- * Evaluate the node's reported chain id against the known Zarax networks.
+ * Evaluate the node's reported chain id against the known ZaraX networks.
  * Only mainnet/testnet are accepted; anything else (or unparseable) is a
  * mismatch that must block sending.
  */
@@ -84,7 +154,7 @@ export function evaluateNodeChainId(result) {
     status: "mismatch",
     actual,
     networkName: null,
-    error: `Chain ID node ${actual === null ? "tidak dapat dibaca" : actual} tidak cocok dengan jaringan Zarax yang dikenal (mainnet ${MAINNET_CHAIN_ID} / testnet ${TESTNET_CHAIN_ID}).`,
+    error: `Chain ID node ${actual === null ? "tidak dapat dibaca" : actual} tidak cocok dengan jaringan ZaraX yang dikenal (mainnet ${MAINNET_CHAIN_ID} / testnet ${TESTNET_CHAIN_ID}).`,
   };
 }
 
@@ -228,7 +298,7 @@ export function recipientToEthAddress(recipient) {
 }
 
 /**
- * Build EIP-3085 wallet_addEthereumChain params for a known Zarax network.
+ * Build EIP-3085 wallet_addEthereumChain params for a known ZaraX network.
  * The RPC URL must be supplied by the user/config: this wallet does not
  * claim any public RPC endpoint is live, and a relative path is useless
  * to an external wallet, so both are rejected instead of guessed.
@@ -237,18 +307,18 @@ export function buildAddEthereumChainParams({ chainId, rpcUrl, blockExplorerUrl 
   const id = parseNodeChainId(chainId);
   if (id !== MAINNET_CHAIN_ID && id !== TESTNET_CHAIN_ID) {
     throw new Error(
-      `Chain ID ${chainId} bukan jaringan Zarax yang dikenal (mainnet ${MAINNET_CHAIN_ID} / testnet ${TESTNET_CHAIN_ID}).`,
+      `Chain ID ${chainId} bukan jaringan ZaraX yang dikenal (mainnet ${MAINNET_CHAIN_ID} / testnet ${TESTNET_CHAIN_ID}).`,
     );
   }
   const rpc = sanitizeSafeOrigin(rpcUrl);
   if (!rpc || !/^https?:\/\//.test(rpc)) {
     throw new Error(
-      "RPC URL wajib diisi manual dengan URL absolut http(s) node Zarax kamu (mis. https://rpc.contoh-kamu.example). Web wallet ini tidak mengklaim ada RPC publik yang live, jadi tidak ada URL bawaan yang ditebak.",
+      "RPC URL wajib diisi manual dengan URL absolut http(s) node ZaraX kamu (mis. https://rpc.contoh-kamu.example). Web wallet ini tidak mengklaim ada RPC publik yang live, jadi tidak ada URL bawaan yang ditebak.",
     );
   }
   const params = {
     chainId: hexQuantity(id),
-    chainName: id === MAINNET_CHAIN_ID ? "Zarax Mainnet" : "Zarax Testnet",
+    chainName: id === MAINNET_CHAIN_ID ? "ZaraX Mainnet" : "ZaraX Testnet",
     nativeCurrency: { name: "ZRAX", symbol: "ZRAX", decimals: NUSA_ETH_DECIMALS },
     rpcUrls: [rpc],
   };
@@ -300,7 +370,7 @@ export function assertEthChainIdMatches(reportedChainId, expectedChainId, who = 
   if (actual !== expectedChainId) {
     throw new Error(
       `${who} berada di chain ID ${actual === null ? "tidak dapat dibaca" : actual}, bukan ${expectedChainId}. ` +
-        `Pengiriman dibatalkan — tambahkan/pindah ke jaringan Zarax yang benar dulu (Add Network), lalu coba lagi.`,
+        `Pengiriman dibatalkan — tambahkan/pindah ke jaringan ZaraX yang benar dulu (Add Network), lalu coba lagi.`,
     );
   }
   return actual;
@@ -313,8 +383,8 @@ function requireInjectedProvider(provider) {
   return provider;
 }
 
-/** EIP-3085: ask the injected wallet to add a Zarax network. */
-export async function addZaraxToInjectedWallet(provider, addChainParams) {
+/** EIP-3085: ask the injected wallet to add a ZaraX network. */
+export async function addZaraXToInjectedWallet(provider, addChainParams) {
   const eth = requireInjectedProvider(provider);
   await eth.request({ method: "wallet_addEthereumChain", params: addChainParams });
   return addChainParams[0].chainId;
@@ -336,10 +406,13 @@ function injectedProvider() {
   return typeof window !== "undefined" ? window.ethereum : undefined;
 }
 
+// Clean text coin badges — the old token logo SVGs were rejected
+// by the Founder (batch 82) and must not be shown.
 const ASSETS = {
-  ZRAX: { symbol: "ZRAX", decimals: 12, icon: "assets/nusa.svg" },
-  ZRAXD: { symbol: "ZRAXD", decimals: 12, icon: "assets/nusd.svg", tokenAddr: "0xTOKEN_ZRAXD" },
-  USDC: { symbol: "USDC", decimals: 6, icon: null, tokenAddr: "0xTOKEN_USDC" },
+  ZRAX: { symbol: "ZRAX", decimals: 12, badge: "Z" },
+  ZRAXD: { symbol: "ZRAXD", decimals: 12, badge: "Z$", tokenAddr: "0xTOKEN_ZRAXD" },
+  WZRAX: { symbol: "WZRAX", decimals: 12, badge: "W", tokenAddr: "0xTOKEN_WZRAX" },
+  USDC: { symbol: "USDC", decimals: 6, badge: "$", tokenAddr: "0xTOKEN_USDC" },
 };
 
 const PAIRS = {
@@ -356,8 +429,9 @@ const state = {
   networkName: MAINNET_NETWORK_ID,
   keystore: null,
   unlocked: null, // { privateKey, publicKeyBytes, publicKeyHex, address, pqPubkeyHex, hybridAddress }
-  balances: { ZRAX: null, ZRAXD: null, USDC: null }, // null = unknown/not loaded, never a fake 0
-  balanceErrors: { ZRAX: null, ZRAXD: null, USDC: null },
+  balances: { ZRAX: null, ZRAXD: null, WZRAX: null, USDC: null }, // null = unknown/not loaded, never a fake 0
+  balanceErrors: { ZRAX: null, ZRAXD: null, WZRAX: null, USDC: null },
+  explorerApiUrl: "", // optional explorer indexer API for on-chain history/airdrop check
   sequence: null,
   chainIdVerified: false,
   nodeChainId: null,
@@ -552,7 +626,7 @@ async function signedPost(baseUrl, path, bodyString) {
 }
 
 /**
- * Verify the connected node's chain id via eth_chainId. Known Zarax networks
+ * Verify the connected node's chain id via eth_chainId. Known ZaraX networks
  * (mainnet/testnet) are adopted for signing with a visible notice when they
  * differ from the previously configured chain; unknown/unreadable/unreachable
  * chain ids leave the wallet unverified and block sending.
@@ -640,7 +714,9 @@ function loadSavedSettings() {
       const ubi = resolveStoredEndpoint(parsed.ubiUrl);
       if (rpc) state.rpcUrl = rpc;
       if (ubi) state.ubiUrl = ubi;
-      // Previously confirmed chain (batch 49): only a known Zarax id is
+      const explorer = sanitizeSafeOrigin(parsed.explorerApiUrl);
+      if (explorer) state.explorerApiUrl = explorer;
+      // Previously confirmed chain (batch 49): only a known ZaraX id is
       // restored; verifyChainId still re-checks the node and blocks
       // the first action if the node now reports a different chain.
       const savedChain = parseNodeChainId(parsed.confirmedChainId);
@@ -658,6 +734,8 @@ function loadSavedSettings() {
   }
   $("rpcUrlInput").value = state.rpcUrl;
   $("ubiUrlInput").value = state.ubiUrl;
+  const explorerInput = $("explorerApiUrlInput");
+  if (explorerInput) explorerInput.value = state.explorerApiUrl;
 }
 
 function updateNetworkUI() {
@@ -682,7 +760,7 @@ function saveSettings() {
   try {
     localStorage.setItem(
       SETTINGS_STORAGE_KEY,
-      JSON.stringify({ rpcUrl: state.rpcUrl, ubiUrl: state.ubiUrl, confirmedChainId: state.chainChangePending ? state.chainChangePending.from : state.chainId }),
+      JSON.stringify({ rpcUrl: state.rpcUrl, ubiUrl: state.ubiUrl, explorerApiUrl: state.explorerApiUrl, confirmedChainId: state.chainChangePending ? state.chainChangePending.from : state.chainId }),
     );
   } catch {
     // ignore
@@ -692,6 +770,10 @@ function saveSettings() {
 function updateWalletChrome() {
   const hasKs = Boolean(state.keystore);
   const unlocked = state.unlocked;
+  renderReceive();
+  renderLocalActivity();
+  const airdropAddr = $("walletAirdropAddress");
+  if (airdropAddr) airdropAddr.textContent = currentReceiveAddress() || "— belum ada wallet —";
 
   if (unlocked) {
     $("copyAddrBtn").classList.remove("hidden");
@@ -728,6 +810,206 @@ function updateWalletChrome() {
   }
 }
 
+// ---------------------------------------------------------------- Receive, History, Airdrop (batch 82)
+
+function currentReceiveAddress() {
+  return state.unlocked?.address || state.keystore?.address || "";
+}
+
+/** Draw the receive QR locally (qr.js, zero network). */
+function renderReceive() {
+  const addr = currentReceiveAddress();
+  const addrEl = $("receiveAddress");
+  const canvas = $("receiveQrCanvas");
+  const emptyEl = $("receiveEmpty");
+  const copyBtn = $("copyReceiveBtn");
+  if (!addrEl || !canvas) return;
+  if (!addr) {
+    addrEl.textContent = "Belum ada wallet — buat atau import wallet dulu untuk menerima ZRAX.";
+    canvas.classList.add("hidden");
+    emptyEl?.classList.remove("hidden");
+    if (copyBtn) copyBtn.disabled = true;
+    return;
+  }
+  addrEl.textContent = addr;
+  emptyEl?.classList.add("hidden");
+  if (copyBtn) copyBtn.disabled = false;
+  try {
+    const qr = qrMatrix(addr);
+    const quiet = 4;
+    const scale = Math.max(4, Math.floor(220 / (qr.size + quiet * 2)));
+    const px = (qr.size + quiet * 2) * scale;
+    canvas.width = px;
+    canvas.height = px;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, px, px);
+    ctx.fillStyle = "#241923";
+    for (let y = 0; y < qr.size; y++) {
+      for (let x = 0; x < qr.size; x++) {
+        if (qr.modules[y][x]) {
+          ctx.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
+        }
+      }
+    }
+    canvas.classList.remove("hidden");
+    canvas.setAttribute("aria-label", `QR code alamat terima ${addr}`);
+  } catch {
+    // QR is a convenience; the copyable address stays authoritative.
+    canvas.classList.add("hidden");
+  }
+  const note = $("receiveNote");
+  if (note) {
+    note.textContent = state.unlocked
+      ? "Pindai QR atau salin alamat ini untuk menerima ZRAX native (nusa1…). QR dibuat lokal di perangkatmu."
+      : "Wallet terkunci — alamat terima tetap aman dibagikan (menerima tidak butuh unlock). QR dibuat lokal di perangkatmu.";
+  }
+}
+
+function loadActivity() {
+  try {
+    const raw = localStorage.getItem(ACTIVITY_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.map(sanitizeActivityEntry).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordActivity(entry) {
+  try {
+    const next = appendActivity(loadActivity(), {
+      ...entry,
+      address: entry.address || currentReceiveAddress(),
+    });
+    localStorage.setItem(ACTIVITY_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // storage unavailable: activity log is best-effort only
+  }
+  renderLocalActivity();
+}
+
+function activityRow(item) {
+  const li = document.createElement("li");
+  li.className = "activity-item";
+  const main = document.createElement("div");
+  const label = document.createElement("div");
+  label.textContent = item.label;
+  const meta = document.createElement("div");
+  meta.className = "muted mono activity-meta";
+  const when = new Date(item.at).toLocaleString("id-ID");
+  meta.textContent = item.hash ? `${when} · ${shortAddr(item.hash)}` : when;
+  main.append(label, meta);
+  li.appendChild(main);
+  return li;
+}
+
+function renderLocalActivity() {
+  const list = $("localActivityList");
+  if (!list) return;
+  const addr = currentReceiveAddress();
+  const items = loadActivity().filter((i) => !addr || !i.address || i.address === addr);
+  list.replaceChildren();
+  if (items.length === 0) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "Belum ada aktivitas dari browser ini. Kiriman yang kamu broadcast dari wallet ini akan tercatat di sini (hanya di perangkat ini).";
+    list.appendChild(li);
+    return;
+  }
+  for (const item of items) list.appendChild(activityRow(item));
+}
+
+/** On-chain history via the user-configured explorer indexer API. */
+async function refreshOnchainHistory() {
+  const list = $("onchainHistoryList");
+  const status = $("onchainHistoryStatus");
+  if (!list || !status) return;
+  const addr = currentReceiveAddress();
+  list.replaceChildren();
+  if (!addr) {
+    status.textContent = "Buat/import wallet dulu untuk melihat riwayat on-chain.";
+    return;
+  }
+  if (!state.explorerApiUrl) {
+    status.textContent =
+      "Riwayat on-chain butuh API explorer (indexer). Isi URL-nya di pengaturan RPC — wallet tidak menebak endpoint publik yang belum live.";
+    return;
+  }
+  status.textContent = "Memuat riwayat dari explorer…";
+  try {
+    const resp = await fetch(
+      `${state.explorerApiUrl}/api/address/${encodeURIComponent(addr)}/history`,
+    );
+    if (!resp.ok) throw new Error(`explorer API ${resp.status}`);
+    const data = await resp.json();
+    const history = Array.isArray(data?.history) ? data.history : [];
+    if (history.length === 0) {
+      status.textContent = "Indexer tidak menemukan aktivitas untuk alamat ini (bisa jadi alamat baru atau indexer belum mengejar tip).";
+      return;
+    }
+    status.textContent = `${history.length} aktivitas tercatat di indexer${data.indexed_tip_height !== undefined ? ` (tip terindeks #${data.indexed_tip_height})` : ""}.`;
+    for (const item of history.slice(0, 30)) {
+      const li = document.createElement("li");
+      li.className = "activity-item";
+      const label = document.createElement("div");
+      const kind = item.kind === "module_op" ? (item.path || "module op") : (item.direction || "tx");
+      const amount =
+        item.amount !== undefined && item.amount !== null
+          ? ` · ${formatDecimalUnits(String(item.amount), 12)} ZRAX`
+          : "";
+      label.textContent = `#${item.height ?? "—"} · ${kind}${amount}`;
+      const meta = document.createElement("div");
+      meta.className = "muted mono activity-meta";
+      meta.textContent = item.hash ? shortAddr(item.hash) : "";
+      li.append(label, meta);
+      list.appendChild(li);
+    }
+  } catch (err) {
+    status.textContent = `Riwayat on-chain gagal dimuat (${err.message}). Ini bukan berarti tidak ada transaksi — periksa URL API explorer di pengaturan.`;
+  }
+}
+
+/** Airdrop tab: honest status + own-address facts, never a claim. */
+async function refreshAirdropTab() {
+  const statusEl = $("walletAirdropStatus");
+  if (statusEl) statusEl.textContent = AIRDROP_NOT_OPEN_REASON;
+  const addrEl = $("walletAirdropAddress");
+  const addr = currentReceiveAddress();
+  if (addrEl) addrEl.textContent = addr || "— belum ada wallet —";
+  const factsEl = $("walletAirdropFacts");
+  if (!factsEl) return;
+  if (!addr) {
+    factsEl.textContent = "Buat/import wallet dulu; alamatmu adalah satu-satunya yang perlu disiapkan.";
+    return;
+  }
+  if (!state.explorerApiUrl) {
+    factsEl.textContent =
+      "Fakta on-chain alamatmu belum dibaca (API explorer belum diatur). Kelayakan tetap belum dapat ditentukan sampai kriteria diumumkan Founder.";
+    return;
+  }
+  factsEl.textContent = "Membaca fakta on-chain alamatmu dari explorer…";
+  try {
+    const enc = encodeURIComponent(addr);
+    const [acctResp, histResp] = await Promise.all([
+      fetch(`${state.explorerApiUrl}/api/address/${enc}`).catch(() => null),
+      fetch(`${state.explorerApiUrl}/api/address/${enc}/history`).catch(() => null),
+    ]);
+    const acct = acctResp?.ok ? await acctResp.json().catch(() => null) : null;
+    const hist = histResp?.ok ? await histResp.json().catch(() => null) : null;
+    const facts = [];
+    if (acct?.balance !== undefined && acct?.balance !== null) {
+      facts.push(`saldo ${formatDecimalUnits(String(acct.balance), 12)} ZRAX`);
+    }
+    if (Array.isArray(hist?.history)) facts.push(`${hist.history.length} aktivitas tercatat`);
+    factsEl.textContent = facts.length
+      ? `Fakta on-chain saat ini: ${facts.join(" · ")}. Kelayakan airdrop tetap belum dapat ditentukan (kriteria belum diputuskan) — ini bukan janji alokasi.`
+      : "Data on-chain alamatmu belum terbaca dari explorer. Kelayakan tetap belum dapat ditentukan.";
+  } catch {
+    factsEl.textContent = "Gagal membaca explorer. Kelayakan tetap belum dapat ditentukan.";
+  }
+}
+
 // ---------------------------------------------------------------- Modal Handling
 
 function openModal(mode) {
@@ -760,6 +1042,8 @@ function openModal(mode) {
     $("modalTitle").textContent = "Configure Node & UBI Endpoints";
     $("rpcUrlInput").value = state.rpcUrl;
     $("ubiUrlInput").value = state.ubiUrl;
+    const explorerInput = $("explorerApiUrlInput");
+    if (explorerInput) explorerInput.value = state.explorerApiUrl;
     $("modalRpcPane").classList.remove("hidden");
   }
   $("modalBackdrop").classList.remove("hidden");
@@ -947,34 +1231,38 @@ async function refreshNodeStatus() {
 
 async function refreshBalances() {
   if (!state.unlocked) {
-    state.balances = { ZRAX: null, ZRAXD: null, USDC: null };
-    state.balanceErrors = { ZRAX: null, ZRAXD: null, USDC: null };
+    state.balances = { ZRAX: null, ZRAXD: null, WZRAX: null, USDC: null };
+    state.balanceErrors = { ZRAX: null, ZRAXD: null, WZRAX: null, USDC: null };
     state.sequence = null;
     $("balNusa").textContent = "—";
     $("balNusaRaw").textContent = "—";
     $("balNusd").textContent = "—";
+    if ($("balWzrax")) $("balWzrax").textContent = "—";
     $("balUsdc").textContent = "—";
     hideNotice($("balanceNotice"));
     updateSwapSideUI();
     return;
   }
   const addr = state.unlocked.address;
-  const [nusaSettled, seqSettled, nusdSettled, usdcSettled] = await Promise.allSettled([
+  const [nusaSettled, seqSettled, nusdSettled, wzraxSettled, usdcSettled] = await Promise.allSettled([
     rpcJsonRpc("nusa_getBalance", [addr]),
     rpcJsonRpc("nusa_getSequence", [addr]),
     rpcGet(`/token/balance/0xTOKEN_ZRAXD/${encodeURIComponent(addr)}`),
+    rpcGet(`/token/balance/0xTOKEN_WZRAX/${encodeURIComponent(addr)}`),
     rpcGet(`/token/balance/0xTOKEN_USDC/${encodeURIComponent(addr)}`),
   ]);
 
   const nusa = balanceStateFromSettled(nusaSettled);
   const nusd = balanceStateFromSettled(nusdSettled, (v) => v?.balance);
+  const wzrax = balanceStateFromSettled(wzraxSettled, (v) => v?.balance);
   const usdc = balanceStateFromSettled(usdcSettled, (v) => v?.balance);
   state.balances = {
     ZRAX: nusa.ok ? nusa.value : null,
     ZRAXD: nusd.ok ? nusd.value : null,
+    WZRAX: wzrax.ok ? wzrax.value : null,
     USDC: usdc.ok ? usdc.value : null,
   };
-  state.balanceErrors = { ZRAX: nusa.error, ZRAXD: nusd.error, USDC: usdc.error };
+  state.balanceErrors = { ZRAX: nusa.error, ZRAXD: nusd.error, WZRAX: wzrax.error, USDC: usdc.error };
   state.sequence =
     seqSettled.status === "fulfilled" && Number.isFinite(Number(seqSettled.value))
       ? Number(seqSettled.value)
@@ -984,12 +1272,17 @@ async function refreshBalances() {
   $("balNusaRaw").textContent = nusa.ok ? nusa.value.toString() : `gagal dimuat (${nusa.error})`;
   $("balNusd").textContent = formatBalanceState(nusd, 12);
   $("balNusd").title = nusd.ok ? "" : `Saldo gagal dimuat: ${nusd.error}`;
+  if ($("balWzrax")) {
+    $("balWzrax").textContent = formatBalanceState(wzrax, 12);
+    $("balWzrax").title = wzrax.ok ? "" : `Saldo gagal dimuat: ${wzrax.error}`;
+  }
   $("balUsdc").textContent = formatBalanceState(usdc, 6);
   $("balUsdc").title = usdc.ok ? "" : `Saldo gagal dimuat: ${usdc.error}`;
 
   const failures = [
     ["ZRAX", nusa],
     ["ZRAXD", nusd],
+    ["WZRAX", wzrax],
     ["USDC", usdc],
   ].filter(([, b]) => !b.ok);
   if (seqSettled.status !== "fulfilled") {
@@ -1185,15 +1478,15 @@ function swapLegSymbols() {
   return state.swapFlipped ? { from: pair.b, to: pair.a } : { from: pair.a, to: pair.b };
 }
 
-function setCoinIcon(imgEl, usdcEl, symbol) {
+function setCoinIcon(badgeEl, usdcEl, symbol) {
   if (symbol === "USDC") {
-    imgEl.classList.add("hidden");
+    badgeEl.classList.add("hidden");
     usdcEl.classList.remove("hidden");
   } else {
     usdcEl.classList.add("hidden");
-    imgEl.classList.remove("hidden");
-    imgEl.src = ASSETS[symbol].icon;
-    imgEl.alt = symbol;
+    badgeEl.classList.remove("hidden");
+    badgeEl.textContent = ASSETS[symbol].badge;
+    badgeEl.title = symbol;
   }
 }
 
@@ -1272,13 +1565,25 @@ async function onSendTx(e) {
   e.preventDefault();
   const notice = $("sendTxResult");
   hideNotice(notice);
+  const submitBtn = $("sendTxSubmit");
   try {
-    if (!state.unlocked) throw new Error("Unlock your wallet first");
+    if (!state.unlocked) throw new Error("Unlock wallet dulu untuk mengirim.");
+    const check = validateSendForm({
+      to: $("sendTo").value,
+      amount: $("sendAmount").value,
+      fee: $("sendFee").value,
+      balanceUnits: state.balances.ZRAX,
+    });
+    if (!check.ok) throw new Error(check.errors.join(" "));
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Menandatangani & mengirim…";
+    }
     await assertVerifiedChainId();
     const to = $("sendTo").value.trim();
     addressToBytes(to);
-    const amountUnits = parseDecimalUnits($("sendAmount").value.trim(), 12);
-    const feeUnits = BigInt($("sendFee").value.trim() || "1");
+    const amountUnits = check.amountUnits;
+    const feeUnits = check.feeUnits;
     const memo = $("sendMemo").value;
 
     const seq = await rpcJsonRpc("nusa_getSequence", [state.unlocked.address]);
@@ -1291,10 +1596,20 @@ async function onSendTx(e) {
       chainId: state.chainId,
     });
     const txHash = await rpcJsonRpc("nusa_sendRawTx", [signed.raw]);
-    showNotice(notice, `Broadcasted NusaTxV1! Hash: ${txHash}`, "ok");
+    showNotice(notice, `Terkirim (NusaTxV1)! Hash: ${txHash}`, "ok");
+    recordActivity({
+      kind: "send",
+      label: `Kirim ${formatDecimalUnits(amountUnits, 12)} ZRAX ke ${shortAddr(to)}`,
+      hash: String(txHash ?? ""),
+    });
     await refreshBalances();
   } catch (err) {
     showNotice(notice, err.message || String(err), "err");
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Sign & Send ZRAX";
+    }
   }
 }
 
@@ -1374,6 +1689,10 @@ async function onExecuteSwap() {
       "ok",
     );
     state.lastQuote = null;
+    recordActivity({
+      kind: "swap",
+      label: `Swap ${formatDecimalUnits(res.amount_in, ASSETS[from].decimals)} ${from} → ${formatDecimalUnits(res.amount_out, outDec)} ${res.token_out}`,
+    });
     await refreshAll();
   } catch (err) {
     showNotice(notice, err.message || String(err), "err");
@@ -1505,7 +1824,7 @@ async function onAddEthChain() {
       chainId,
       rpcUrl: $("ethRpcUrlInput").value,
     });
-    const added = await addZaraxToInjectedWallet(injectedProvider(), params);
+    const added = await addZaraXToInjectedWallet(injectedProvider(), params);
     showNotice(
       notice,
       `Permintaan Add Network terkirim ke injected wallet: ${params[0].chainName} (${added}, RPC ${params[0].rpcUrls[0]}). ` +
@@ -1543,7 +1862,7 @@ async function onSendEth(e) {
   hideNotice(notice);
   try {
     // Retain existing chain-id verification: the node must report a known
-    // Zarax chain before anything is signed, and the injected wallet must
+    // ZaraX chain before anything is signed, and the injected wallet must
     // be on that same chain (checked inside sendEthViaInjectedWallet).
     await assertVerifiedChainId();
     if (!state.ethAccount) {
@@ -1561,6 +1880,12 @@ async function onSendEth(e) {
       txParams,
     });
     showNotice(notice, `Tx Ethereum terkirim via injected wallet! Hash: ${txHash}`, "ok");
+    recordActivity({
+      kind: "eth-send",
+      label: `Kirim ${$("ethSendAmount").value} ZRAX via injected wallet ke ${shortAddr($("ethSendTo").value.trim())}`,
+      hash: String(txHash ?? ""),
+      address: state.ethAccount || currentReceiveAddress(),
+    });
     await refreshEthBalance();
   } catch (err) {
     showNotice(notice, err.message || String(err), "err");
@@ -1580,12 +1905,40 @@ function initUI() {
   for (const btn of document.querySelectorAll(".tab-btn")) {
     btn.addEventListener("click", () => {
       const target = btn.dataset.tab;
-      for (const b of document.querySelectorAll(".tab-btn")) b.classList.toggle("active", b === btn);
+      for (const b of document.querySelectorAll(".tab-btn")) {
+        b.classList.toggle("active", b === btn);
+        b.setAttribute("aria-selected", String(b === btn));
+      }
       for (const p of document.querySelectorAll(".tab-panel")) {
         p.classList.toggle("hidden", p.id !== `tab-${target}`);
       }
+      if (target === "airdrop") refreshAirdropTab();
+      if (target === "wallet") {
+        renderReceive();
+        renderLocalActivity();
+      }
     });
   }
+
+  // Receive / history (batch 82)
+  $("copyReceiveBtn")?.addEventListener("click", async () => {
+    const addr = currentReceiveAddress();
+    if (!addr) return;
+    await navigator.clipboard.writeText(addr).catch(() => {});
+    showNotice($("globalNotice"), `Alamat terima disalin: ${addr}`, "ok");
+  });
+  $("refreshHistoryBtn")?.addEventListener("click", refreshOnchainHistory);
+  $("clearActivityBtn")?.addEventListener("click", () => {
+    try {
+      localStorage.removeItem(ACTIVITY_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    renderLocalActivity();
+  });
+  renderReceive();
+  renderLocalActivity();
+  refreshOnchainHistory();
 
   // Pair selection (scoped strictly to #pairSelector so #importModeSelector pills don't collide)
   for (const pill of document.querySelectorAll("#pairSelector .pair-pill")) {
@@ -1661,12 +2014,15 @@ function initUI() {
   $("saveRpcSettingsBtn").addEventListener("click", async () => {
     const rpc = sanitizeSafeOrigin($("rpcUrlInput").value);
     const ubi = sanitizeSafeOrigin($("ubiUrlInput").value);
-    if (!rpc || !ubi) {
-      showNotice($("modalNotice"), "Endpoints must be relative (/...), localhost/LAN http://, or public https://", "err");
+    const explorerRaw = $("explorerApiUrlInput")?.value ?? "";
+    const explorer = explorerRaw.trim() === "" ? "" : sanitizeSafeOrigin(explorerRaw);
+    if (!rpc || !ubi || explorer === null) {
+      showNotice($("modalNotice"), "Endpoints must be relative (/...), localhost/LAN http://, or public https:// (API explorer boleh dikosongkan)", "err");
       return;
     }
     state.rpcUrl = rpc;
     state.ubiUrl = ubi;
+    state.explorerApiUrl = explorer;
     state.rpcApiKey = $("rpcApiKeyInput").value.trim();
     saveSettings();
     updateNetworkUI();

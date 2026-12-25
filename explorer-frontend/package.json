@@ -1,5 +1,5 @@
 {
-  "description": "Static Zarax explorer page (phase 5: block txs + address history). No build step, no framework, no dependencies \u2014 index.html fetches the explorer backend JSON API.",
+  "description": "Static ZaraX Scan explorer (overview, blocks, txs, validators, tokenomics, community airdrop). No build step, no framework, no dependencies \u2014 index.html fetches the explorer backend JSON API.",
   "engines": {
     "node": ">=18"
   },

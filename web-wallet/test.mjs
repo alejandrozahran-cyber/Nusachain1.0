@@ -14,7 +14,7 @@ import {
   ETH_LOCAL_SIGNING_DISABLED_REASON,
   NO_INJECTED_WALLET_REASON,
   UBI_CLAIM_DISABLED_REASON,
-  addZaraxToInjectedWallet,
+  addZaraXToInjectedWallet,
   assertEthChainIdMatches,
   balanceStateFromSettled,
   buildAddEthereumChainParams,
@@ -37,7 +37,12 @@ import {
   chainChangePending,
   LEGACY_DEFAULT_RPC_URL,
   NO_PUBLIC_RPC_NOTICE,
+  AIRDROP_NOT_OPEN_REASON,
+  validateSendForm,
+  appendActivity,
+  sanitizeActivityEntry,
 } from "./app.js";
+import { qrMatrix, QR_MAX_PAYLOAD_BYTES } from "./qr.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -208,11 +213,10 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
     assert.equal(isMainnetNetwork(1313376900), true);
     assert.equal(isMainnetNetwork(20260106, "testnet"), false);
 
-    // Verify intact SVG assets and strict CSP in index.html
-    const nusaSvg = fs.readFileSync(path.join(__dirname, "assets/nusa.svg"), "utf8");
-    const nusdSvg = fs.readFileSync(path.join(__dirname, "assets/nusd.svg"), "utf8");
-    assert.ok(nusaSvg.includes("nusaPinkBg") && nusaSvg.includes("<svg"));
-    assert.ok(nusdSvg.includes("nusdSilverOuter") && nusdSvg.includes("<svg"));
+    // Batch 82: rejected logo SVGs are gone (clean text wordmark,
+    // no external CDN); receive/QR/history/airdrop landmarks exist.
+    assert.ok(!fs.existsSync(path.join(__dirname, "assets/nusa.svg")));
+    assert.ok(!fs.existsSync(path.join(__dirname, "assets/nusd.svg")));
 
     const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
     assert.ok(html.includes("Content-Security-Policy"));
@@ -229,6 +233,20 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
     assert.ok(html.includes("Minimum 12 karakter"), "password fields must state the 12-char minimum");
     assert.ok(!/style="/.test(html), "HTML must not contain inline style attributes");
     assert.ok(!/<script(?![^>]*src=)/.test(html), "HTML must not contain inline scripts");
+    assert.ok(!html.includes("assets/"), "HTML must not reference removed logo assets");
+    assert.ok(!html.includes("Zarax"), "brand is ZaraX with capital X");
+    assert.ok(html.includes('id="receiveQrCanvas"'), "receive QR canvas must exist");
+    assert.ok(html.includes('id="localActivityList"'), "local activity history must exist");
+    assert.ok(html.includes('id="onchainHistoryList"'), "on-chain history must exist");
+    assert.ok(html.includes('data-tab="airdrop"'), "airdrop tab must exist");
+    assert.ok(html.includes('id="balWzrax"'), "WZRAX balance card must exist");
+    assert.ok(html.includes("Klaim (belum dibuka)"), "airdrop claim must be labelled not open");
+    const css = fs.readFileSync(path.join(__dirname, "style.css"), "utf8");
+    assert.match(css, /#f4a6c1/i);
+    assert.match(css, /#d98ba8/i);
+    assert.match(css, /#d6b77a/i);
+    assert.match(css, /#241923/i);
+    assert.doesNotMatch(css, /#ff2e93/i);
   });
 
   it("derives identical nusa1... addresses from 12/24-word BIP39 mnemonics and raw hex seeds as wallet-app/lib.mjs", async () => {
@@ -282,7 +300,7 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
 });
 
 describe("web-wallet honesty: chain-id verification, balance errors, UBI proof", () => {
-  it("parses eth_chainId hex/decimal and only accepts known Zarax chain ids", () => {
+  it("parses eth_chainId hex/decimal and only accepts known ZaraX chain ids", () => {
     assert.equal(MAINNET_CHAIN_ID, 1313376900);
     assert.equal(TESTNET_CHAIN_ID, 1313376901);
     // Node returns hex quantity (src/rpc/server.rs eth_chainId).
@@ -348,7 +366,7 @@ describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendT
       buildAddEthereumChainParams({ chainId: 1313376900, rpcUrl: "https://rpc.example.org/" }),
       [{
         chainId: "0x4e488a84",
-        chainName: "Zarax Mainnet",
+        chainName: "ZaraX Mainnet",
         nativeCurrency: { name: "ZRAX", symbol: "ZRAX", decimals: 18 },
         rpcUrls: ["https://rpc.example.org"],
       }],
@@ -361,7 +379,7 @@ describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendT
       }),
       [{
         chainId: "0x4e488a85",
-        chainName: "Zarax Testnet",
+        chainName: "ZaraX Testnet",
         nativeCurrency: { name: "ZRAX", symbol: "ZRAX", decimals: 18 },
         rpcUrls: ["http://127.0.0.1:8545"],
         blockExplorerUrls: ["https://explorer.example.org"],
@@ -373,17 +391,17 @@ describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendT
     assert.throws(() => buildAddEthereumChainParams({ chainId: 1313376900, rpcUrl: "/rpc" }), /RPC URL wajib/);
     assert.throws(() => buildAddEthereumChainParams({ chainId: 1313376900, rpcUrl: "http://evil.example.com" }), /RPC URL wajib/);
     // Unknown chains are never offered to an external wallet.
-    assert.throws(() => buildAddEthereumChainParams({ chainId: 1, rpcUrl: "https://rpc.example.org" }), /bukan jaringan Zarax/);
+    assert.throws(() => buildAddEthereumChainParams({ chainId: 1, rpcUrl: "https://rpc.example.org" }), /bukan jaringan ZaraX/);
   });
 
   it("adds the chain via the injected wallet, or errors honestly without one", async () => {
     const calls = [];
     const provider = { request: async (req) => { calls.push(req); return null; } };
     const params = buildAddEthereumChainParams({ chainId: 1313376901, rpcUrl: "https://rpc.example.org" });
-    assert.equal(await addZaraxToInjectedWallet(provider, params), "0x4e488a85");
+    assert.equal(await addZaraXToInjectedWallet(provider, params), "0x4e488a85");
     assert.deepEqual(calls, [{ method: "wallet_addEthereumChain", params }]);
 
-    await assert.rejects(() => addZaraxToInjectedWallet(undefined, params), /window\.ethereum kosong/);
+    await assert.rejects(() => addZaraXToInjectedWallet(undefined, params), /window\.ethereum kosong/);
     await assert.rejects(() => sendEthViaInjectedWallet(null, { expectedChainId: 1313376900, txParams: {} }), /window\.ethereum kosong/);
     assert.match(NO_INJECTED_WALLET_REASON, /MetaMask, Trust Wallet, atau Rabby/);
     assert.match(ETH_LOCAL_SIGNING_DISABLED_REASON, /secp256k1/);
@@ -437,7 +455,7 @@ describe("web-wallet Ethereum compatibility: EIP-3085, eth_getBalance, eth_sendT
       to: "0x000000000000000000000000000000000000dead",
       amountNusa: "2",
     });
-    // Injected wallet on Ethereum mainnet (0x1) vs expected Zarax mainnet.
+    // Injected wallet on Ethereum mainnet (0x1) vs expected ZaraX mainnet.
     const wrongChainCalls = [];
     const wrongChain = {
       request: async (req) => { wrongChainCalls.push(req.method); return req.method === "eth_chainId" ? "0x1" : "0xhash"; },
@@ -567,5 +585,70 @@ describe("batch 49 swap quote + chain-change safety", () => {
     // Switching back creates a fresh pending for the new target.
     assert.deepEqual(chainChangePending(TESTNET_CHAIN_ID, MAINNET_CHAIN_ID, pending),
       { from: TESTNET_CHAIN_ID, to: MAINNET_CHAIN_ID });
+  });
+});
+
+describe("batch 82: QR receive, send validation, activity log, airdrop honesty", () => {
+  it("qrMatrix encodes a nusa1 address as a valid version-4 QR structure", () => {
+    const addr = "nusa1" + "q".repeat(38); // bech32 20-byte payload = 43 chars
+    assert.equal(addr.length, 43);
+    const qr = qrMatrix(addr);
+    assert.equal(qr.version, 4);
+    assert.equal(qr.size, 33);
+    // Finder patterns: dark corners with light ring.
+    assert.equal(qr.modules[0][0], true);
+    assert.equal(qr.modules[0][6], true);
+    assert.equal(qr.modules[6][0], true);
+    assert.equal(qr.modules[1][1], false);
+    assert.equal(qr.modules[3][3], true);
+    assert.equal(qr.modules[0][qr.size - 1], true);
+    assert.equal(qr.modules[qr.size - 1][0], true);
+    // Dark module always set.
+    assert.equal(qr.modules[qr.size - 8][8], true);
+    // Deterministic.
+    assert.deepEqual(qrMatrix(addr).modules, qr.modules);
+    // Capacity limits are explicit, never truncated.
+    assert.equal(qrMatrix("x".repeat(QR_MAX_PAYLOAD_BYTES)).version, 6);
+    assert.throws(() => qrMatrix("x".repeat(QR_MAX_PAYLOAD_BYTES + 1)), /melebihi kapasitas/);
+    assert.throws(() => qrMatrix(""), /kosong/);
+  });
+
+  it("validateSendForm catches user mistakes before signing", () => {
+    const addr = "nusa1" + "q".repeat(38);
+    const ok = validateSendForm({ to: addr, amount: "10.5", fee: "1", balanceUnits: 20_000_000_000_000n });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.amountUnits, 10_500_000_000_000n);
+
+    assert.equal(validateSendForm({ to: "", amount: "1", fee: "1" }).ok, false);
+    assert.equal(validateSendForm({ to: "0x" + "a".repeat(40), amount: "1", fee: "1" }).ok, false);
+    assert.equal(validateSendForm({ to: addr, amount: "0", fee: "1" }).ok, false);
+    assert.equal(validateSendForm({ to: addr, amount: "abc", fee: "1" }).ok, false);
+    assert.equal(validateSendForm({ to: addr, amount: "1", fee: "-5" }).ok, false);
+    const poor = validateSendForm({ to: addr, amount: "10", fee: "1", balanceUnits: 5_000_000_000_000n });
+    assert.equal(poor.ok, false);
+    assert.match(poor.errors.join(" "), /tidak cukup/);
+    // Unknown balance (null) must not block or fabricate a check.
+    assert.equal(validateSendForm({ to: addr, amount: "10", fee: "1", balanceUnits: null }).ok, true);
+  });
+
+  it("activity log sanitizes, caps, and keeps newest first", () => {
+    assert.equal(sanitizeActivityEntry(null), null);
+    assert.equal(sanitizeActivityEntry({ kind: "", label: "x" }), null);
+    let list = [];
+    for (let i = 0; i < 60; i++) {
+      list = appendActivity(list, { kind: "send", label: `tx ${i}`, hash: "0xabc", at: 1000 + i });
+    }
+    assert.equal(list.length, 50);
+    assert.equal(list[0].label, "tx 59");
+    assert.equal(list[49].label, "tx 10");
+    const dirty = appendActivity([{ bogus: true }], { kind: "swap", label: "ok" });
+    assert.equal(dirty.length, 1);
+    assert.equal(dirty[0].kind, "swap");
+  });
+
+  it("airdrop reason states not-open without promising anything", () => {
+    assert.match(AIRDROP_NOT_OPEN_REASON, /belum dibuka/);
+    assert.match(AIRDROP_NOT_OPEN_REASON, /2,000,000 ZRAX/);
+    assert.match(AIRDROP_NOT_OPEN_REASON, /seed phrase/);
   });
 });
