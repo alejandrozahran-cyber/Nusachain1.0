@@ -21,13 +21,11 @@
 //! `>= floor(2*total/3) + 1` ([`weighted_quorum_threshold`]). Suspended
 //! validators are excluded from both the total and the tally. When
 //! weights are absent, incomplete, all-zero, or all equal, the tally
-//! falls back to the phase 3-5 equal-weight count quorum
-//! `ceil(2n/3)` — this keeps epoch-0 static sets (no stake rows) and
-//! equal-stake sets behaving exactly as before (note the two formulas
-//! differ: 3 equal validators need 2 votes by count but would need
-//! weight 3 by the strict >2/3 rule, hence the fallback).
+//! falls back to equal-weight count quorum `floor(2n/3) + 1`.
+//! Static epoch-0 and equal-stake sets therefore use the same strict
+//! >2/3 threshold as weighted sets.
 //!
-//! Safety sketch: with `n` validators and quorum = ceil(2n/3), any two
+//! Safety sketch: with `n` validators and quorum = floor(2n/3) + 1, any two
 //! quorums intersect in more than n/3 validators, so if fewer than n/3 are
 //! Byzantine, two conflicting blocks cannot both collect a precommit quorum
 //! at the same height. The weighted form is the same argument with weight
@@ -54,10 +52,13 @@ use serde::{Deserialize, Serialize};
 use crate::core::module_log::ModuleOp;
 use crate::core::NusaTxV1;
 
-/// Number of votes needed for a quorum out of `n` validators: ceil(2n/3),
-/// minimum 1. Examples: 1->1, 2->2, 3->2, 4->3, 7->5.
+/// Strictly more than two thirds of `n` validators: floor(2n/3) + 1.
+/// Minimum 1, unreachable for an empty set. Examples: 3->3, 4->3, 6->5.
 pub fn quorum(n: usize) -> usize {
-    (2 * n).div_ceil(3).max(1)
+    // Avoid overflow for large n by splitting n = 3q + r.
+    let q = n / 3;
+    let r = n % 3;
+    q * 2 + (2 * r) / 3 + 1
 }
 
 /// Deterministic round-robin proposer for a height/round: the validator at
@@ -1273,7 +1274,7 @@ pub fn count_valid_votes(
 }
 
 /// Whether valid votes for the given phase/height/round/block hash reach
-/// quorum (`ceil(2n/3)` of the validator set).
+/// quorum (strictly more than two thirds of the validator set).
 pub fn has_quorum(
     votes: &[Vote],
     validators: &[String],
@@ -1296,8 +1297,7 @@ pub type ValidatorWeights = HashMap<String, u128>;
 /// Minimum tally weight for a weighted quorum: strictly more than 2/3
 /// of `total_weight`, i.e. `floor(2*total/3) + 1`. Examples:
 /// total 100 -> 67 (60 alone cannot finalize, 60+20 can, 20+20 cannot);
-/// total 3 -> 3 (but equal weights use the count fallback, see
-/// [`vote_tally`]); total 0 -> 1 (unreachable, no quorum).
+/// total 3 -> 3; total 0 -> 1 (unreachable, no quorum).
 pub fn weighted_quorum_threshold(total_weight: u128) -> u128 {
     // Overflow-safe floor(2t/3): split t = 3q + r.
     let q = total_weight / 3;
@@ -1390,8 +1390,7 @@ pub struct VoteTally {
 ///   validator has an entry, total weight > 0, and weights are not all
 ///   equal. A zero-weight active validator may vote but adds 0.
 /// - Otherwise equal-weight mode: each active validator weighs 1 and
-///   quorum is the phase 3-5 `ceil(2n/3)` count. This is what keeps
-///   epoch-0 / equal-stake acceptance behaviour unchanged.
+///   quorum is the same strict `floor(2n/3) + 1` count threshold.
 #[allow(clippy::too_many_arguments)]
 pub fn vote_tally(
     votes: &[Vote],
@@ -1978,12 +1977,16 @@ mod tests {
         assert_eq!(quorum(0), 1);
         assert_eq!(quorum(1), 1);
         assert_eq!(quorum(2), 2);
-        assert_eq!(quorum(3), 2);
+        assert_eq!(quorum(3), 3);
         assert_eq!(quorum(4), 3);
         assert_eq!(quorum(5), 4);
-        assert_eq!(quorum(6), 4);
+        assert_eq!(quorum(6), 5);
         assert_eq!(quorum(7), 5);
         assert_eq!(quorum(10), 7);
+        assert_eq!(
+            quorum(usize::MAX) as u128,
+            weighted_quorum_threshold(usize::MAX as u128)
+        );
     }
 
     #[test]
@@ -2142,7 +2145,7 @@ mod tests {
     }
 
     #[test]
-    fn has_quorum_two_of_three() {
+    fn has_quorum_requires_strict_two_thirds() {
         let v = validators3();
         let one = vec![sign_vote(&key(1), VotePhase::Precommit, 10, 0, "abc123")];
         assert!(!has_quorum(&one, &v, VotePhase::Precommit, 10, 0, "abc123"));
@@ -2151,9 +2154,40 @@ mod tests {
             sign_vote(&key(1), VotePhase::Precommit, 10, 0, "abc123"),
             sign_vote(&key(2), VotePhase::Precommit, 10, 0, "abc123"),
         ];
-        assert!(has_quorum(&two, &v, VotePhase::Precommit, 10, 0, "abc123"));
+        assert!(!has_quorum(&two, &v, VotePhase::Precommit, 10, 0, "abc123"));
+        let mut three = two;
+        three.push(sign_vote(&key(3), VotePhase::Precommit, 10, 0, "abc123"));
+        assert!(has_quorum(
+            &three,
+            &v,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123"
+        ));
         // Precommit quorum does not imply prevote quorum.
-        assert!(!has_quorum(&two, &v, VotePhase::Prevote, 10, 0, "abc123"));
+        assert!(!has_quorum(&three, &v, VotePhase::Prevote, 10, 0, "abc123"));
+
+        let six: Vec<String> = (1..=6).map(addr).collect();
+        let votes: Vec<Vote> = (1..=5)
+            .map(|seed| sign_vote(&key(seed), VotePhase::Precommit, 10, 0, "abc123"))
+            .collect();
+        assert!(!has_quorum(
+            &votes[..4],
+            &six,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123"
+        ));
+        assert!(has_quorum(
+            &votes,
+            &six,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123"
+        ));
     }
     #[test]
     fn proposal_v3_post_state_hash_and_valid_round_bound_in_signature() {
@@ -2463,64 +2497,46 @@ mod tests {
     fn weighted_quorum_equal_weight_fallback() {
         let v = validators3();
         let none_suspended = HashSet::new();
-        let two = vec![
-            sign_vote(&key(1), VotePhase::Precommit, 10, 0, "abc123"),
-            sign_vote(&key(2), VotePhase::Precommit, 10, 0, "abc123"),
-        ];
-        // No weights at all: phase 3-5 behaviour (2 of 3).
-        let tally = vote_tally(
-            &two,
-            &v,
-            None,
-            &none_suspended,
-            VotePhase::Precommit,
-            10,
-            0,
-            "abc123",
-        );
-        assert!(!tally.weighted && tally.quorum_reached);
-        // All-equal weights: same fallback (strict >2/3 would need 3).
+        let votes: Vec<Vote> = (1..=3)
+            .map(|seed| sign_vote(&key(seed), VotePhase::Precommit, 10, 0, "abc123"))
+            .collect();
         let equal: ValidatorWeights = v.iter().map(|a| (a.clone(), 50)).collect();
-        let tally = vote_tally(
-            &two,
-            &v,
-            Some(&equal),
-            &none_suspended,
-            VotePhase::Precommit,
-            10,
-            0,
-            "abc123",
-        );
-        assert!(!tally.weighted && tally.quorum_reached);
-        // Incomplete weights (one validator missing): fallback, not a
-        // partial-weight tally.
         let partial: ValidatorWeights = [(v[0].clone(), 60), (v[1].clone(), 20)]
             .into_iter()
             .collect();
-        let tally = vote_tally(
-            &two,
-            &v,
-            Some(&partial),
-            &none_suspended,
-            VotePhase::Precommit,
-            10,
-            0,
-            "abc123",
-        );
-        assert!(!tally.weighted && tally.quorum_reached);
-        // Static set with no stake rows gets equal base weight.
-        let (weights, suspended) = weights_from_stakes(&v, &[], 1_000_000_000_000);
+        let zero: ValidatorWeights = v.iter().map(|a| (a.clone(), 0)).collect();
+        let (static_weights, suspended) = weights_from_stakes(&v, &[], 1_000_000_000_000);
         assert!(suspended.is_empty());
-        assert!(has_weighted_quorum(
-            &two,
-            &v,
-            Some(&weights),
-            &suspended,
-            VotePhase::Precommit,
-            10,
-            0,
-            "abc123"
-        ));
+        for weights in [
+            None,
+            Some(&equal),
+            Some(&partial),
+            Some(&zero),
+            Some(&static_weights),
+        ] {
+            let tally = vote_tally(
+                &votes[..2],
+                &v,
+                weights,
+                &none_suspended,
+                VotePhase::Precommit,
+                10,
+                0,
+                "abc123",
+            );
+            assert!(!tally.weighted && !tally.quorum_reached);
+            let tally = vote_tally(
+                &votes,
+                &v,
+                weights,
+                &none_suspended,
+                VotePhase::Precommit,
+                10,
+                0,
+                "abc123",
+            );
+            assert!(!tally.weighted && tally.quorum_reached);
+        }
     }
 
     #[test]

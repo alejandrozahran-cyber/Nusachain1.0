@@ -76,7 +76,7 @@ use crate::core::nusa_tx::{active_chain_id, sign_nusa_tx};
 use crate::core::{Block, Mempool, NusaTxV1, WorldState};
 
 const N: usize = 10;
-/// ceil(2*10/3) = 7. f = 3 Byzantine/offline tolerated, f = 4 is not.
+/// floor(2*10/3) + 1 = 7. f = 3 Byzantine/offline tolerated, f = 4 is not.
 const QUORUM: usize = 7;
 const USER_SEEDS: [u8; 3] = [101, 102, 103];
 
