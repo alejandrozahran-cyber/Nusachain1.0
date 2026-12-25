@@ -159,6 +159,22 @@ new scenario must actually pass CI before claiming these live checks.
 Coverage is a finite set of scenarios, not a certification of every
 financial path.
 
+[PR #17 second runtime attempt](https://github.com/alejandrozahran-cyber/Nusachain1.0/actions/runs/51845117222/job/160284665573)
+passed the L1/L2/L3 scenario and the complete four-validator financial
+scenario, including exact 38 module receipts after restart and two
+EIP-1559 transactions. The 3-validator native benchmark finalized all
+2,400 transactions in 44.78 s (53.6 TPS), with all receipts matching,
+on a shared 4-vCPU AMD EPYC 7763 runner. The four-validator benchmark
+was interrupted by a null RPC balance response; no four-validator TPS
+result exists for that attempt. The node can intentionally return
+JSON-RPC -32005 while committed state is busy, but the earlier harness
+discarded the error before converting the balance to an integer, so the
+specific error code in that attempt is unknown. Candidate now retries
+only explicit -32005 for committed read methods, with bounded time,
+logged reasons, fail-closed errors and unchanged receipt/accounting
+checks; retry delays remain inside the timed window. No merge until
+strict validation passes.
+
 ## Professional-chain bar
 
 A compelling strength is combining an engineered Rust state machine,
