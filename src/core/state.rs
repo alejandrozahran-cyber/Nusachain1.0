@@ -6848,8 +6848,15 @@ impl WorldState {
         if self.nonce_key_claimed(address, nonce).await? {
             return Ok(false);
         }
-        self.claim_nonce_key(&local_nonce_address(address), nonce)
-            .await
+        let claimed = self
+            .claim_nonce_key(&local_nonce_address(address), nonce)
+            .await?;
+        if claimed {
+            // KV local requests are not inside a block transaction;
+            // persist before acknowledging to prevent crash/restart replay.
+            self.persist_kv().await?;
+        }
+        Ok(claimed)
     }
 
     async fn claim_nonce_key(&self, address: &str, nonce: u64) -> Result<bool, String> {
@@ -10317,9 +10324,43 @@ impl WorldState {
         Ok(snap)
     }
 
-    /// Atomically import an [`ExportedStateSnapshot`] and verify that the
-    /// resulting `module_state_hash()` exactly matches `snap.module_state_hash_post`.
-    /// Rolls back cleanly on any validation error or state-hash mismatch.
+    /// Validate the replacement state and restore the saved state on any
+    /// root error, root mismatch or durability failure. Do not hide a
+    /// failed restoration: that requires operator recovery before serving.
+    async fn verify_imported_snapshot(
+        &self,
+        expected: &str,
+        backup: &StateSnapshot,
+    ) -> Result<String, String> {
+        let result = async {
+            let recomputed = self.module_state_hash().await?;
+            if recomputed != expected {
+                return Err(format!(
+                    "snapshot state hash mismatch: expected {}, got {}",
+                    expected, recomputed
+                ));
+            }
+            self.persist_kv().await?;
+            Ok(recomputed)
+        }
+        .await;
+        match result {
+            Ok(root) => Ok(root),
+            Err(error) => {
+                self.restore_state(backup).await.map_err(|rollback| {
+                    format!(
+                        "{error}; snapshot rollback failed: {rollback}; operator recovery required"
+                    )
+                })?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Import an [`ExportedStateSnapshot`] and verify that the resulting
+    /// `module_state_hash()` exactly matches `snap.module_state_hash_post`.
+    /// Caller serializes against execution. On post-replacement errors
+    /// attempt backup restoration and propagate any restoration failure.
     pub async fn import_state_snapshot(
         &self,
         snap: &ExportedStateSnapshot,
@@ -10516,19 +10557,9 @@ impl WorldState {
                 guard.pending_ops.clear();
                 guard.module_receipts.clear();
             }
-            let recomputed = self.module_state_hash().await?;
-            if recomputed != snap.module_state_hash_post {
-                let _ = self.restore_state(&backup).await;
-                return Err(format!(
-                    "snapshot state hash mismatch: expected {}, got {}",
-                    snap.module_state_hash_post, recomputed
-                ));
-            }
-            // Batch 27: on the KV backend the import must be
-            // durable before returning (migration tool / state
-            // sync), not left to the background flusher.
-            self.persist_kv().await?;
-            return Ok(recomputed);
+            return self
+                .verify_imported_snapshot(&snap.module_state_hash_post, &backup)
+                .await;
         }
 
         // Batch 39: epoch weights were re-parsed with
@@ -10668,15 +10699,8 @@ impl WorldState {
             inner: SnapshotInner::Pg(Box::new(pg_snap)),
         };
         self.restore_state(&state_snap).await?;
-        let recomputed = self.module_state_hash().await?;
-        if recomputed != snap.module_state_hash_post {
-            let _ = self.restore_state(&backup).await;
-            return Err(format!(
-                "snapshot state hash mismatch: expected {}, got {}",
-                snap.module_state_hash_post, recomputed
-            ));
-        }
-        Ok(recomputed)
+        self.verify_imported_snapshot(&snap.module_state_hash_post, &backup)
+            .await
     }
 
     /// Persist a pending module op before admission is acknowledged /
@@ -14910,6 +14934,27 @@ mod batch27_kv_tests {
         drop(state);
         let state = WorldState::new_kv(&path).await.unwrap();
         assert_eq!(state.get_balance("nusa1alice").await, Some(200));
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_local_nonce_is_durable_without_block_commit() {
+        let path = temp_kv_path("local_nonce_replay");
+        let state = WorldState::new_kv(&path).await.unwrap();
+        let root = state.module_state_hash().await.unwrap();
+        assert!(state
+            .claim_local_auth_nonce("nusa1local", 77)
+            .await
+            .unwrap());
+        drop(state);
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert!(!state
+            .claim_local_auth_nonce("nusa1local", 77)
+            .await
+            .unwrap());
+        assert!(!state.auth_nonce_claimed("nusa1local", 77).await.unwrap());
+        assert_eq!(state.module_state_hash().await.unwrap(), root);
         drop(state);
         let _ = std::fs::remove_file(&path);
     }

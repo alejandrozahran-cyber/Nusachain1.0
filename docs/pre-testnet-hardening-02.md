@@ -50,3 +50,13 @@ retention are still open.
 CI proof for this patch is pending. Public testnet, independent
 validators, snapshot certificates across independent secrets, external
 audit and production readiness remain unproven. No mainnet go-ahead.
+
+## Review follow-up
+
+A local KV replay claim previously could be acknowledged before the
+background flusher, allowing a crash/restart replay. Persist new local
+claims before returning success, and test reopening without a block
+commit. Snapshot import now attempts restoration on root computation,
+root mismatch or KV durability error, and propagates rollback failure
+instead of hiding it. This is not yet crash-atomic snapshot replacement
+on PostgreSQL; coordinated independent recovery remains a separate gate.
