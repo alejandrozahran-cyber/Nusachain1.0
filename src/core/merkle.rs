@@ -762,7 +762,7 @@ mod tests {
         let mut tree = IncrementalTree::build(&[]);
         assert_eq!(tree.root(), MerkleTree::build(&[]).root());
         // Deterministic LCG so the sequence is reproducible.
-        let mut seed: u64 = 0x5eed_38;
+        let mut seed: u64 = 0x005e_ed38;
         let mut next = move || {
             seed = seed
                 .wrapping_mul(6364136223846793005)

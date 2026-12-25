@@ -347,7 +347,7 @@ const BN_R2: U256 = U256([
     0xf32c_fc5b_538a_fa89,
     0xb5e7_1911_d445_01fb,
     0x47ab_1eff_0a41_7ff6,
-    0x6d89_f71c_ab83_51f,
+    0x06d8_9f71_cab8_351f,
 ]);
 
 /// Montgomery multiplication: a * b * R^{-1} mod p, R = 2^256.
@@ -876,7 +876,7 @@ fn twist_b() -> Fp2 {
             0xe4a2_bd06_85c3_15d2,
             0xa74f_a084_e52d_1852,
             0xcd2c_afad_eed8_fdf4,
-            0x0971_3b03_af0f_ed4,
+            0x0097_13b0_3af0_fed4,
         ]),
     }
 }
@@ -1003,13 +1003,17 @@ fn g2_mul_r_is_infinity(p: &(Fp2, Fp2)) -> bool {
 /// line functions are scaled by Fp factors (killed by the
 /// final exponentiation, like the Fp6 vertical denominators)
 /// so no field inversion is needed per step:
-/// - doubling line scaled by 2y*Z^6:
-///     c0 = (3X^3 - 2Y^2) - 3X^2 Z^2 * qx * v
-///     c1 = 2Y Z^3 * qy * v
-/// - addition line (T + P) scaled by (x_P - x)*Z^5:
-///     c0 = [(y_P Z^3 - Y)X - (x_P Z^2 - X)Y]
-///          - (y_P Z^3 - Y)Z^2 * qx * v
-///     c1 = (x_P Z^2 - X)Z^3 * qy * v
+/// Doubling line scaled by 2y*Z^6:
+/// ```text
+/// c0 = (3X^3 - 2Y^2) - 3X^2 Z^2 * qx * v
+/// c1 = 2Y Z^3 * qy * v
+/// ```
+/// Addition line (T + P) scaled by (x_P - x)*Z^5:
+/// ```text
+/// c0 = [(y_P Z^3 - Y)X - (x_P Z^2 - X)Y]
+///      - (y_P Z^3 - Y)Z^2 * qx * v
+/// c1 = (x_P Z^2 - X)Z^3 * qy * v
+/// ```
 fn miller(p: (U256, U256), q: (Fp2, Fp2)) -> Fp12 {
     let (qx, qy) = q;
     let line = |c0_const: U256, c0_v: Fp2, c1_v: Fp2| -> Fp12 {

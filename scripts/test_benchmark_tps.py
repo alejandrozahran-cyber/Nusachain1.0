@@ -19,6 +19,33 @@ class BenchmarkEvidenceTest(unittest.TestCase):
                 self.assertFalse(bench.receipt_matches(dict(good, **{field: invalid}),
                                                        "0xabc", "sender", "recipient", 5))
 
+    def test_committed_read_retries_only_explicit_busy(self):
+        busy = {"result": None, "error": {"code": -32005, "message": "state busy; retry"}}
+        with patch.object(bench.h, "rpc", side_effect=[busy, {"result": "42"}]) as rpc, \
+                patch.object(bench.time, "sleep"):
+            self.assertEqual(bench.committed_balance(18661, "scratch"), 42)
+            self.assertEqual(rpc.call_count, 2)
+
+    def test_committed_read_unknown_error_and_null_are_not_zero(self):
+        with patch.object(bench.h, "rpc", return_value={
+                "result": None, "error": {"code": -32603, "message": "db failed"}}) as rpc:
+            with self.assertRaisesRegex(RuntimeError, "db failed"):
+                bench.committed_balance(18661, "scratch")
+            self.assertEqual(rpc.call_count, 1)
+        with patch.object(bench.h, "rpc", return_value={"result": None}):
+            with self.assertRaisesRegex(RuntimeError, "invalid committed result"):
+                bench.committed_balance(18661, "scratch")
+
+    def test_committed_read_budget_and_no_mutation_retries(self):
+        busy = {"result": None, "error": {"code": -32005, "message": "state busy; retry"}}
+        with patch.object(bench.h, "rpc", return_value=busy) as rpc, \
+                patch.object(bench.time, "monotonic", side_effect=[0, 26]):
+            with self.assertRaisesRegex(RuntimeError, "remained busy"):
+                bench.committed_rpc_result(18661, "nusa_getBalance", ["scratch"])
+            with self.assertRaisesRegex(ValueError, "only committed"):
+                bench.committed_rpc_result(18661, "nusa_sendRawTx", ["scratch"])
+            self.assertEqual(rpc.call_count, 1)
+
     def test_scratch_mode_refuses_non_ci(self):
         with patch.dict(bench.os.environ, {}, clear=True):
             with self.assertRaises(RuntimeError):

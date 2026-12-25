@@ -2025,6 +2025,7 @@ pub async fn execute_vesting_op(
 ///   and stake >= `MIN_VALIDATOR_STAKE`. Active again from the
 ///   next epoch boundary. Unstake while suspended is rejected
 ///   (stake locked).
+///
 /// Failures return `(200, {"error": ...})` like other module
 /// handlers, producing a failed receipt without halting the block.
 pub async fn execute_validator_op(

@@ -471,15 +471,6 @@ impl EvmStateData {
         }
     }
 
-    fn receipts_row_json(&self) -> Value {
-        let start = self.receipt_order.len().saturating_sub(MAX_EVM_RECEIPTS);
-        let receipts: Vec<Value> = self.receipt_order[start..]
-            .iter()
-            .filter_map(|hash| self.receipts.get(hash).map(|r| receipt_json(hash, r)))
-            .collect();
-        json!({ "version": 2, "receipts": receipts })
-    }
-
     fn receipt_order_json(&self) -> Value {
         let start = self.receipt_order.len().saturating_sub(MAX_EVM_RECEIPTS);
         json!({ "version": 3, "order": self.receipt_order[start..].to_vec() })
@@ -1084,7 +1075,7 @@ pub async fn evm_get_receipt(
     hash: &str,
 ) -> Result<Option<EvmReceiptRecord>, String> {
     let hash = hash.to_lowercase();
-    Ok(evm_receipts_for_hashes(state, &[hash.clone()])
+    Ok(evm_receipts_for_hashes(state, std::slice::from_ref(&hash))
         .await?
         .remove(&hash))
 }

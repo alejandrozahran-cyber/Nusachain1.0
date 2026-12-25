@@ -108,6 +108,48 @@ def http_raw(port, method, path, body=None, headers=None, timeout=90):
             return e.code, raw.decode(errors="replace"), {k.lower(): v for k, v in e.headers.items()}
 
 
+def committed_rpc_result(port, method, params, timeout=25):
+    """Retry only the explicit committed-read busy response, within the timed run.
+
+    The node deliberately returns -32005 rather than exposing speculative
+    state while a block holds the mutation guard. Do not count a null as
+    zero, retry a write, or hide another RPC error.
+    """
+    if method not in {"nusa_getBalance", "nusa_getLatestBlock", "nusa_getTx"}:
+        raise ValueError("only committed benchmark read methods may retry")
+    deadline = time.monotonic() + timeout
+    while True:
+        body = h.rpc(port, method, params)
+        if not isinstance(body, dict) or "result" not in body:
+            raise RuntimeError(f"{method} malformed RPC response on {port}: {str(body)[:250]}")
+        error = body.get("error")
+        if error is None:
+            return body["result"]
+        if (isinstance(error, dict) and error.get("code") == -32005
+                and body["result"] is None):
+            print(f"committed read busy, retry {method} on {port}: {error.get('message')}",
+                  flush=True)
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{method} committed read remained busy on {port}: {error}")
+            time.sleep(0.1)
+            continue
+        raise RuntimeError(f"{method} RPC error on {port}: {str(error)[:250]}")
+
+
+def committed_balance(port, addr):
+    value = committed_rpc_result(port, "nusa_getBalance", [addr])
+    if not isinstance(value, str) or not value.isdecimal():
+        raise RuntimeError(f"nusa_getBalance invalid committed result on {port}: {value!r}")
+    return int(value)
+
+
+def committed_latest(port):
+    value = committed_rpc_result(port, "nusa_getLatestBlock", [])
+    if not isinstance(value, dict) or not isinstance(value.get("height"), int):
+        raise RuntimeError(f"nusa_getLatestBlock invalid committed result on {port}: {str(value)[:250]}")
+    return value
+
+
 class Bench:
     def __init__(self, args):
         self.args = args
@@ -211,10 +253,10 @@ class Bench:
         raise RuntimeError(f"demo balance shape {body}")
 
     def snapshot(self, ports):
-        tips = [h.latest(p) for p in ports]
+        tips = [committed_latest(p) for p in ports]
         states = [h.state_hash(p) for p in ports]
         hashes = [s["module_state_hash"] for s in states]
-        native = [(h.balance(p, h.ADDR["alice"]), h.balance(p, h.ADDR["bob"])) for p in ports]
+        native = [(committed_balance(p, h.ADDR["alice"]), committed_balance(p, h.ADDR["bob"])) for p in ports]
         demo = [(self.demo_balance(p, h.ADDR["alice"]),
                  self.demo_balance(p, h.ADDR["bob"])) for p in ports]
         return {"tips": tips, "state_hashes": hashes, "states": states,
@@ -226,7 +268,7 @@ class Bench:
         t0 = time.time()
         while time.time() - t0 < timeout:
             try:
-                heights = [h.latest(p)["height"] for p in ports]
+                heights = [committed_latest(p)["height"] for p in ports]
                 if min(heights) >= min_height and len(set(heights)) == 1:
                     snap = self.snapshot(ports)
                     ok = (len({t["hash"] for t in snap["tips"]}) == 1
@@ -327,7 +369,7 @@ class Bench:
             last = 0
             while not stop.is_set():
                 try:
-                    delta = h.balance(ports[0], h.ADDR["bob"]) - bob0
+                    delta = committed_balance(ports[0], h.ADDR["bob"]) - bob0
                     if delta > last:
                         crossings.append((time.time(), delta))
                         last = delta
@@ -359,7 +401,7 @@ class Bench:
                     time.sleep(0.05)
                 deadline = time.time() + 60
                 while time.time() < deadline:
-                    if h.balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
+                    if committed_balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
                         break
                     time.sleep(0.02)
         else:
@@ -372,7 +414,7 @@ class Bench:
             # single-block burst.
             for wave_start in range(0, count, SENDER_POOL):
                 wave = range(wave_start, min(count, wave_start + SENDER_POOL))
-                wave_height0 = h.latest(ports[0])["height"]
+                wave_height0 = committed_latest(ports[0])["height"]
                 with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
                     list(ex.map(submit, wave))
                 # Balance can observe finalization before the
@@ -392,22 +434,27 @@ class Bench:
                 # converged height plus the balance delta before
                 # admitting the next wave.
                 deadline = time.time() + 240
+                converged_wave = False
                 while time.time() < deadline:
-                    if h.balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
+                    if committed_balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
                         _, converged_wave, _ = self.wait_converged(
                             ports, wave_height0 + 1, timeout=5)
                         if converged_wave:
                             break
                     time.sleep(0.05)
+                if not converged_wave:
+                    stop.set()
+                    mon.join(timeout=1)
+                    raise RuntimeError(f"{topo} wave {wave_start} did not reach a committed converged height")
         t_submitted = time.time()
         # Wait until bob delta == admitted (all admitted finalized) or timeout.
         deadline = time.time() + 180
         while time.time() < deadline:
-            if h.balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
+            if committed_balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
                 break
             time.sleep(0.05)
         snap, converged, conv_secs = self.wait_converged(
-            ports, h.latest(ports[0])["height"])
+            ports, committed_latest(ports[0])["height"])
         t_end = time.time()
         stop.set()
         mon.join(timeout=1)
@@ -420,7 +467,7 @@ class Bench:
         if receipt_ok:
             def verify(item):
                 port, r = item
-                row = h.rpc(port, "nusa_getTx", [r["hash"]]).get("result")
+                row = committed_rpc_result(port, "nusa_getTx", [r["hash"]])
                 return receipt_matches(row, r["hash"], self.sender_addrs[r["sender"]],
                                        h.ADDR["bob"], snap["tips"][0]["height"])
             try:
@@ -556,13 +603,13 @@ class Bench:
         self.run_module_warmup(ports)
         # warmup native: sender 0 seq 0
         raw = self.presign_native_txs(1)
-        bob0 = h.balance(ports[0], h.ADDR["bob"])
+        bob0 = committed_balance(ports[0], h.ADDR["bob"])
         body = h.rpc(ports[0], "nusa_sendRawTx", [raw[0][1]])
         assert body.get("result"), body
         deadline = time.time() + 60
-        while h.balance(ports[0], h.ADDR["bob"]) <= bob0 and time.time() < deadline:
+        while committed_balance(ports[0], h.ADDR["bob"]) <= bob0 and time.time() < deadline:
             time.sleep(0.05)
-        snap, ok, _ = self.wait_converged(ports, h.latest(ports[0])["height"])
+        snap, ok, _ = self.wait_converged(ports, committed_latest(ports[0])["height"])
         assert ok, snap
         print(f"setup+warmup done height={snap['tips'][0]['height']}", flush=True)
 

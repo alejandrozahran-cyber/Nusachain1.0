@@ -1474,12 +1474,9 @@ impl<'a> Machine<'a> {
                 0x35 => {
                     let off = pop!();
                     let mut buf = [0u8; 32];
-                    if let Some(n) = off.as_usize() {
-                        for i in 0..32 {
-                            if let Some(byte) = self.frame.calldata.get(n + i) {
-                                buf[i] = *byte;
-                            }
-                        }
+                    if let Some(tail) = off.as_usize().and_then(|n| self.frame.calldata.get(n..)) {
+                        let count = tail.len().min(buf.len());
+                        buf[..count].copy_from_slice(&tail[..count]);
                     }
                     push!(U256::from_be_bytes(&buf));
                 }
@@ -1510,24 +1507,34 @@ impl<'a> Machine<'a> {
                         };
                         (dest, off, len, source)
                     };
-                    let (Some(d), Some(o), Some(n)) =
-                        (dest.as_usize(), off.as_usize(), len.as_usize())
-                    else {
+                    let Some(n) = len.as_usize() else {
                         halt!(EvmStatus::MemoryLimit)
                     };
+                    let source_offset = off.as_usize();
+                    // RETURNDATACOPY is strict even at length zero. The other
+                    // copy opcodes zero-pad out-of-range source offsets.
                     if op == 0x3e
-                        && o.checked_add(n)
+                        && source_offset
+                            .and_then(|o| o.checked_add(n))
                             .map(|end| end > source.len())
                             .unwrap_or(true)
                     {
                         halt!(EvmStatus::ReturnDataOutOfBounds);
                     }
                     charge!(words_cost(n, 3));
-                    if let Err(s) = self.expand_memory(gas, d, n) {
-                        halt!(s);
-                    }
-                    for i in 0..n {
-                        self.memory[d + i] = source.get(o + i).copied().unwrap_or(0);
+                    if n != 0 {
+                        let Some(d) = dest.as_usize() else {
+                            halt!(EvmStatus::MemoryLimit)
+                        };
+                        if let Err(s) = self.expand_memory(gas, d, n) {
+                            halt!(s);
+                        }
+                        let output = &mut self.memory[d..d + n];
+                        output.fill(0);
+                        if let Some(tail) = source_offset.and_then(|o| source.get(o..)) {
+                            let count = tail.len().min(n);
+                            output[..count].copy_from_slice(&tail[..count]);
+                        }
                     }
                 }
                 0x38 => {
@@ -2508,6 +2515,47 @@ mod tests {
             hex::encode(&out.return_data),
             "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
         );
+    }
+
+    #[test]
+    fn evm_large_source_offsets_zero_pad_without_overflow() {
+        let mut e = env();
+        e.calldata = vec![0x11, 0x22, 0x33];
+        for width in [8usize, 32] {
+            let mut offset = vec![0x5f + width as u8];
+            offset.extend(vec![0xff; width]);
+            let mut load = offset.clone();
+            load.push(0x35);
+            let out = execute(&ret_code(&load), &e, &mut MemoryStorage::default());
+            assert_eq!(out.status, EvmStatus::Success);
+            assert_eq!(out.return_data, vec![0; 32]);
+
+            for op in [0x37, 0x39] {
+                let mut copy = vec![0x60, 32];
+                copy.extend_from_slice(&offset);
+                copy.extend_from_slice(&[0x60, 0, op, 0x60, 32, 0x60, 0, 0xf3]);
+                let out = execute(&copy, &e, &mut MemoryStorage::default());
+                assert_eq!(out.status, EvmStatus::Success);
+                assert_eq!(out.return_data, vec![0; 32]);
+            }
+            for len in [0, 1] {
+                let mut copy = vec![0x60, len];
+                copy.extend_from_slice(&offset);
+                copy.extend_from_slice(&[0x60, 0, 0x3e]);
+                let out = execute(&copy, &e, &mut MemoryStorage::default());
+                assert_eq!(out.status, EvmStatus::ReturnDataOutOfBounds);
+            }
+        }
+
+        let out = execute(
+            &[0x60, 32, 0x60, 1, 0x60, 0, 0x37, 0x60, 32, 0x60, 0, 0xf3],
+            &e,
+            &mut MemoryStorage::default(),
+        );
+        let mut expected = vec![0x22, 0x33];
+        expected.resize(32, 0);
+        assert_eq!(out.status, EvmStatus::Success);
+        assert_eq!(out.return_data, expected);
     }
 
     #[test]

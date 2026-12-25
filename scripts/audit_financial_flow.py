@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Four-validator real RPC/Postgres financial flows, CI scratch only.
+
+Synthetic funds/keys/committee events; no external RPC or wallet. Require
+identical finalized receipts and committed state on each validator, including
+failure receipts. Never reset or drop a database; only a fresh CI service.
+"""
+import json
+import os
+import pathlib
+import subprocess
+import tempfile
+import time
+
+import acceptance_phase4 as h
+import benchmark_tps as bench
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CHAIN = 1313376900
+UNIT = 10**12
+PORTS = [18680, 18681, 18682, 18683]
+PEERS = [30480, 30481, 30482, 30483]
+NAMES = [f"nusa_bench_financial_{i}" for i in range(4)]
+RUNTIME = bytes.fromhex("60003560005560005460005260aa60206000a160206000f3")
+INITCODE = bytes([0x60, len(RUNTIME), 0x60, 12, 0x60, 0, 0x39,
+                  0x60, len(RUNTIME), 0x60, 0, 0xf3]) + RUNTIME
+
+
+def require(ok, label):
+    if not ok:
+        raise RuntimeError(label)
+    print("PASS " + label, flush=True)
+
+
+def fixture(*args):
+    p = subprocess.run(["node", str(ROOT / "scripts/audit_financial_fixtures.mjs"), *args],
+                       text=True, capture_output=True, check=True, timeout=30)
+    return json.loads(p.stdout)
+
+
+def rpc(port, name, params):
+    body = h.rpc(port, name, params)
+    if not isinstance(body, dict) or body.get("error") or "result" not in body:
+        raise RuntimeError(f"{name} RPC failed: {str(body)[:300]}")
+    return body["result"]
+
+
+def converge(min_height, timeout=100):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            tips = [h.latest(p) for p in PORTS]
+            roots = [h.state_hash(p) for p in PORTS]
+            last = (tips, roots)
+            if (all(t["height"] >= min_height for t in tips)
+                    and len({(t["height"], t["hash"]) for t in tips}) == 1
+                    and all(x.get("height") == t["height"] and x.get("tip_hash") == t["hash"]
+                            and x.get("merkle_root_committed") is True
+                            and x.get("module_state_hash")
+                            and x.get("stored_module_state_hash") == x["module_state_hash"]
+                            for t, x in zip(tips, roots))
+                    and len({x["module_state_hash"] for x in roots}) == 1):
+                return tips[0]["height"]
+        except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+            pass
+        time.sleep(.2)
+    raise RuntimeError(f"four validators did not converge at height >= {min_height}: {str(last)[:500]}")
+
+
+class Flow:
+    def __init__(self):
+        self.receipts = []
+        self.index = 0
+
+    def get(self, path):
+        rows = []
+        for p in PORTS:
+            code, body, _ = bench.http_raw(p, "GET", path)
+            if code != 200 or (isinstance(body, dict) and body.get("error")):
+                raise RuntimeError(f"GET {path} failed on {p}: {code} {str(body)[:200]}")
+            rows.append(body)
+        if any(x != rows[0] for x in rows):
+            raise RuntimeError(f"GET {path} differs across validators")
+        return rows[0]
+
+    def balance(self, address):
+        values = [h.balance(p, address) for p in PORTS]
+        if len(set(values)) != 1:
+            raise RuntimeError("native balance not converged")
+        return values[0]
+
+    def token(self, token, address):
+        return int(self.get(f"/token/balance/{token}/{address}")["balance"])
+
+    def signed(self, signer, path, body, ok=True):
+        # Each call has its own committed op receipt, not just HTTP success.
+        p = PORTS[self.index % len(PORTS)]
+        self.index += 1
+        raw = json.dumps(body).encode()
+        h.nonces[signer] = h.nonces.get(signer, 5000) + 1
+        headers = h.sign_headers(h.KEYS[signer], path, raw, h.nonces[signer])
+        code, result, hdr = bench.http_raw(p, "POST", path, raw, headers)
+        op_id = hdr.get("x-nusa-module-op-id")
+        height = hdr.get("x-nusa-block-height")
+        if code == 202 and op_id and not height:
+            deadline = time.monotonic() + 100
+            while time.monotonic() < deadline:
+                _, pending, _ = bench.http_raw(p, "GET", f"/module/op/{op_id}")
+                if isinstance(pending, dict) and pending.get("op_id") == op_id and pending.get("height"):
+                    height, code, result = pending["height"], pending["http_status"], pending["response"]
+                    break
+                time.sleep(.3)
+        if not op_id or not height:
+            raise RuntimeError(f"{path} lacks finalized receipt: HTTP {code} {str(result)[:350]}")
+        converge(int(height))
+        receipt = self.get(f"/module/op/{op_id}")
+        matched = (receipt["op_id"] == op_id and int(receipt["height"]) == int(height)
+                and receipt["success"] is ok and receipt["response"] == result
+                and int(receipt["http_status"]) == code)
+        if not matched:
+            raise RuntimeError(f"{path} expected success={ok}; HTTP {code} response {str(result)[:350]}, "
+                               f"receipt {str(receipt)[:500]}")
+        require(matched, f"{path} {'success' if ok else 'failure'} receipt identical on all four")
+        self.receipts.append((op_id, receipt))
+        return result, (raw, headers, op_id)
+
+    def evm_receipt(self, data, expect_success=True):
+        txhash = rpc(PORTS[0], "eth_sendRawTransaction", [data["raw"]])
+        require(txhash.lower() == data["hash"].lower(), "EVM exact signed transaction hash")
+        deadline = time.monotonic() + 100
+        while time.monotonic() < deadline:
+            row = rpc(PORTS[0], "eth_getTransactionReceipt", [txhash])
+            if row is not None:
+                height = int(row["blockNumber"], 16)
+                converge(height)
+                rows = [rpc(p, "eth_getTransactionReceipt", [txhash]) for p in PORTS]
+                require(all(r == row for r in rows) and row["status"] == ("0x1" if expect_success else "0x0")
+                        and int(row["gasUsed"], 16) > 0,
+                        "EVM persisted receipt/status/gas identical on all four")
+                return row
+            time.sleep(.3)
+        raise RuntimeError("EVM transaction did not finalize")
+
+
+def main():
+    bench.configure_ci_postgres()
+    h.BIN = str(ROOT / "target/release")
+    h.ensure_postgres()
+    h.fresh_dbs(NAMES)
+    h.KEYS["val4"] = (bytes([6]) * 32).hex()
+    for who in ("alice", "bob", "val1", "val2", "val3", "val4"):
+        h.ADDR[who] = h.address_of(h.KEYS[who])
+    f = fixture("fixtures")
+    alice, bob = h.ADDR["alice"], h.ADDR["bob"]
+    require((alice, bob, h.ADDR["val1"]) == (f["alice"], f["bob"], f["val1"]),
+            "Rust and JS scratch signing addresses match")
+    vals = [h.ADDR[f"val{i}"] for i in range(1, 5)]
+    genesis = ",".join(f"{a}={1000*UNIT}" for a in [alice, bob, f["evmSender"], *vals])
+    flow = Flow()
+    with tempfile.TemporaryDirectory(prefix="zarax-finance-") as temp:
+        def start(i):
+            return h.start_node(f"finance-{i}", PORTS[i], NAMES[i], {
+                "NUSA_NETWORK": "dev", "NUSA_PRODUCTION": "false", "NUSA_CHAIN_ID": str(CHAIN),
+                "NUSA_MIN_BLOCK_TIME_SECS": "12", "FAUCET_ENABLED": "false",
+                "NUSA_UPGRADE_STATE_FILE": os.path.join(temp, f"upgrade-{i}.json"),
+                "NUSA_UPGRADE_ADMIN_PUBKEY": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+                "GENESIS_ALLOCATIONS": genesis, "VALIDATORS": ",".join(vals),
+                "VALIDATOR_PRIVKEY": h.KEYS[f"val{i+1}"], "NODE_ID": vals[i],
+                "P2P_LISTEN": f"127.0.0.1:{PEERS[i]}",
+                "P2P_PEERS": ",".join(f"127.0.0.1:{x}" for j, x in enumerate(PEERS) if i != j),
+                "OPERATOR_ADDRESSES": alice, "ORACLE_ADDRESSES": ",".join([alice, bob, vals[0]]),
+                "CONSENSUS_ROUND_TIMEOUT_MS": "3000", "MODULE_OP_WAIT_SECS": "60",
+                "EPOCH_BLOCKS": "1000", "BRIDGE_THRESHOLD": "2",
+                "BRIDGE_EXTERNAL_CHAIN_ID": "ci-synthetic-evm", "BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT": "100",
+                "BRIDGE_EXTERNAL_CHECKPOINT_HASH": f["checkpoint"],
+                "BRIDGE_EXTERNAL_VALIDATORS": ",".join(f["committee"]),
+                "BRIDGE_EXTERNAL_THRESHOLD": "2", "BRIDGE_REQUIRE_LIGHT_CLIENT": "1",
+                "BRIDGE_EXTERNAL_EVM": "1",
+            })
+        try:
+            nodes = [start(i) for i in range(4)]
+            # Native chain id and an EVM address are checked before the
+            # signer constructs any transaction. This node has no real funds.
+            for p in PORTS:
+                require(int(rpc(p, "eth_chainId", []), 16) == CHAIN, "scratch chain ID")
+            s = flow.signed
+            tok = "0xTOKEN_AUDIT"
+            s("alice", "/token/create", {"creator": alice, "name": "Audit", "symbol": "AUDIT",
+                                         "total_supply": 5000, "token_type": "ERC20"})
+            transfer = {"token_address": tok, "from": alice, "to": bob, "amount": 2000}
+            _, replay = s("alice", "/token/transfer", transfer)
+            require(flow.token(tok, alice) == 3000 and flow.token(tok, bob) == 2000,
+                    "token supply and transfer balances")
+            raw, headers, op_id = replay
+            code, _, hdr = bench.http_raw(PORTS[2], "POST", "/token/transfer", raw, headers)
+            require(code == 401 or (code == 200 and hdr.get("x-nusa-module-op-id") == op_id),
+                    "exact signed replay denied or original receipt returned")
+            require(flow.token(tok, bob) == 2000, "replay did not credit twice")
+
+            s("alice", "/token/approve", {"token_address": tok, "owner": alice, "spender": bob, "amount": 50})
+            s("bob", "/token/transfer-from", {"token_address": tok, "spender": bob,
+                                              "from": alice, "to": bob, "amount": 51}, False)
+            require(int(flow.get(f"/token/allowance/{tok}/{alice}/{bob}")["allowance"]) == 50,
+                    "failed transfer-from leaves allowance")
+            s("bob", "/token/transfer-from", {"token_address": tok, "spender": bob,
+                                              "from": alice, "to": bob, "amount": 50})
+            require(flow.token(tok, bob) == 2050 and flow.token(tok, alice) == 2950
+                    and int(flow.get(f"/token/allowance/{tok}/{alice}/{bob}")["allowance"]) == 0,
+                    "allowance spent exactly once")
+
+            s("alice", "/dex/pool/create", {"token_a": "ZRAX", "token_b": "AUDIT"})
+            s("alice", "/dex/liquidity/add", {"pool_id": "ZRAX-AUDIT", "provider": alice,
+                                              "amount_a": 2*UNIT, "amount_b": 1000})
+            require(flow.token(tok, alice) == 1950, "DEX liquidity token escrow debited")
+            before = flow.get("/dex/pool/ZRAX-AUDIT")
+            swap = {"pool_id": "ZRAX-AUDIT", "trader": bob, "token_in": "AUDIT",
+                    "amount_in": 100, "min_amount_out": 10*UNIT}
+            s("bob", "/dex/swap", swap, False)
+            require(flow.get("/dex/pool/ZRAX-AUDIT") == before and flow.token(tok, bob) == 2050,
+                    "slippage refusal leaves reserves and balance unchanged")
+            swap["min_amount_out"] = 1
+            out, _ = s("bob", "/dex/swap", swap)
+            after = flow.get("/dex/pool/ZRAX-AUDIT")
+            require(flow.token(tok, bob) == 1950 and int(after["reserve_b"]) == int(before["reserve_b"]) + 100
+                    and int(after["reserve_a"]) == int(before["reserve_a"]) - int(out["amount_out"])
+                    and int(after["reserve_a"]) * int(after["reserve_b"]) >= int(before["reserve_a"]) * int(before["reserve_b"]),
+                    "DEX swap reserve accounting and nondecreasing constant product")
+
+            for signer, price in (("alice", 1.20), ("bob", 1.30), ("val1", 1.25)):
+                s(signer, "/oracle/price", {"oracle": h.ADDR[signer], "asset": "ZRAX", "price_usd": price})
+            oracle = flow.get("/oracle/price?asset=ZRAX")
+            require(abs(float(oracle["price_usd"]) - 1.25) < 1e-9 and not oracle.get("stale"),
+                    "three independent scratch signers form fresh oracle median")
+            s("alice", "/lending/pool/create", {"operator": alice, "asset": "ZRAX", "collateral_factor": .75})
+            s("alice", "/lending/supply", {"user": alice, "asset": "ZRAX", "amount": str(2*UNIT)})
+            s("bob", "/lending/collateral/deposit", {"user": bob, "asset": "ZRAX", "amount": str(2*UNIT)})
+            s("bob", "/lending/borrow", {"user": bob, "asset": "ZRAX", "amount": str(3*UNIT)}, False)
+            borrowed, _ = s("bob", "/lending/borrow", {"user": bob, "asset": "ZRAX", "amount": str(UNIT//2)})
+            require(int(borrowed["total_borrowed"]) == UNIT//2, "lending permitted debt recorded")
+            s("bob", "/lending/collateral/withdraw", {"user": bob, "asset": "ZRAX", "amount": str(2*UNIT)}, False)
+            repay, _ = s("bob", "/lending/repay", {"user": bob, "asset": "ZRAX", "amount": str(2*UNIT)})
+            require(int(repay["new_balance"]) == 0, "lending full debt repayment")
+            s("bob", "/lending/collateral/withdraw", {"user": bob, "asset": "ZRAX", "amount": str(2*UNIT)})
+
+            stable, _ = s("alice", "/stablecoin/mint", {"user": alice, "nusa_amount": str(UNIT), "nusa_price": 999.0})
+            minted = int(stable["nusd_minted"])
+            require(minted > 0 and abs(float(stable["price_used"]) - 1.25) < 1e-9
+                    and stable["price_source"] == "oracle:median" and flow.token("0xTOKEN_ZRAXD", alice) == minted,
+                    "stablecoin uses oracle, real minted token balance")
+            s("alice", "/stablecoin/burn", {"user": alice, "nusd_amount": str(minted+1)}, False)
+            burned, _ = s("alice", "/stablecoin/burn", {"user": alice, "nusd_amount": str(minted)})
+            require(int(burned["collateral_returned"]) == UNIT and flow.token("0xTOKEN_ZRAXD", alice) == 0,
+                    "stablecoin full exit returns collateral and burns all issued units")
+
+            nft_body = {"collection": "audit", "name": "Test",
+                        "description": "Synthetic CI item", "image_uri": "ipfs://audit",
+                        "creator": alice, "royalty_percentage": 5.0}
+            invalid_royalty, _ = s("alice", "/marketplace/mint", nft_body, False)
+            require("royalty_percentage" in invalid_royalty.get("error", ""),
+                    "marketplace rejects percentage units above 0.5")
+            nft, _ = s("alice", "/marketplace/mint", {**nft_body, "royalty_percentage": 0.05})
+            nft_id = nft["token_id"]
+            s("alice", "/marketplace/list", {"nft_id": nft_id, "seller": alice, "price": UNIT, "currency": "ZRAX"})
+            s("bob", "/marketplace/buy", {"nft_id": nft_id, "buyer": bob, "payment": UNIT})
+            nft_state = flow.get(f"/marketplace/nft/{nft_id}")
+            require(nft_state["owner"] == bob and nft_state["royalty_percentage"] == 0.05,
+                    "NFT sale final owner and five percent royalty")
+            s("bob", "/marketplace/buy", {"nft_id": nft_id, "buyer": bob, "payment": UNIT}, False)
+
+            # This is a synthetic committee-attested event, not real Ethereum.
+            s("alice", "/bridge/deposit", f["badProof"], False)
+            s("alice", "/bridge/deposit", f["oneSigner"], False)
+            deposit, _ = s("alice", "/bridge/deposit", f["valid"])
+            require(int(deposit["amount"]) == 250000000 and flow.token("0xTOKEN_USDC", bob) == 250000000,
+                    "JS committee proof credited exact wrapped-asset units")
+            s("alice", "/bridge/deposit", f["replay"], False)
+            require(flow.token("0xTOKEN_USDC", bob) == 250000000, "same external event cannot credit twice")
+            withdraw = {"withdrawal_id": "ci-withdraw-1", "from_address": bob, "asset": "USDC",
+                        "amount": "50000000", "evm_recipient": "0x" + "11"*20}
+            s("bob", "/bridge/withdraw", withdraw)
+            s("bob", "/bridge/withdraw", withdraw, False)
+            require(flow.token("0xTOKEN_USDC", bob) == 200000000
+                    and any(x["id"] == withdraw["withdrawal_id"] and x["status"] == "pending"
+                            for x in flow.get("/bridge/withdrawals")),
+                    "withdrawal burns wrapped units once and remains queued, no external payout")
+
+            before_balance = flow.balance(alice)
+            proposal, _ = s("alice", "/governance/create_proposal", {"title": "CI escrow", "description": "test",
+                           "proposer": alice, "amount": UNIT, "recipient": bob, "voting_period_days": 7})
+            pid = proposal["proposal_id"]
+            require(flow.balance(alice) == before_balance - UNIT, "governance escrow debited")
+            s("bob", f"/governance/cancel/{pid}", {"proposer": bob}, False)
+            s("alice", f"/governance/cancel/{pid}", {"proposer": alice})
+            require(flow.balance(alice) == before_balance, "only proposer cancels and receives full escrow")
+            s("bob", "/gamefi/player/register", {"address": bob, "username": "ci-audit"})
+
+            deployment = fixture("evm", "0", "-", "0x"+INITCODE.hex(), str(CHAIN))
+            row = flow.evm_receipt(deployment)
+            contract = row["contractAddress"]
+            require(all(rpc(p, "eth_getCode", [contract, "latest"]) == "0x"+RUNTIME.hex()
+                        for p in PORTS), "EVM exact deployed runtime on four validators")
+            data = "0x" + (42).to_bytes(32, "big").hex()
+            call = fixture("evm", "1", contract, data, str(CHAIN))
+            row = flow.evm_receipt(call)
+            require(len(row["logs"]) == 1 and row["logs"][0]["address"].lower() == contract.lower(),
+                    "EVM actual persisted call log")
+            require(all(rpc(p, "eth_getStorageAt", [contract, "0x0", "latest"]) == data
+                        for p in PORTS), "EVM committed storage value 42")
+            sim = "0x" + (7).to_bytes(32, "big").hex()
+            require(rpc(PORTS[0], "eth_call", [{"to": contract, "data": sim}, "latest"]) == sim,
+                    "EVM eth_call returns simulation")
+            require(all(rpc(p, "eth_getStorageAt", [contract, "0x0", "latest"]) == data
+                        for p in PORTS), "EVM eth_call did not mutate committed storage")
+
+            # Restart one of the four with its intact database and check
+            # historical financial receipts, state roots and EVM storage.
+            height = h.latest(PORTS[0])["height"]
+            nodes[3].terminate()
+            nodes[3].wait(timeout=10)
+            nodes[3] = start(3)
+            converge(height)
+            for op_id, expected in flow.receipts:
+                require(flow.get(f"/module/op/{op_id}") == expected,
+                        f"restart recovered exact module receipt {op_id[:12]}")
+            require(rpc(PORTS[3], "eth_getStorageAt", [contract, "0x0", "latest"]) == data
+                    and flow.token("0xTOKEN_USDC", bob) == 200000000,
+                    "restarted validator restored EVM and bridge state")
+            print("PASS live four-validator financial/contract audit (synthetic CI only)", flush=True)
+        finally:
+            for _, proc in reversed(h.procs):
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            h.procs.clear()
+            h.stop_postgres()
+
+
+if __name__ == "__main__":
+    main()

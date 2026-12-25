@@ -25,9 +25,8 @@ Rerun locally from the exact baseline source: six JavaScript suite commands
 passed. Python L3 suite 83 passed; expanded static script suite exposed
 a YAML parser issue when PyYAML was installed. The local computer lacks a
 Rust toolchain, Docker and a usable Go compiler; Rust/Go/runtime reruns
-require the dedicated GitHub Actions sandbox. Candidate 86 L3 and 47
-static Python tests pass locally. No new TPS result until the live job
-actually finishes.
+require the dedicated GitHub Actions sandbox. 86 L3 and 47 static Python tests passed locally. PR #16 merged after all
+14 CI jobs passed on exact head `c2b5e215216271118662eb5095618dfce6a39b31`; see runtime evidence below.
 
 ## Feature and verification matrix
 
@@ -41,9 +40,9 @@ actually finishes.
 | Governance / vesting | Escrow + signer scope, multisig and locked supply, proposal tests | Stake snapshot, voting-power/griefing, timelock and operator key policy decisions; no live governance |
 | Bridge | One-way committee-attested EVM deposit, relayer test suite | No trustless source light client, independent committee/HSM proof, audited withdraw contract/relayer; no real funds |
 | UBI/GameFi/marketplace | Code paths and selected unit tests, operator/manual UBI gating | Real human-verification provider, GameFi reward/economic and marketplace abuse decisions, no live demand |
-| L2 rollups | Embedded Wasmtime VM, state root, escrow, optimistic fraud proofs and adversarial reversion tests | New live L1/L2/L3 CI flow is pending; data availability, exit safety, sequencer decentralization, independent replay and challenge economics |
+| L2 rollups | Embedded Wasmtime VM, state root, escrow, optimistic fraud proofs and adversarial reversion tests | Live L1/L2/L3 CI flow passed; data availability, exit safety, sequencer decentralization, independent replay and challenge economics |
 | ZK/privacy/private contract | Experimental gated code and selected unit tests | No complete independently audited STF/DA circuit or production privacy guarantee; keep disabled by default |
-| L3 | Python watchdog, heuristic contract analyzer, dry-run trading bot; 86 candidate unit tests | Watchdog uses L1-reported WASM output, not an independent WASM interpreter; heuristic scans not formal verification, L3 signature path Ed25519 only; trading with real funds untested and not authorized |
+| L3 | Python watchdog, heuristic contract analyzer, dry-run trading bot; 86 unit tests | Watchdog uses L1-reported WASM output, not an independent WASM interpreter; heuristic scans not formal verification, L3 signature path Ed25519 only; trading with real funds untested and not authorized |
 | Go sidecar/KMS | Go tests/vet ran in baseline; KMS cross-signing and UBI tests | Sidecar is a module-registry companion, not another authoritative L1; packages without tests/prototype files are not proof of live features |
 | Explorer/wallet/SDK | Six local JS suites passed; Go indexer tests in baseline, browser wallet feeds and CLI keyfiles | Real browser/device compatibility, PQ browser/bridge/L3 end-to-end, key recovery disaster drill; no live public host |
 | Deployment | Baseline real local proxy and PG boot/restart, four Docker builds, CI deps | Independent multi-host testnet, actual TLS/firewall/rate limit, signed releases/SBOM, operator monitoring and external audit |
@@ -82,7 +81,7 @@ actually finishes.
   validators. Candidate adds isolated non-destructive CI database mode,
   separate upgrade-state paths, 4-validator topology, p99 (native is
   approximate), per-node exact success receipts, committed-root/tip
-  comparison and strict accounting. Candidate runtime not yet executed.
+  comparison and strict accounting. PR #16 runtime passed with 2,400 exact receipts per topology, as documented below.
 
 ## Code quality
 
@@ -110,11 +109,71 @@ New CI audit branch job builds release helpers, runs actual L1/L2/L3
 scratch flow (WASM execution, valid/invalid fraud challenge, rollback
 and rebatch), then attempts 2400 native transfers on 3 and 4 validators,
 12s target, 800 distinct senders, strict receipts on all nodes, no real
-assets. Reports finalized TPS, p50/p95/p99 and accounting. New number
-pending. If a run rejects transactions, stalls or disagrees, report that
+assets. [PR #16 exact runtime job](https://github.com/alejandrozahran-cyber/Nusachain1.0/actions/runs/51839099691/job/160265459085) passed on a single shared runner with 4 logical Intel Xeon 6975P-C CPUs and 15,700 MiB RAM. Separate Postgres databases, 800 sender pool, concurrency 100, 12 s target; 2,400/2,400 successful finalizations in each scenario, 3 blocks, 800 tx/block, zero rejected/failed/unresolved and all per-node receipts and committed roots matched.
+
+| Validators | Elapsed | Finalized TPS | Block interval | Approx p50 / p95 / p99 |
+| --- | --- | --- | --- | --- |
+| 3 | 41.84 s | 57.36 | 13.946 s | 14.255 / 14.805 / 14.859 s |
+| 4 | 40.72 s | 58.94 | 13.574 s | 11.564 / 16.730 / 16.791 s |
+
+Latency is estimated from per-transaction polling. Per-node receipt verification is outside the timed window; data is not independent-host throughput. Runtime also passed actual Wasmtime `ok:42`, honest-batch no challenge, bogus proof refused, fake root dry-run nonmutation, signed L3 proof accepted, only dishonest batch reverted, and repaired batch root matched.
+
+If a run rejects transactions, stalls or disagrees, report that
 as a failed capacity target, not a projected result. Measurements of
 mixed EVM/WASM/DeFi, ML-DSA, sustained overload, real networking, latency
 and disk growth remain separate work.
+
+## Further financial/runtime coverage (follow-up candidate)
+
+- **High-risk EVM source-offset bug found:** CALLDATALOAD and
+  CALLDATACOPY/CODECOPY/EXTCODECOPY used unchecked native-index
+  addition near the platform integer limit. Debug overflow could halt the
+  process; wrapping in optimized builds could incorrectly read from the
+  beginning of bytecode/data rather than zero-fill. This is a potential
+  cross-build determinism/availability problem, not an observed exploit.
+  Candidate uses checked slices for zero-padding, and preserves the
+  strict [EIP-211](https://eips.ethereum.org/EIPS/eip-211) returndata
+  bounds even with zero length. Tests cover 64/256-bit huge offsets,
+  partial source and strict retval failure. Rust execution and audit CI
+  pending, no claim of complete EVM parity.
+- Targeted lint cleanup: remove unused legacy-only private receipt writer
+  (legacy reader retained); elide needless lifetime, remove avoidable
+  clone/allocation and fallible integer conversion, use stable reverse
+  sort keys, explicit cache Default, correct misplaced docs and number
+  literal grouping, restrict test-only count assignment to tests. No
+  blanket lint silencing. Actual post-change Clippy count pending.
+
+
+Add a four-validator, separate-Postgres, loopback-only scratch workflow:
+signed token transfers/allowances/replay and failure receipt, DEX liquidity
+and slippage accounting, three-signer oracle and lending collateral /
+repayment, stablecoin full mint/burn, NFT marketplace, synthetic
+committee-attested bridge deposit with nontrivial Merkle proof and replay
+refusal, queued-only withdrawal, proposer escrow/cancel, GameFi registration,
+EIP-1559 contract deployment/call/storage/log receipts with read-only
+simulation, and restart of one validator. Every accepted/failed module
+operation must return an identical finalized receipt across all four,
+plus matching committed root/tip. Public deterministic scratch seeds
+only; no external EVM RPC, real asset, vault release, or mainnet. The
+new scenario must actually pass CI before claiming these live checks.
+Coverage is a finite set of scenarios, not a certification of every
+financial path.
+
+[PR #17 second runtime attempt](https://github.com/alejandrozahran-cyber/Nusachain1.0/actions/runs/51845117222/job/160284665573)
+passed the L1/L2/L3 scenario and the complete four-validator financial
+scenario, including exact 38 module receipts after restart and two
+EIP-1559 transactions. The 3-validator native benchmark finalized all
+2,400 transactions in 44.78 s (53.6 TPS), with all receipts matching,
+on a shared 4-vCPU AMD EPYC 7763 runner. The four-validator benchmark
+was interrupted by a null RPC balance response; no four-validator TPS
+result exists for that attempt. The node can intentionally return
+JSON-RPC -32005 while committed state is busy, but the earlier harness
+discarded the error before converting the balance to an integer, so the
+specific error code in that attempt is unknown. Candidate now retries
+only explicit -32005 for committed read methods, with bounded time,
+logged reasons, fail-closed errors and unchanged receipt/accounting
+checks; retry delays remain inside the timed window. No merge until
+strict validation passes.
 
 ## Professional-chain bar
 
