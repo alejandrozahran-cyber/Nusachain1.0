@@ -37,6 +37,12 @@ from security import (  # noqa: E402
 )
 
 MAX_CHALLENGED_BATCHES = 1000
+MAX_L2_STORAGE_WRITES = 1024  # l2-vm/src/lib.rs
+MAX_U128 = (1 << 128) - 1
+
+
+class ReplayCoverageLimit(ValueError):
+    """Python cannot reproduce an exact Rust serialization for this input."""
 
 
 class BatchExecutionAnomaly(Exception):
@@ -2549,14 +2555,38 @@ def _extract_kv_writes(output: str) -> Dict[str, str]:
                 writes[key] = val.strip()
         return writes
     if trimmed.startswith("{"):
+        def reject_constant(value):
+            raise ValueError(f"invalid JSON constant {value}")
+
+        def exact_value(value):
+            if isinstance(value, float) or (type(value) is int and not -(1 << 63) <= value < (1 << 64)):
+                # Python and serde_json may render floats/large numbers
+                # differently. Never turn a serialization uncertainty into
+                # an automatic fraud allegation.
+                raise ReplayCoverageLimit("wasm_json_number_encoding_unverified")
+            if isinstance(value, list):
+                for item in value:
+                    exact_value(item)
+            elif isinstance(value, dict):
+                for item in value.values():
+                    exact_value(item)
+
         try:
-            parsed = json.loads(trimmed)
-        except json.JSONDecodeError:
+            parsed = json.loads(trimmed, parse_constant=reject_constant)
+        except ValueError:
             return writes
         if isinstance(parsed, dict) and isinstance(parsed.get("kv"), dict):
-            for k, v in parsed["kv"].items():
-                if k:
-                    writes[str(k)] = v if isinstance(v, str) else json.dumps(v, separators=(",", ":"))
+            # serde_json uses ordered keys unless preserve_order is enabled.
+            # Match the L2 VM cap and JSON's UTF-8, compact representation.
+            for k, v in sorted(parsed["kv"].items()):
+                if not k:
+                    continue
+                if len(writes) >= MAX_L2_STORAGE_WRITES:
+                    break
+                exact_value(v)
+                writes[k] = v if isinstance(v, str) else json.dumps(
+                    v, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                )
     return writes
 
 
@@ -2566,6 +2596,7 @@ class RollupWatchdogAuditor:
     def __init__(self, client: NusaClient) -> None:
         self.client = client
         self._lock = threading.Lock()
+        self._scan_lock = threading.Lock()
         self.challenged_batches: Deque[Tuple[str, int]] = deque(
             maxlen=MAX_CHALLENGED_BATCHES
         )
@@ -2598,6 +2629,7 @@ class RollupWatchdogAuditor:
         rollup: Dict[str, Any],
         batch: Dict[str, Any],
         prev_expected_root: str,
+        limitations: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Detect structural or deterministic state-root anomalies in an Optimistic batch."""
         if batch.get("finalized") or batch.get("reverted"):
@@ -2630,16 +2662,27 @@ class RollupWatchdogAuditor:
             )
 
         pre_snap = batch.get("pre_batch_state")
+        def note_limit(reason):
+            if limitations is not None:
+                limitations.append({"rollup_id": rollup.get("rollup_id"),
+                                    "batch_id": batch_id, "reason": reason})
+
         if pre_snap is not None and len(batch_txs) == tx_count:
             try:
                 recomputed = self._recompute_batch_root(prev_root, pre_snap, batch_txs)
             except BatchExecutionAnomaly as anomaly:
                 reasons.append(anomaly.reason)
+            except ReplayCoverageLimit as limit:
+                note_limit(str(limit))
             else:
                 if recomputed is not None and recomputed != claimed_root:
                     reasons.append(
                         f"deterministic_root_mismatch(expected={recomputed},claimed={claimed_root})"
                     )
+            if any((tx.get("data") or [])[:4] == [0, 97, 115, 109] for tx in batch_txs):
+                note_limit("wasm_execution_output_used_not_independent_vm")
+        elif pre_snap is None:
+            note_limit("missing_pre_batch_state")
 
         if not reasons:
             return None
@@ -2689,7 +2732,10 @@ class RollupWatchdogAuditor:
                     balances.pop(from_addr, None)
                 else:
                     balances[from_addr] = rem
-                balances[to_addr] = balances.get(to_addr, 0) + value
+                updated = balances.get(to_addr, 0) + value
+                if updated > MAX_U128:
+                    raise BatchExecutionAnomaly("recipient_l2_balance_overflow")
+                balances[to_addr] = updated
 
             is_wasm = len(data_bytes) >= 4 and data_bytes[:4] == b"\x00asm"
             if is_wasm:
@@ -2714,6 +2760,12 @@ class RollupWatchdogAuditor:
         dry_run: Optional[bool] = None,
         rollup_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
+        # Periodic and HTTP scans can overlap. Serialize the full scan to
+        # avoid two challenges racing through the deduplication check.
+        with self._scan_lock:
+            return self._scan(dry_run, rollup_ids)
+
+    def _scan(self, dry_run, rollup_ids):
         # Monotonic dry_run: HTTP/callers may never disable client.dry_run=True.
         effective_dry_run = self.client.dry_run or bool(dry_run)
         target_ids: Optional[Set[str]] = None
@@ -2726,6 +2778,7 @@ class RollupWatchdogAuditor:
         rollups = self.client.list_rollups()
         anomalies: List[Dict[str, Any]] = []
         challenges: List[Dict[str, Any]] = []
+        limitations: List[Dict[str, Any]] = []
         batches_checked = 0
 
         for rollup in rollups:
@@ -2736,12 +2789,20 @@ class RollupWatchdogAuditor:
             if target_ids is not None and rollup_id not in target_ids:
                 continue
 
-            prev_expected_root = "genesis_root"
+            watermark = int(rollup.get("pruned_through_batch_id") or 0)
+            # A legitimate retained prefix cannot be replayed from genesis.
+            # Start at the first retained non-reverted batch's declared
+            # predecessor; explicitly record the unavailable history.
+            prev_expected_root = "" if watermark else "genesis_root"
+            if watermark:
+                limitations.append({"rollup_id": rollup_id,
+                                    "reason": "history_pruned_before_retained_anchor",
+                                    "pruned_through_batch_id": watermark})
             for batch in rollup.get("batches") or []:
                 if batch.get("reverted"):
                     continue
                 batches_checked += 1
-                anomaly = self.inspect_optimistic_batch(rollup, batch, prev_expected_root)
+                anomaly = self.inspect_optimistic_batch(rollup, batch, prev_expected_root, limitations)
                 prev_expected_root = str(batch.get("state_root", prev_expected_root))
 
                 if anomaly is None:
@@ -2784,6 +2845,7 @@ class RollupWatchdogAuditor:
             "batches_checked": batches_checked,
             "anomalies": anomalies,
             "challenges": challenges,
+            "coverage_limitations": limitations,
             "error": None,
         }
         with self._lock:

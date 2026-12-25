@@ -209,6 +209,59 @@ jobs:
           DATABASE_URL: postgres://nusa:nusa-ci-scratch@127.0.0.1:5432/nusa_boot_test
         run: python3 scripts/boot_test_postgres.py --pg-integration-tests --caddy-bin "$RUNNER_TEMP/caddy-proxy-test/caddy"
 
+  full-audit-runtime:
+    name: Full audit runtime (L1/L2/L3 and finalized TPS)
+    # Resource-intensive, explicitly selected by audit branches; normal
+    # development still runs all existing required CI jobs.
+    if: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'audit/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: zarax_ci
+          POSTGRES_PASSWORD: zarax-ci-scratch
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U zarax_ci"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      ZARAX_AUDIT_SCRATCH: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.11"
+      - name: Install pinned L3 dependencies
+        run: pip install -r l3-ai/requirements.txt
+      - name: Build optimized node and scratch signing helpers
+        run: cargo build --release --locked --bin nusa-node --bin gen_nusa_tx --bin sign_module_request
+      - name: Live L1 PostgreSQL L2 Wasmtime L3 watchdog flow
+        run: python3 scripts/audit_layer_flow.py
+      - name: Record CPU and memory for shared-host benchmark
+        run: |
+          lscpu
+          free -m
+      - name: Native finalized TPS with three and four validators
+        env:
+          TPS_SENDER_POOL: "800"
+        run: |
+          python3 scripts/benchmark_tps.py --ci-postgres --skip-build --strict \
+            --topologies 3val,4val --kinds native --concurrencies 100 --count 2400 \
+            --label full-audit --out "$RUNNER_TEMP/zarax-benchmark.json"
+          cat "$RUNNER_TEMP/zarax-benchmark.json"
+
   lint-vuln-nonblocking:
     # Preserve the existing check name/id for branch protection.
     # Formatting and dependency vulnerability scans are blocking.
@@ -277,5 +330,7 @@ jobs:
         run: python3 -m unittest scripts.test_validator_kit -v
       - name: Testnet mesh verification unit tests
         run: python3 -m unittest scripts.test_verify_testnet_mesh -v
+      - name: Benchmark accounting and scratch safety unit tests
+        run: python3 -m unittest scripts.test_benchmark_tps -v
       - name: Verify PQ default is explicit opt-in
         run: python3 scripts/test_pq_defaults.py
