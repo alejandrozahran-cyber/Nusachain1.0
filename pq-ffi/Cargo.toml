@@ -2,7 +2,7 @@
 name = "nusa-pq-ffi"
 version = "0.1.0"
 edition = "2021"
-description = "C FFI for Ed25519, Dilithium and SPHINCS+ detached signatures (Zarax1.0)"
+description = "C FFI for Ed25519, Dilithium and SPHINCS+ detached signatures (ZaraX 1.0)"
 license = "MIT OR Apache-2.0"
 
 [lib]

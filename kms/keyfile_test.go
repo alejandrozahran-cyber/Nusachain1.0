@@ -27,6 +27,9 @@ func TestEncryptedExportImport(t *testing.T) {
 	if err := json.Unmarshal(exported, &raw); err != nil {
 		t.Fatal(err)
 	}
+	if warning, ok := raw["warning"].(string); !ok || !strings.HasPrefix(warning, "Encrypted ZaraX keyfile") {
+		t.Error("keyfile warning does not use ZaraX branding")
+	}
 	if raw["version"] != float64(2) || raw["address"] != wallet.Address() {
 		t.Errorf("keyfile header = version %v address %v", raw["version"], raw["address"])
 	}

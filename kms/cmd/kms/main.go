@@ -59,7 +59,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `kms — Zarax HD wallet (BIP39 + SLIP-0010 Ed25519, m/44'/1313376900'/account'/0')
+	fmt.Fprint(os.Stderr, `kms — ZaraX HD wallet (BIP39 + SLIP-0010 Ed25519, m/44'/1313376900'/account'/0')
 
 Usage:
   kms create  [--words 12|24] [--account N] [--out keyfile.json] [--show-mnemonic] [--force]

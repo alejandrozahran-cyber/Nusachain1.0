@@ -1,4 +1,4 @@
-// Zarax explorer backend (phase 4; tx/address history phase 5).
+// ZaraX explorer backend (phase 4; tx/address history phase 5).
 //
 // Design (batch 10): a real indexer. A poller (poller.go) follows the
 // node RPC, validates header vs tx detail, and appends blocks/txs to a

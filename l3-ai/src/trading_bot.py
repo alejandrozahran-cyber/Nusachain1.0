@@ -1,4 +1,4 @@
-"""Zarax Layer-3 AI Trading Bot (Connected to L1 DEX/Oracle & L2 Rollups)."""
+"""ZaraX Layer-3 AI Trading Bot (Connected to L1 DEX/Oracle & L2 Rollups)."""
 
 from __future__ import annotations
 

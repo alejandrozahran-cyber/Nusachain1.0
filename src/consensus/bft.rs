@@ -37,7 +37,7 @@
 //! round-change machinery around these types.
 //!
 //! Conventions:
-//! - A validator is identified by its Zarax address (`nusa1...`), derived from
+//! - A validator is identified by its ZaraX address (`nusa1...`), derived from
 //!   its Ed25519 public key via [`NusaTxV1::address_from_pubkey`].
 //! - The validator list order is part of the protocol: proposer rotation is
 //!   index-based, so every node must agree on the same ordering.

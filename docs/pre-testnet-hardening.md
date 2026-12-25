@@ -105,3 +105,18 @@ savepoint builder (fixed enum-selected syntax + numeric counter only).
 No user data is interpolated into raw SQL; normal data remains bound.
 The new savepoint regression and existing PostgreSQL atomicity/restart
 suite must pass before this follow-up can be considered verified.
+
+## Public branding consistency (ZaraX)
+
+The wallet, explorer and chain display names already use **ZaraX**. Remaining
+public-facing display text (KMS help/keyfile warning, bridge relayer logs,
+Grafana title, auditor messages and client mock), project-facing comments,
+and package discoverability metadata now match that capitalization. The
+systemd example links to the repository README instead of an unverified
+legacy documentation domain. Existing crate/CLI/package identifiers, Go
+module paths, Docker/metric identifiers, deployed service paths, HTTP header
+strings, chain IDs, address HRPs, keyfile AAD and consensus-bound seed data
+are deliberately unchanged. Historical archives and legal attribution are
+not rewritten. Local JS suites (explorer, web wallet, CLI wallet, relayer,
+web3 client and monitoring) passed, as did Python syntax and Rust formatting;
+CI verifies the complete branch and Go integrations before merge.

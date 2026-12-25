@@ -78,6 +78,7 @@ const allowedExprs = new Set([
   'nusa_tx_total',
   'rate(nusa_tx_total[5m])',
 ]);
+assert.equal(dashboard.title, 'ZaraX Node', 'dashboard title uses public brand');
 assert.ok(Array.isArray(dashboard.panels) && dashboard.panels.length > 0, 'dashboard has panels');
 const exprs = dashboard.panels.flatMap((p) => (p.targets ?? []).map((t) => t.expr));
 assert.ok(exprs.length > 0, 'dashboard panels have query expressions');

@@ -23,7 +23,7 @@
 //!   COINBASE, PREVRANDAO, BASEFEE, GASLIMIT, SELFBALANCE,
 //!   EXTCODE* family.
 //!
-//! Value model (Zarax native precision): balances live in
+//! Value model (ZaraX native precision): balances live in
 //! native base units (1 ZRAX = 10^12) in the replicated account
 //! state; the EVM sees wei (native * 10^6, so 1 ZRAX = 10^18
 //! wei as wallets display). A value transfer whose wei amount

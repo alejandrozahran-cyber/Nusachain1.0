@@ -140,7 +140,7 @@ const BALANCE_NATIVE = 1500000000000n; // 1.5 ZRAX
 const baseHandlers = {
   eth_chainId: () => toHexQuantity(DEFAULT_CHAIN_ID),
   net_version: () => String(DEFAULT_CHAIN_ID),
-  web3_clientVersion: () => "Zarax/1.0.0",
+  web3_clientVersion: () => "ZaraX/1.0.0",
   net_listening: () => true,
   eth_syncing: () => false,
   eth_accounts: () => [],
@@ -178,7 +178,7 @@ const baseHandlers = {
   const client = new NusaClient({ fetchImpl });
   assert.equal(await client.getChainId(), DEFAULT_CHAIN_ID);
   assert.equal(await client.netVersion(), DEFAULT_CHAIN_ID);
-  assert.equal(await client.clientVersion(), "Zarax/1.0.0");
+  assert.equal(await client.clientVersion(), "ZaraX/1.0.0");
   assert.equal(await client.netListening(), true);
   assert.equal(await client.syncing(), false);
   assert.deepEqual(await client.accounts(), []);

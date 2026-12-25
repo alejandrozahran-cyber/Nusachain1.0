@@ -1,4 +1,4 @@
-//! Zarax L2 VM - Deterministic WebAssembly Runtime & State Helpers
+//! ZaraX L2 VM - Deterministic WebAssembly Runtime & State Helpers
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;

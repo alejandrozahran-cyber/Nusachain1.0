@@ -11,11 +11,11 @@ import (
 	"github.com/zeebo/blake3"
 )
 
-// CoinType is the SLIP-0010 derivation coin type: the Zarax chain_id.
+// CoinType is the SLIP-0010 derivation coin type: the ZaraX chain_id.
 // It is a private, UNREGISTERED SLIP-44 coin type (see doc.go).
 const CoinType = 1313376900
 
-// AddressHRP is the bech32 human-readable part of Zarax addresses.
+// AddressHRP is the bech32 human-readable part of ZaraX addresses.
 const AddressHRP = "nusa"
 
 // DerivationPath returns the SLIP-0010 path for an account:
@@ -24,7 +24,7 @@ func DerivationPath(account uint32) string {
 	return fmt.Sprintf("m/44'/%d'/%d'/0'", CoinType, account)
 }
 
-// Wallet is an Ed25519 signing key plus its derived Zarax address. The
+// Wallet is an Ed25519 signing key plus its derived ZaraX address. The
 // private key and seed are never exposed by any method; signing and
 // encrypted export are the only operations that use them.
 type Wallet struct {

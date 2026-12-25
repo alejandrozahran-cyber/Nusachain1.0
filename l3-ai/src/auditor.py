@@ -1,4 +1,4 @@
-"""Zarax Layer-3 AI Smart Contract & Rollup Watchdog Auditor."""
+"""ZaraX Layer-3 AI Smart Contract & Rollup Watchdog Auditor."""
 
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ class AuditResult:
 # Input reality: POST /audit receives a free-form ``contract_code`` string
 # (security.AuditRequest, <=128 KiB). No language is declared and the repo
 # contains no .sol/.wat samples; the previous 3 regexes were Solidity-shaped
-# (selfdestruct / onlyOwner / _mint), and Zarax contracts themselves are WASM
+# (selfdestruct / onlyOwner / _mint), and ZaraX contracts themselves are WASM
 # modules (src/vm/wasm.rs). So this engine analyzes Solidity-like source in
 # depth and WAT module text with a structural s-expression parser (see
 # the WAT section below; host-import ground truth is src/vm/wasm.rs).
@@ -542,7 +542,7 @@ class _SourceModel:
 # (GC/rec/tag types, unknown opcodes) lower the coverage-derived
 # confidence instead of being silently skipped.
 #
-# Host-import ground truth is src/vm/wasm.rs: Zarax contracts may import
+# Host-import ground truth is src/vm/wasm.rs: ZaraX contracts may import
 # only nusa.input_len/input_read/caller_len/caller_read/storage_* and
 # flash-loan borrowers only
 # nusa.balance/loan_amount/fee_amount/repay_amount/transfer/
@@ -1785,7 +1785,7 @@ class AIContractAuditor:
                     "high" if sensitive else "medium", fn.offset)
             elif name not in _WAT_KNOWN_IMPORTS:
                 add("NUSA103",
-                    f"Import nusa.{name} is not a known Zarax host function "
+                    f"Import nusa.{name} is not a known ZaraX host function "
                     "(deploy validation rejects it)",
                     "high" if sensitive else "medium", fn.offset)
             else:
@@ -1808,7 +1808,7 @@ class AIContractAuditor:
             if ent.import_mod is not None:
                 add("NUSA103",
                     f"Imported {ent.kind} {ent.import_mod}.{ent.import_name} is "
-                    "host-controlled state the Zarax host does not provide",
+                    "host-controlled state the ZaraX host does not provide",
                     "medium", ent.offset)
         # Functions reachable from outside: exports, plus elem entries of an
         # exported table (host can fetch and call them).

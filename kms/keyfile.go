@@ -38,7 +38,7 @@ const (
 	keyfileSaltLen = 16
 	keyfileIVLen   = 12
 	keyfileTagLen  = 16
-	keyfileWarning = "Encrypted Zarax keyfile (scrypt + AES-256-GCM). " +
+	keyfileWarning = "Encrypted ZaraX keyfile (scrypt + AES-256-GCM). " +
 		"Anyone with this file AND the password controls the funds. " +
 		"Never commit or share it; there is no password recovery."
 )
