@@ -1664,9 +1664,9 @@ async fn agreed_epoch(
     replicas: &[Replica],
     height: u64,
 ) -> (Vec<String>, Option<ValidatorWeights>, HashSet<String>) {
-    let first = replicas[0].node.active_set_and_weights(height).await;
+    let first = replicas[0].node.active_set_and_weights(height).await.unwrap();
     for replica in &replicas[1..] {
-        let got = replica.node.active_set_and_weights(height).await;
+        let got = replica.node.active_set_and_weights(height).await.unwrap();
         assert_eq!(got.0, first.0, "active set divergence at h{}", height);
         assert_eq!(got.1, first.1, "weights divergence at h{}", height);
         assert_eq!(got.2, first.2, "suspended divergence at h{}", height);
@@ -1692,7 +1692,7 @@ async fn weighted_proposer_idx(replicas: &[Replica], validators: &[String], heig
         proposer_for_weighted(&active, weights.as_ref(), &suspended, height, 0).expect("proposer");
     // Every replica independently derives the same proposer.
     for replica in replicas {
-        let (a, w, s) = replica.node.active_set_and_weights(height).await;
+        let (a, w, s) = replica.node.active_set_and_weights(height).await.unwrap();
         assert_eq!(
             proposer_for_weighted(&a, w.as_ref(), &s, height, 0).as_deref(),
             Some(proposer.as_str()),
