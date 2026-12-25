@@ -1007,7 +1007,7 @@ struct OutflowEntry {
     amount: String,
 }
 
-/// A Zarax -> EVM withdrawal of a wrapped asset awaiting relayer
+/// A ZaraX -> EVM withdrawal of a wrapped asset awaiting relayer
 /// release on the external chain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalWithdrawal {
@@ -1023,7 +1023,7 @@ pub struct ExternalWithdrawal {
 
 #[derive(Debug, Deserialize)]
 pub struct ExternalDepositRequest {
-    /// Unique Zarax-side bridge tx id for this deposit.
+    /// Unique ZaraX-side bridge tx id for this deposit.
     pub tx_id: String,
     /// Canonical asset symbol (USDC/USDT/WETH).
     pub asset: String,
@@ -1111,7 +1111,7 @@ struct BridgeData {
     total_volume: u128,
     /// Per-asset outflow in the current UTC-day window.
     outflow: HashMap<String, OutflowWindow>,
-    /// Zarax -> EVM wrapped-asset withdrawals.
+    /// ZaraX -> EVM wrapped-asset withdrawals.
     withdrawals: HashMap<String, ExternalWithdrawal>,
 }
 
@@ -1890,7 +1890,7 @@ impl BridgeService {
         Ok(OutflowWindow { day, amount: total })
     }
 
-    /// EVM -> Zarax: mint a canonical wrapped asset against a verified
+    /// EVM -> ZaraX: mint a canonical wrapped asset against a verified
     /// deposit. Requires (1) a submitting operator, (2) >= threshold
     /// distinct claim co-signatures bound to the asset, and (3) a
     /// light-client proof from the configured checkpoint whose header
@@ -2015,7 +2015,7 @@ impl BridgeService {
         })
     }
 
-    /// Zarax -> EVM: burn a canonical wrapped asset (user -> reserve)
+    /// ZaraX -> EVM: burn a canonical wrapped asset (user -> reserve)
     /// and queue a withdrawal for the relayers to release. Subject to
     /// the per-asset daily outflow cap (`MAX_DAILY_BRIDGE_OUTFLOW`).
     pub async fn withdraw_external(

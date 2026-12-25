@@ -2,7 +2,7 @@
 # Runs an isolated BFT validator + local PostgreSQL without dev faucet or L3 services.
 #
 # Quickstart:
-#   1. ./init-validator.sh            # generates hybrid Ed25519 + Dilithium2 keys & .env
+#   1. ./init-validator.sh            # generates hybrid Ed25519 + ML-DSA-44 keys & .env
 #   2. ./init-validator.sh --check-only
 #   3. docker compose -f docker-compose.validator.yml up -d
 #   4. Bootstrap state sync from a trusted RPC endpoint (optional fast-sync):

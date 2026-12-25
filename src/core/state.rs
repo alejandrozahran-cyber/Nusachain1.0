@@ -3848,17 +3848,14 @@ impl WorldState {
                 Some(AmbientTx::Pg(tx)) => tx,
                 _ => return Err("ambient transaction vanished".to_string()),
             };
-            let sp = format!(
-                "nusa_sp_{}",
-                self.tx_ctx.savepoint_seq.fetch_add(1, Ordering::SeqCst)
-            );
-            sqlx::query(&format!("SAVEPOINT {}", sp))
+            let sp = PgSavepoint::Unit(self.tx_ctx.savepoint_seq.fetch_add(1, Ordering::SeqCst));
+            sqlx::query(sp.statement(PgSavepointAction::Create))
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| format!("savepoint: {}", e))?;
             match body(tx).await {
                 Ok(value) => {
-                    sqlx::query(&format!("RELEASE SAVEPOINT {}", sp))
+                    sqlx::query(sp.statement(PgSavepointAction::Release))
                         .execute(&mut **tx)
                         .await
                         .map_err(|e| format!("release savepoint: {}", e))?;
@@ -3866,10 +3863,10 @@ impl WorldState {
                 }
                 Err(e) => {
                     // Undo only this unit; keep the block tx usable.
-                    let _ = sqlx::query(&format!("ROLLBACK TO SAVEPOINT {}", sp))
+                    let _ = sqlx::query(sp.statement(PgSavepointAction::Rollback))
                         .execute(&mut **tx)
                         .await;
-                    let _ = sqlx::query(&format!("RELEASE SAVEPOINT {}", sp))
+                    let _ = sqlx::query(sp.statement(PgSavepointAction::Release))
                         .execute(&mut **tx)
                         .await;
                     Err(e)
@@ -4039,16 +4036,15 @@ impl WorldState {
             }
             Backend::Pg(_) => {
                 if self.ambient_tx_active() {
-                    let sp = format!(
-                        "nusa_op_sp_{}",
-                        self.tx_ctx.savepoint_seq.fetch_add(1, Ordering::SeqCst)
+                    let sp = PgSavepoint::Operation(
+                        self.tx_ctx.savepoint_seq.fetch_add(1, Ordering::SeqCst),
                     );
                     let mut guard = self.tx_ctx.inner.lock().await;
                     let tx = match guard.as_mut() {
                         Some(AmbientTx::Pg(tx)) => tx,
                         _ => return Err("ambient transaction vanished".to_string()),
                     };
-                    sqlx::query(&format!("SAVEPOINT {}", sp))
+                    sqlx::query(sp.statement(PgSavepointAction::Create))
                         .execute(&mut **tx)
                         .await
                         .map_err(|e| format!("op savepoint: {}", e))?;
@@ -4115,7 +4111,7 @@ impl WorldState {
                     Some(AmbientTx::Pg(tx)) => tx,
                     _ => return Err("ambient transaction vanished".to_string()),
                 };
-                sqlx::query(&format!("RELEASE SAVEPOINT {}", name))
+                sqlx::query(name.statement(PgSavepointAction::Release))
                     .execute(&mut **tx)
                     .await
                     .map_err(|e| format!("release op savepoint: {}", e))?;
@@ -4152,11 +4148,11 @@ impl WorldState {
                     Some(AmbientTx::Pg(tx)) => tx,
                     _ => return Err("ambient transaction vanished".to_string()),
                 };
-                sqlx::query(&format!("ROLLBACK TO SAVEPOINT {}", name))
+                sqlx::query(name.statement(PgSavepointAction::Rollback))
                     .execute(&mut **tx)
                     .await
                     .map_err(|e| format!("rollback to op savepoint: {}", e))?;
-                sqlx::query(&format!("RELEASE SAVEPOINT {}", name))
+                sqlx::query(name.statement(PgSavepointAction::Release))
                     .execute(&mut **tx)
                     .await
                     .map_err(|e| format!("release op savepoint: {}", e))?;
@@ -4181,6 +4177,36 @@ pub struct OpSavepoint {
     armed: bool,
 }
 
+#[derive(Clone, Copy)]
+enum PgSavepoint {
+    Unit(u64),
+    Operation(u64),
+}
+
+enum PgSavepointAction {
+    Create,
+    Release,
+    Rollback,
+}
+
+impl PgSavepoint {
+    fn statement(self, action: PgSavepointAction) -> sqlx::AssertSqlSafe<String> {
+        let verb = match action {
+            PgSavepointAction::Create => "SAVEPOINT",
+            PgSavepointAction::Release => "RELEASE SAVEPOINT",
+            PgSavepointAction::Rollback => "ROLLBACK TO SAVEPOINT",
+        };
+        let (prefix, id) = match self {
+            Self::Unit(id) => ("nusa_sp_", id),
+            Self::Operation(id) => ("nusa_op_sp_", id),
+        };
+        // SQL identifiers cannot be bound parameters. Both syntax and
+        // prefix are fixed enum choices, with only a u64 counter inserted.
+        // No request data, arbitrary string or SQL fragment can enter here.
+        sqlx::AssertSqlSafe(format!("{verb} {prefix}{id}"))
+    }
+}
+
 enum OpSavepointKind {
     Memory(u64),
     Kv {
@@ -4189,7 +4215,7 @@ enum OpSavepointKind {
         // never persist the partial op being undone.
         gate: Option<tokio::sync::OwnedMutexGuard<()>>,
     },
-    PgSavepoint(String),
+    PgSavepoint(PgSavepoint),
     PgOwnedTx,
 }
 
@@ -5635,7 +5661,7 @@ impl WorldState {
                 .map(|d| d.as_nanos())
                 .unwrap_or_default()
         );
-        for ddl in PG_MERKLE_DIRTY_DDL {
+        for &ddl in PG_MERKLE_DIRTY_DDL {
             if let Err(e) = sqlx::query(ddl).execute(&db).await {
                 eprintln!(
                     "⚠️ merkle dirty-tracking DDL gagal (root akan \
@@ -7182,7 +7208,7 @@ impl WorldState {
             // then re-claim ownership and re-read.
             if let Some(pool) = self.pg() {
                 let mut repaired = true;
-                for ddl in PG_MERKLE_DIRTY_DDL {
+                for &ddl in PG_MERKLE_DIRTY_DDL {
                     if sqlx::query(ddl).execute(pool).await.is_err() {
                         repaired = false;
                         break;
@@ -8051,9 +8077,17 @@ impl WorldState {
                     return;
                 }
             };
-        for (table, col) in [("module_receipts", "height"), ("block_data", "height")] {
-            let sql = format!("SELECT COUNT(*) FROM {} WHERE {} > $1", table, col);
-            if let Ok(n) = sqlx::query_scalar::<_, i64>(&sql)
+        for (table, sql) in [
+            (
+                "module_receipts",
+                "SELECT COUNT(*) FROM module_receipts WHERE height > $1",
+            ),
+            (
+                "block_data",
+                "SELECT COUNT(*) FROM block_data WHERE height > $1",
+            ),
+        ] {
+            if let Ok(n) = sqlx::query_scalar::<_, i64>(sql)
                 .bind(tip)
                 .fetch_one(pool)
                 .await
@@ -8810,7 +8844,7 @@ impl WorldState {
     }
 
     // Helper methods for governance system (Postgres only)
-    pub async fn db_query(&self, query: &str) -> Result<Vec<Vec<String>>, String> {
+    pub async fn db_query(&self, query: &'static str) -> Result<Vec<Vec<String>>, String> {
         let _db = self
             .pg()
             .ok_or_else(|| "db_query is not supported by the in-memory backend".to_string())?;
@@ -8831,7 +8865,7 @@ impl WorldState {
         Ok(result)
     }
 
-    pub async fn db_execute(&self, query: &str) -> Result<(), String> {
+    pub async fn db_execute(&self, query: &'static str) -> Result<(), String> {
         self.invalidate_cache_if_not_ambient();
         let _db = self
             .pg()
@@ -9244,24 +9278,24 @@ impl WorldState {
                     };
                 }
                 // FK order: votes before proposals.
-                for table in [
-                    "governance_votes",
-                    "governance_proposals",
-                    "accounts",
-                    "module_state",
-                    "auth_nonces",
-                    "blocks",
-                    "transactions",
-                    "block_data",
-                    "module_ops_pending",
-                    "module_receipts",
-                    "validator_stakes",
-                    "validator_unbonding",
-                    "slashed_evidence",
-                    "validator_epochs",
+                // Fixed statement list, preserving foreign-key deletion order.
+                for sql in [
+                    "DELETE FROM governance_votes",
+                    "DELETE FROM governance_proposals",
+                    "DELETE FROM accounts",
+                    "DELETE FROM module_state",
+                    "DELETE FROM auth_nonces",
+                    "DELETE FROM blocks",
+                    "DELETE FROM transactions",
+                    "DELETE FROM block_data",
+                    "DELETE FROM module_ops_pending",
+                    "DELETE FROM module_receipts",
+                    "DELETE FROM validator_stakes",
+                    "DELETE FROM validator_unbonding",
+                    "DELETE FROM slashed_evidence",
+                    "DELETE FROM validator_epochs",
                 ] {
-                    let sql = format!("DELETE FROM {}", table);
-                    exec!(sqlx::query(&sql));
+                    exec!(sqlx::query(sql));
                 }
                 for (address, balance, nonce, sequence) in &s.accounts {
                     exec!(sqlx::query(
@@ -9450,18 +9484,18 @@ impl WorldState {
                     .bind(e.2)
                     .bind(&e.3));
                 }
-                for table in [
-                    "governance_proposals",
-                    "governance_votes",
-                    "validator_unbonding",
+                for sql in [
+                    "SELECT setval(pg_get_serial_sequence('governance_proposals', 'id'), \
+                     COALESCE((SELECT MAX(id) FROM governance_proposals), 1), \
+                     EXISTS(SELECT 1 FROM governance_proposals))",
+                    "SELECT setval(pg_get_serial_sequence('governance_votes', 'id'), \
+                     COALESCE((SELECT MAX(id) FROM governance_votes), 1), \
+                     EXISTS(SELECT 1 FROM governance_votes))",
+                    "SELECT setval(pg_get_serial_sequence('validator_unbonding', 'id'), \
+                     COALESCE((SELECT MAX(id) FROM validator_unbonding), 1), \
+                     EXISTS(SELECT 1 FROM validator_unbonding))",
                 ] {
-                    let sql = format!(
-                        "SELECT setval(pg_get_serial_sequence('{0}', 'id'), \
-                         COALESCE((SELECT MAX(id) FROM {0}), 1), \
-                         EXISTS(SELECT 1 FROM {0}))",
-                        table
-                    );
-                    exec!(sqlx::query(&sql));
+                    exec!(sqlx::query(sql));
                 }
                 tx.commit().await.map_err(|e| e.to_string())
             }
@@ -12156,6 +12190,24 @@ mod phase3_auth_block_data_tests {
 #[cfg(test)]
 mod phase5_state_tests {
     use super::*;
+
+    #[test]
+    fn pg_savepoint_statements_are_fixed_syntax_and_numeric_identifiers() {
+        let unit = PgSavepoint::Unit(0);
+        assert_eq!(
+            unit.statement(PgSavepointAction::Create).0,
+            "SAVEPOINT nusa_sp_0"
+        );
+        assert_eq!(
+            unit.statement(PgSavepointAction::Release).0,
+            "RELEASE SAVEPOINT nusa_sp_0"
+        );
+        let op = PgSavepoint::Operation(u64::MAX);
+        assert_eq!(
+            op.statement(PgSavepointAction::Rollback).0,
+            "ROLLBACK TO SAVEPOINT nusa_op_sp_18446744073709551615"
+        );
+    }
     use crate::core::module_log::ModuleOp;
 
     fn op(nonce: u64) -> ModuleOp {
@@ -12846,25 +12898,41 @@ mod phase5_state_tests {
         assert_eq!(state.load_tokenomics_state().await.unwrap(), tok1);
         assert_eq!(state.get_balance(&genesis_addr).await, Some(77_000));
 
-        // Tampered persisted tokenomics fail closed on load, then
-        // the original row is restored exactly (restore before
-        // asserting so a failure cannot leave the DB tampered).
-        let original = state
-            .load_module_state(TOKENOMICS_STATE_KEY)
+        // Tokenomics is persisted as per-entity rows. Tamper with the
+        // actual persisted counter row (bypassing the validated tokenomics
+        // writer), then restore it before asserting on the load result.
+        use crate::core::module_rows;
+        assert!(
+            state
+                .load_module_state(TOKENOMICS_STATE_KEY)
+                .await
+                .unwrap()
+                .is_none(),
+            "legacy tokenomics blob must have been migrated"
+        );
+        let original = module_rows::load_module_snapshot(&state, TOKENOMICS_STATE_KEY)
             .await
             .unwrap()
-            .expect("tokenomics row persisted by mint/genesis above");
+            .expect("tokenomics rows persisted by mint/genesis above");
+        let original_rows = module_rows::decompose(TOKENOMICS_STATE_KEY, &original).unwrap();
         let mut tampered = original.clone();
         tampered["total_minted"] = serde_json::Value::String((MAX_SUPPLY + 1).to_string());
-        state
-            .save_module_state(TOKENOMICS_STATE_KEY, &tampered)
+        let tampered_rows = module_rows::decompose(TOKENOMICS_STATE_KEY, &tampered).unwrap();
+        let changed: Vec<_> = tampered_rows
+            .iter()
+            .filter(|(key, value)| original_rows.get(*key) != Some(*value))
+            .collect();
+        assert_eq!(changed.len(), 1, "only the counter row should change");
+        let (key, value) = changed[0];
+        let persisted = state
+            .load_module_state(key)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("counter row must physically exist");
+        assert_eq!(Some(&persisted), original_rows.get(key));
+        state.save_module_state(key, value).await.unwrap();
         let load_result = state.load_tokenomics_state().await;
-        state
-            .save_module_state(TOKENOMICS_STATE_KEY, &original)
-            .await
-            .unwrap();
+        state.save_module_state(key, &persisted).await.unwrap();
         let err = load_result.expect_err("over-cap persisted total_minted must fail closed");
         assert!(err.contains("supply invariant"), "unexpected: {}", err);
         assert_eq!(state.load_tokenomics_state().await.unwrap(), tok1);

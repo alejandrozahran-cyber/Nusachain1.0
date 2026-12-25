@@ -11,7 +11,7 @@
 //!   nusa-pq-tool sign   <scheme> <secret-file> <message-file> <sig-file>
 //!   nusa-pq-tool verify <scheme> <pubkey-file> <message-file> <sig-file>
 //!
-//! Schemes: dilithium2|dilithium3|dilithium5|sphincs+-sha2-128f-simple|...
+//! Schemes: ml-dsa-44|ml-dsa-65|ml-dsa-87|sphincs+-sha2-128f-simple|...
 //! (see pq-ffi/README.md) plus `ed25519`.
 //! Secret files are written 0600 on Unix and never printed.
 //! Exit codes: 0 ok / verified, 1 verification failed, 2 usage/IO/FFI error.
@@ -23,19 +23,21 @@ use nusa_pq::{
 use std::ffi::CString;
 use std::process::ExitCode;
 
-fn write_secret(path: &str, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)?;
+fn write_new(path: &str, bytes: &[u8], secret: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    if secret {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    Ok(())
+    options.open(path)?.write_all(bytes)
 }
 
 fn keygen(scheme: &str, pub_path: &str, sec_path: &str) -> Result<(), String> {
     let mut pk = vec![0u8; 8192];
-    let mut sk = vec![0u8; 8192];
+    let mut sk = zeroize::Zeroizing::new(vec![0u8; 8192]);
     let mut pk_len = pk.len() as u32;
     let mut sk_len = sk.len() as u32;
     let rc = if scheme == "ed25519" {
@@ -55,8 +57,16 @@ fn keygen(scheme: &str, pub_path: &str, sec_path: &str) -> Result<(), String> {
     }
     pk.truncate(pk_len as usize);
     sk.truncate(sk_len as usize);
-    std::fs::write(pub_path, &pk).map_err(|e| format!("write {pub_path}: {e}"))?;
-    write_secret(sec_path, &sk).map_err(|e| format!("write {sec_path}: {e}"))?;
+    if std::path::Path::new(pub_path).exists()
+        || std::path::Path::new(sec_path).exists()
+        || pub_path == sec_path
+    {
+        return Err(
+            "key paths must be fresh and distinct; existing keys are preserved".to_string(),
+        );
+    }
+    write_new(sec_path, &sk, true).map_err(|e| format!("write {sec_path}: {e}"))?;
+    write_new(pub_path, &pk, false).map_err(|e| format!("write {pub_path}: {e}"))?;
     println!(
         "{scheme} keypair: pubkey {} B -> {pub_path}, secret {} B -> {sec_path} (0600)",
         pk.len(),
@@ -66,7 +76,9 @@ fn keygen(scheme: &str, pub_path: &str, sec_path: &str) -> Result<(), String> {
 }
 
 fn sign(scheme: &str, sec_path: &str, msg_path: &str, sig_path: &str) -> Result<(), String> {
-    let sk = std::fs::read(sec_path).map_err(|e| format!("read {sec_path}: {e}"))?;
+    let sk = zeroize::Zeroizing::new(
+        std::fs::read(sec_path).map_err(|e| format!("read {sec_path}: {e}"))?,
+    );
     let msg = std::fs::read(msg_path).map_err(|e| format!("read {msg_path}: {e}"))?;
     let mut sig = vec![0u8; 65536];
     let mut sig_len = sig.len() as u32;

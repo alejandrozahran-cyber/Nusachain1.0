@@ -75,8 +75,8 @@ chain throughput — do not quote them.
 | Bridge | `bridge-relayer/` | One-way EVM→ZaraX committee-attested deposit relayer. **Not** a trustless light client; no withdraw relayer / Solidity vault yet |
 | Validator kit | `validator-kit/` | External operator compose + hybrid keygen (fail-closed, no placeholder keys); seed/validator values are operator-supplied, none live yet |
 
-Post-quantum coverage is limited: Dilithium2 applies to hybrid
-tx v2 and signed module requests only, is off by default
+Post-quantum coverage is limited: ML-DSA-44 applies to hybrid
+tx v4 and signed module requests only, is off by default
 (`NUSA_REQUIRE_PQ=false`), and does not cover consensus, L3, the
 bridge or the web wallet. This is not quantum-resistant end-to-end.
 
@@ -86,6 +86,8 @@ bridge or the web wallet. This is not quantum-resistant end-to-end.
 cp .env.example .env
 chmod 600 .env
 # Fill in strong credentials; compose refuses to start without them.
+# For an isolated local run, set NUSA_NETWORK=dev in .env.
+# For mainnet/testnet, configure the real genesis validator set and vesting first.
 # Node runs non-root (uid 10001); bind-mounted ./data must be writable by it:
 mkdir -p data && sudo chown 10001:10001 data
 docker compose up -d --build
@@ -116,7 +118,8 @@ GO_EVENT_TOKEN=
 # Required on mainnet (the compose default): Ed25519 admin PUBLIC
 # key (64 hex) for upgrade proposals; the node refuses to start in
 # production without it. For a purely local dev stack instead set
-# NUSA_NETWORK=dev and leave this empty.
+# NUSA_NETWORK=dev and leave this empty. Mainnet/testnet also require
+# at least four distinct canonical genesis validators in VALIDATORS.
 NUSA_UPGRADE_ADMIN_PUBKEY=
 NUSA_SNAPSHOT_MAC_KEY=
 NUSA_CHAIN_ID=1313376900

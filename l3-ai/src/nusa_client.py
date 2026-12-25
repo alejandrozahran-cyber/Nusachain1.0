@@ -1,4 +1,4 @@
-"""Zarax Layer-3 Python Client (Ed25519 + BLAKE3 + Signed HTTP RPC)."""
+"""ZaraX Layer-3 Python Client (Ed25519 + BLAKE3 + Signed HTTP RPC)."""
 
 from __future__ import annotations
 
@@ -371,7 +371,7 @@ class SignedNativeTx:
 
 
 class NusaKeypair:
-    """Ed25519 keypair + BLAKE3 Bech32 address derivation for Zarax."""
+    """Ed25519 keypair + BLAKE3 Bech32 address derivation for ZaraX."""
 
     def __init__(self, signing_key: Any, raw_seed: Optional[bytes] = None):
         _require_crypto()

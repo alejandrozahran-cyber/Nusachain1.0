@@ -23,8 +23,7 @@ use ed25519_dalek::SigningKey;
 use nusa_chain::core::auth::{sign_request_hybrid, sign_request_with_chain_id};
 use nusa_chain::core::nusa_tx::active_chain_id;
 use nusa_chain::core::NusaTxV1;
-use pqcrypto_dilithium::dilithium2;
-use pqcrypto_traits::sign::{PublicKey as PqPublicKey, SecretKey as PqSecretKey};
+use zrax_pq_signatures::ml_dsa_44;
 
 fn fail(message: String) -> ! {
     eprintln!("error: {message}");
@@ -110,6 +109,9 @@ fn main() {
 
     let (signer, headers) = match (pq_pk_env, pq_sk_env) {
         (Some(pk_hex), Some(sk_hex)) => {
+            if std::env::var("NUSA_PQ_SCHEME").as_deref() != Ok("ml-dsa-44") {
+                fail("set NUSA_PQ_SCHEME=ml-dsa-44; legacy Dilithium keys are retired".to_string());
+            }
             let pk_bytes = hex::decode(
                 pk_hex
                     .trim()
@@ -124,9 +126,9 @@ fn main() {
                     .trim_start_matches("0X"),
             )
             .unwrap_or_else(|_| fail("NUSA_PQ_PRIVKEY is not valid hex".to_string()));
-            let pq_pk = dilithium2::PublicKey::from_bytes(&pk_bytes)
+            let pq_pk = ml_dsa_44::PublicKey::from_bytes(&pk_bytes)
                 .unwrap_or_else(|_| fail("invalid NUSA_PQ_PUBKEY".to_string()));
-            let pq_sk = dilithium2::SecretKey::from_bytes(&sk_bytes)
+            let pq_sk = ml_dsa_44::SecretKey::from_bytes(&sk_bytes)
                 .unwrap_or_else(|_| fail("invalid NUSA_PQ_PRIVKEY".to_string()));
             let addr = NusaTxV1::address_from_hybrid_pubkeys(
                 &signing_key.verifying_key().to_bytes(),
@@ -142,7 +144,8 @@ fn main() {
                 body.as_bytes(),
                 nonce,
                 timestamp,
-            );
+            )
+            .expect("ML-DSA signing failed");
             (addr, hdrs)
         }
         (None, None) => {

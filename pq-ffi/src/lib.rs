@@ -1,4 +1,4 @@
-//! C FFI for detached signatures: Ed25519, Dilithium2/3/5 and
+//! C FFI for detached signatures: Ed25519, ML-DSA-44/65/87 and
 //! SPHINCS+-SHA2-{128,192,256}{f,s}-simple.
 //!
 //! Revived from `archive/pq-ffi/` (Wave 1 quarantine) with tests, a C
@@ -7,14 +7,9 @@
 //! `pq-ffi/README.md` for the buffer protocol and error codes.
 //!
 //! Honesty notes:
-//! - `pqcrypto-dilithium` 0.5 / `pqcrypto-sphincsplus` 0.7 implement the
-//!   pre-standard Dilithium / SPHINCS+ parameter sets (PQClean), not
-//!   FIPS 204 ML-DSA / FIPS 205 SLH-DSA. Keys/signatures are not
-//!   guaranteed interoperable with ML-DSA/SLH-DSA implementations.
-//! - The old `dilithium{2,3,5}-aes` aliases silently mapped to the
-//!   non-AES implementation. pqcrypto-dilithium 0.5 exposes no AES
-//!   variants, so those names now return `NUSA_PQ_UNSUPPORTED_SCHEME`
-//!   instead of lying about the algorithm used.
+//! - ML-DSA-44/65/87 implement FIPS 204; private keys are 32-byte seeds.
+//! - Legacy Dilithium and -aes identifiers are rejected, not aliases.
+//! - SPHINCS+ remains pre-standard via pqcrypto-sphincsplus, not FIPS 205.
 //!
 //! Buffer protocol (all output buffers): the caller sets `*_len` to the
 //! capacity of the buffer before the call; on success the callee writes
@@ -23,9 +18,6 @@
 //! buffer(s), so the caller can resize and retry.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use pqcrypto_dilithium::dilithium2;
-use pqcrypto_dilithium::dilithium3;
-use pqcrypto_dilithium::dilithium5;
 use pqcrypto_sphincsplus::sphincssha2128fsimple;
 use pqcrypto_sphincsplus::sphincssha2128ssimple;
 use pqcrypto_sphincsplus::sphincssha2192fsimple;
@@ -33,10 +25,14 @@ use pqcrypto_sphincsplus::sphincssha2192ssimple;
 use pqcrypto_sphincsplus::sphincssha2256fsimple;
 use pqcrypto_sphincsplus::sphincssha2256ssimple;
 use pqcrypto_traits::sign::{DetachedSignature, PublicKey, SecretKey};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::ptr;
+use zeroize::Zeroizing;
+use zrax_pq_signatures::ml_dsa_44;
+use zrax_pq_signatures::ml_dsa_65;
+use zrax_pq_signatures::ml_dsa_87;
 
 /// Return codes, mirrored in `include/nusa_pq.h`.
 pub const NUSA_PQ_OK: i32 = 0;
@@ -123,7 +119,11 @@ fn nusa_ed25519_keypair_inner(
         return PqError::NullPtr as i32;
     }
     let mut rng = OsRng;
-    let signing_key = SigningKey::generate(&mut rng);
+    let mut seed = Zeroizing::new([0u8; 32]);
+    if rng.try_fill_bytes(&mut *seed).is_err() {
+        return PqError::InternalError as i32;
+    }
+    let signing_key = SigningKey::from_bytes(&seed);
     let verifying_key = signing_key.verifying_key();
     let pk_bytes = verifying_key.to_bytes();
     let sk_bytes = signing_key.to_bytes();
@@ -298,27 +298,54 @@ fn nusa_pq_keypair_inner(
     };
 
     match scheme.as_str() {
-        "dilithium2" => keypair_impl(
-            dilithium2::keypair(),
-            pub_key,
-            pub_key_len,
-            priv_key,
-            priv_key_len,
-        ),
-        "dilithium3" => keypair_impl(
-            dilithium3::keypair(),
-            pub_key,
-            pub_key_len,
-            priv_key,
-            priv_key_len,
-        ),
-        "dilithium5" => keypair_impl(
-            dilithium5::keypair(),
-            pub_key,
-            pub_key_len,
-            priv_key,
-            priv_key_len,
-        ),
+        "ml-dsa-44" => {
+            let (pk, sk) = match ml_dsa_44::keypair() {
+                Ok(keys) => keys,
+                Err(_) => return PqError::InternalError as i32,
+            };
+            unsafe {
+                write_out_pair(
+                    pk.as_bytes(),
+                    pub_key,
+                    pub_key_len,
+                    sk.as_bytes(),
+                    priv_key,
+                    priv_key_len,
+                )
+            }
+        }
+        "ml-dsa-65" => {
+            let (pk, sk) = match ml_dsa_65::keypair() {
+                Ok(keys) => keys,
+                Err(_) => return PqError::InternalError as i32,
+            };
+            unsafe {
+                write_out_pair(
+                    pk.as_bytes(),
+                    pub_key,
+                    pub_key_len,
+                    sk.as_bytes(),
+                    priv_key,
+                    priv_key_len,
+                )
+            }
+        }
+        "ml-dsa-87" => {
+            let (pk, sk) = match ml_dsa_87::keypair() {
+                Ok(keys) => keys,
+                Err(_) => return PqError::InternalError as i32,
+            };
+            unsafe {
+                write_out_pair(
+                    pk.as_bytes(),
+                    pub_key,
+                    pub_key_len,
+                    sk.as_bytes(),
+                    priv_key,
+                    priv_key_len,
+                )
+            }
+        }
         "sphincs+-sha2-128f-simple" => keypair_impl(
             sphincssha2128fsimple::keypair(),
             pub_key,
@@ -412,30 +439,39 @@ fn nusa_pq_sign_inner(
     let sk = unsafe { std::slice::from_raw_parts(priv_key, priv_key_len as usize) };
 
     match scheme.as_str() {
-        "dilithium2" => sign_impl::<dilithium2::SecretKey, dilithium2::DetachedSignature>(
-            sk,
-            msg,
-            sig_out,
-            sig_len,
-            dilithium2::detached_sign,
-            dilithium2::secret_key_bytes(),
-        ),
-        "dilithium3" => sign_impl::<dilithium3::SecretKey, dilithium3::DetachedSignature>(
-            sk,
-            msg,
-            sig_out,
-            sig_len,
-            dilithium3::detached_sign,
-            dilithium3::secret_key_bytes(),
-        ),
-        "dilithium5" => sign_impl::<dilithium5::SecretKey, dilithium5::DetachedSignature>(
-            sk,
-            msg,
-            sig_out,
-            sig_len,
-            dilithium5::detached_sign,
-            dilithium5::secret_key_bytes(),
-        ),
+        "ml-dsa-44" => {
+            let key = match ml_dsa_44::SecretKey::from_bytes(sk) {
+                Ok(key) => key,
+                Err(_) => return PqError::InvalidKey as i32,
+            };
+            let signature = match ml_dsa_44::detached_sign(msg, &key) {
+                Ok(sig) => sig,
+                Err(_) => return PqError::SignFailed as i32,
+            };
+            unsafe { write_out(signature.as_bytes(), sig_out, sig_len) }
+        }
+        "ml-dsa-65" => {
+            let key = match ml_dsa_65::SecretKey::from_bytes(sk) {
+                Ok(key) => key,
+                Err(_) => return PqError::InvalidKey as i32,
+            };
+            let signature = match ml_dsa_65::detached_sign(msg, &key) {
+                Ok(sig) => sig,
+                Err(_) => return PqError::SignFailed as i32,
+            };
+            unsafe { write_out(signature.as_bytes(), sig_out, sig_len) }
+        }
+        "ml-dsa-87" => {
+            let key = match ml_dsa_87::SecretKey::from_bytes(sk) {
+                Ok(key) => key,
+                Err(_) => return PqError::InvalidKey as i32,
+            };
+            let signature = match ml_dsa_87::detached_sign(msg, &key) {
+                Ok(sig) => sig,
+                Err(_) => return PqError::SignFailed as i32,
+            };
+            unsafe { write_out(signature.as_bytes(), sig_out, sig_len) }
+        }
         "sphincs+-sha2-128f-simple" => {
             sign_impl::<sphincssha2128fsimple::SecretKey, sphincssha2128fsimple::DetachedSignature>(
                 sk,
@@ -537,30 +573,51 @@ fn nusa_pq_verify_inner(
     let sig = unsafe { std::slice::from_raw_parts(sig, sig_len as usize) };
 
     match scheme.as_str() {
-        "dilithium2" => verify_impl::<dilithium2::PublicKey, dilithium2::DetachedSignature, _, _>(
-            pk,
-            msg,
-            sig,
-            dilithium2::verify_detached_signature,
-            dilithium2::public_key_bytes(),
-            dilithium2::signature_bytes(),
-        ),
-        "dilithium3" => verify_impl::<dilithium3::PublicKey, dilithium3::DetachedSignature, _, _>(
-            pk,
-            msg,
-            sig,
-            dilithium3::verify_detached_signature,
-            dilithium3::public_key_bytes(),
-            dilithium3::signature_bytes(),
-        ),
-        "dilithium5" => verify_impl::<dilithium5::PublicKey, dilithium5::DetachedSignature, _, _>(
-            pk,
-            msg,
-            sig,
-            dilithium5::verify_detached_signature,
-            dilithium5::public_key_bytes(),
-            dilithium5::signature_bytes(),
-        ),
+        "ml-dsa-44" => {
+            let key = match ml_dsa_44::PublicKey::from_bytes(pk) {
+                Ok(key) => key,
+                Err(_) => return PqError::InvalidKey as i32,
+            };
+            let signature = match ml_dsa_44::DetachedSignature::from_bytes(sig) {
+                Ok(sig) => sig,
+                Err(_) => return PqError::InvalidKey as i32,
+            };
+            if ml_dsa_44::verify_detached_signature(&signature, msg, &key).is_ok() {
+                PqError::Ok as i32
+            } else {
+                PqError::VerifyFailed as i32
+            }
+        }
+        "ml-dsa-65" => {
+            let key = match ml_dsa_65::PublicKey::from_bytes(pk) {
+                Ok(key) => key,
+                Err(_) => return PqError::InvalidKey as i32,
+            };
+            let signature = match ml_dsa_65::DetachedSignature::from_bytes(sig) {
+                Ok(sig) => sig,
+                Err(_) => return PqError::InvalidKey as i32,
+            };
+            if ml_dsa_65::verify_detached_signature(&signature, msg, &key).is_ok() {
+                PqError::Ok as i32
+            } else {
+                PqError::VerifyFailed as i32
+            }
+        }
+        "ml-dsa-87" => {
+            let key = match ml_dsa_87::PublicKey::from_bytes(pk) {
+                Ok(key) => key,
+                Err(_) => return PqError::InvalidKey as i32,
+            };
+            let signature = match ml_dsa_87::DetachedSignature::from_bytes(sig) {
+                Ok(sig) => sig,
+                Err(_) => return PqError::InvalidKey as i32,
+            };
+            if ml_dsa_87::verify_detached_signature(&signature, msg, &key).is_ok() {
+                PqError::Ok as i32
+            } else {
+                PqError::VerifyFailed as i32
+            }
+        }
         "sphincs+-sha2-128f-simple" => verify_impl::<
             sphincssha2128fsimple::PublicKey,
             sphincssha2128fsimple::DetachedSignature,
@@ -862,23 +919,23 @@ mod tests {
     }
 
     #[test]
-    fn dilithium2_roundtrip() {
-        let (pk, sk) = pq_keypair("dilithium2");
-        assert_eq!(pk.len(), dilithium2::public_key_bytes());
-        assert_eq!(sk.len(), dilithium2::secret_key_bytes());
-        let sig = pq_sign("dilithium2", &sk, MSG);
-        assert_eq!(sig.len(), dilithium2::signature_bytes());
-        assert_eq!(pq_verify("dilithium2", &pk, MSG, &sig), NUSA_PQ_OK);
+    fn ml_dsa_44_roundtrip() {
+        let (pk, sk) = pq_keypair("ml-dsa-44");
+        assert_eq!(pk.len(), ml_dsa_44::public_key_bytes());
+        assert_eq!(sk.len(), ml_dsa_44::secret_key_bytes());
+        let sig = pq_sign("ml-dsa-44", &sk, MSG);
+        assert_eq!(sig.len(), ml_dsa_44::signature_bytes());
+        assert_eq!(pq_verify("ml-dsa-44", &pk, MSG, &sig), NUSA_PQ_OK);
         assert_eq!(
-            pq_verify("Dilithium2", &pk, MSG, &sig),
+            pq_verify("ML-DSA-44", &pk, MSG, &sig),
             NUSA_PQ_OK,
             "case-insensitive"
         );
     }
 
     #[test]
-    fn dilithium3_and_5_roundtrip() {
-        for scheme in ["dilithium3", "dilithium5"] {
+    fn ml_dsa_65_and_5_roundtrip() {
+        for scheme in ["ml-dsa-65", "ml-dsa-87"] {
             let (pk, sk) = pq_keypair(scheme);
             let sig = pq_sign(scheme, &sk, MSG);
             assert_eq!(pq_verify(scheme, &pk, MSG, &sig), NUSA_PQ_OK, "{scheme}");
@@ -886,24 +943,24 @@ mod tests {
     }
 
     #[test]
-    fn dilithium2_tamper_rejected() {
-        let (pk, sk) = pq_keypair("dilithium2");
-        let sig = pq_sign("dilithium2", &sk, MSG);
+    fn ml_dsa_44_tamper_rejected() {
+        let (pk, sk) = pq_keypair("ml-dsa-44");
+        let sig = pq_sign("ml-dsa-44", &sk, MSG);
         let mut bad_msg = MSG.to_vec();
         bad_msg[0] ^= 0x01;
         assert_eq!(
-            pq_verify("dilithium2", &pk, &bad_msg, &sig),
+            pq_verify("ml-dsa-44", &pk, &bad_msg, &sig),
             NUSA_PQ_VERIFY_FAILED
         );
         let mut bad_sig = sig.clone();
         bad_sig[0] ^= 0x01;
         assert_eq!(
-            pq_verify("dilithium2", &pk, MSG, &bad_sig),
+            pq_verify("ml-dsa-44", &pk, MSG, &bad_sig),
             NUSA_PQ_VERIFY_FAILED
         );
-        let (other_pk, _) = pq_keypair("dilithium2");
+        let (other_pk, _) = pq_keypair("ml-dsa-44");
         assert_eq!(
-            pq_verify("dilithium2", &other_pk, MSG, &sig),
+            pq_verify("ml-dsa-44", &other_pk, MSG, &sig),
             NUSA_PQ_VERIFY_FAILED
         );
     }
@@ -963,9 +1020,9 @@ mod tests {
 
     #[test]
     fn null_pointer_misuse_returns_code_without_crash() {
-        let (pk, sk) = pq_keypair("dilithium2");
-        let sig = pq_sign("dilithium2", &sk, MSG);
-        let scheme = CString::new("dilithium2").unwrap();
+        let (pk, sk) = pq_keypair("ml-dsa-44");
+        let sig = pq_sign("ml-dsa-44", &sk, MSG);
+        let scheme = CString::new("ml-dsa-44").unwrap();
         let mut buf = vec![0u8; 8192];
         let mut len = buf.len() as u32;
         assert_eq!(
@@ -1131,7 +1188,7 @@ mod tests {
 
     #[test]
     fn buffer_too_small_reports_required_and_writes_nothing() {
-        let scheme = CString::new("dilithium2").unwrap();
+        let scheme = CString::new("ml-dsa-44").unwrap();
         let mut pk = vec![0xA5u8; 16];
         let mut sk = vec![0x5Au8; 16];
         let mut pk_len = pk.len() as u32;
@@ -1144,8 +1201,8 @@ mod tests {
             &mut sk_len,
         );
         assert_eq!(rc, NUSA_PQ_BUFFER_TOO_SMALL);
-        assert_eq!(pk_len as usize, dilithium2::public_key_bytes());
-        assert_eq!(sk_len as usize, dilithium2::secret_key_bytes());
+        assert_eq!(pk_len as usize, ml_dsa_44::public_key_bytes());
+        assert_eq!(sk_len as usize, ml_dsa_44::secret_key_bytes());
         assert!(pk.iter().all(|&b| b == 0xA5), "pk buffer was written");
         assert!(sk.iter().all(|&b| b == 0x5A), "sk buffer was written");
         // Retry with exactly the reported sizes succeeds.
@@ -1174,7 +1231,7 @@ mod tests {
             &mut sig_len,
         );
         assert_eq!(rc, NUSA_PQ_BUFFER_TOO_SMALL);
-        assert_eq!(sig_len as usize, dilithium2::signature_bytes());
+        assert_eq!(sig_len as usize, ml_dsa_44::signature_bytes());
         assert!(sig.iter().all(|&b| b == 0xA5), "sig buffer was written");
         // Ed25519 keypair follows the same protocol.
         let mut epk = vec![0xA5u8; 4];
@@ -1199,13 +1256,15 @@ mod tests {
     fn unsupported_scheme_rejected_including_aes_aliases() {
         let mut buf = vec![0u8; 8192];
         // The -aes aliases used to silently mean the non-AES scheme;
-        // pqcrypto-dilithium 0.5 has no AES variants, so reject honestly.
+        // Retired legacy names are not aliases of FIPS 204.
         for name in [
             "dilithium2-aes",
             "dilithium3-aes",
             "dilithium5-aes",
             "kyber768",
-            "ml-dsa-44",
+            "dilithium2",
+            "dilithium3",
+            "dilithium5",
             "",
         ] {
             let scheme = CString::new(name).unwrap();
@@ -1253,9 +1312,9 @@ mod tests {
 
     #[test]
     fn invalid_key_lengths_rejected() {
-        let (pk, sk) = pq_keypair("dilithium2");
-        let sig = pq_sign("dilithium2", &sk, MSG);
-        let scheme = CString::new("dilithium2").unwrap();
+        let (pk, sk) = pq_keypair("ml-dsa-44");
+        let sig = pq_sign("ml-dsa-44", &sk, MSG);
+        let scheme = CString::new("ml-dsa-44").unwrap();
         let mut out = vec![0u8; 8192];
         let mut out_len = out.len() as u32;
         assert_eq!(
@@ -1271,18 +1330,18 @@ mod tests {
             NUSA_PQ_INVALID_KEY
         );
         assert_eq!(
-            pq_verify("dilithium2", &pk[..pk.len() - 1], MSG, &sig),
+            pq_verify("ml-dsa-44", &pk[..pk.len() - 1], MSG, &sig),
             NUSA_PQ_INVALID_KEY
         );
         assert_eq!(
-            pq_verify("dilithium2", &pk, MSG, &sig[..sig.len() - 1]),
+            pq_verify("ml-dsa-44", &pk, MSG, &sig[..sig.len() - 1]),
             NUSA_PQ_INVALID_KEY
         );
         // Oversized inputs are rejected too, not silently truncated.
         let mut long_sig = sig.clone();
         long_sig.push(0);
         assert_eq!(
-            pq_verify("dilithium2", &pk, MSG, &long_sig),
+            pq_verify("ml-dsa-44", &pk, MSG, &long_sig),
             NUSA_PQ_INVALID_KEY
         );
         let (epk, esk) = ed_keypair();

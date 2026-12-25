@@ -17,7 +17,7 @@ fn tmpdir(tag: &str) -> PathBuf {
 
 #[test]
 fn pq_tool_keygen_sign_verify_roundtrip() {
-    for scheme in ["dilithium2", "ed25519"] {
+    for scheme in ["ml-dsa-44", "ed25519"] {
         let dir = tmpdir(scheme);
         let pk = dir.join("pk.bin");
         let sk = dir.join("sk.bin");

@@ -66,13 +66,16 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use warp::{Filter, Reply};
 
-/// PQ signature schemes actually implemented (hybrid Dilithium2 in
+/// PQ signature schemes actually implemented (hybrid ML-DSA-44 in
 /// signed-request auth). Everything else previously advertised here
 /// was not implemented; it is reported under `not_implemented` by
 /// `GET /v1/crypto/schemes` instead of being claimed as supported.
-const PQ_SCHEMES: [&str; 1] = ["Dilithium2"];
+const PQ_SCHEMES: [&str; 1] = ["ML-DSA-44"];
 
-const PQ_SCHEMES_NOT_IMPLEMENTED: [&str; 11] = [
+const PQ_SCHEMES_NOT_IMPLEMENTED: [&str; 14] = [
+    "Dilithium2",
+    "ML-DSA-65",
+    "ML-DSA-87",
     "Dilithium3",
     "Dilithium5",
     "Dilithium2-AES",
@@ -127,7 +130,8 @@ struct BridgeFeeEstimateRequest {
 /// it satisfies the general POST gate for public wallet/dApp
 /// traffic but deliberately does NOT authorize the fail-closed
 /// operator endpoints (`POST /v1/control/produce_block`,
-/// `GET /state/snapshot/export`), which require an internal key.
+/// `GET /state/snapshot/export`, `POST /state/snapshot/import`),
+/// which require an internal key.
 #[derive(Debug, Clone, Default)]
 struct RpcApiKeys {
     internal: Vec<String>,
@@ -4741,22 +4745,28 @@ impl RpcServer {
         let snap_import_self = self.clone();
         let state_snapshot_import = warp::path!("state" / "snapshot" / "import")
             .and(warp::post())
+            .and(require_api_key(self.api_keys.internal.clone()))
             .and(warp::body::json::<crate::core::state::ExportedStateSnapshot>())
-            .and_then(move |snap: crate::core::state::ExportedStateSnapshot| {
-                let server = snap_import_self.clone();
-                async move {
-                    match server.import_state_snapshot_reply(&snap).await {
-                        Ok(body) => Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&body),
-                            warp::http::StatusCode::OK,
-                        )),
-                        Err((status, msg)) => Ok(warp::reply::with_status(
-                            warp::reply::json(&json!({"error": msg})),
-                            status,
-                        )),
+            .and_then(
+                move |authorized: bool, snap: crate::core::state::ExportedStateSnapshot| {
+                    let server = snap_import_self.clone();
+                    async move {
+                        if !authorized {
+                            return Ok::<_, warp::Rejection>(unauthorized_reply());
+                        }
+                        match server.import_state_snapshot_reply(&snap).await {
+                            Ok(body) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&body),
+                                warp::http::StatusCode::OK,
+                            )),
+                            Err((status, msg)) => Ok(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": msg})),
+                                status,
+                            )),
+                        }
                     }
-                }
-            });
+                },
+            );
 
         // Phase 4: live module state hash + finalized op receipts (strictly read-only).
         let module_hash_self = self.clone();
@@ -6151,7 +6161,7 @@ impl RpcServer {
         if self.api_keys.is_configured() {
             println!("🔐 RPC API keys set ({} internal, public proxy key {}): POST requests require x-api-key header", self.api_keys.internal.len(), if self.api_keys.public.is_some() { "configured" } else { "not configured" });
         } else {
-            println!("🔐 RPC API keys unset: POST /v1/control/produce_block and GET /state/snapshot/export are fail-closed (401) until an internal RPC_API_KEY is set");
+            println!("🔐 RPC API keys unset: POST /v1/control/produce_block and GET /state/snapshot/export and POST /state/snapshot/import are fail-closed (401) until an internal RPC_API_KEY is set");
         }
         println!("🔏 Signed-request auth ON for mutating module endpoints (x-nusa-* headers, window {}s)", self.auth_window_secs);
         // Phase 3 auth layer: hyper service in front of warp so the raw
@@ -6776,7 +6786,10 @@ impl RpcServer {
         let p2p = self.p2p.lock().await.clone();
         let res = match p2p {
             Some(node) => node.export_certified_snapshot().await,
-            None => self.state.export_state_snapshot(Vec::new()).await,
+            None => {
+                let _guard = local_mutation_guard().await;
+                self.state.export_state_snapshot(Vec::new()).await
+            }
         };
         res.map_err(|e| (warp::http::StatusCode::INTERNAL_SERVER_ERROR, e))
     }
@@ -6805,6 +6818,9 @@ impl RpcServer {
                         ));
                     }
                 }
+                // Certified imports own their apply/execution locks.
+                // Only local recovery acquires the execution lock here.
+                let _guard = local_mutation_guard().await;
                 let hash = self
                     .state
                     .import_state_snapshot(snap)
@@ -6888,7 +6904,7 @@ fn cors_preflight_response(
                 .header("access-control-allow-methods", "GET, POST, OPTIONS")
                 .header(
                     "access-control-allow-headers",
-                    "Content-Type, x-api-key, x-nusa-signer, x-nusa-pubkey, x-nusa-nonce, x-nusa-timestamp, x-nusa-chain-id, x-nusa-signature, x-nusa-pq-pubkey, x-nusa-pq-sig",
+                    "Content-Type, x-api-key, x-nusa-signer, x-nusa-pubkey, x-nusa-nonce, x-nusa-timestamp, x-nusa-chain-id, x-nusa-signature, x-nusa-mldsa44-pubkey, x-nusa-mldsa44-sig",
                 )
                 .header("access-control-max-age", "600");
         }
@@ -7014,13 +7030,14 @@ pub(crate) fn needs_local_mutation_guard(
     // execution lock while waiting for finalization (block
     // execution needs it); mining mode is covered by the
     // replicated-path branch above. v1/wasm stays local.
+    // Snapshot import owns its lock(s) in the handler; taking this
+    // non-reentrant mutex in the outer HTTP dispatcher deadlocks BFT.
     trimmed == "v1/wasm/deploy"
         // Batch 16: v1 executes commit per-contract host storage
         // to module_state, so they are local mutations, not
         // read/CPU-only. `wasm/call` stays read-only.
         || trimmed == "v1/wasm/execute"
         || trimmed.starts_with("v1/contract/")
-        || trimmed == "state/snapshot/import"
 }
 
 /// Read an HTTP request body with a strict byte cap and timeout, failing with
@@ -7082,11 +7099,11 @@ async fn handle_get_root() -> Result<impl warp::Reply, warp::Rejection> {
 }
 
 fn default_pq_scheme() -> String {
-    // Only Dilithium2 is implemented; an env value naming anything
+    // Only ML-DSA-44 is implemented; an env value naming anything
     // else must not make the API claim an unimplemented scheme.
     match std::env::var("NUSA_PQ_SCHEME") {
         Ok(v) if PQ_SCHEMES.contains(&v.trim()) => v.trim().to_string(),
-        _ => "Dilithium2".to_string(),
+        _ => "ML-DSA-44".to_string(),
     }
 }
 
@@ -7817,7 +7834,7 @@ mod wave1_p0_regression_tests {
 
     #[tokio::test]
     async fn state_snapshot_export_import_and_guard_regression() {
-        assert!(needs_local_mutation_guard(
+        assert!(!needs_local_mutation_guard(
             "POST",
             "/state/snapshot/import",
             false,
@@ -7849,7 +7866,24 @@ mod wave1_p0_regression_tests {
         src_server.mark_all_modules_dirty();
         src_server.persist_module_states_inner().await.unwrap();
 
-        let snap = src_server.export_state_snapshot_reply().await.unwrap();
+        // Export must wait until the speculative state has rolled back,
+        // rather than reporting an uncommitted value as a valid snapshot.
+        let exec = local_mutation_guard().await;
+        let tx = src_state.begin_ambient_tx_guard().await.unwrap();
+        src_state.set_balance("0xSnapUser", 999_999).await;
+        let exporting = src_server.export_state_snapshot_reply();
+        tokio::pin!(exporting);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut exporting)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        drop(exec);
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(10), &mut exporting)
+            .await
+            .expect("snapshot export must resume after rollback")
+            .unwrap();
         assert_eq!(
             snap.accounts
                 .iter()
@@ -7859,7 +7893,13 @@ mod wave1_p0_regression_tests {
         );
 
         let (dst_state, dst_server) = test_server();
-        let reply = dst_server.import_state_snapshot_reply(&snap).await.unwrap();
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            dst_server.import_state_snapshot_reply(&snap),
+        )
+        .await
+        .expect("local snapshot import must not deadlock")
+        .unwrap();
         assert_eq!(reply["status"], "imported");
         assert_eq!(dst_state.get_balance("0xSnapUser").await, Some(77_000));
         assert!(dst_server
@@ -7889,7 +7929,7 @@ mod eth_wallet_tests {
     fn signed_raw(tx_type: u8, sequence: u64, amount_native: u128) -> (NusaTxV1, String) {
         let mut key = [0u8; 32];
         key[31] = 1;
-        let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
+        let signing_key = k256::ecdsa::SigningKey::from_slice(&key).unwrap();
         let mut tx = NusaTxV1 {
             version: VERSION_SECP256K1,
             from: String::new(),
@@ -7928,7 +7968,7 @@ mod eth_wallet_tests {
             hash: String::new(),
         };
         let signing_hash = tx.eth_signing_hash().unwrap();
-        let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+        let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash);
         let mut signature = [0u8; 65];
         signature[..64].copy_from_slice(&sig.to_bytes());
         signature[64] = recovery_id.to_byte();
@@ -8345,8 +8385,8 @@ mod wave1_surface_tests {
     }
 
     /// Route-shape test of the gate filter exactly as wired into the
-    /// produce_block (POST) and snapshot-export (GET) routes:
-    /// unauthenticated -> 401, authenticated -> handler runs.
+    /// produce_block (POST), snapshot-export (GET), and snapshot-import
+    /// (POST) routes: unauthenticated -> 401, authenticated -> handler runs.
     #[tokio::test]
     async fn api_key_filter_rejects_unauthenticated_accepts_authenticated() {
         fn gated(
@@ -8367,6 +8407,19 @@ mod wave1_surface_tests {
                 })
                 .or(warp::path!("state" / "snapshot" / "export")
                     .and(warp::get())
+                    .and(require_api_key(api_key.clone()))
+                    .map(|authorized: bool| {
+                        if authorized {
+                            warp::reply::with_status(
+                                warp::reply::json(&json!({"ok": true})),
+                                warp::http::StatusCode::OK,
+                            )
+                        } else {
+                            unauthorized_reply()
+                        }
+                    }))
+                .or(warp::path!("state" / "snapshot" / "import")
+                    .and(warp::post())
                     .and(require_api_key(api_key))
                     .map(|authorized: bool| {
                         if authorized {
@@ -8380,12 +8433,13 @@ mod wave1_surface_tests {
                     }))
         }
 
-        // Key configured: missing/wrong header -> 401 on both routes,
+        // Key configured: missing/wrong/public header -> 401 on all routes,
         // correct header -> 200.
         let routes = gated(vec!["s3cret".to_string()]);
         for (method, path) in [
             ("POST", "/v1/control/produce_block"),
             ("GET", "/state/snapshot/export"),
+            ("POST", "/state/snapshot/import"),
         ] {
             let resp = warp::test::request()
                 .method(method)
@@ -8400,6 +8454,13 @@ mod wave1_surface_tests {
                 .reply(&routes)
                 .await;
             assert_eq!(resp.status(), 401, "{method} {path} wrong key");
+            let resp = warp::test::request()
+                .method(method)
+                .path(path)
+                .header("x-api-key", "public-key")
+                .reply(&routes)
+                .await;
+            assert_eq!(resp.status(), 401, "{method} {path} public key");
             let resp = warp::test::request()
                 .method(method)
                 .path(path)
@@ -8424,20 +8485,28 @@ mod wave1_surface_tests {
             .reply(&routes)
             .await;
         assert_eq!(resp.status(), 401);
+        let resp = warp::test::request()
+            .method("POST")
+            .path("/state/snapshot/import")
+            .header("x-api-key", "s3cret")
+            .reply(&routes)
+            .await;
+        assert_eq!(resp.status(), 401);
     }
 
-    /// GET /v1/crypto/schemes honesty: only Dilithium2 is claimed as
-    /// implemented/default; the other 11 are not_implemented.
+    /// GET /v1/crypto/schemes honesty: only ML-DSA-44 is claimed as
+    /// implemented/default; the other 14 are not_implemented.
     #[test]
-    fn pq_schemes_only_claims_dilithium2() {
+    fn pq_schemes_only_claims_ml_dsa_44() {
         let body = pq_schemes_body();
-        assert_eq!(body["schemes"], json!(["Dilithium2"]));
-        assert_eq!(body["default"], json!("Dilithium2"));
+        assert_eq!(body["schemes"], json!(["ML-DSA-44"]));
+        assert_eq!(body["default"], json!("ML-DSA-44"));
         let not_impl = body["not_implemented"].as_array().unwrap();
-        assert_eq!(not_impl.len(), 11);
+        assert_eq!(not_impl.len(), 14);
         assert!(not_impl.iter().any(|v| v == "Dilithium3"));
         assert!(not_impl.iter().any(|v| v == "SPHINCS+-SHA2-256s-simple"));
-        assert!(!not_impl.iter().any(|v| v == "Dilithium2"));
+        assert!(not_impl.iter().any(|v| v == "Dilithium2"));
+        assert!(!not_impl.iter().any(|v| v == "ML-DSA-44"));
     }
 }
 

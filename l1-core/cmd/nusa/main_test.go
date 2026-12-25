@@ -123,12 +123,12 @@ func TestPQSchemesHonest(t *testing.T) {
 	}
 	found := false
 	for _, name := range body.NotImplemented {
-		if name == "Dilithium2" {
+		if name == "ML-DSA-44" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatal("Dilithium2 must be listed not_implemented for the Go sidecar")
+		t.Fatal("ML-DSA-44 must be listed not_implemented for the Go sidecar")
 	}
 }
 

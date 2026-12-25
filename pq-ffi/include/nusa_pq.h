@@ -1,14 +1,12 @@
 /*
- * nusa_pq.h — C ABI for Zarax1.0 pq-ffi (libnusa_pq).
+ * nusa_pq.h — C ABI for ZaraX 1.0 pq-ffi (libnusa_pq).
  *
- * Detached signatures: Ed25519, Dilithium2/3/5 and
+ * Detached signatures: Ed25519, ML-DSA-44/65/87 and
  * SPHINCS+-SHA2-{128,192,256}{f,s}-simple.
  *
- * NOTE: the Dilithium/SPHINCS+ implementations are the pre-standard
- * parameter sets (PQClean via pqcrypto-dilithium 0.5 /
- * pqcrypto-sphincsplus 0.7), NOT FIPS 204 ML-DSA / FIPS 205 SLH-DSA.
- * Keys and signatures are not guaranteed interoperable with
- * ML-DSA/SLH-DSA implementations.
+ * ML-DSA uses FIPS 204 pure mode with 32-byte keygen seeds.
+ * Legacy Dilithium keys/signatures are not supported.
+ * SPHINCS+ remains the pre-standard PQClean version, not FIPS 205.
  *
  * Buffer protocol (every output buffer):
  *   - Before the call, set *<name>_len to the capacity of <name>.
@@ -20,7 +18,7 @@
  * Pointers: input pointers must be valid for their declared length.
  * A message pointer may be NULL only when its length is 0 (empty
  * message). Scheme names are NUL-terminated, case-insensitive:
- *   "dilithium2" | "dilithium3" | "dilithium5"
+ *   "ml-dsa-44" | "ml-dsa-65" | "ml-dsa-87"
  *   "sphincs+-sha2-128f-simple" | "sphincs+-sha2-128s-simple"
  *   "sphincs+-sha2-192f-simple" | "sphincs+-sha2-192s-simple"
  *   "sphincs+-sha2-256f-simple" | "sphincs+-sha2-256s-simple"
@@ -30,9 +28,9 @@
  *
  * Sizes (public key / secret key / signature, bytes):
  *   ed25519                     32 / 32 (seed) / 64
- *   dilithium2                1312 / 2560 / 2420
- *   dilithium3                1952 / 4032 / 3309
- *   dilithium5                2592 / 4896 / 4627
+ *   ml-dsa-44                 1312 / 32 (seed) / 2420
+ *   ml-dsa-65                 1952 / 32 (seed) / 3309
+ *   ml-dsa-87                 2592 / 32 (seed) / 4627
  *   sphincs+-sha2-128f-simple   32 / 64 / 17088
  *   sphincs+-sha2-128s-simple   32 / 64 / 7856
  *   sphincs+-sha2-192f-simple   48 / 96 / 35664

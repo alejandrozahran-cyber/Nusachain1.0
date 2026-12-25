@@ -76,16 +76,17 @@ assert.notEqual(hyb11, kp.address);
 let capturedPqPayload = null;
 const hybridHeaders = signedModuleHeaders(kp, "/token/transfer", "{}", "42", 1700000000, {
   chainId: 999,
+  pqScheme: "ml-dsa-44",
   pqPubkey: fakePqPk1,
   pqSign: (msg) => {
     capturedPqPayload = msg.toString("utf8");
-    return Buffer.alloc(64, 0xcd);
+    return Buffer.alloc(2420, 0xcd);
   },
 });
 assert.equal(hybridHeaders["x-nusa-signer"], hyb11);
 assert.equal(hybridHeaders["x-nusa-chain-id"], "999");
-assert.equal(hybridHeaders["x-nusa-pq-pubkey"], "0x" + fakePqPk1.toString("hex"));
-assert.equal(hybridHeaders["x-nusa-pq-sig"], "0x" + Buffer.alloc(64, 0xcd).toString("hex"));
+assert.equal(hybridHeaders["x-nusa-mldsa44-pubkey"], "0x" + fakePqPk1.toString("hex"));
+assert.equal(hybridHeaders["x-nusa-mldsa44-sig"], "0x" + Buffer.alloc(2420, 0xcd).toString("hex"));
 assert.equal(
   capturedPqPayload,
   canonicalModulePqPayload("POST", "/token/transfer", "{}", "42", 1700000000, 999),
@@ -99,6 +100,7 @@ let capturedTxPqDigest = null;
 const hybridTx = buildHybridSignedTx(
   kp,
   {
+    scheme: "ml-dsa-44",
     publicKeyBytes: fakePqPk1,
     sign: (digest) => {
       capturedTxPqDigest = Buffer.from(digest);

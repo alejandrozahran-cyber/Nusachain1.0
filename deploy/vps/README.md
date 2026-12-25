@@ -1,6 +1,6 @@
 # ZaraX Single-Node Deployment (`nusa-mainnet-1` label) — VPS Ubuntu 24.04 Guide
 
-> **Status (20 Dec 2026):** This deploys a **single node**, not a live decentralized mainnet: no independent validator set or public seeds exist yet, the public RPC is not currently live, and there has been no external audit. The `mainnet` naming below is a config label only.
+> **Pre-testnet status:** This guide configures one node of a future BFT network, not a live decentralized mainnet. Production startup now refuses fewer than four distinct canonical genesis validator addresses. Independent operators, matching genesis configuration, reachable peers and an external security audit remain launch prerequisites. Use `NUSA_NETWORK=dev` only for isolated local testing; never expose that mode publicly or reuse its state for a public network.
 
 Panduan ini menyiapkan node/RPC (`rpc.zahran.live` -> `127.0.0.1:8545`) agar dapat diakses secara aman oleh `wallet.zahran.live` via HTTPS otomatis dari Caddy.
 
@@ -71,7 +71,7 @@ Salin output di atas ke `.env` (via `nano .env`), lalu pastikan nilai berikut te
 - `NUSA_CHAIN_ID=1313376900`
 - `FAUCET_ENABLED=false`
 - `RPC_CORS_ORIGINS=https://wallet.zahran.live,https://explorer.zahran.live`
-- Isi `VALIDATORS=...` jika menjalankan node sebagai bagian dari set validator BFT multi-node.
+- Wajib isi `VALIDATORS=...` dengan minimal empat alamat genesis validator kanonik dan unik dalam urutan yang sama pada setiap peer. Sediakan operator independen; empat alamat bukan bukti desentralisasi.
 - Isi `NUSA_UPGRADE_ADMIN_PUBKEY=...` (kunci publik admin Ed25519 64-hex dari Founder): node menolak start di mainnet tanpanya (batch 62).
 
 Jalankan stack container:

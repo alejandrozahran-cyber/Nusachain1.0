@@ -1262,9 +1262,9 @@ mod tests {
     fn batch73_ecrecover_precompile() {
         let mut key = [0u8; 32];
         key[31] = 1;
-        let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
+        let signing_key = k256::ecdsa::SigningKey::from_slice(&key).unwrap();
         let hash = [7u8; 32];
-        let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&hash).unwrap();
+        let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&hash);
         let mut input = Vec::new();
         input.extend_from_slice(&hash);
         let mut v = [0u8; 32];

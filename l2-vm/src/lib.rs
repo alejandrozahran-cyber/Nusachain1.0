@@ -1,4 +1,4 @@
-//! Zarax L2 VM - Deterministic WebAssembly Runtime & State Helpers
+//! ZaraX L2 VM - Deterministic WebAssembly Runtime & State Helpers
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -199,7 +199,7 @@ impl NusaVM {
         let mut store = Store::new(&self.engine, StoreState { limits });
         store.limiter(|state| &mut state.limits);
         store
-            .add_fuel(fuel_limit)
+            .set_fuel(fuel_limit)
             .map_err(|e| format!("wasm fuel setup error: {e}"))?;
 
         let instance = Instance::new(&mut store, &module, &[])
@@ -222,7 +222,12 @@ impl NusaVM {
             return Err("No entrypoint found (expected nusa_execute, run, or _start)".to_string());
         };
 
-        let fuel_consumed = store.fuel_consumed().unwrap_or(0);
+        let remaining_fuel = store
+            .get_fuel()
+            .map_err(|e| format!("wasm fuel read error: {e}"))?;
+        let fuel_consumed = fuel_limit
+            .checked_sub(remaining_fuel)
+            .ok_or_else(|| "wasm remaining fuel exceeded the initial budget".to_string())?;
         let storage_writes = extract_storage_writes(&output);
 
         Ok(WasmExecutionResult {

@@ -508,7 +508,7 @@ mod tests {
     fn signed_v3(tx_type: u8, chain_id: u32, sequence: u64) -> NusaTxV1 {
         let mut key = [0u8; 32];
         key[31] = 1;
-        let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
+        let signing_key = k256::ecdsa::SigningKey::from_slice(&key).unwrap();
         let mut tx = NusaTxV1 {
             version: VERSION_SECP256K1,
             from: String::new(),
@@ -547,7 +547,7 @@ mod tests {
             hash: String::new(),
         };
         let signing_hash = tx.eth_signing_hash().unwrap();
-        let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+        let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash);
         let mut signature = [0u8; 65];
         signature[..64].copy_from_slice(&sig.to_bytes());
         signature[64] = recovery_id.to_byte();
@@ -577,7 +577,7 @@ mod tests {
             NusaTxV1::bech32_to_eth_address(&tx.to).unwrap(),
             "0x3535353535353535353535353535353535353535"
         );
-        // Same raw signed for chain 1 must be rejected on Zarax.
+        // Same raw signed for chain 1 must be rejected on ZaraX.
         assert!(decode_eth_transfer(&raw, MAINNET_CHAIN_ID)
             .unwrap_err()
             .contains("Invalid chain_id"));
@@ -671,9 +671,9 @@ mod tests {
             // Re-sign over the EVM payload.
             let mut key = [0u8; 32];
             key[31] = 1;
-            let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
+            let signing_key = k256::ecdsa::SigningKey::from_slice(&key).unwrap();
             let signing_hash = tx.eth_signing_hash().unwrap();
-            let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+            let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash);
             let mut signature = [0u8; 65];
             signature[..64].copy_from_slice(&sig.to_bytes());
             signature[64] = recovery_id.to_byte();
@@ -851,9 +851,9 @@ mod tests {
             assert_eq!(tx.intrinsic_gas(), 21_000 + 32 + 4_800 + 3_800);
             let mut key = [0u8; 32];
             key[31] = 1;
-            let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
+            let signing_key = k256::ecdsa::SigningKey::from_slice(&key).unwrap();
             let signing_hash = tx.eth_signing_hash().unwrap();
-            let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+            let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash);
             let mut signature = [0u8; 65];
             signature[..64].copy_from_slice(&sig.to_bytes());
             signature[64] = recovery_id.to_byte();

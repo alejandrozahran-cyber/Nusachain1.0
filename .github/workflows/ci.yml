@@ -36,6 +36,14 @@ jobs:
       # Previously this ran `cargo test --locked` only, which silently
       # skipped the l2-vm and pq-ffi member test suites.
       - run: cargo test --workspace --locked
+      - name: Require patched ML-DSA and no legacy Dilithium dependency
+        run: |
+          set -euo pipefail
+          cargo tree --workspace --locked --prefix none | tee /tmp/pq-dependencies.txt
+          grep -F 'fips204 v0.5.2' /tmp/pq-dependencies.txt
+          if grep -Eq '^pqcrypto-dilithium v' /tmp/pq-dependencies.txt; then
+            echo "Retired legacy Dilithium dependency present"; exit 1
+          fi
 
   go-modules:
     name: Go ${{ matrix.module }} (go test ./...)
@@ -188,11 +196,10 @@ jobs:
         run: python3 scripts/boot_test_postgres.py --pg-integration-tests
 
   lint-vuln-nonblocking:
-    # Batch 83: the tree is cargo-fmt clean, so fmt gates merges.
-    # Clippy (401 warnings at batch 83, mostly dead-code/style in
-    # gated/experimental modules) and cargo/pip audit findings are
-    # not triaged yet, so those steps stay individually
-    # non-blocking until a cleanup/triage batch makes them green.
+    # Preserve the existing check name/id for branch protection.
+    # Formatting and dependency vulnerability scans are blocking.
+    # Clippy remains advisory until its existing warnings are triaged.
+    # Known vulnerabilities must be fixed, not hidden by continue-on-error.
     name: Lint & vuln scan (fmt blocking, batch 83)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -212,16 +219,17 @@ jobs:
       - name: cargo clippy workspace (non-blocking)
         continue-on-error: true
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: cargo audit (non-blocking; installs cargo-audit)
-        continue-on-error: true
+      - name: cargo audit (blocking; installs cargo-audit)
         run: |
           cargo install cargo-audit --locked
           cargo audit
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        id: audit_python
+        if: ${{ !cancelled() }}
         with:
           python-version: "3.11"
-      - name: pip-audit l3-ai requirements (non-blocking)
-        continue-on-error: true
+      - name: pip-audit l3-ai requirements (blocking)
+        if: ${{ !cancelled() && steps.audit_python.outcome == 'success' }}
         run: |
           pip install pip-audit
           pip-audit -r l3-ai/requirements.txt
@@ -253,3 +261,7 @@ jobs:
         run: python3 -m unittest scripts.test_caddy_allowlist -v
       - name: Validator-kit check-only tests (batch 85)
         run: python3 -m unittest scripts.test_validator_kit -v
+      - name: Testnet mesh verification unit tests
+        run: python3 -m unittest scripts.test_verify_testnet_mesh -v
+      - name: Verify PQ default is explicit opt-in
+        run: python3 scripts/test_pq_defaults.py

@@ -20,11 +20,12 @@ chmod +x init-validator.sh
 ```
 
 This creates:
-- `validator-kit/keys/validator-key.json` (`0600`) with your hybrid **Ed25519 + Dilithium2** validator identity (`nusa1...`).
+- `validator-kit/keys/validator-key.json` (`0600`) with your hybrid **Ed25519 + ML-DSA-44** validator identity (`nusa1...`).
 - `validator-kit/.env` (`0600`) with randomized `POSTGRES_PASSWORD`, `RPC_API_KEY`, and `NUSA_SNAPSHOT_MAC_KEY`.
 
 Edit `validator-kit/.env` to set:
 - `NUSA_UPGRADE_ADMIN_PUBKEY` (**required before first boot**): the canonical 64-hex Ed25519 admin public key from the Founder/network operator — the node refuses to start in production (mainnet default) without it; `--check-only` validates the format
+- `VALIDATORS` (**required before production boot**): the identical ordered list of at least four distinct canonical genesis validator addresses from independent operators. The shell preflight checks shape and uniqueness; the node also checks the checksum and configured validator limit. Do not use dummy addresses.
 - `SEED_PEERS`: operator-supplied `host:30303` list. No public ZaraX seed is live yet; placeholder hosts are rejected by `--check-only`
 - `P2P_ADVERTISE_ADDR` (your public `IP:30303` or DNS name if behind NAT/LB)
 - Optional sentry settings (`SENTRY_MODE`, `PRIVATE_PEERS`, `PRIVATE_PEERS_ONLY`)

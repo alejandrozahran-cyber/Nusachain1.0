@@ -6,7 +6,7 @@
 
 [Unit]
 Description=ZaraX Blockchain Node
-Documentation=https://docs.nusachain.com
+Documentation=https://github.com/alejandrozahran-cyber/Nusachain1.0/blob/main/README.md
 After=network.target
 
 [Service]

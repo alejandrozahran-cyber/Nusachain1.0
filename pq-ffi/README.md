@@ -16,9 +16,9 @@ otherwise.
 | Scheme name | Public key | Secret key | Signature |
 |---|---:|---:|---:|
 | `ed25519` (dedicated functions) | 32 B | 32 B (seed) | 64 B |
-| `dilithium2` | 1312 B | 2560 B | 2420 B |
-| `dilithium3` | 1952 B | 4032 B | 3309 B |
-| `dilithium5` | 2592 B | 4896 B | 4627 B |
+| `ml-dsa-44` | 1312 B | 32 B (seed) | 2420 B |
+| `ml-dsa-65` | 1952 B | 32 B (seed) | 3309 B |
+| `ml-dsa-87` | 2592 B | 32 B (seed) | 4627 B |
 | `sphincs+-sha2-128f-simple` | 32 B | 64 B | 17088 B |
 | `sphincs+-sha2-128s-simple` | 32 B | 64 B | 7856 B |
 | `sphincs+-sha2-192f-simple` | 48 B | 96 B | 35664 B |
@@ -34,15 +34,11 @@ Scheme names are case-insensitive. Ed25519 has dedicated functions
 
 ### Honesty notes
 
-- **Not ML-DSA / SLH-DSA.** `pqcrypto-dilithium` 0.5 and
-  `pqcrypto-sphincsplus` 0.7 implement the pre-standard Dilithium /
-  SPHINCS+ parameter sets (PQClean). Keys and signatures are not
-  guaranteed interoperable with FIPS 204 ML-DSA or FIPS 205 SLH-DSA
-  implementations. (Note the sizes above differ from ML-DSA.)
-- **No `-aes` variants.** The quarantined code accepted
-  `dilithium{2,3,5}-aes` but silently ran the non-AES implementation.
-  `pqcrypto-dilithium` 0.5 exposes no AES variants, so those names now
-  return `NUSA_PQ_UNSUPPORTED_SCHEME` instead of lying.
+- **ML-DSA (FIPS 204):** all three parameter sets use the shared
+  pinned fips204 implementation, pure mode, empty context. Private
+  key bytes store a 32-byte key-generation seed (not an expanded key).
+  Old Dilithium schemes, including AES aliases, are rejected.
+- **SPHINCS+ is not SLH-DSA:** the older PQClean scheme remains separate.
 - **SPHINCS+ status:** all six SHA2 variants above are compiled in;
   `sphincs+-sha2-128f-simple` is covered by a roundtrip + tamper test
   and by the example. The other five share the same generic code path

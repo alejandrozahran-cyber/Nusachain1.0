@@ -18,14 +18,14 @@ def fixture(base, *, placeholder=False, seed=""):
     addr = "nusa1" + "a" * 38
     ed = "11" * 32
     pq_pub = "22" * 1312
-    pq_priv = "33" * 2560
+    pq_priv = "33" * 32
     key = {
         "address": addr,
-        "scheme": "ed25519+dilithium2",
+        "scheme": "ed25519+ml-dsa-44",
         "ed25519_privkey_hex": ed,
         "ed25519_pubkey_hex": "44" * 32,
-        "dilithium2_pubkey_hex": "REPLACE_WITH_DILITHIUM2_PUBKEY" if placeholder else pq_pub,
-        "dilithium2_privkey_hex": pq_priv,
+        "mldsa44_pubkey_hex": "REPLACE_WITH_MLDSA44_PUBKEY" if placeholder else pq_pub,
+        "mldsa44_seed_hex": pq_priv,
     }
     key_file = kit / "keys" / "validator-key.json"
     key_file.write_text(json.dumps(key, indent=2) + "\n")
@@ -63,6 +63,35 @@ def check(kit):
 
 
 class ValidatorKitTest(unittest.TestCase):
+    def test_production_requires_four_distinct_genesis_validators(self):
+        for network, validators in (
+            ("mainnet", ""),
+            ("testnet", "nusa1" + "a" * 38),
+            ("testnet", ",".join(["nusa1" + "a" * 38] * 4)),
+            ("testnet", "nusa1invalid"),
+        ):
+            with self.subTest(network=network, validators=validators):
+                with tempfile.TemporaryDirectory() as td:
+                    kit = fixture(pathlib.Path(td))
+                    env = kit / ".env"
+                    env.write_text(
+                        env.read_text().replace("NUSA_NETWORK=dev", f"NUSA_NETWORK={network}")
+                        .replace("VALIDATORS=\n", f"VALIDATORS={validators}\n")
+                    )
+                    result = check(kit)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("VALIDATORS", result.stdout + result.stderr)
+
+    def test_production_marker_requires_genesis_even_in_dev(self):
+        with tempfile.TemporaryDirectory() as td:
+            kit = fixture(pathlib.Path(td))
+            env = kit / ".env"
+            with env.open("a") as f:
+                f.write("NUSA_PRODUCTION=true\n")
+            result = check(kit)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("VALIDATORS", result.stdout + result.stderr)
+
     def test_valid_fixture_passes(self):
         with tempfile.TemporaryDirectory() as td:
             result = check(fixture(pathlib.Path(td)))

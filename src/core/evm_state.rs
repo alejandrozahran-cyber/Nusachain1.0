@@ -1099,7 +1099,7 @@ pub(crate) fn signed_evm_tx(
 ) -> NusaTxV1 {
     let mut key = [0u8; 32];
     key[31] = 1;
-    let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
+    let signing_key = k256::ecdsa::SigningKey::from_slice(&key).unwrap();
     let mut tx = NusaTxV1 {
         version: VERSION_SECP256K1,
         from: String::new(),
@@ -1125,7 +1125,7 @@ pub(crate) fn signed_evm_tx(
         hash: String::new(),
     };
     let signing_hash = tx.eth_signing_hash().unwrap();
-    let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+    let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash);
     let mut signature = [0u8; 65];
     signature[..64].copy_from_slice(&sig.to_bytes());
     signature[64] = recovery_id.to_byte();
