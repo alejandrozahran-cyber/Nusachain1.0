@@ -14,7 +14,11 @@
 # node accepts it for general public POSTs only; it cannot call
 # /v1/control/produce_block or /state/snapshot/export (internal
 # RPC_API_KEY / RPC_API_KEYS scope). Never give Caddy an internal
-# per-service or operator key.
+# per-service or operator key. At the JSON-RPC root, the node
+# additionally allows only explicit public methods: read queries
+# and signed raw transaction submission, never the local dev
+# faucet or trusted unsigned transaction method. Batch arrays
+# are not implemented and are rejected before dispatch.
 # See deploy/vps/README.md for exact setup instructions.
 # ==============================================================================
 

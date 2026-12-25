@@ -111,7 +111,7 @@ init_validator_files() {
     return 0
   fi
 
-  local addr ed_priv pq_pub pg_pass rpc_key
+  local addr ed_priv pq_pub pg_pass rpc_key snapshot_mac_key
   if command -v python3 >/dev/null 2>&1; then
     addr="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("address",""))' "${key_file}")"
     ed_priv="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ed25519_privkey_hex",""))' "${key_file}")"
@@ -138,6 +138,8 @@ TRUSTED_RPC=false
 # PQ default OFF everywhere: L3/web wallet sign Ed25519-only today.
 # Set true only when every client can produce ML-DSA-44 signatures.
 NUSA_REQUIRE_PQ=false
+# Use testnet + 1313376901 together on a separate fresh checkout/project.
+NUSA_NETWORK=mainnet
 NUSA_CHAIN_ID=1313376900
 
 # REQUIRED before first boot on mainnet: Ed25519 admin PUBLIC key
@@ -146,6 +148,16 @@ NUSA_CHAIN_ID=1313376900
 # network operator for the canonical value; never invent one.
 NUSA_UPGRADE_ADMIN_PUBKEY=
 NUSA_SNAPSHOT_MAC_KEY=${snapshot_mac_key}
+# For testnet use the agreed test-only genesis hash, not a local guess.
+NUSA_GENESIS_HASH=
+# Required in production/testnet. Public addresses only; never share seeds.
+NUSA_DEV_FUND_MULTISIG_SIGNERS=
+NUSA_DEV_FUND_MULTISIG_THRESHOLD=3
+NUSA_FOUNDER_MULTISIG_SIGNERS=
+NUSA_FOUNDER_MULTISIG_THRESHOLD=3
+NUSA_COMMUNITY_MULTISIG_SIGNERS=
+NUSA_COMMUNITY_MULTISIG_THRESHOLD=3
+NUSA_FOUNDER_ADDRESS=
 
 NODE_ID=${addr}
 VALIDATOR_PRIVKEY=${ed_priv}
@@ -185,7 +197,8 @@ validate_env_and_keys() {
   local faucet trusted pg_pass rpc_key node_id privkey req_pq pq_only priv_peers sentry chain_id validators upgrade_pubkey network snapshot_mac_key
   get_env_val() {
     local k="$1"
-    grep -E "^${k}=" "${ENV_FILE}" | tail -n 1 | cut -d'=' -f2- | tr -d '\r'
+    # Missing optional entries are empty, not a set -e/pipefail exit.
+    awk -v key="${k}" 'index($0, key "=") == 1 { value = substr($0, length(key) + 2) } END { print value }' "${ENV_FILE}" | tr -d '\r'
   }
 
   faucet="$(get_env_val FAUCET_ENABLED)"
@@ -202,16 +215,34 @@ validate_env_and_keys() {
   validators="$(get_env_val VALIDATORS)"
   upgrade_pubkey="$(get_env_val NUSA_UPGRADE_ADMIN_PUBKEY)"
   network="$(get_env_val NUSA_NETWORK)"
+  snapshot_mac_key="$(get_env_val NUSA_SNAPSHOT_MAC_KEY)"
 
   [[ "${faucet}" == "false" ]] || fail "FAUCET_ENABLED must be 'false' on validator nodes (got '${faucet}')"
   [[ "${trusted}" == "false" ]] || fail "TRUSTED_RPC must be 'false' on validator nodes (got '${trusted}')"
-  [[ "${chain_id}" == "1313376900" ]] || fail "NUSA_CHAIN_ID must be 1313376900 for mainnet (got '${chain_id}')"
   [[ ${#pg_pass} -ge 16 ]] || fail "POSTGRES_PASSWORD must be at least 16 characters"
   [[ ${#rpc_key} -ge 24 ]] || fail "RPC_API_KEY must be at least 24 characters"
   local production_flag production=false
   production_flag="$(get_env_val NUSA_PRODUCTION || true)"
   network="$(printf '%s' "${network}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
   production_flag="$(printf '%s' "${production_flag}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+  case "${network}" in
+    ""|mainnet)
+      [[ "${chain_id}" == "1313376900" ]] || fail "NUSA_NETWORK=mainnet requires NUSA_CHAIN_ID=1313376900"
+      ;;
+    testnet)
+      [[ "${chain_id}" == "1313376901" ]] || fail "NUSA_NETWORK=testnet requires NUSA_CHAIN_ID=1313376901"
+      local testnet_genesis
+      testnet_genesis="$(get_env_val NUSA_GENESIS_HASH)"
+      [[ "${testnet_genesis}" =~ ^0x[0-9a-f]{64}$ ]] || fail "NUSA_GENESIS_HASH must be the agreed 0x-prefixed testnet hash"
+      ;;
+    dev)
+      [[ "${chain_id}" == "1313376900" || "${chain_id}" == "1313376901" ]] || fail "dev requires an existing canonical chain ID; isolate its state"
+      ;;
+    *)
+      fail "NUSA_NETWORK must be mainnet, testnet or dev"
+      ;;
+  esac
+  [[ "${snapshot_mac_key}" =~ ^[0-9a-fA-F]{64}$ ]] || fail "NUSA_SNAPSHOT_MAC_KEY must be an independent random 32-byte hex key (do not share it with peers)"
   if [[ -z "${network}" || "${network}" == "mainnet" || "${network}" == "testnet" ||
         "${production_flag}" == "true" || "${production_flag}" == "1" ]]; then
     production=true
@@ -238,6 +269,30 @@ validate_env_and_keys() {
     [[ "${count}" -ge 4 ]] || fail "VALIDATORS must contain at least four distinct genesis validator addresses for production"
     # This shell preflight checks syntax and uniqueness only. Rust startup
     # validates the Bech32 checksum, canonical encoding and configured cap.
+    local prefix signer_list threshold signer signer_count founder
+    local -a vesting_addrs=()
+    local -A vesting_seen=()
+    for prefix in NUSA_DEV_FUND_MULTISIG NUSA_FOUNDER_MULTISIG NUSA_COMMUNITY_MULTISIG; do
+      signer_list="$(get_env_val "${prefix}_SIGNERS")"
+      threshold="$(get_env_val "${prefix}_THRESHOLD")"
+      threshold="${threshold:-3}"
+      [[ "${threshold}" =~ ^[1-9][0-9]{0,2}$ ]] && (( threshold >= 2 && threshold <= 128 )) || fail "${prefix}_THRESHOLD must be 2..128"
+      vesting_seen=()
+      vesting_addrs=()
+      signer_count=0
+      IFS=',' read -r -a vesting_addrs <<< "${signer_list}"
+      for signer in "${vesting_addrs[@]}"; do
+        signer="$(printf '%s' "${signer}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        [[ -n "${signer}" ]] || continue
+        [[ "${signer}" =~ ^nusa1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{38}$ ]] || fail "${prefix}_SIGNERS must contain canonical nusa1 addresses"
+        [[ -z "${vesting_seen[${signer}]:-}" ]] || fail "${prefix}_SIGNERS contains a duplicate"
+        vesting_seen["${signer}"]=1
+        signer_count=$((signer_count + 1))
+      done
+      (( signer_count >= threshold )) || fail "${prefix}_SIGNERS requires at least ${threshold} distinct addresses"
+    done
+    founder="$(get_env_val NUSA_FOUNDER_ADDRESS)"
+    [[ "${founder}" =~ ^nusa1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{38}$ ]] || fail "NUSA_FOUNDER_ADDRESS must be the agreed canonical address"
   elif [[ -z "${validators}" ]]; then
     warn "VALIDATORS is empty — local development only; BFT and quorum state-sync are disabled."
   fi

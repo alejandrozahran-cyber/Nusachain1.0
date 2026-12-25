@@ -190,10 +190,24 @@ jobs:
       # (ambient-tx atomicity, snapshot restore, governance escrow,
       # batch-11 supply counters + snapshot MAC; latency benchmark
       # excluded) sequentially against the same scratch database.
-      - name: Boot / restart persistence test
+      # Pinned official Linux AMD64 release. SHA-512 is recorded in the
+      # official Caddy 2.11.9 Alpine image build recipe. Loopback only;
+      # no public DNS, TLS issuance, real credentials, or deployment.
+      - name: Fetch verified Caddy binary for isolated proxy test
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/caddy_2.11.9_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz \
+            -o "$archive"
+          echo "0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75  $archive" | sha512sum --check
+          mkdir -p "$RUNNER_TEMP/caddy-proxy-test"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/caddy-proxy-test" --no-same-owner caddy
+          "$RUNNER_TEMP/caddy-proxy-test/caddy" version
+      - name: Boot / restart persistence and live RPC scope test
         env:
           DATABASE_URL: postgres://nusa:nusa-ci-scratch@127.0.0.1:5432/nusa_boot_test
-        run: python3 scripts/boot_test_postgres.py --pg-integration-tests
+        run: python3 scripts/boot_test_postgres.py --pg-integration-tests --caddy-bin "$RUNNER_TEMP/caddy-proxy-test/caddy"
 
   lint-vuln-nonblocking:
     # Preserve the existing check name/id for branch protection.

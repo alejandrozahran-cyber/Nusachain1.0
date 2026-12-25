@@ -7,15 +7,25 @@ from unittest.mock import patch
 
 from scripts import verify_testnet_mesh as mesh
 
-VALIDATORS = [f"nusa1test{i}" for i in range(10)]
-ENTRIES = [{"validator": v, "url": f"http://127.0.0.1:{19000+i}"} for i, v in enumerate(VALIDATORS)]
+def fixture_address(i):
+    prefix = [ord(c) >> 5 for c in "nusa"] + [0] + [ord(c) & 31 for c in "nusa"]
+    payload = [i] * 32
+    checksum = mesh.bech32_polymod(prefix + payload + [0] * 6) ^ 1
+    values = payload + [(checksum >> (5 * (5 - j))) & 31 for j in range(6)]
+    return "nusa1" + "".join(mesh.BECH32_ALPHABET[v] for v in values)
+
+
+VALIDATORS = [fixture_address(i) for i in range(10)]
+CONFIG = "0x" + "11" * 32
+GENESIS = "0x" + "22" * 32
+ENTRIES = [{"validator": v, "url": f"http://127.0.0.1:{19000+i}", "api_key_env": f"PROBE_KEY_{i}"} for i, v in enumerate(VALIDATORS)]
 
 
 def observations(i=0, height=100):
     chain = {"jsonrpc": "2.0", "id": 1, "result": hex(mesh.TESTNET_CHAIN_ID)}
     status = {"validator": VALIDATORS[i], "is_validator": True, "height": height,
               "tip_hash": f"block-{height}", "tip_error": None, "module_state_hash": f"root-{height}",
-              "config_hash": "config", "genesis_hash": "genesis", "node_id": f"node-{i}",
+              "config_hash": CONFIG, "genesis_hash": GENESIS, "node_id": f"node-{i}", "epoch_error": None,
               "active_validators": VALIDATORS, "peers_connected": 9}
     roots = {"height": height, "tip_hash": status["tip_hash"], "merkle_root": status["module_state_hash"],
              "merkle_root_committed": True, "stored_module_state_hash": status["module_state_hash"],
@@ -30,6 +40,13 @@ def samples(height=100):
 class MeshTest(unittest.TestCase):
     def test_manifest_requires_ten_unique_secure_origins(self):
         self.assertEqual(len(mesh.load_manifest(ENTRIES)), 10)
+        bad_address = copy.deepcopy(ENTRIES)
+        bad_address[0]["validator"] = VALIDATORS[0][:-1] + ("q" if VALIDATORS[0][-1] != "q" else "p")
+        duplicate_key = copy.deepcopy(ENTRIES)
+        duplicate_key[1]["api_key_env"] = duplicate_key[0]["api_key_env"]
+        for invalid in (bad_address, duplicate_key):
+            with self.assertRaises(mesh.ProbeError):
+                mesh.load_manifest(invalid)
         for invalid in (ENTRIES[:-1], ENTRIES[:-1] + [ENTRIES[0]],
                         ENTRIES[:-1] + [{"validator": VALIDATORS[-1], "url": ENTRIES[0]["url"]}],
                         ENTRIES[:-1] + [{"validator": VALIDATORS[-1], "url": "http://remote.example"}],
@@ -103,8 +120,53 @@ class MeshTest(unittest.TestCase):
         def advance(_interval):
             height[0] = next(heights)
         with patch.object(mesh, "sample", side_effect=fake_sample), patch.object(mesh.time, "sleep", side_effect=advance):
-            result = mesh.run(entries, 3, 20, 1, 1)
+            result = mesh.run(entries, 3, 20, 1, 1, CONFIG, GENESIS)
         self.assertEqual([v["height"] for v in result], [100, 101, 102])
+
+    def test_wrong_expected_identity_and_node_regression(self):
+        entries = mesh.load_manifest(ENTRIES)
+        by_validator = {v: i for i, v in enumerate(VALIDATORS)}
+        def fake_sample(entry, _timeout):
+            return mesh.extract_sample(entry, *observations(by_validator[entry["validator"]]))
+        with patch.object(mesh, "sample", side_effect=fake_sample):
+            with self.assertRaisesRegex(mesh.ProbeError, "supplied testnet identity"):
+                mesh.run(entries, 3, 20, 1, 1, "0x" + "33" * 32, GENESIS)
+        first = True
+        def advancing_sample(entry, _timeout):
+            index = by_validator[entry["validator"]]
+            height = 100 if first or index != 0 else 99
+            return mesh.extract_sample(entry, *observations(index, height))
+        def advance(_seconds):
+            nonlocal first
+            first = False
+        with patch.object(mesh, "sample", side_effect=advancing_sample), patch.object(mesh.time, "sleep", side_effect=advance):
+            with self.assertRaisesRegex(mesh.ProbeError, "tip regressed"):
+                mesh.run(entries, 3, 20, 1, 1, CONFIG, GENESIS)
+
+    def test_epoch_error_and_duplicate_credentials(self):
+        chain, before, roots, after = observations()
+        after["epoch_error"] = "not committed"
+        with self.assertRaisesRegex(mesh.ProbeError, "epoch error"):
+            mesh.extract_sample(ENTRIES[0], chain, before, roots, after)
+        entries = mesh.load_manifest(ENTRIES)
+        with patch.dict(mesh.os.environ, {e["api_key_env"]: "same-synthetic-key" for e in entries}):
+            with self.assertRaisesRegex(mesh.ProbeError, "distinct"):
+                mesh.validate_credentials(entries)
+
+    def test_partial_retry_cannot_hide_conflict(self):
+        entries = mesh.load_manifest(ENTRIES)
+        by_validator = {v: i for i, v in enumerate(VALIDATORS)}
+        def fake_sample(entry, _timeout):
+            index = by_validator[entry["validator"]]
+            if index == 2:
+                raise mesh.RetrySample("tip moved")
+            sample = mesh.extract_sample(entry, *observations(index))
+            if index == 1:
+                sample["root"] = "conflicting-root"
+            return sample
+        with patch.object(mesh, "sample", side_effect=fake_sample):
+            with self.assertRaisesRegex(mesh.ProbeError, "conflicting finalized"):
+                mesh.run(entries, 3, 20, 1, 1, CONFIG, GENESIS)
 
     def test_live_loopback_http_read_only_probe(self):
         requests = []
@@ -130,7 +192,10 @@ class MeshTest(unittest.TestCase):
         thread.start()
         try:
             entry = {"validator": VALIDATORS[0], "url": f"http://127.0.0.1:{server.server_port}", "api_key_env": None}
-            self.assertEqual(mesh.sample(entry, 2)["root"], "root-100")
+            # Explicitly ignore inherited proxy settings; the validator
+            # origin must be contacted directly even if a proxy is configured.
+            with patch.dict(mesh.os.environ, {"http_proxy": "http://127.0.0.1:1", "no_proxy": ""}):
+                self.assertEqual(mesh.sample(entry, 2)["root"], "root-100")
             self.assertEqual(requests, [("POST", "/", "eth_chainId"), ("GET", "/p2p/status"),
                                        ("GET", "/module/state-hash"), ("GET", "/p2p/status")])
         finally:

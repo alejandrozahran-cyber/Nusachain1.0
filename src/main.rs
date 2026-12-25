@@ -27,6 +27,15 @@ async fn async_main() {
     // ✅ LOAD .env PERTAMA
     dotenv().ok();
 
+    // An explicit network must not silently use the other network's ID.
+    if let Err(e) = core::nusa_tx::validate_network_chain_id(
+        std::env::var("NUSA_NETWORK").ok().as_deref(),
+        std::env::var("NUSA_CHAIN_ID").ok().as_deref(),
+    ) {
+        eprintln!("❌ Network config refused: {e}");
+        std::process::exit(1);
+    }
+
     // Production cannot fall back to the local single-node producer.
     // Check before opening state or applying any genesis allocations.
     let consensus_config = ConsensusConfig::from_env();

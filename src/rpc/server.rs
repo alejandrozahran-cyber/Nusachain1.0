@@ -3171,12 +3171,28 @@ impl RpcServer {
         // POST / for JSON-RPC
         let rpc = warp::post()
             .and(warp::path::end())
+            .and(warp::header::optional::<String>("x-api-key"))
             .and(warp::body::json())
-            .and_then(move |req: JsonRpcRequest| {
+            .and_then(move |key: Option<String>, req: JsonRpcRequest| {
                 let state = state.clone();
                 let this = rpc_self.clone();
                 async move {
-                    let response = this.handle_request(req, state).await;
+                    let response = if this.api_keys.is_configured()
+                        && !this.api_keys.accepts_internal(key.as_deref())
+                        && !public_json_rpc_method_allowed(&req.method)
+                    {
+                        JsonRpcResponse {
+                            jsonrpc: "2.0".to_string(),
+                            id: req.id,
+                            result: serde_json::Value::Null,
+                            error: Some(rpc_error(
+                                -32601,
+                                "Method not available on public RPC".to_string(),
+                            )),
+                        }
+                    } else {
+                        this.handle_request(req, state).await
+                    };
                     // Konversi JsonRpcResponse ke warp::reply::json()
                     Ok::<_, warp::Rejection>(warp::reply::json(&response))
                 }
@@ -7276,6 +7292,45 @@ pub(crate) fn should_persist_module_states(
     false
 }
 
+/// Caddy forwards the single JSON-RPC root path, so the node must enforce
+/// method scope after typed deserialization (batch arrays are not supported).
+/// Default deny for future methods; dev faucet and trusted unsigned submission
+/// must never be reachable with a public-proxy credential.
+fn public_json_rpc_method_allowed(method: &str) -> bool {
+    matches!(
+        method,
+        "nusa_getBalance"
+            | "nusa_getSequence"
+            | "nusa_getMempoolSize"
+            | "nusa_sendRawTx"
+            | "nusa_getTx"
+            | "nusa_getBlock"
+            | "nusa_getLatestBlock"
+            | "eth_chainId"
+            | "net_version"
+            | "web3_clientVersion"
+            | "net_listening"
+            | "eth_syncing"
+            | "eth_accounts"
+            | "eth_blockNumber"
+            | "eth_gasPrice"
+            | "eth_maxPriorityFeePerGas"
+            | "eth_getBalance"
+            | "eth_getTransactionCount"
+            | "eth_estimateGas"
+            | "eth_sendRawTransaction"
+            | "eth_getTransactionByHash"
+            | "eth_getTransactionReceipt"
+            | "eth_getBlockByNumber"
+            | "eth_getBlockByHash"
+            | "eth_getCode"
+            | "eth_getStorageAt"
+            | "eth_call"
+            | "eth_getLogs"
+            | "eth_createAccessList"
+    )
+}
+
 /// JSON-RPC queries and transaction admission need a coherent committed
 /// view. The faucet already takes the non-reentrant mutation guard;
 /// stateless metadata and mempool count need no chain-state reads.
@@ -8946,6 +9001,29 @@ mod wave1_surface_tests {
         let dup = RpcApiKeys::from_parts(Some("same"), None, Some("same"));
         assert!(dup.public.is_none());
         assert!(dup.accepts_internal(Some("same")));
+    }
+
+    #[test]
+    fn public_json_rpc_scope_is_explicit() {
+        for method in [
+            "nusa_getBalance",
+            "nusa_sendRawTx",
+            "eth_chainId",
+            "eth_sendRawTransaction",
+            "eth_getTransactionReceipt",
+            "eth_createAccessList",
+        ] {
+            assert!(public_json_rpc_method_allowed(method), "{method}");
+        }
+        for method in [
+            "nusa_faucet",
+            "nusa_sendTx",
+            "admin_setConfig",
+            "eth_sendTransaction",
+            "eth_futureMethod",
+        ] {
+            assert!(!public_json_rpc_method_allowed(method), "{method}");
+        }
     }
 
     /// Route-shape test of the gate filter exactly as wired into the
