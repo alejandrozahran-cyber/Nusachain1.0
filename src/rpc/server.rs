@@ -6469,6 +6469,10 @@ impl RpcServer {
                                                     "module op contains NUL (\\u0000) character".to_string(),
                                                 ));
                                             }
+                                            // Check replay state and admit against a finalized state,
+                                            // not a speculative ambient execution. Drop before waiting
+                                            // for a receipt, which requires block execution.
+                                            let admission_guard = local_mutation_guard().await;
                                             match auth_state.auth_nonce_claimed(&verified.address, verified.nonce).await {
                                                 Ok(true) => {
                                                     return Ok(json_err(401, "replayed nonce: module op already executed".to_string()));
@@ -6525,6 +6529,7 @@ impl RpcServer {
                                                     return Ok(json_err(500, format!("failed to persist pending module op: {}", msg)));
                                                 }
                                             }
+                                            drop(admission_guard);
                                             let wait = std::time::Duration::from_secs(server.module_wait_secs);
                                             match server.module_mempool.wait_receipt(&op_id, wait).await {
                                                 Some(receipt) => {
@@ -6552,10 +6557,14 @@ impl RpcServer {
                                                 }
                                             }
                                         }
-                                        // Excluded paths (wasm/zkvm)
-                                        // and mining mode: phase 3 local
-                                        // execution, nonce claimed here.
-                                        match auth_state.claim_auth_nonce(&verified.address, verified.nonce).await {
+                                        // Local-only execution: claim in the separate local replay
+                                        // namespace. Short guard prevents joining speculative state.
+                                        let _nonce_guard = if local_mutation {
+                                            None
+                                        } else {
+                                            Some(local_mutation_guard().await)
+                                        };
+                                        match auth_state.claim_local_auth_nonce(&verified.address, verified.nonce).await {
                                             Ok(true) => {}
                                             Ok(false) => {
                                                 return Ok(json_err(401, "replayed nonce".to_string()));
@@ -6767,7 +6776,7 @@ impl RpcServer {
             // Canonical committed bytes, hex: exactly what the
             // leaf hashes (account: "balance|nonce|sequence",
             // module/governance/validators: canonical JSON,
-            // scheme: "merkle-v1|chain_id=..|genesis=..").
+            // scheme includes the nonce-aware Merkle version and chain/genesis).
             "value_hex": format!("0x{}", hex::encode(&value)),
             "value_utf8": String::from_utf8(value).ok(),
             "root": root,

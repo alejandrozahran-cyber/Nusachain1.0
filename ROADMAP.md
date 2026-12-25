@@ -47,6 +47,8 @@ external audit and independent validators.
 
 ## Known technical gaps
 
+Pre-testnet replay-state cutover and test status: [hardening 02](docs/pre-testnet-hardening-02.md).
+
 - External reads can observe uncommitted speculative state while
   an ambient block transaction is open (batch 80 finding); read
   isolation is not fixed yet.

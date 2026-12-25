@@ -2529,6 +2529,7 @@ impl P2pNode {
             );
             return;
         }
+        let admission_guard = execution_guard().await;
         match self.state.auth_nonce_claimed(&op.signer, op.nonce).await {
             Ok(false) => {}
             Ok(true) => return, // already finalized in the log
@@ -2538,7 +2539,9 @@ impl P2pNode {
             }
         }
         let mempool = self.module_mempool();
-        if matches!(mempool.admit(op.clone()).await, AdmitOutcome::New) {
+        let admitted = mempool.admit(op.clone()).await;
+        drop(admission_guard);
+        if matches!(admitted, AdmitOutcome::New) {
             self.broadcast(&P2pMessage::ModuleOp { op }).await;
         }
     }
