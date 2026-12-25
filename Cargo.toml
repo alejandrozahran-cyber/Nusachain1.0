@@ -19,10 +19,11 @@ dotenvy = "0.15"
 bigdecimal = "0.4"
 num-traits = "0.2"
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "bigdecimal", "json", "derive"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "=3.0.0"
 bech32 = "0.9"
 blake3 = "1"
-rand_core = "0.6"
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # Avoid the affected AVX2 verification backend; portable PQClean preserves the legacy wire format.
 pqcrypto-dilithium = { version = "0.5", default-features = false, features = ["std"] }
@@ -47,7 +48,7 @@ nusa-vm = { path = "l2-vm" }
 # Wallet compatibility (additive): keccak256 + secp256k1 ecrecover
 # for MetaMask-style signatures (tx v3, eth_* RPC adapter).
 sha3 = "0.10"
-k256 = { version = "0.13", features = ["ecdsa"] }
+k256 = { version = "=0.14.0", features = ["ecdsa"] }
 # Real AES-256-GCM for src/crypto/aes.rs (was XOR demo); scrypt KDF
 # mirrors kms/keyfile.go + wallet-app keyfile params (N=65536,r=8,p=1).
 aes-gcm = "0.10"

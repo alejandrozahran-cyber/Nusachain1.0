@@ -294,11 +294,11 @@ impl NusaTxV1 {
         }
         let recovery_id = k256::ecdsa::RecoveryId::from_byte(signature[64])
             .ok_or_else(|| "Invalid secp256k1 recovery id".to_string())?;
-        let sig = k256::ecdsa::Signature::from_bytes((&signature[..64]).into())
+        let sig = k256::ecdsa::Signature::from_slice(&signature[..64])
             .map_err(|_| "Invalid secp256k1 signature".to_string())?;
         let vk = k256::ecdsa::VerifyingKey::recover_from_prehash(signing_hash, &sig, recovery_id)
             .map_err(|_| "secp256k1 recovery failed".to_string())?;
-        let point = vk.to_encoded_point(false);
+        let point = vk.to_sec1_point(false);
         let pubkey = point.as_bytes();
         if pubkey.len() != 65 || pubkey[0] != 0x04 {
             return Err("secp256k1 recovery: unexpected public key".to_string());
@@ -1284,7 +1284,7 @@ mod wallet_v3_tests {
     fn signed_v3(tx_type: u8, chain_id: u32, sequence: u64) -> NusaTxV1 {
         let mut key = [0u8; 32];
         key[31] = 1;
-        let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
+        let signing_key = k256::ecdsa::SigningKey::from_slice(&key).unwrap();
         let mut tx = NusaTxV1 {
             version: VERSION_SECP256K1,
             from: String::new(),

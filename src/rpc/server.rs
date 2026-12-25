@@ -7926,7 +7926,7 @@ mod eth_wallet_tests {
     fn signed_raw(tx_type: u8, sequence: u64, amount_native: u128) -> (NusaTxV1, String) {
         let mut key = [0u8; 32];
         key[31] = 1;
-        let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
+        let signing_key = k256::ecdsa::SigningKey::from_slice(&key).unwrap();
         let mut tx = NusaTxV1 {
             version: VERSION_SECP256K1,
             from: String::new(),

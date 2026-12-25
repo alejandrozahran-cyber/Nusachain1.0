@@ -33,10 +33,11 @@ use pqcrypto_sphincsplus::sphincssha2192ssimple;
 use pqcrypto_sphincsplus::sphincssha2256fsimple;
 use pqcrypto_sphincsplus::sphincssha2256ssimple;
 use pqcrypto_traits::sign::{DetachedSignature, PublicKey, SecretKey};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::ptr;
+use zeroize::Zeroizing;
 
 /// Return codes, mirrored in `include/nusa_pq.h`.
 pub const NUSA_PQ_OK: i32 = 0;
@@ -123,7 +124,11 @@ fn nusa_ed25519_keypair_inner(
         return PqError::NullPtr as i32;
     }
     let mut rng = OsRng;
-    let signing_key = SigningKey::generate(&mut rng);
+    let mut seed = Zeroizing::new([0u8; 32]);
+    if rng.try_fill_bytes(&mut *seed).is_err() {
+        return PqError::InternalError as i32;
+    }
+    let signing_key = SigningKey::from_bytes(&seed);
     let verifying_key = signing_key.verifying_key();
     let pk_bytes = verifying_key.to_bytes();
     let sk_bytes = signing_key.to_bytes();

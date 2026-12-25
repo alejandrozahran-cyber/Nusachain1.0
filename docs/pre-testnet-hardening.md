@@ -137,3 +137,17 @@ This is mitigation, **not** removal of the vulnerable package: cargo-audit
 still flags it. Keep the audit blocking, do not declare the finding closed,
 and review a maintained compatible implementation or a coordinated
 algorithm migration before enabling real-value PQ traffic.
+
+## H-01 candidate: classical signature dependency migration
+
+Candidate upgrades pin ed25519-dalek 3.0.0 and k256 0.14.0, retaining
+existing wire encodings, deterministic prehash signing, recovery IDs,
+and addresses. OS entropy is read through the existing getrandom-enabled
+rand_core 0.6 interface into zeroized seed buffers; FFI reports an internal
+error on entropy failure. The consensus handshake binds the verifier version
+pair. The temporary crypto lock resolver runs only for this repository's
+hardening PR #2 with read-only credentials, produces a lockfile and hash,
+and checks patched curve25519-dalek, crypto-bigint and ECDSA versions.
+The lockfile must be reviewed, committed, the temporary resolver removed,
+and the ordinary locked tests and blocking audits passed before merge.
+This is a candidate, not a claim of verified behavior or security.

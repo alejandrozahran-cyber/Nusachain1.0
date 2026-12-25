@@ -4,7 +4,8 @@ use nusa_chain::core::nusa_tx::NUSA_CHAIN_ID;
 use nusa_chain::core::{sign_nusa_tx, NusaTxV1};
 use pqcrypto_dilithium::dilithium2;
 use pqcrypto_traits::sign::{PublicKey as PqPublicKey, SecretKey as PqSecretKey};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
 
 fn parse_env_u128(key: &str, default: u128) -> u128 {
     std::env::var(key)
@@ -69,7 +70,10 @@ fn main() {
         arr.copy_from_slice(&bytes);
         SigningKey::from_bytes(&arr)
     } else {
-        SigningKey::generate(&mut rng)
+        let mut seed = Zeroizing::new([0u8; 32]);
+        rng.try_fill_bytes(&mut *seed)
+            .expect("secure OS entropy unavailable");
+        SigningKey::from_bytes(&seed)
     };
 
     let pubkey = signing_key.verifying_key().to_bytes();

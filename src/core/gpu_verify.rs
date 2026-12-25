@@ -88,13 +88,11 @@ mod tests {
     use super::*;
     use crate::core::sign_nusa_tx;
     use ed25519_dalek::{Signer, SigningKey};
-    use rand_core::OsRng;
 
     #[test]
     fn batch_verify_accepts_valid_rejects_tampered_and_malformed() {
         let verifier = ParallelSignatureVerifier::new();
-        let mut rng = OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let signing_key = SigningKey::from_bytes(&[0x42; 32]);
         let message = b"test message";
         let signature = signing_key.sign(message).to_bytes();
         let pubkey = signing_key.verifying_key().to_bytes();

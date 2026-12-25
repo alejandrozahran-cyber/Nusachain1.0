@@ -760,6 +760,9 @@ impl ConsensusConfig {
         // must not mix with the portable backend in a consensus network.
         // This changes the handshake fingerprint, not the signature wire format.
         material.push_str("pq_dilithium_verifier=pqclean-portable-v1\n");
+        // Patched signature implementations must validate the same wire formats.
+        // Mixed old/new verifier versions must not silently share a network.
+        material.push_str("classical_signature_runtime=ed25519-dalek-3.0.0-k256-0.14.0-v1\n");
         material.push_str(&format!(
             "experimental_zk={}\n",
             crate::rpc::privacy::resolve_experimental_zk(
