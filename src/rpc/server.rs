@@ -888,8 +888,8 @@ impl RpcServer {
         let height = u64::try_from(block.height)
             .map_err(|_| format!("block height {} out of range", block.height))?;
         let rows = state.txs_at_height(height).await?;
-        let expected = usize::try_from(block.tx_count)
-            .map_err(|_| "negative block transaction count")?;
+        let expected =
+            usize::try_from(block.tx_count).map_err(|_| "negative block transaction count")?;
         if rows.len() != expected {
             return Err("block transaction rows unavailable or inconsistent".to_string());
         }
@@ -907,8 +907,10 @@ impl RpcServer {
             {
                 return Err("block payload and header mismatch".to_string());
             }
-            let mut by_hash: std::collections::BTreeMap<_, _> =
-                rows.into_iter().map(|row| (row.hash.clone(), row)).collect();
+            let mut by_hash: std::collections::BTreeMap<_, _> = rows
+                .into_iter()
+                .map(|row| (row.hash.clone(), row))
+                .collect();
             for raw in payload.txs {
                 let tx = NusaTxV1::decode_raw(&Self::parse_hex_bytes(&raw)?)?;
                 let row = by_hash
@@ -1194,8 +1196,7 @@ impl RpcServer {
                             Ok(details) => details,
                             Err(e) => return err(-32603, e),
                         };
-                        let Some(entry) =
-                            entries.into_iter().find(|entry| entry.row.hash == hash)
+                        let Some(entry) = entries.into_iter().find(|entry| entry.row.hash == hash)
                         else {
                             return err(
                                 -32603,
@@ -8609,9 +8610,7 @@ mod eth_wallet_tests {
             Vec::new(),
             MAINNET_CHAIN_ID,
         );
-        state
-            .create_account(deploy.from.clone(), 10_000_000)
-            .await;
+        state.create_account(deploy.from.clone(), 10_000_000).await;
         state.create_account(native.from.clone(), 10_000).await;
         let txs = vec![deploy.clone(), native.clone(), call.clone()];
         let executor = TransactionExecutor::new(state.clone());
@@ -8660,7 +8659,13 @@ mod eth_wallet_tests {
             .unwrap()
             .unwrap()
             .gas_used as u128;
-        let block = rpc(&server, &state, "eth_getBlockByNumber", json!(["0x1", false])).await;
+        let block = rpc(
+            &server,
+            &state,
+            "eth_getBlockByNumber",
+            json!(["0x1", false]),
+        )
+        .await;
         assert!(block.error.is_none(), "{:?}", block.error);
         assert_eq!(
             block.result["transactions"],
@@ -8709,7 +8714,13 @@ mod eth_wallet_tests {
             )
             .await
             .unwrap();
-        let block = rpc(&server, &state, "eth_getBlockByNumber", json!(["0x1", false])).await;
+        let block = rpc(
+            &server,
+            &state,
+            "eth_getBlockByNumber",
+            json!(["0x1", false]),
+        )
+        .await;
         assert!(block.error.is_none(), "{:?}", block.error);
         assert!(block.result["gasUsed"].is_null());
         let reverted = rpc(

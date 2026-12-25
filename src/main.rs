@@ -183,7 +183,9 @@ async fn async_main() {
     // UBI Pool account (starts at 0, funded by 2% of BFT block reward + 30% tx fees).
     println!("✅ Sustainable UBI Pool initialized or verified");
     println!("   🌱 Funding: 2% of BFT block rewards + 30% of transaction fees");
-    println!("   👤 Distribution: operator-verified eligibility, dynamic daily amount; not guaranteed");
+    println!(
+        "   👤 Distribution: operator-verified eligibility, dynamic daily amount; not guaranteed"
+    );
 
     let mempool = Arc::new(Mempool::new(10_000));
     println!("✅ Mempool initialized (max: 10,000 txs, 64 MiB admission budget)");

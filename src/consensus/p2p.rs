@@ -2875,11 +2875,11 @@ impl P2pNode {
         // transaction. Future sequences remain queueable; stale and
         // individually unfunded transactions are rejected. This is local
         // admission only, not the validity rule for received blocks.
-        let admission =
-            match tokio::time::timeout(Duration::from_secs(5), execution_guard()).await {
-                Ok(guard) => guard,
-                Err(_) => return,
-            };
+        let admission = match tokio::time::timeout(Duration::from_secs(5), execution_guard()).await
+        {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
         let (balance, sequence) = match tokio::time::timeout(
             Duration::from_secs(5),
             self.state.try_get_balance_and_sequence(&tx.from),
@@ -2890,7 +2890,10 @@ impl P2pNode {
             _ => return,
         };
         if tx.sequence < sequence
-            || tx.amount.checked_add(tx.fee).is_none_or(|cost| cost > balance)
+            || tx
+                .amount
+                .checked_add(tx.fee)
+                .is_none_or(|cost| cost > balance)
         {
             return;
         }
@@ -6025,10 +6028,7 @@ mod wave2_p0_regression_tests {
             .push(crate::core::state::ExportedValidatorEpoch {
                 epoch: 1,
                 validators: vals.clone(),
-                weights: vals
-                    .iter()
-                    .map(|v| (v.clone(), "1".to_string()))
-                    .collect(),
+                weights: vals.iter().map(|v| (v.clone(), "1".to_string())).collect(),
                 suspended: Vec::new(),
                 effective_height: 100,
             });
