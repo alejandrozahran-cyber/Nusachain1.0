@@ -12515,11 +12515,14 @@ mod phase5_state_tests {
             state.load_module_state("token").await.unwrap(),
             Some(serde_json::json!({"v": 1}))
         );
-        // Nonce claim rolled back: claimable again.
-        assert!(state.claim_auth_nonce("nusa1alice", 7).await.unwrap());
+        // The rollback restores both the nonce and root. A new claim
+        // is now a consensus state mutation and must change the root.
+        assert!(!state.auth_nonce_claimed("nusa1alice", 7).await.unwrap());
         assert_eq!(state.latest_block().await.unwrap().height, 0);
         assert!(state.list_validator_stakes().await.unwrap().is_empty());
         assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
+        assert!(state.claim_auth_nonce("nusa1alice", 7).await.unwrap());
+        assert_ne!(state.module_state_hash().await.unwrap(), hash_before);
     }
 
     #[tokio::test]
@@ -12769,15 +12772,16 @@ mod phase5_state_tests {
             state.load_module_state("token").await.unwrap(),
             Some(serde_json::json!({"v": 1}))
         );
-        assert!(state.claim_auth_nonce("nusa1alice", 7).await.unwrap());
+        assert!(!state.auth_nonce_claimed("nusa1alice", 7).await.unwrap());
         assert_eq!(state.latest_block().await.unwrap().height, 0);
         assert!(state.list_validator_stakes().await.unwrap().is_empty());
         assert_eq!(state.load_pending_ops().await.unwrap().len(), 1);
         state.delete_pending_ops(&[o.id()]).await.unwrap();
         assert!(state.load_pending_ops().await.unwrap().is_empty());
         assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
-        // Commit: writes persist. (Nonce 7 was claimed above, after
-        // rollback, so it is part of committed state now.)
+        // Commit: writes persist, including the re-claimed consensus nonce.
+        assert!(state.claim_auth_nonce("nusa1alice", 7).await.unwrap());
+        assert_ne!(state.module_state_hash().await.unwrap(), hash_before);
         state.begin_ambient_tx().await.unwrap();
         state.set_balance("nusa1alice", 900).await;
         state
