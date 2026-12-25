@@ -1313,7 +1313,7 @@ pub fn require_pq() -> bool {
 }
 
 #[cfg(test)]
-mod wallet_v3_tests {
+pub(crate) mod wallet_v3_tests {
     use super::*;
 
     #[test]
@@ -1329,7 +1329,7 @@ mod wallet_v3_tests {
         signed_v3_with_gas(tx_type, chain_id, sequence, ETH_TRANSFER_GAS)
     }
 
-    fn signed_v3_with_gas(
+    pub(crate) fn signed_v3_with_gas(
         tx_type: u8,
         chain_id: u32,
         sequence: u64,
@@ -1412,10 +1412,12 @@ mod wallet_v3_tests {
             .iter()
             .map(|tx| format!("0x{}", hex::encode(tx.encode_signed())))
             .collect();
-        assert!(crate::consensus::p2p::P2pNode::validate_block_signatures(&raw[..3], &[])
-            .is_ok());
-        let err = crate::consensus::p2p::P2pNode::validate_block_signatures(&raw, &[])
-            .unwrap_err();
+        let verified = NusaTxV1::decode_and_verify_batch(&raw).unwrap();
+        assert_eq!(
+            validate_evm_block_gas(&verified[..3]),
+            Ok(MAX_EVM_BLOCK_GAS_LIMIT)
+        );
+        let err = validate_evm_block_gas(&verified).unwrap_err();
         assert!(err.contains("EVM block gas reservation"));
 
         let mut invalid = txs[0].clone();
@@ -1431,10 +1433,17 @@ mod wallet_v3_tests {
             signed_v3_with_gas(0, chain_id, 0, 20_000_000),
             signed_v3_with_gas(2, chain_id, 1, 20_000_000),
         ];
-        state.create_account(txs[0].from.clone(), 2_000_000_000_000).await;
+        state
+            .create_account(txs[0].from.clone(), 2_000_000_000_000)
+            .await;
         let before = state.module_state_hash().await.unwrap();
         let err = crate::core::module_log::execute_block_effects(
-            &state, None, &txs, &[], 1, 1_700_000_001,
+            &state,
+            None,
+            &txs,
+            &[],
+            1,
+            1_700_000_001,
         )
         .await
         .err()
@@ -1442,34 +1451,6 @@ mod wallet_v3_tests {
         assert!(err.contains("EVM block gas reservation"));
         assert_eq!(state.module_state_hash().await.unwrap(), before);
         assert_eq!(state.get_sequence(&txs[0].from).await, Some(0));
-    }
-
-    #[tokio::test]
-    async fn dev_producer_leaves_over_budget_transaction_queued() {
-        use std::sync::Arc;
-        let state = Arc::new(crate::core::WorldState::new_in_memory());
-        let pool = Arc::new(crate::core::Mempool::new(10));
-        let chain_id = active_chain_id();
-        let first = signed_v3_with_gas(0, chain_id, 0, 20_000_000);
-        let second = signed_v3_with_gas(2, chain_id, 1, 20_000_000);
-        state.create_account(first.from.clone(), 2_000_000_000_000).await;
-        let validator = NusaTxV1::address_from_pubkey(
-            &SigningKey::from_bytes(&[8u8; 32]).verifying_key().to_bytes(),
-        );
-        pool.add_transaction(first).await.unwrap();
-        pool.add_transaction(second.clone()).await.unwrap();
-        let producer = crate::consensus::BlockProducer::new(
-            pool.clone(),
-            state.clone(),
-            validator,
-            12_000,
-            true,
-        );
-        assert!(producer.produce_once().await);
-        assert_eq!(state.latest_block().await.unwrap().height, 1);
-        let pending = pool.peek_transactions(10).await;
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].hash, second.hash);
     }
 
     #[test]

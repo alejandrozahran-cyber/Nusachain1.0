@@ -5921,6 +5921,52 @@ mod wave2_p0_regression_tests {
     }
 
     #[test]
+    fn signed_evm_proposal_enforces_aggregate_gas() {
+        use crate::core::nusa_tx::wallet_v3_tests::signed_v3_with_gas;
+        let chain_id = crate::core::nusa_tx::active_chain_id();
+        let first = signed_v3_with_gas(0, chain_id, 0, 20_000_000);
+        let second = signed_v3_with_gas(2, chain_id, 1, 10_000_000);
+        let third = signed_v3_with_gas(0, chain_id, 2, 21_000);
+        let raw: Vec<String> = [first, second, third]
+            .iter()
+            .map(|tx| format!("0x{}", hex::encode(tx.encode_signed())))
+            .collect();
+        assert!(P2pNode::validate_block_signatures(&raw[..2], &[]).is_ok());
+        let err = P2pNode::validate_block_signatures(&raw, &[]).unwrap_err();
+        assert!(err.contains("EVM block gas reservation"));
+    }
+
+    #[tokio::test]
+    async fn dev_producer_leaves_over_budget_transaction_queued() {
+        use crate::core::nusa_tx::wallet_v3_tests::signed_v3_with_gas;
+        let state = Arc::new(WorldState::new_in_memory());
+        let pool = Arc::new(Mempool::new(10));
+        let chain_id = crate::core::nusa_tx::active_chain_id();
+        let first = signed_v3_with_gas(0, chain_id, 0, 20_000_000);
+        let second = signed_v3_with_gas(2, chain_id, 1, 20_000_000);
+        state
+            .create_account(first.from.clone(), 2_000_000_000_000)
+            .await;
+        let validator = val_addr(8);
+        let from = first.from.clone();
+        pool.add_transaction(first).await.unwrap();
+        pool.add_transaction(second.clone()).await.unwrap();
+        let producer = crate::consensus::BlockProducer::new(
+            pool.clone(),
+            state.clone(),
+            validator,
+            12_000,
+            true,
+        );
+        assert!(producer.produce_once().await);
+        assert_eq!(state.latest_block().await.unwrap().height, 1);
+        assert_eq!(state.get_sequence(&from).await, Some(1));
+        let pending = pool.peek_transactions(10).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].hash, second.hash);
+    }
+
+    #[test]
     fn snapshot_chunk_rejects_conflicting_metadata_and_duplicates() {
         let mut assembler = SnapshotAssembler::default();
         let transfer_hash = format!("0x{}", "ab".repeat(32));
