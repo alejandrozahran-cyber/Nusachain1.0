@@ -233,7 +233,8 @@ impl BlockProducer {
         }
         // Peek (do not drain) so a rolled-back apply leaves txs
         // queued for the next attempt.
-        let transactions = self.mempool.peek_transactions(self.batch.max_txs).await;
+        let mut transactions = self.mempool.peek_transactions(self.batch.max_txs).await;
+        transactions.truncate(crate::core::nusa_tx::evm_gas_bounded_prefix_len(&transactions));
         if transactions.is_empty() && module_ops.is_empty() {
             // Nothing to do; the next block stays `block_number`.
             return false;

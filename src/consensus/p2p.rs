@@ -716,6 +716,10 @@ impl ConsensusConfig {
         material.push_str(&format!("max_txs_per_block={}\n", max_txs_per_block()));
         material.push_str(&format!("max_ops_per_block={}\n", max_ops_per_block()));
         material.push_str(&format!("max_block_bytes={}\n", max_block_bytes()));
+        material.push_str(&format!(
+            "evm_declared_block_gas_limit={}\n",
+            crate::core::nusa_tx::MAX_EVM_BLOCK_GAS_LIMIT
+        ));
         material.push_str(&format!("governance_quorum={}\n", governance_quorum));
         material.push_str(&format!(
             "governance_min_voter_balance={}\n",
@@ -3262,7 +3266,9 @@ impl P2pNode {
                 return Err(format!("module op {} invalid: {}", op.id(), e));
             }
         }
-        tx_res
+        let verified_txs = tx_res?;
+        crate::core::nusa_tx::validate_evm_block_gas(&verified_txs)?;
+        Ok(verified_txs)
     }
 
     fn recompute_block_hash_from_txs(proposal: &Proposal, verified_txs: &[NusaTxV1]) -> String {
@@ -3970,6 +3976,9 @@ impl P2pNode {
             let expired_ids: HashSet<String> = expired.iter().map(|op| op.id()).collect();
             module_ops.retain(|op| !expired_ids.contains(&op.id()));
         }
+        // Reserve gas in FIFO order before applying the byte limit.
+        // The remainder is left in the mempool for the next block.
+        txs.truncate(crate::core::nusa_tx::evm_gas_bounded_prefix_len(&txs));
         // Trim txs/ops to stay safely within max_block_bytes.
         let mut raw_txs = Vec::new();
         let mut kept_txs = Vec::new();
@@ -4187,6 +4196,7 @@ impl P2pNode {
         }
         // Decode + verify txs in parallel via rayon, recompute hash.
         let txs = NusaTxV1::decode_and_verify_batch(&payload.txs)?;
+        crate::core::nusa_tx::validate_evm_block_gas(&txs)?;
         let block_proposer = payload
             .block_proposer
             .as_deref()
