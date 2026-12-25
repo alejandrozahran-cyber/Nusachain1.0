@@ -113,6 +113,11 @@ pub const PEER_PEX_ABUSE_PENALTY: i32 = -15;
 pub const MAX_KNOWN_PEERS: usize = 512;
 pub const SNAPSHOT_CHUNK_BYTES: usize = 512 * 1024;
 pub const MAX_SNAPSHOT_CHUNKS: usize = 64;
+pub const MAX_SNAPSHOT_WIRE_BYTES: usize = SNAPSHOT_CHUNK_BYTES * MAX_SNAPSHOT_CHUNKS;
+const MAX_INBOUND_SNAPSHOT_TRANSFERS: usize = 4;
+const MAX_OUTBOUND_SNAPSHOT_TRANSFERS: usize = 2;
+const SNAPSHOT_REQUEST_TTL: Duration = Duration::from_secs(60);
+const MAX_SNAPSHOT_METADATA_BYTES: usize = 128;
 pub const FAST_SYNC_LAG_THRESHOLD: u64 = 50;
 /// Batch 71: canonical block time LOCKED by Founder Zahran
 /// at 12s with the option-A emission retune (5 ZRAX reward,
@@ -1081,18 +1086,44 @@ impl SnapshotAssembler {
                 chunk_index, total_chunks
             ));
         }
-        if data.len() > SNAPSHOT_CHUNK_BYTES {
-            return Err(format!("snapshot chunk {} exceeds limit", data.len()));
+        if data.is_empty()
+            || data.len() > SNAPSHOT_CHUNK_BYTES
+            || (chunk_index + 1 < total_chunks && data.len() != SNAPSHOT_CHUNK_BYTES)
+        {
+            return Err("invalid snapshot chunk length".to_string());
         }
-        if self.total_hash != total_hash || self.height != height || self.block_hash != block_hash {
+        if height == 0
+            || block_hash.is_empty()
+            || block_hash.len() > MAX_SNAPSHOT_METADATA_BYTES
+            || module_state_hash_post.is_empty()
+            || module_state_hash_post.len() > MAX_SNAPSHOT_METADATA_BYTES
+            || total_hash.len() != 66
+            || !total_hash.starts_with("0x")
+        {
+            return Err("invalid snapshot chunk metadata".to_string());
+        }
+        if self.total_chunks == 0 {
             *self = Self {
                 height,
                 block_hash,
                 module_state_hash_post,
                 total_chunks,
-                total_hash: total_hash.clone(),
+                total_hash,
                 chunks: HashMap::new(),
             };
+        } else if self.total_hash != total_hash
+            || self.height != height
+            || self.block_hash != block_hash
+            || self.module_state_hash_post != module_state_hash_post
+            || self.total_chunks != total_chunks
+        {
+            return Err("inconsistent snapshot transfer metadata".to_string());
+        }
+        if let Some(previous) = self.chunks.get(&chunk_index) {
+            if previous != &data {
+                return Err("conflicting duplicate snapshot chunk".to_string());
+            }
+            return Ok(None);
         }
         self.chunks.insert(chunk_index, data);
         if self.chunks.len() < self.total_chunks as usize {
@@ -1116,15 +1147,67 @@ impl SnapshotAssembler {
         }
         let snap: ExportedStateSnapshot = serde_json::from_slice(&combined)
             .map_err(|e| format!("invalid snapshot JSON: {}", e))?;
+        if snap.height != self.height
+            || snap.block_hash != self.block_hash
+            || snap.module_state_hash_post != self.module_state_hash_post
+        {
+            return Err("snapshot envelope does not match chunk metadata".to_string());
+        }
         self.chunks.clear();
         Ok(Some(snap))
+    }
+}
+
+/// Abort wire serialization at the cap, instead of first allocating an
+/// arbitrarily large serialized snapshot and only then checking length.
+#[derive(Default)]
+struct SnapshotWireBuffer(Vec<u8>);
+
+impl std::io::Write for SnapshotWireBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > MAX_SNAPSHOT_WIRE_BYTES.saturating_sub(self.0.len()) {
+            return Err(std::io::Error::other("snapshot exceeds wire size cap"));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PendingSnapshot {
+    requested_at: Instant,
+    assembler: SnapshotAssembler,
+    // The slot is retained by the completed snapshot until import
+    // finishes, not released when the final chunk arrives.
+    slot: OwnedSemaphorePermit,
+}
+
+/// Snapshot frames share a permit until the socket writer drains them.
+/// Normal peer messages do not consume a snapshot export slot.
+struct PeerFrame {
+    line: String,
+    _snapshot_slot: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+impl From<String> for PeerFrame {
+    fn from(line: String) -> Self {
+        Self {
+            line,
+            _snapshot_slot: None,
+        }
     }
 }
 
 pub(crate) fn split_snapshot_chunks(
     snap: &ExportedStateSnapshot,
 ) -> Result<Vec<(u32, u32, String, String)>, String> {
-    let bytes = serde_json::to_vec(snap).map_err(|e| format!("serialize snapshot: {}", e))?;
+    let mut writer = SnapshotWireBuffer::default();
+    serde_json::to_writer(&mut writer, snap)
+        .map_err(|e| format!("serialize snapshot: {}", e))?;
+    let bytes = writer.0;
     let total_hash = format!("0x{}", blake3::hash(&bytes).to_hex());
     let total_chunks = bytes.len().max(1).div_ceil(SNAPSHOT_CHUNK_BYTES) as u32;
     if (total_chunks as usize) > MAX_SNAPSHOT_CHUNKS {
@@ -1152,7 +1235,7 @@ pub struct P2pNode {
     executor: Arc<TransactionExecutor>,
     identity_key: SigningKey,
     /// Connected authenticated peer writers, keyed by a connection id.
-    peers: Mutex<HashMap<u64, mpsc::Sender<String>>>,
+    peers: Mutex<HashMap<u64, mpsc::Sender<PeerFrame>>>,
     peer_info: Mutex<HashMap<u64, String>>,
     next_conn: Mutex<u64>,
     peer_semaphore: Arc<Semaphore>,
@@ -1161,7 +1244,9 @@ pub struct P2pNode {
     dialed_peers: Mutex<HashSet<SocketAddr>>,
     pex_last_request: Mutex<HashMap<u64, Instant>>,
     peer_scores: Mutex<HashMap<IpAddr, i32>>,
-    snapshot_assemblers: Mutex<HashMap<u64, SnapshotAssembler>>,
+    snapshot_assemblers: Mutex<HashMap<u64, PendingSnapshot>>,
+    snapshot_receive_slots: Arc<Semaphore>,
+    snapshot_export_slots: Arc<Semaphore>,
     consensus: Mutex<ConsensusState>,
     /// Serializes block application (finalize vs sync) so heights never race.
     apply_lock: Mutex<()>,
@@ -1210,6 +1295,8 @@ impl P2pNode {
             pex_last_request: Mutex::new(HashMap::new()),
             peer_scores: Mutex::new(HashMap::new()),
             snapshot_assemblers: Mutex::new(HashMap::new()),
+            snapshot_receive_slots: Arc::new(Semaphore::new(MAX_INBOUND_SNAPSHOT_TRANSFERS)),
+            snapshot_export_slots: Arc::new(Semaphore::new(MAX_OUTBOUND_SNAPSHOT_TRANSFERS)),
             consensus: Mutex::new(ConsensusState::default()),
             apply_lock: Mutex::new(()),
             module_mempool: std::sync::Mutex::new(Arc::new(ModuleMempool::new())),
@@ -1900,17 +1987,32 @@ impl P2pNode {
         };
         let peers = self.peers.lock().await;
         for tx in peers.values() {
-            let _ = tx.try_send(line.clone());
+            let _ = tx.try_send(line.clone().into());
         }
     }
 
     async fn send_to(&self, conn: u64, msg: &P2pMessage) {
+        let _ = self.queue_peer_frame(conn, msg, None).await;
+    }
+
+    async fn queue_peer_frame(
+        &self,
+        conn: u64,
+        msg: &P2pMessage,
+        snapshot_slot: Option<Arc<OwnedSemaphorePermit>>,
+    ) -> bool {
         if let Ok(line) = serde_json::to_string(msg) {
             let peers = self.peers.lock().await;
             if let Some(tx) = peers.get(&conn) {
-                let _ = tx.try_send(line);
+                return tx
+                    .try_send(PeerFrame {
+                        line,
+                        _snapshot_slot: snapshot_slot,
+                    })
+                    .is_ok();
             }
         }
+        false
     }
 
     pub async fn persist_wal(&self, wal: &ConsensusWalState) -> Result<(), String> {
@@ -2158,12 +2260,17 @@ impl P2pNode {
             id
         };
         let (read_half, mut write_half) = stream.into_split();
-        let (tx, mut rx) = mpsc::channel::<String>(256);
+        let (tx, mut rx) = mpsc::channel::<PeerFrame>(256);
         let writer = tokio::spawn(async move {
-            while let Some(line) = rx.recv().await {
-                if write_half.write_all(line.as_bytes()).await.is_err()
-                    || write_half.write_all(b"\n").await.is_err()
-                {
+            while let Some(frame) = rx.recv().await {
+                // A stalled socket may not retain queued snapshot
+                // permits (or ordinary peer messages) indefinitely.
+                let written = tokio::time::timeout(P2P_READ_TIMEOUT, async {
+                    write_half.write_all(frame.line.as_bytes()).await?;
+                    write_half.write_all(b"\n").await
+                })
+                .await;
+                if !matches!(written, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -2172,7 +2279,7 @@ impl P2pNode {
         let local_challenge = format!("0x{}", hex::encode(rand::random::<[u8; 32]>()));
         let hello = self.hello_msg(local_challenge.clone()).await;
         if let Ok(line) = serde_json::to_string(&hello) {
-            if tx.send(line).await.is_err() {
+            if tx.send(line.into()).await.is_err() {
                 writer.abort();
                 return;
             }
@@ -2263,7 +2370,7 @@ impl P2pNode {
                                 signature: format!("0x{}", hex::encode(sig.to_bytes())),
                             };
                             if let Ok(line) = serde_json::to_string(&auth_msg) {
-                                let _ = tx.send(line).await;
+                                let _ = tx.send(line.into()).await;
                             }
                             peer_hello = Some(PeerHello {
                                 node_id,
@@ -2471,22 +2578,33 @@ impl P2pNode {
                     }
                 }
                 P2pMessage::GetSnapshot { .. } => {
+                    let Ok(slot) = self.snapshot_export_slots.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let slot = Arc::new(slot);
                     if let Ok(snap) = self.export_certified_snapshot().await {
                         if let Ok(chunks) = split_snapshot_chunks(&snap) {
                             for (chunk_index, total_chunks, total_hash, data_hex) in chunks {
-                                self.send_to(
-                                    conn_id,
-                                    &P2pMessage::SnapshotChunk {
-                                        height: snap.height,
-                                        block_hash: snap.block_hash.clone(),
-                                        module_state_hash_post: snap.module_state_hash_post.clone(),
-                                        chunk_index,
-                                        total_chunks,
-                                        total_hash,
-                                        data_hex,
-                                    },
-                                )
-                                .await;
+                                if !self
+                                    .queue_peer_frame(
+                                        conn_id,
+                                        &P2pMessage::SnapshotChunk {
+                                            height: snap.height,
+                                            block_hash: snap.block_hash.clone(),
+                                            module_state_hash_post: snap.module_state_hash_post.clone(),
+                                            chunk_index,
+                                            total_chunks,
+                                            total_hash,
+                                            data_hex,
+                                        },
+                                        Some(slot.clone()),
+                                    )
+                                    .await
+                                {
+                                    // Do not continue expensive serialization
+                                    // of chunks that cannot be queued.
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2500,43 +2618,35 @@ impl P2pNode {
                     total_hash,
                     data_hex,
                 } => {
-                    let data = match hex::decode(data_hex.trim_start_matches("0x")) {
-                        Ok(d) => d,
-                        Err(_) => {
-                            self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY)
-                                .await;
-                            break;
-                        }
-                    };
-                    let completed = {
-                        let mut assemblers = self.snapshot_assemblers.lock().await;
-                        let entry = assemblers.entry(conn_id).or_default();
-                        match entry.ingest(
+                    let completed = self
+                        .accept_requested_snapshot_chunk(
+                            conn_id,
                             height,
                             block_hash,
                             module_state_hash_post,
                             chunk_index,
                             total_chunks,
                             total_hash,
-                            data,
-                        ) {
-                            Ok(opt) => opt,
-                            Err(e) => {
-                                eprintln!("⛔ Invalid SnapshotChunk from {}: {}", remote, e);
-                                self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY)
-                                    .await;
-                                break;
+                            &data_hex,
+                        )
+                        .await;
+                    match completed {
+                        Ok(Some((snap, _slot))) => {
+                            if let Err(e) = self.import_certified_snapshot(&snap).await {
+                                eprintln!("⛔ Fast state-sync snapshot import failed: {}", e);
+                            } else {
+                                println!(
+                                    "⚡ Fast-synced to snapshot height #{} ({})",
+                                    snap.height, snap.block_hash
+                                );
                             }
                         }
-                    };
-                    if let Some(snap) = completed {
-                        if let Err(e) = self.import_certified_snapshot(&snap).await {
-                            eprintln!("⛔ Fast state-sync snapshot import failed: {}", e);
-                        } else {
-                            println!(
-                                "⚡ Fast-synced to snapshot height #{} ({})",
-                                snap.height, snap.block_hash
-                            );
+                        Ok(None) => {}
+                        Err(e) => {
+                            eprintln!("⛔ Invalid SnapshotChunk from {}: {}", remote, e);
+                            self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY)
+                                .await;
+                            break;
                         }
                     }
                 }
@@ -2549,19 +2659,96 @@ impl P2pNode {
         writer.abort();
     }
 
+    async fn reserve_snapshot_request(&self, conn: u64) -> bool {
+        let mut pending = self.snapshot_assemblers.lock().await;
+        pending.retain(|_, request| request.requested_at.elapsed() < SNAPSHOT_REQUEST_TTL);
+        if pending.contains_key(&conn) {
+            return false;
+        }
+        let Ok(slot) = self.snapshot_receive_slots.clone().try_acquire_owned() else {
+            return false;
+        };
+        pending.insert(
+            conn,
+            PendingSnapshot {
+                requested_at: Instant::now(),
+                assembler: SnapshotAssembler::default(),
+                slot,
+            },
+        );
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn accept_requested_snapshot_chunk(
+        &self,
+        conn: u64,
+        height: u64,
+        block_hash: String,
+        module_state_hash_post: String,
+        chunk_index: u32,
+        total_chunks: u32,
+        total_hash: String,
+        data_hex: &str,
+    ) -> Result<Option<(ExportedStateSnapshot, OwnedSemaphorePermit)>, String> {
+        let mut pending = self.snapshot_assemblers.lock().await;
+        pending.retain(|_, request| request.requested_at.elapsed() < SNAPSHOT_REQUEST_TTL);
+        let Some(request) = pending.get_mut(&conn) else {
+            // Unsolicited or late chunks never allocate an assembly.
+            return Ok(None);
+        };
+        let hex_data = data_hex.trim_start_matches("0x");
+        let result = if hex_data.len() > 2 * SNAPSHOT_CHUNK_BYTES {
+            Err("snapshot chunk exceeds hex size limit".to_string())
+        } else {
+            hex::decode(hex_data)
+                .map_err(|e| format!("invalid snapshot chunk hex: {}", e))
+                .and_then(|data| {
+                    request.assembler.ingest(
+                        height,
+                        block_hash,
+                        module_state_hash_post,
+                        chunk_index,
+                        total_chunks,
+                        total_hash,
+                        data,
+                    )
+                })
+        };
+        match result {
+            Ok(Some(snapshot)) => {
+                let request = pending
+                    .remove(&conn)
+                    .ok_or_else(|| "snapshot request disappeared".to_string())?;
+                Ok(Some((snapshot, request.slot)))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                pending.remove(&conn);
+                Err(e)
+            }
+        }
+    }
+
     async fn maybe_request_sync(&self, conn: u64, peer_height: u64) {
         if let Some(tip) = self.state.latest_block().await {
             if peer_height as u128 > tip.height {
                 if (peer_height as u128).saturating_sub(tip.height)
                     >= FAST_SYNC_LAG_THRESHOLD as u128
+                    && self.reserve_snapshot_request(conn).await
                 {
-                    self.send_to(
-                        conn,
-                        &P2pMessage::GetSnapshot {
-                            height: Some(peer_height),
-                        },
-                    )
-                    .await;
+                    if !self
+                        .queue_peer_frame(
+                            conn,
+                            &P2pMessage::GetSnapshot {
+                                height: Some(peer_height),
+                            },
+                            None,
+                        )
+                        .await
+                    {
+                        self.snapshot_assemblers.lock().await.remove(&conn);
+                    }
                 }
                 if let Some(from_height) = tip
                     .height
@@ -5589,6 +5776,52 @@ mod wave2_p0_regression_tests {
         }
         let reassembled = reassembled.expect("chunks must reassemble");
 
+        // A valid wire payload with false outer metadata is rejected.
+        let mut mismatched = SnapshotAssembler::default();
+        let mut last = Ok(None);
+        for (idx, total, hash, data_hex) in split_snapshot_chunks(&snap).unwrap() {
+            last = mismatched.ingest(
+                snap.height + 1,
+                snap.block_hash.clone(),
+                snap.module_state_hash_post.clone(),
+                idx,
+                total,
+                hash,
+                hex::decode(data_hex.trim_start_matches("0x")).unwrap(),
+            );
+        }
+        assert!(last.unwrap_err().contains("envelope does not match"));
+
+        // Completing a requested transfer does not release its global
+        // slot until the caller has finished importing the snapshot.
+        assert!(src_node.reserve_snapshot_request(999).await);
+        let mut completed = None;
+        for (idx, total, hash, data_hex) in split_snapshot_chunks(&snap).unwrap() {
+            completed = src_node
+                .accept_requested_snapshot_chunk(
+                    999,
+                    snap.height,
+                    snap.block_hash.clone(),
+                    snap.module_state_hash_post.clone(),
+                    idx,
+                    total,
+                    hash,
+                    &data_hex,
+                )
+                .await
+                .unwrap();
+        }
+        let (_, slot) = completed.expect("requested snapshot completed");
+        assert_eq!(
+            src_node.snapshot_receive_slots.available_permits(),
+            MAX_INBOUND_SNAPSHOT_TRANSFERS - 1
+        );
+        drop(slot);
+        assert_eq!(
+            src_node.snapshot_receive_slots.available_permits(),
+            MAX_INBOUND_SNAPSHOT_TRANSFERS
+        );
+
         // Fresh node verifies +2/3 precommits + module_state_hash_post and imports cleanly.
         let dst_state = Arc::new(WorldState::new_in_memory());
         let dst_node = mk_node(dst_state.clone(), vals.clone(), None, "sync-node");
@@ -5674,6 +5907,143 @@ mod wave2_p0_regression_tests {
             .unwrap_err();
         assert!(err.contains("not locally committed"));
         assert_eq!(dst_weak.state.latest_block().await.unwrap().height, 0);
+    }
+
+    #[test]
+    fn snapshot_chunk_rejects_conflicting_metadata_and_duplicates() {
+        let mut assembler = SnapshotAssembler::default();
+        let transfer_hash = format!("0x{}", "ab".repeat(32));
+        let chunk = vec![1u8; SNAPSHOT_CHUNK_BYTES];
+        assert!(assembler
+            .ingest(
+                1,
+                "block".to_string(),
+                "root".to_string(),
+                0,
+                2,
+                transfer_hash.clone(),
+                chunk.clone(),
+            )
+            .unwrap()
+            .is_none());
+        assert!(assembler
+            .ingest(
+                1,
+                "block".to_string(),
+                "root".to_string(),
+                0,
+                2,
+                transfer_hash.clone(),
+                chunk.clone(),
+            )
+            .unwrap()
+            .is_none());
+        let err = assembler
+            .ingest(
+                1,
+                "block".to_string(),
+                "changed-root".to_string(),
+                0,
+                2,
+                transfer_hash.clone(),
+                chunk,
+            )
+            .unwrap_err();
+        assert!(err.contains("inconsistent"));
+        let err = assembler
+            .ingest(
+                1,
+                "block".to_string(),
+                "root".to_string(),
+                0,
+                2,
+                transfer_hash,
+                vec![2u8; SNAPSHOT_CHUNK_BYTES],
+            )
+            .unwrap_err();
+        assert!(err.contains("conflicting duplicate"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_request_slots_reject_unsolicited_and_expire() {
+        let node = mk_node(
+            Arc::new(WorldState::new_in_memory()),
+            vec![val_addr(1)],
+            None,
+            "snapshot-budget",
+        );
+        assert!(node
+            .accept_requested_snapshot_chunk(
+                999,
+                1,
+                "block".into(),
+                "root".into(),
+                0,
+                1,
+                "hash".into(),
+                "not-even-hex",
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(node.snapshot_assemblers.lock().await.is_empty());
+        for conn in 0..MAX_INBOUND_SNAPSHOT_TRANSFERS as u64 {
+            assert!(node.reserve_snapshot_request(conn).await);
+        }
+        assert!(!node.reserve_snapshot_request(999).await);
+        assert!(!node.reserve_snapshot_request(0).await);
+        node.snapshot_assemblers
+            .lock()
+            .await
+            .get_mut(&0)
+            .unwrap()
+            .requested_at = Instant::now() - SNAPSHOT_REQUEST_TTL;
+        assert!(node.reserve_snapshot_request(999).await);
+        assert_eq!(
+            node.snapshot_assemblers.lock().await.len(),
+            MAX_INBOUND_SNAPSHOT_TRANSFERS
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_snapshot_frames_hold_export_slot_until_drained() {
+        let node = mk_node(
+            Arc::new(WorldState::new_in_memory()),
+            vec![val_addr(1)],
+            None,
+            "snapshot-export-budget",
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        node.peers.lock().await.insert(1, tx);
+        let slot = Arc::new(node.snapshot_export_slots.clone().try_acquire_owned().unwrap());
+        assert!(node
+            .queue_peer_frame(
+                1,
+                &P2pMessage::GetSnapshot { height: Some(1) },
+                Some(slot.clone()),
+            )
+            .await);
+        drop(slot);
+        assert_eq!(
+            node.snapshot_export_slots.available_permits(),
+            MAX_OUTBOUND_SNAPSHOT_TRANSFERS - 1
+        );
+        drop(rx.recv().await.unwrap());
+        assert_eq!(
+            node.snapshot_export_slots.available_permits(),
+            MAX_OUTBOUND_SNAPSHOT_TRANSFERS
+        );
+    }
+
+    #[test]
+    fn snapshot_wire_writer_refuses_bytes_beyond_cap() {
+        use std::io::Write;
+        let mut writer = SnapshotWireBuffer(vec![0; MAX_SNAPSHOT_WIRE_BYTES - 1]);
+        assert!(writer.write_all(&[1, 2]).is_err());
+        assert_eq!(writer.0.len(), MAX_SNAPSHOT_WIRE_BYTES - 1);
+        writer.write_all(&[1]).unwrap();
+        assert_eq!(writer.0.len(), MAX_SNAPSHOT_WIRE_BYTES);
+        assert!(writer.write_all(&[2]).is_err());
     }
 
     #[tokio::test]
