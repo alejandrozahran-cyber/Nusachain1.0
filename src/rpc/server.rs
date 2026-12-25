@@ -2,7 +2,8 @@ use crate::consensus::{BlockProducer, P2pNode};
 use crate::core::auth;
 use crate::core::contract::ContractEngine;
 use crate::core::module_log::{
-    is_replicated_path, local_mutation_guard, AdmitOutcome, ModuleDispatch, ModuleMempool, ModuleOp,
+    is_replicated_path, local_mutation_guard, try_committed_read_guard, AdmitOutcome,
+    ModuleDispatch, ModuleMempool, ModuleOp,
 };
 use crate::core::nusa_tx::active_chain_id;
 #[cfg(test)]
@@ -1426,6 +1427,61 @@ impl RpcServer {
     }
 
     async fn handle_request(&self, req: JsonRpcRequest, state: Arc<WorldState>) -> JsonRpcResponse {
+        let _committed = if json_rpc_needs_committed_guard(&req.method) {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), local_mutation_guard())
+                .await
+            {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    return JsonRpcResponse {
+                        jsonrpc: "2.0".to_string(),
+                        id: req.id,
+                        result: serde_json::Value::Null,
+                        error: Some(rpc_error(
+                            -32005,
+                            "state busy; retry against finalized state".to_string(),
+                        )),
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        // Bound read execution as well as lock acquisition; mutating
+        // mempool admission is not cancelled mid-write.
+        if _committed.is_some()
+            && !matches!(
+                req.method.as_str(),
+                "eth_sendRawTransaction" | "nusa_sendRawTx" | "nusa_sendTx"
+            )
+        {
+            let id = req.id;
+            return match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.handle_request_inner(req, state),
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(_) => JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id,
+                    result: serde_json::Value::Null,
+                    error: Some(rpc_error(
+                        -32005,
+                        "committed state query timed out; retry".to_string(),
+                    )),
+                },
+            };
+        }
+        self.handle_request_inner(req, state).await
+    }
+
+    async fn handle_request_inner(
+        &self,
+        req: JsonRpcRequest,
+        state: Arc<WorldState>,
+    ) -> JsonRpcResponse {
         let (result, error) = match req.method.as_str() {
             "nusa_getBalance" => {
                 let address = match &req.params {
@@ -3047,6 +3103,16 @@ impl RpcServer {
                     let deadline =
                         tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
                     loop {
+                        let Some(read) = try_committed_read_guard() else {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Ok(warp::reply::with_status(
+                                    warp::reply::json(&json!({"error":"state busy; retry"})),
+                                    warp::http::StatusCode::SERVICE_UNAVAILABLE,
+                                ));
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            continue;
+                        };
                         let tip = match state.try_latest_block().await {
                             Ok(t) => t,
                             Err(e) => {
@@ -3060,6 +3126,7 @@ impl RpcServer {
                                 ));
                             }
                         };
+                        drop(read);
                         let tip_height = tip.as_ref().map(|b| b.height);
                         if tip_changed(since, tip_height) || tokio::time::Instant::now() >= deadline
                         {
@@ -3092,6 +3159,10 @@ impl RpcServer {
                 async move {
                     // Batch 40: metrics read failure is a
                     // 500, not a fake (0,0) chain gauge.
+                    let _read = match try_committed_read_guard() {
+                        Some(read) => read,
+                        None => return Err(warp::reject::custom(MetricsUnavailable)),
+                    };
                     let (height, tx_count) = match state.try_get_chain_metrics().await {
                         Ok(m) => m,
                         Err(e) => {
@@ -3099,6 +3170,7 @@ impl RpcServer {
                             return Err(warp::reject::custom(MetricsUnavailable));
                         }
                     };
+                    drop(_read);
                     let metrics_data = format!(
                         "# HELP nusa_block_height Current block height\n# TYPE nusa_block_height gauge\nnusa_block_height {}\n\n# HELP nusa_tx_total Total transactions\n# TYPE nusa_tx_total counter\nnusa_tx_total {}\n",
                         height, tx_count
@@ -5723,10 +5795,10 @@ impl RpcServer {
             .and_then(move |signer_hdr: Option<String>, req: WasmCallRequest| {
                 let server = server_wasm_call.clone();
                 async move {
-                    let _permit = match server.compute_semaphore.clone().acquire_owned().await {
+                    let _permit = match server.compute_semaphore.clone().try_acquire_owned() {
                         Ok(p) => p,
                         Err(_) => {
-                            return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "compute limiter closed"})));
+                            return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({"success": false, "error": "compute busy; retry"})));
                         }
                     };
                     match server.wasm_rpc.call_contract_with_caller(req.contract_id, req.method, req.params, signer_hdr).await {
@@ -6204,6 +6276,9 @@ impl RpcServer {
                         }
                         _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
                     }
+                    let Some(_read) = try_committed_read_guard() else {
+                        continue;
+                    };
                     match watcher_state.try_latest_block().await {
                         Ok(tip) => {
                             last_err = false;
@@ -6576,6 +6651,12 @@ impl RpcServer {
                                     }
                                 }
                             }
+                            let _committed_read = if needs_rest_committed_guard(&method, &path, internal_dispatch) && !local_mutation {
+                                match tokio::time::timeout(std::time::Duration::from_secs(5), local_mutation_guard()).await {
+                                    Ok(guard) => Some(guard),
+                                    Err(_) => return Ok(json_err(503, "state busy; retry against finalized state".to_string())),
+                                }
+                            } else { None };
                             let mut parts = parts;
                             if !parts.headers.contains_key("content-length") {
                                 if let Ok(v) = warp::http::HeaderValue::from_str(&body_bytes.len().to_string()) {
@@ -6583,17 +6664,25 @@ impl RpcServer {
                                 }
                             }
                             let req = warp::http::Request::from_parts(parts, Full::new(body_bytes));
-                            let response = match warp_svc.call(req).await {
-                                Ok(resp) => {
-                                    let (parts, body) = resp.into_parts();
-                                    let bytes = match http_body_util::BodyExt::collect(body).await {
-                                        Ok(c) => c.to_bytes(),
-                                        Err(_) => bytes::Bytes::new(),
-                                    };
-                                    warp::http::Response::from_parts(parts, Full::new(bytes))
+                            let respond = async {
+                                match warp_svc.call(req).await {
+                                    Ok(resp) => {
+                                        let (parts, body) = resp.into_parts();
+                                        let bytes = match http_body_util::BodyExt::collect(body).await {
+                                            Ok(c) => c.to_bytes(),
+                                            Err(_) => bytes::Bytes::new(),
+                                        };
+                                        warp::http::Response::from_parts(parts, Full::new(bytes))
+                                    }
+                                    Err(e) => json_err(500, format!("internal error: {:?}", e)),
                                 }
-                                Err(e) => json_err(500, format!("internal error: {:?}", e)),
                             };
+                            let response = if _committed_read.is_some() {
+                                match tokio::time::timeout(std::time::Duration::from_secs(5), respond).await {
+                                    Ok(response) => response,
+                                    Err(_) => return Ok(json_err(503, "committed state query timed out; retry".to_string())),
+                                }
+                            } else { respond.await };
                             // Persist dirty module snapshots ONLY on successful mutating
                             // module paths (never on GET, read-only JSON-RPC, or 401/404).
                             if should_persist_module_states(
@@ -7014,6 +7103,45 @@ pub(crate) fn should_persist_module_states(
     // No local-only endpoint persists module state any more (the
     // legacy /privacy/* stub was the only one; removed batch 6).
     false
+}
+
+/// JSON-RPC queries and transaction admission need a coherent committed
+/// view. The faucet already takes the non-reentrant mutation guard;
+/// stateless metadata and mempool count need no chain-state reads.
+fn json_rpc_needs_committed_guard(method: &str) -> bool {
+    !matches!(
+        method,
+        "nusa_faucet"
+            | "nusa_getMempoolSize"
+            | "eth_chainId"
+            | "net_version"
+            | "web3_clientVersion"
+            | "net_listening"
+            | "eth_syncing"
+            | "eth_accounts"
+            | "eth_gasPrice"
+            | "eth_maxPriorityFeePerGas"
+    )
+}
+
+/// REST reads use a short committed-state guard. Snapshot export owns
+/// its lock. Events/poll and metrics take short per-query guards and
+/// events/ws uses the guarded watcher. Never lock internal loopback.
+fn needs_rest_committed_guard(method: &str, path: &str, internal: bool) -> bool {
+    if internal {
+        return false;
+    }
+    let normalized = path.trim_matches('/');
+    if method == "POST" {
+        return normalized == "wasm/call";
+    }
+    if method != "GET" {
+        return false;
+    }
+    !matches!(
+        normalized,
+        "health" | "metrics" | "events/poll" | "events/ws" | "state/snapshot/export" | ""
+    )
 }
 
 /// True only for non-internal local-only state mutations that must serialize
@@ -7839,6 +7967,67 @@ mod wave1_p0_regression_tests {
                 .is_none()
         );
         assert!(server.dirty_modules_snapshot().is_empty());
+    }
+
+    #[test]
+    fn committed_read_guard_exemptions_are_narrow() {
+        assert!(json_rpc_needs_committed_guard("eth_getBalance"));
+        assert!(json_rpc_needs_committed_guard("eth_sendRawTransaction"));
+        assert!(json_rpc_needs_committed_guard("nusa_getTx"));
+        assert!(!json_rpc_needs_committed_guard("nusa_faucet"));
+        assert!(!json_rpc_needs_committed_guard("eth_chainId"));
+        for path in [
+            "/supply",
+            "/explorer/address/a/history",
+            "/module/op/x",
+            "/v1/state/proof",
+        ] {
+            assert!(needs_rest_committed_guard("GET", path, false), "{path}");
+        }
+        for path in [
+            "/health",
+            "/metrics",
+            "/events/poll",
+            "/events/ws",
+            "/state/snapshot/export",
+        ] {
+            assert!(!needs_rest_committed_guard("GET", path, false), "{path}");
+        }
+        assert!(needs_rest_committed_guard("POST", "/wasm/call", false));
+        assert!(!needs_rest_committed_guard("POST", "/token/create", true));
+        assert!(!needs_rest_committed_guard("POST", "/token/create", false));
+    }
+
+    #[tokio::test]
+    async fn json_rpc_reads_only_after_speculative_rollback() {
+        let (state, server) = test_server();
+        let address = NusaTxV1::address_from_pubkey(&[7u8; 32]);
+        state.create_account(address.clone(), 100).await;
+        let exec = local_mutation_guard().await;
+        let tx = state.begin_ambient_tx_guard().await.unwrap();
+        state.set_balance(&address, 999).await;
+        let pending = server.handle_request(
+            JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                method: "nusa_getBalance".to_string(),
+                params: json!([address]),
+                id: 1,
+            },
+            state.clone(),
+        );
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut pending)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        drop(exec);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(8), &mut pending)
+            .await
+            .unwrap();
+        assert!(response.error.is_none());
+        assert_eq!(response.result, json!("100"));
     }
 
     #[tokio::test]

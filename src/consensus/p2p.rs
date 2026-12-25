@@ -3165,7 +3165,10 @@ impl P2pNode {
             pq_pubkey: headers.get(auth::HEADER_PQ_PUBKEY).cloned(),
             pq_signature: headers.get(auth::HEADER_PQ_SIGNATURE).cloned(),
         };
-        match self.module_mempool().admit(op.clone()).await {
+        let admission_guard = execution_guard().await;
+        let admitted = self.module_mempool().admit(op.clone()).await;
+        drop(admission_guard);
+        match admitted {
             AdmitOutcome::New => {
                 println!(
                     "⚖️ Submitted slash op for equivocating validator {} (evidence {})",
