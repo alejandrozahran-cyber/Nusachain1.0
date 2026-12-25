@@ -115,10 +115,13 @@ class Flow:
             raise RuntimeError(f"{path} lacks finalized receipt: HTTP {code} {str(result)[:350]}")
         converge(int(height))
         receipt = self.get(f"/module/op/{op_id}")
-        require(receipt["op_id"] == op_id and int(receipt["height"]) == int(height)
+        matched = (receipt["op_id"] == op_id and int(receipt["height"]) == int(height)
                 and receipt["success"] is ok and receipt["response"] == result
-                and int(receipt["http_status"]) == code,
-                f"{path} {'success' if ok else 'failure'} receipt identical on all four")
+                and int(receipt["http_status"]) == code)
+        if not matched:
+            raise RuntimeError(f"{path} expected success={ok}; HTTP {code} response {str(result)[:350]}, "
+                               f"receipt {str(receipt)[:500]}")
+        require(matched, f"{path} {'success' if ok else 'failure'} receipt identical on all four")
         self.receipts.append((op_id, receipt))
         return result, (raw, headers, op_id)
 
@@ -250,13 +253,19 @@ def main():
             require(int(burned["collateral_returned"]) == UNIT and flow.token("0xTOKEN_ZRAXD", alice) == 0,
                     "stablecoin full exit returns collateral and burns all issued units")
 
-            nft, _ = s("alice", "/marketplace/mint", {"collection": "audit", "name": "Test",
-                         "description": "Synthetic CI item", "image_uri": "ipfs://audit",
-                         "creator": alice, "royalty_percentage": 5.0})
+            nft_body = {"collection": "audit", "name": "Test",
+                        "description": "Synthetic CI item", "image_uri": "ipfs://audit",
+                        "creator": alice, "royalty_percentage": 5.0}
+            invalid_royalty, _ = s("alice", "/marketplace/mint", nft_body, False)
+            require("royalty_percentage" in invalid_royalty.get("error", ""),
+                    "marketplace rejects percentage units above 0.5")
+            nft, _ = s("alice", "/marketplace/mint", {**nft_body, "royalty_percentage": 0.05})
             nft_id = nft["token_id"]
             s("alice", "/marketplace/list", {"nft_id": nft_id, "seller": alice, "price": UNIT, "currency": "ZRAX"})
             s("bob", "/marketplace/buy", {"nft_id": nft_id, "buyer": bob, "payment": UNIT})
-            require(flow.get(f"/marketplace/nft/{nft_id}")["owner"] == bob, "NFT sale final owner")
+            nft_state = flow.get(f"/marketplace/nft/{nft_id}")
+            require(nft_state["owner"] == bob and nft_state["royalty_percentage"] == 0.05,
+                    "NFT sale final owner and five percent royalty")
             s("bob", "/marketplace/buy", {"nft_id": nft_id, "buyer": bob, "payment": UNIT}, False)
 
             # This is a synthetic committee-attested event, not real Ethereum.
