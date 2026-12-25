@@ -3823,7 +3823,7 @@ mod tests {
             &sha256_hex("eth-1"),
             &ext_keys,
             2,
-            &[batch.clone()],
+            std::slice::from_ref(&batch),
             1_700_000_000,
         );
         let bridge = BridgeService::with_deps(state.clone(), tokens.clone(), Some(cp));

@@ -152,7 +152,7 @@ history (see [`docs/archive/README.md`](docs/archive/README.md)).
 - [`SECURITY.md`](SECURITY.md) — how to report vulnerabilities.
 - [`CHANGELOG.md`](CHANGELOG.md) — condensed history; per-batch records in `docs/archive/`.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)
-- API references: [`docs/API.md`](docs/API.md) and siblings in `docs/`.
+- API references: module docs in `docs/` (superseded API/whitepaper records are in `docs/archive/`).
 - Component guides: [`validator-kit/README.md`](validator-kit/README.md),
   [`bridge-relayer/README.md`](bridge-relayer/README.md),
   [`wallet-app/README.md`](wallet-app/README.md),

@@ -298,7 +298,7 @@ impl Miner {
             }
             nonce = nonce.wrapping_add(1);
             // Yield periodically so RPC/other tasks are not starved.
-            if nonce % 50_000 == 0 {
+            if nonce.is_multiple_of(50_000) {
                 tokio::task::yield_now().await;
             }
         }

@@ -284,7 +284,7 @@ fn call_data(item: &RlpItem) -> Result<Vec<u8>, String> {
 }
 
 fn native_amount(value_wei: u128) -> Result<u128, String> {
-    if value_wei % WEI_PER_NATIVE_BASE_UNIT != 0 {
+    if !value_wei.is_multiple_of(WEI_PER_NATIVE_BASE_UNIT) {
         return Err(format!(
             "Value {} wei is below native precision (multiples of {} wei only)",
             value_wei, WEI_PER_NATIVE_BASE_UNIT

@@ -45,11 +45,11 @@ Example request (URLs are placeholders until the owner publishes real ones):
 
 ## Limitations — read before sending anything
 
-- **Transfers only.** The Ethereum-compatible interface supports sending/receiving the
-  native coin (ZRAX) from standard wallets.
-- **No EVM, no smart contracts.** Contract deployment/calls, ERC-20 tokens, and dApps do
-  not work on this network, even though wallet UIs may offer them. Do not send tokens or
-  interact with contracts here.
+- **Transfers plus EVM.** The Ethereum-compatible interface supports sending/receiving
+  the native coin (ZRAX) from standard wallets, and contract deployment/calls via
+  locally signed raw transactions (`eth_sendRawTransaction`). There is no
+  `eth_sendTransaction` and no unlocked accounts. Verify any contract address
+  yourself before interacting; no public RPC/explorer is published yet.
 - **Fixed wallet fee: 1000 native base units** per transfer. The wallet's displayed gas
   estimate may differ slightly from the fee actually charged; the charged fee is the
   fixed 1000 base units.

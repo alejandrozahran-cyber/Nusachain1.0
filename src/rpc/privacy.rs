@@ -1231,7 +1231,7 @@ mod shielded_tests {
         // p - 1 = q * 2^s with q odd.
         let mut q = p - 1;
         let mut s = 0u32;
-        while q % 2 == 0 {
+        while q.is_multiple_of(2) {
             q /= 2;
             s += 1;
         }
@@ -1242,7 +1242,7 @@ mod shielded_tests {
         let mut m = s;
         let mut c = fe_pow(z, q);
         let mut t = fe_pow(n, q);
-        let mut r = fe_pow(n, (q + 1) / 2);
+        let mut r = fe_pow(n, q.div_ceil(2));
         loop {
             if t == 1 {
                 return Some(r);

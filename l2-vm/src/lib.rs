@@ -267,7 +267,7 @@ fn execute_entry(
                     MAX_L2_OUTPUT_BYTES
                 ));
             }
-            if ptr.checked_add(len).map_or(true, |end| end > data.len()) {
+            if ptr.checked_add(len).is_none_or(|end| end > data.len()) {
                 return Err("Result pointer out of bounds".to_string());
             }
             let bytes = &data[ptr..ptr + len];

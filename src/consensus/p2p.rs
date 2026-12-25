@@ -1058,8 +1058,7 @@ pub(crate) fn split_snapshot_chunks(
 ) -> Result<Vec<(u32, u32, String, String)>, String> {
     let bytes = serde_json::to_vec(snap).map_err(|e| format!("serialize snapshot: {}", e))?;
     let total_hash = format!("0x{}", blake3::hash(&bytes).to_hex());
-    let total_chunks =
-        ((bytes.len().max(1) + SNAPSHOT_CHUNK_BYTES - 1) / SNAPSHOT_CHUNK_BYTES) as u32;
+    let total_chunks = bytes.len().max(1).div_ceil(SNAPSHOT_CHUNK_BYTES) as u32;
     if (total_chunks as usize) > MAX_SNAPSHOT_CHUNKS {
         return Err(format!(
             "snapshot too large ({} chunks > max {})",
@@ -2905,7 +2904,7 @@ impl P2pNode {
             || NusaTxV1::decode_and_verify_batch(raw_txs),
             || verify_module_ops_parallel(module_ops, None),
         );
-        for (op, res) in module_ops.iter().zip(op_res.into_iter()) {
+        for (op, res) in module_ops.iter().zip(op_res) {
             if let Err(e) = res {
                 return Err(format!("module op {} invalid: {}", op.id(), e));
             }
@@ -3984,7 +3983,7 @@ impl P2pNode {
                     .await?;
                 // Epoch boundary: record the next epoch's Top-N validator
                 // set + stake weights + excluded (suspended/jailed) set.
-                if (payload.height + 1) % self.config.epoch_blocks.max(1) == 0 {
+                if (payload.height + 1).is_multiple_of(self.config.epoch_blocks.max(1)) {
                     let next_epoch = (payload.height + 1) / self.config.epoch_blocks.max(1);
                     // Batch 38: epoch snapshot derivation
                     // failure aborts the apply (rollback +

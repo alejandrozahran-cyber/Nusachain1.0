@@ -57,7 +57,7 @@ use crate::core::NusaTxV1;
 /// Number of votes needed for a quorum out of `n` validators: ceil(2n/3),
 /// minimum 1. Examples: 1->1, 2->2, 3->2, 4->3, 7->5.
 pub fn quorum(n: usize) -> usize {
-    (((2 * n) + 2) / 3).max(1)
+    (2 * n).div_ceil(3).max(1)
 }
 
 /// Deterministic round-robin proposer for a height/round: the validator at
@@ -1745,11 +1745,11 @@ impl BftLockState {
         if block_hash.is_empty() {
             return;
         }
-        if self.locked_round.map_or(true, |lr| round >= lr) {
+        if self.locked_round.is_none_or(|lr| round >= lr) {
             self.locked_round = Some(round);
             self.locked_value = Some(block_hash.to_string());
         }
-        if self.valid_round.map_or(true, |vr| round >= vr) {
+        if self.valid_round.is_none_or(|vr| round >= vr) {
             self.valid_round = Some(round);
             self.valid_value = Some(block_hash.to_string());
         }
@@ -1789,7 +1789,7 @@ impl BftLockState {
         {
             return false;
         }
-        if self.valid_round.map_or(true, |vr| polka_round >= vr) {
+        if self.valid_round.is_none_or(|vr| polka_round >= vr) {
             self.valid_round = Some(polka_round);
             self.valid_value = Some(block_hash.to_string());
         }

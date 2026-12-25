@@ -918,7 +918,7 @@ mod tests {
         wasm.extend(section(1, &[1, 0x60, 0, 1, 0x7f]));
         // Function section: one function per export, all type 0.
         let mut funcs = vec![exports.len() as u8];
-        funcs.extend(std::iter::repeat(0u8).take(exports.len()));
+        funcs.extend(std::iter::repeat_n(0u8, exports.len()));
         wasm.extend(section(3, &funcs));
         // Export section.
         let mut export_payload = vec![exports.len() as u8];

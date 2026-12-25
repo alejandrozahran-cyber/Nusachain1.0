@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Zarax External Validator Initializer & Config Validator
+# ZaraX External Validator Initializer & Config Validator
 # Usage:
 #   ./init-validator.sh               # initialize keys/ + .env if missing, then validate
 #   ./init-validator.sh --check-only  # validate existing keys/ + .env without modifying files

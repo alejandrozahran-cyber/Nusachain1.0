@@ -1029,12 +1029,13 @@ fn do_call(
 
     // Value transfer (DELEGATECALL moves nothing; CALLCODE
     // transfers to self, a no-op).
-    if value_native > 0 && kind == CallKind::Call {
-        if !world.transfer_native(&frame.address, &target, value_native) {
-            rollback(world, shared);
-            *gas += child_gas - stipend;
-            return Ok((false, Vec::new()));
-        }
+    if value_native > 0
+        && kind == CallKind::Call
+        && !world.transfer_native(&frame.address, &target, value_native)
+    {
+        rollback(world, shared);
+        *gas += child_gas - stipend;
+        return Ok((false, Vec::new()));
     }
 
     let code = world.code(&target).to_vec();
@@ -3312,7 +3313,7 @@ mod tests {
         };
         let out = run(code);
         assert_eq!(out.status, EvmStatus::Success);
-        let mut slot0 = [0u8; 32];
+        let slot0 = [0u8; 32];
         let mut slot1 = [0u8; 32];
         slot1[31] = 1;
         assert_eq!(slot0, [0u8; 32]);

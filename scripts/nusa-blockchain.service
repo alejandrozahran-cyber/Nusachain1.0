@@ -5,7 +5,7 @@
 # Status: sudo systemctl status nusa-blockchain
 
 [Unit]
-Description=Zarax Blockchain Node
+Description=ZaraX Blockchain Node
 Documentation=https://docs.nusachain.com
 After=network.target
 

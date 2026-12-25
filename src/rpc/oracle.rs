@@ -187,7 +187,7 @@ pub fn crash_band_pct() -> f64 {
 /// ceil(2/3 * active), at least 2 (a single oracle never
 /// corroborates itself).
 pub fn crash_quorum(active_oracles: usize) -> usize {
-    ((2 * active_oracles + 2) / 3).max(2)
+    (2 * active_oracles).div_ceil(3).max(2)
 }
 
 /// Batch 25 default oracle quorum: distinct fresh submitters

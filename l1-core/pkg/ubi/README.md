@@ -1,4 +1,4 @@
-# Zarax - UBI System Implementation
+# ZaraX - UBI System Implementation
 
 ## Files
 

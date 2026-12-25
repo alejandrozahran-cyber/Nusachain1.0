@@ -1,4 +1,4 @@
-# Prometheus scrape config for the Zarax node.
+# Prometheus scrape config for the ZaraX node.
 # The node serves real metrics at GET /metrics (src/rpc/server.rs):
 #   nusa_block_height (gauge), nusa_tx_total (counter)
 # plus Prometheus' own `up` series per scrape target. Nothing else is

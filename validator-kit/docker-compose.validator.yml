@@ -1,4 +1,4 @@
-# Zarax External Validator Node Kit (Production / Mainnet Profile)
+# ZaraX External Validator Node Kit (Production / Mainnet Profile)
 # Runs an isolated BFT validator + local PostgreSQL without dev faucet or L3 services.
 #
 # Quickstart:
@@ -81,6 +81,10 @@ services:
       NUSA_DEV_FUND_MULTISIG_THRESHOLD: "${NUSA_DEV_FUND_MULTISIG_THRESHOLD:-}"
       NUSA_FOUNDER_MULTISIG_SIGNERS: "${NUSA_FOUNDER_MULTISIG_SIGNERS:-}"
       NUSA_FOUNDER_MULTISIG_THRESHOLD: "${NUSA_FOUNDER_MULTISIG_THRESHOLD:-}"
+      NUSA_COMMUNITY_MULTISIG_SIGNERS: "${NUSA_COMMUNITY_MULTISIG_SIGNERS:-}"
+      NUSA_COMMUNITY_MULTISIG_THRESHOLD: "${NUSA_COMMUNITY_MULTISIG_THRESHOLD:-}"
+      NUSA_EXECUTOR_MODE: "${NUSA_EXECUTOR_MODE:-}"
+      UBI_REQUIRE_OPERATOR_VERIFY: "${UBI_REQUIRE_OPERATOR_VERIFY:-}"
       NUSA_FOUNDER_ADDRESS: "${NUSA_FOUNDER_ADDRESS:-}"
     ports:
       # RPC is strictly bound to loopback; tunnel over SSH/WireGuard for ops.

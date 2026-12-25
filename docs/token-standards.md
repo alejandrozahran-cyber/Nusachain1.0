@@ -1,7 +1,7 @@
 # Token Standards
 
 ERC-20-like / ERC-721-like interfaces on the replicated token
-registry (not EVM contracts — there is no EVM; contracts are WASM).
+registry (native registry interfaces; EVM contracts also exist via eth_sendRawTransaction, WASM contracts via the WASM VM).
 Pre-mainnet: no live network, public testnet OFF, no external audit
 yet (see `../README.md`).
 

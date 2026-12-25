@@ -982,7 +982,7 @@ impl Stablecoin {
         if data
             .nusd_supply
             .checked_add(nusd_to_mint)
-            .map_or(true, |t| t > data.max_supply_cap)
+            .is_none_or(|t| t > data.max_supply_cap)
         {
             return Err(format!(
                 "Supply cap reached: {} / {} ZRAXD",
@@ -1005,7 +1005,7 @@ impl Stablecoin {
         Self::check_cooldown(last_action, ACTION_COOLDOWN)?;
         if existing_minted
             .checked_add(nusd_to_mint)
-            .map_or(true, |t| t > MAX_MINT_PER_USER)
+            .is_none_or(|t| t > MAX_MINT_PER_USER)
         {
             return Err(format!(
                 "Max mint per user exceeded: {} ZRAXD",

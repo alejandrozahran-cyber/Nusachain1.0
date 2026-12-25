@@ -1227,7 +1227,7 @@ impl GameFiService {
         if new_level > nft.level {
             let levels_gained = new_level - nft.level;
             nft.level = new_level;
-            for (_, stat_value) in nft.stats.iter_mut() {
+            for stat_value in nft.stats.values_mut() {
                 *stat_value = stat_value.saturating_add(5u64.saturating_mul(levels_gained as u64));
             }
             println!("⬆️ NFT {} upgraded to level {}!", nft_id, new_level);

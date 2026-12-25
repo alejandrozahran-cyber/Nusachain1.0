@@ -8,6 +8,22 @@ must not be quoted as current state. Current state:
 
 ## Unreleased (pre-mainnet; no release has been cut)
 
+### Batch 84 (25 Dec 2026) — deeper audit, small-detail sweep
+- Clippy triaged by category (385 unique warnings at 875b52d:
+  dead_code 181, needless_range_loop 42, doc style 30,
+  unnecessary_map_or 14, type_complexity 13, rest long tail);
+  machine-applicable safe fixes applied (385→314 unique), no behaviour change.
+- Honesty fixes: web wallet no longer fabricates $1.00 vault
+  price / 0.00% peg / ~100% validator uptime (unknown shows —);
+  add-network + web3-client docs corrected to transfers+EVM;
+  explorer chain-id/finality pills no longer static-fake.
+- HIGH config fix: community multisig env now reaches the node
+  in both compose files + VPS template (production boot was
+  impossible); consensus-bound env passthroughs completed.
+- Stale dangerous artefacts archived: testnet-config.toml,
+  parallel_config.toml, optimize-tps-phase1.sh, superseded
+  docs/API+PARALLEL+TPS+WHITEPAPER. Root MD stays 8.
+
 ### Batch 83 (25 Dec 2026) — total internal audit + docs tidy
 - Root documentation consolidated from 115 Markdown files to 8
   core files; all `CHANGES-*` records and older reports archived

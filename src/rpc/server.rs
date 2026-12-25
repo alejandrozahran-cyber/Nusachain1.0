@@ -1024,7 +1024,7 @@ impl RpcServer {
                                 None,
                             ),
                             Ok(None) => (receipt, None),
-                            Err(e) => return err(-32603, e),
+                            Err(e) => err(-32603, e),
                         }
                     }
                     // Pending or unknown: Ethereum semantics.
@@ -1531,7 +1531,7 @@ impl RpcServer {
                     let (address, amount_str) = match &req.params {
                         serde_json::Value::Array(arr) => {
                             let addr = arr
-                                .get(0)
+                                .first()
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();

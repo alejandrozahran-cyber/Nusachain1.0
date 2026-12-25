@@ -117,7 +117,7 @@ impl BlockSTM {
             .collect();
 
         let mut receipts = Vec::with_capacity(transactions.len());
-        for (tx, candidate) in transactions.iter().zip(candidates.into_iter()) {
+        for (tx, candidate) in transactions.iter().zip(candidates) {
             let mut resolved = candidate;
             // Candidates were computed in parallel against the initial
             // snapshot. A tx that "failed" there may simply have been

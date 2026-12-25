@@ -3856,7 +3856,7 @@ impl WorldState {
                 .execute(&mut **tx)
                 .await
                 .map_err(|e| format!("savepoint: {}", e))?;
-            match body(&mut **tx).await {
+            match body(tx).await {
                 Ok(value) => {
                     sqlx::query(&format!("RELEASE SAVEPOINT {}", sp))
                         .execute(&mut **tx)
@@ -6774,7 +6774,7 @@ impl WorldState {
     /// (snapshot version bumped 1 -> 2, import rejects v1
     /// explicitly instead of a confusing hash mismatch).
     pub async fn module_state_hash(&self) -> Result<String, String> {
-        Ok(self.state_merkle_root().await?)
+        self.state_merkle_root().await
     }
 
     /// Merkle root over canonical state entries (accounts,
@@ -11721,7 +11721,7 @@ impl WorldState {
         let mut rows: Vec<GovernanceProposalRecord> = db
             .governance_proposals
             .iter()
-            .filter(|p| status.map_or(true, |st| p.status == st))
+            .filter(|p| status.is_none_or(|st| p.status == st))
             .cloned()
             .collect();
         rows.sort_by(|a, b| b.id.cmp(&a.id));
@@ -13569,7 +13569,7 @@ mod phase6_state_tests {
             .apply_contract_deploy_fee("nusa1deployer", 100 * NUSA_UNIT)
             .await
             .unwrap();
-        assert_eq!(ubi_cut, 1 * NUSA_UNIT);
+        assert_eq!(ubi_cut, NUSA_UNIT);
         assert_eq!(treasury_cut, 99 * NUSA_UNIT);
         assert_eq!(
             state.get_balance(UBI_POOL_ACCOUNT).await,

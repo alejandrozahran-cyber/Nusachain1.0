@@ -6,9 +6,7 @@ Ed25519; BLAKE3 and bech32 are implemented in `lib.mjs` because
 Node/OpenSSL ship BLAKE2, not BLAKE3, and the chain derives addresses
 with BLAKE3).
 
-The old `wallet.dart` (Dart) is left in place for reference but is
-**superseded**: it did not analyze cleanly (60 issues), its `send()`
-never broadcast, and `swap()` was a stub. Use this CLI instead.
+The old `wallet.dart` (Dart) wallet was removed; use this CLI instead.
 
 ## Security model
 
@@ -39,12 +37,11 @@ never broadcast, and `swap()` was a stub. Use this CLI instead.
   `create`/`import --plaintext` still writes v1, with a loud warning —
   local dev only. Anyone with a plaintext file (or an encrypted file
   plus its password) controls the funds. Never commit or share
-  keyfiles; note the repo `.gitignore` does **not** currently cover
-  the default `nusa-wallet-key.json` name, so keep keyfiles outside
-  the repo or add an ignore rule.
-- Amounts are **raw integer units**, exactly as the RPC reports them.
-  No decimal/display conversion is applied — the chain does not define a
-  display denomination yet, so the wallet does not invent one.
+  keyfiles. The repo `.gitignore` covers the default
+  `nusa-wallet-key.json` name, but keep keyfiles outside the repo
+  anyway.
+- Amounts are **raw integer units**, exactly as the RPC reports them
+  (1 ZRAX = 10^12 base units; no display conversion is applied here).
 - **Mnemonic (phase 6):** `create` generates a BIP39 English mnemonic
   (24 words default, `--words 12` for 12) and shows it **once, numbered,
   on stderr** — never in the stdout JSON and never stored in the

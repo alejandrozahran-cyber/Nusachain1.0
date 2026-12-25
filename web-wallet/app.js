@@ -1426,9 +1426,9 @@ async function refreshValidators() {
       tdShare.className = "mono";
       if (totalWeight > 0n && !isSusp) {
         const pct = Number((wRaw * 10_000n) / totalWeight) / 100;
-        tdShare.textContent = `${pct.toFixed(2)}% · ~100%`;
+        tdShare.textContent = `${pct.toFixed(2)}%`;
       } else {
-        tdShare.textContent = isSusp ? "0.00% · Paused" : "Equal · ~100%";
+        tdShare.textContent = isSusp ? "0.00% · Paused" : "Equal";
       }
 
       tr.append(tdAddr, tdStake, tdStatus, tdShare);
@@ -1450,10 +1450,14 @@ async function refreshVault() {
   try {
     const stats = await rpcGet("/stablecoin/stats");
     $("vaultTotalSupply").textContent = `${formatDecimalUnits(stats.nusd_supply || "0", 12, 2)} ZRAXD`;
-    $("vaultMarketPrice").textContent = `$${Number(stats.current_price || 1).toFixed(4)}`;
-    $("vaultPegDev").textContent = stats.peg_deviation || "0.00%";
+    const price = Number(stats.current_price);
+    $("vaultMarketPrice").textContent = Number.isFinite(price) && price > 0 ? `$${price.toFixed(4)}` : "—";
+    $("vaultPriceLabel").textContent = $("vaultMarketPrice").textContent;
+    $("vaultPegDev").textContent = stats.peg_deviation || "—";
   } catch {
-    // ignore
+    $("vaultMarketPrice").textContent = "—";
+    $("vaultPriceLabel").textContent = "—";
+    $("vaultPegDev").textContent = "—";
   }
 
   if (!state.unlocked) {

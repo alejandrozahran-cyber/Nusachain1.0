@@ -689,7 +689,7 @@ where
     };
     let sig = sign_fn(msg, &sk);
     let sig_bytes = sig.as_bytes();
-    unsafe { write_out(&sig_bytes, sig_out, sig_len) }
+    unsafe { write_out(sig_bytes, sig_out, sig_len) }
 }
 
 fn verify_impl<Pk, Sig, E, F>(

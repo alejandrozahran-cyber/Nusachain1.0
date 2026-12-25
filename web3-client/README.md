@@ -1,6 +1,6 @@
-# Zarax web3 client
+# ZaraX web3 client
 
-Zero-dependency Node.js (>= 18) client for the Zarax JSON-RPC
+Zero-dependency Node.js (>= 18) client for the ZaraX JSON-RPC
 surface, revived 2026-12-20 from the quarantined legacy scripts
 (`archive/README.md` §4). The old scripts (axios/ethers/web3, no signing,
 stale methods like `nusa_tokenInfo`, a fake `deploy-contract`) are gone;
@@ -22,7 +22,7 @@ always `[]`).
 | wei (eth adapter) | native base units × 10^6, so 1 ZRAX = 10^18 wei |
 
 Amounts in this library are `BigInt` native base units unless a name
-says `Wei` or `Zarax`. Helpers: `parseNusa("1.5") -> 1500000000000n`,
+says `Wei` or `ZaraX`. Helpers: `parseNusa("1.5") -> 1500000000000n`,
 `formatNusa(1500000000000n) -> "1.5"`, `nativeToWei`, `weiToNative`
 (throws below native precision, like the node).
 
@@ -83,7 +83,7 @@ returned as `BigInt`, chain id / net version as `Number`.
 | `gasPrice`, `maxPriorityFeePerGas` | `eth_gasPrice`, `eth_maxPriorityFeePerGas` (wei) |
 | `getBalanceWei`, `getTransactionCount`, `estimateGas`, `getCode` | `eth_getBalance`, `eth_getTransactionCount`, `eth_estimateGas`, `eth_getCode` |
 | `sendRawTransaction`, `getTransactionByHash`, `getTransactionReceipt`, `getBlockByNumber`, `getBlockByHash` | same-named `eth_*` |
-| `ethCall`, `getStorageAt`, `createAccessList` | `eth_call`, `eth_getStorageAt`, `eth_createAccessList` — always the node's no-EVM error |
+| `ethCall`, `getStorageAt`, `createAccessList` | `eth_call`, `eth_getStorageAt`, `eth_createAccessList` — live EVM reads/tracing |
 | `getBalanceNative`, `getSequence`, `getMempoolSize` | `nusa_getBalance`, `nusa_getSequence`, `nusa_getMempoolSize` |
 | `sendRawTx`, `sendTx`, `getTx`, `getBlock`, `getLatestBlock`, `faucet` | `nusa_sendRawTx`, `nusa_sendTx`, `nusa_getTx`, `nusa_getBlock`, `nusa_getLatestBlock`, `nusa_faucet` |
 | `call(method, params)` | raw JSON-RPC escape hatch |
@@ -92,8 +92,8 @@ Notes and honest limits:
 
 - JSON-RPC errors throw `RpcError` with the node's `code`, `message`,
   `data`, plus `method` (and `httpStatus` for transport failures).
-- `estimateGas` is always 21000 for a plain transfer; call data or a
-  missing `to` (deployment) gets the node's no-EVM error.
+- `estimateGas` returns 21000 for a plain transfer and estimates
+  contract calls/deployment via the EVM.
 - Historical balances are not available on the node; `getBalanceWei`
   with an old block number surfaces that error. Unknown block tags are
   rejected client-side instead of silently meaning "latest".

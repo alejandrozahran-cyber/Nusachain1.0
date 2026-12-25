@@ -1,4 +1,4 @@
-// Zarax web3 client — zero dependencies (Node >= 18 built-ins only).
+// ZaraX web3 client — zero dependencies (Node >= 18 built-ins only).
 //
 // Revived 2026-12-20 from the quarantined legacy scripts (archive/README.md
 // §4). This is a real client for the node's actual JSON-RPC surface
@@ -25,7 +25,7 @@
 //   * Units: 1 ZRAX = 10^12 native base units. The eth_* adapter scales
 //     native base units by 10^6 into an 18-decimal "wei" representation
 //     (1 ZRAX = 10^18 wei). Amounts in this library are BigInt native
-//     base units unless a name says Wei or Zarax explicitly.
+//     base units unless a name says Wei or ZaraX explicitly.
 import crypto from "node:crypto";
 import {
   DEFAULT_CHAIN_ID,

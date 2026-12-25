@@ -409,7 +409,7 @@ mod base64 {
         if bytes.is_empty() {
             return Ok(Vec::new());
         }
-        if bytes.len() % 4 != 0 {
+        if !bytes.len().is_multiple_of(4) {
             return Err("invalid base64 length (must be a multiple of 4)".to_string());
         }
         let padding = bytes.iter().rev().take_while(|&&c| c == b'=').count();
@@ -771,9 +771,15 @@ mod tests {
         // Honest deploy, then duplicate with fresh nonce:
         // idempotent, same id, still one contract.
         let deploy = signed_op("/wasm/deploy", json!({"code": code_hex}).to_string(), 7, 3);
-        let r = execute_module_ops(&state, &dispatch, &[deploy.clone()], 2, 1_700_000_000)
-            .await
-            .unwrap();
+        let r = execute_module_ops(
+            &state,
+            &dispatch,
+            std::slice::from_ref(&deploy),
+            2,
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
         assert!(r[0].success);
         assert_eq!(r[0].response["already_deployed"], false);
         let dup = signed_op("/wasm/deploy", json!({"code": code_hex}).to_string(), 9, 1);

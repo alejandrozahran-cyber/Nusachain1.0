@@ -1810,7 +1810,7 @@ mod tests {
             "",
             500,
             "Ethereum",
-            &[a.clone()],
+            std::slice::from_ref(&a),
             2,
             &allowed,
         )
@@ -1892,7 +1892,7 @@ mod tests {
             "nusa1holder",
             100,
             "Ethereum",
-            &[a.clone()],
+            std::slice::from_ref(&a),
             1,
             &allowed,
         )
@@ -2131,7 +2131,7 @@ mod tests {
     #[test]
     fn batch66_vesting_multisig_fail_closed_and_threshold() {
         let addr = |seed: u8| NusaTxV1::address_from_pubkey(&key(seed).verifying_key().to_bytes());
-        let signers = vec![addr(21), addr(22), addr(23)];
+        let signers = [addr(21), addr(22), addr(23)];
         let founder = addr(24);
         let get = |k: &str| match k {
             "NUSA_DEV_FUND_MULTISIG_SIGNERS" => Some(signers.join(",")),

@@ -2,7 +2,7 @@
 
 ## Our Pledge
 
-We pledge to make participation in Zarax a harassment-free experience for everyone. 
+We pledge to make participation in ZaraX a harassment-free experience for everyone. 
 
 ## Our Standards
 

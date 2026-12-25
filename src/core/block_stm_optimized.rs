@@ -69,7 +69,7 @@ impl BlockSTMOptimized {
         let mut receipts = Vec::with_capacity(transactions.len());
         let resolve_start = std::time::Instant::now();
 
-        for (tx, candidate) in transactions.iter().zip(candidates.into_iter()) {
+        for (tx, candidate) in transactions.iter().zip(candidates) {
             let mut resolved = candidate;
             if !resolved.status || Self::has_conflict(&resolved, &cache) {
                 resolved = BlockSTM::optimistic_execute_static(tx, &cache);

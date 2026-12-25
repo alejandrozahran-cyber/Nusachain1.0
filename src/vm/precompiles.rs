@@ -1089,7 +1089,7 @@ fn miller(p: (U256, U256), q: (Fp2, Fp2)) -> Fp12 {
 /// off-curve points, and G2 points outside the prime-order
 /// subgroup fail the call (`None`).
 fn bn254_pairing(input: &[u8]) -> Option<Vec<u8>> {
-    if input.len() % 192 != 0 {
+    if !input.len().is_multiple_of(192) {
         return None;
     }
     let mut acc = Fp12::ONE;

@@ -129,11 +129,12 @@
   <section class="card" aria-labelledby="limits">
     <h2 id="limits" style="margin-top:0">What this network can and cannot do</h2>
     <ul>
-      <li><b>Transfers only.</b> ZaraX's Ethereum-compatible interface supports sending and
-          receiving the native coin (ZRAX) from standard wallets.</li>
-      <li><b>No EVM, no smart contracts.</b> Contract deployment, contract calls, ERC-20 tokens,
-          and dApps will not work on this network, even though the wallet UI may offer them.
-          Do not send tokens or interact with contracts here.</li>
+      <li><b>Transfers plus EVM.</b> ZaraX's Ethereum-compatible interface supports sending
+          and receiving the native coin (ZRAX) from standard wallets, and contract
+          deployment/calls via locally signed raw transactions. There is no
+          eth_sendTransaction and no unlocked accounts.</li>
+      <li><b>Verify contracts yourself.</b> No public RPC/explorer is published yet;
+          do not trust a contract address someone sends you.</li>
       <li><b>Fixed wallet fee: 1000 native base units</b> per transfer. Your wallet's displayed
           gas estimate may differ slightly from the fee actually charged — the charged fee is
           the fixed 1000 base units.</li>

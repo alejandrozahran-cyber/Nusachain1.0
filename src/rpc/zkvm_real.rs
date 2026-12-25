@@ -1397,8 +1397,8 @@ fn v2_constraint_degrees(pc_bits: usize) -> Vec<TransitionConstraintDegree> {
         1, 1, 1, 1, // 13..16 input constancy (clean)
     ];
     // Boolean bits: pc_bits + 5 opcode + 5 address.
-    degrees.extend(std::iter::repeat(5).take(pc_bits + 10));
-    degrees.extend(std::iter::repeat(12).take(MEM_CELLS)); // memory cells
+    degrees.extend(std::iter::repeat_n(5, pc_bits + 10));
+    degrees.extend(std::iter::repeat_n(12, MEM_CELLS)); // memory cells
     debug_assert_eq!(degrees.len(), 27 + pc_bits + MEM_CELLS);
     degrees
         .into_iter()

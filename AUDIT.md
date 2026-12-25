@@ -1,4 +1,4 @@
-# ZaraX — internal audit (batch 83)
+# ZaraX — internal audit (batches 83–84)
 
 Date: 25 Dec 2026. Head before: `868b099` (batch 82).
 Scope: consensus/BFT, supply invariant on every mint path,
@@ -129,3 +129,40 @@ rename, trademark; public testnet and external audit timing.
   is clean and its CI step is now blocking.
 - Frontend: explorer 20/20, web wallet 26/26, CLI wallet
   self-test passed; compose static verification OK.
+
+## Batch 84 deeper sweep (25 Dec 2026)
+
+Clippy at `875b52d`, deduplicated by file:line:code across
+`--workspace --all-targets`: **385 unique warnings, 0 errors**
+(raw stream 713 because example/bin targets re-include modules;
+batch-83 note said 401 under its counting). Categories:
+dead_code 181 (mostly gated private-contract/privacy/zkvm-v2
+code — kept, not mass-deleted in an audit batch),
+needless_range_loop 42, doc_lazy_continuation 25 +
+doc_overindented 5, unnecessary_map_or 14, type_complexity 13,
+manual_is_multiple_of 10, cloned_ref_to_slice_refs 9,
+too_many_arguments 8, identity_op 7, manual_repeat_n 7,
+manual_div_ceil 6, long tail ≤4 each. Machine-applicable safe
+fixes applied for the small categories (385 → 314 unique warnings, recount verified; frontend explorer/wallet/wallet-app/web3-client tests pass; Rust 874/0/15); one clippy-fix that
+removed public re-exports in `core/mod.rs` was caught by the
+test build and reverted. Remaining warnings are style/dead-code
+debt, not known correctness bugs; CI clippy stays non-blocking
+until dead-code triage is done module by module.
+
+Findings fixed: fabricated web-wallet vault price/peg/uptime;
+stale "No EVM" add-network/web3-client claims; static explorer
+chain-id/finality; community multisig env dropped by both
+compose files (production boot impossible — HIGH); missing
+consensus-bound env passthroughs; stale root
+`testnet-config.toml`/`parallel_config.toml` (unread by code,
+wrong chain/reward/CORS/faucet) and destructive
+`scripts/optimize-tps-phase1.sh` archived; superseded
+`docs/API|PARALLEL_EXECUTION|TPS_OPTIMIZATION|WHITEPAPER`
+archived; token-standards EVM line; ZaraX branding leftovers.
+
+Still open (documented, not patched blind): Caddy denylist +
+server-side RPC_API_KEY injection (needs allowlist redesign +
+live proxy test before any public RPC); node container runs
+root; one RPC_API_KEY shared across compose services;
+validator-kit init placeholder PQ key + check-only gaps;
+gates 1–2 multi-machine, public testnet, external audit.

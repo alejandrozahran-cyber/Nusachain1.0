@@ -1381,7 +1381,7 @@ mod tests {
     async fn buy_nft_moves_real_balances() {
         let (state, market, nft_id) = setup().await;
         state.set_balance("buyer", 10 * ZRAX).await;
-        state.set_balance("seller", 1 * ZRAX).await;
+        state.set_balance("seller", ZRAX).await;
         market
             .list_nft(ListNFTRequest {
                 nft_id: nft_id.clone(),
@@ -1403,10 +1403,7 @@ mod tests {
             .unwrap();
         assert_eq!(res["breakdown"]["marketplace_fee"], json!("100000000000")); // 2.5% of 4 ZRAX
         assert_eq!(balance(&state, "buyer").await, 6 * ZRAX);
-        assert_eq!(
-            balance(&state, "seller").await,
-            1 * ZRAX + 4 * ZRAX - ZRAX / 10
-        );
+        assert_eq!(balance(&state, "seller").await, ZRAX + 4 * ZRAX - ZRAX / 10);
         assert_eq!(balance(&state, MARKETPLACE_FEE_ACCOUNT).await, ZRAX / 10);
         assert_eq!(
             market.get_nft(nft_id.clone()).await.unwrap()["owner"],
@@ -1428,7 +1425,7 @@ mod tests {
     #[tokio::test]
     async fn buy_nft_insufficient_funds_changes_nothing() {
         let (state, market, nft_id) = setup().await;
-        state.set_balance("buyer", 1 * ZRAX).await; // price is 4 ZRAX
+        state.set_balance("buyer", ZRAX).await; // price is 4 ZRAX
         market
             .list_nft(ListNFTRequest {
                 nft_id: nft_id.clone(),
@@ -1448,7 +1445,7 @@ mod tests {
             })
             .await
             .is_err());
-        assert_eq!(balance(&state, "buyer").await, 1 * ZRAX);
+        assert_eq!(balance(&state, "buyer").await, ZRAX);
         assert_eq!(balance(&state, "seller").await, 0);
         assert_eq!(balance(&state, MARKETPLACE_FEE_ACCOUNT).await, 0);
         assert_eq!(
@@ -1513,7 +1510,7 @@ mod tests {
         assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 3 * ZRAX);
 
         // A bid the bidder cannot cover fails and changes nothing.
-        state.set_balance("carol", 1 * ZRAX).await;
+        state.set_balance("carol", ZRAX).await;
         assert!(market
             .place_bid(PlaceBidRequest {
                 nft_id: nft_id.clone(),
@@ -1522,7 +1519,7 @@ mod tests {
             })
             .await
             .is_err());
-        assert_eq!(balance(&state, "carol").await, 1 * ZRAX);
+        assert_eq!(balance(&state, "carol").await, ZRAX);
         assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 3 * ZRAX);
 
         // Fast-forward auction end_time past now, then end as seller:

@@ -697,7 +697,7 @@ impl NusaTxV1 {
         out.extend_from_slice(&memo_len.to_be_bytes());
         out.extend_from_slice(&self.memo[..memo_len as usize]);
         if self.version == VERSION_PQ {
-            let pq_bytes = self.pq_pubkey.as_ref().map(|v| v.as_slice()).unwrap_or(&[]);
+            let pq_bytes = self.pq_pubkey.as_deref().unwrap_or(&[]);
             let pq_len: u16 = pq_bytes.len().min(u16::MAX as usize) as u16;
             out.extend_from_slice(&pq_len.to_be_bytes());
             out.extend_from_slice(&pq_bytes[..pq_len as usize]);
@@ -1119,11 +1119,7 @@ impl NusaTxV1 {
         }
         let mut out = self.encode_unsigned();
         if self.version == VERSION_PQ {
-            let pq_sig = self
-                .pq_signature
-                .as_ref()
-                .map(|v| v.as_slice())
-                .unwrap_or(&[]);
+            let pq_sig = self.pq_signature.as_deref().unwrap_or(&[]);
             let pq_len: u16 = pq_sig.len().min(u16::MAX as usize) as u16;
             out.extend_from_slice(&pq_len.to_be_bytes());
             out.extend_from_slice(&pq_sig[..pq_len as usize]);

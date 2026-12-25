@@ -157,7 +157,7 @@ fn read_contract_memory(
     let memory = caller.get_export("memory").and_then(|e| e.into_memory())?;
     let mem = memory.data(&*caller);
     let (ptr, len) = (ptr as usize, len as usize);
-    if ptr.checked_add(len).map_or(true, |end| end > mem.len()) {
+    if ptr.checked_add(len).is_none_or(|end| end > mem.len()) {
         return None;
     }
     Some(mem[ptr..ptr + len].to_vec())
@@ -749,7 +749,7 @@ impl WasmVM {
                     let ptr = ptr as usize;
                     if ptr
                         .checked_add(data.len())
-                        .map_or(true, |end| end > mem.len())
+                        .is_none_or(|end| end > mem.len())
                     {
                         return -1;
                     }
@@ -784,7 +784,7 @@ impl WasmVM {
                     let ptr = ptr as usize;
                     if ptr
                         .checked_add(data.len())
-                        .map_or(true, |end| end > mem.len())
+                        .is_none_or(|end| end > mem.len())
                     {
                         return -1;
                     }
@@ -836,7 +836,7 @@ impl WasmVM {
                     let out_ptr = out_ptr as usize;
                     if out_ptr
                         .checked_add(value.len())
-                        .map_or(true, |end| end > mem.len())
+                        .is_none_or(|end| end > mem.len())
                     {
                         return -1;
                     }
@@ -1272,7 +1272,7 @@ pub fn execute_flash_loan_callback(
                 let ptr = ptr as usize;
                 if ptr
                     .checked_add(data.len())
-                    .map_or(true, |end| end > mem.len())
+                    .is_none_or(|end| end > mem.len())
                 {
                     return -1;
                 }
@@ -1295,7 +1295,7 @@ pub fn execute_flash_loan_callback(
                 let recipient_bytes = {
                     let mem = memory.data(&caller);
                     let (ptr, len) = (ptr as usize, len as usize);
-                    if ptr.checked_add(len).map_or(true, |end| end > mem.len()) {
+                    if ptr.checked_add(len).is_none_or(|end| end > mem.len()) {
                         return FLASH_TRANSFER_INVALID;
                     }
                     mem[ptr..ptr + len].to_vec()
@@ -1384,7 +1384,7 @@ fn execute_entry(
                     MAX_WASM_OUTPUT_BYTES
                 ));
             }
-            if ptr.checked_add(len).map_or(true, |end| end > data.len()) {
+            if ptr.checked_add(len).is_none_or(|end| end > data.len()) {
                 return Err("Result pointer out of bounds".to_string());
             }
             Ok(data[ptr..ptr + len].to_vec())

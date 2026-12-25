@@ -60,7 +60,7 @@ pub fn pool_fee_bps(token_a: &str, token_b: &str) -> u128 {
 /// which the token registry resolves identically.
 fn canonical_pair(token_a: &str, token_b: &str) -> (String, String) {
     let (a, b) = (base_symbol(token_a), base_symbol(token_b));
-    let is = |x: &str, y: &str| (a == x && b == y) || (a == y && b == x);
+    let _is = |x: &str, y: &str| (a == x && b == y) || (a == y && b == x);
     // Batch 75: native/stable legs first (ZRAX-TOK, not
     // TOK-ZRAX) so pool ids keep the established shape after
     // the ZRAX rebrand changed alphabetical order.
@@ -103,7 +103,7 @@ fn fee_percent_string(fee_bps: u128) -> String {
     let frac = fee_bps % 100;
     if frac == 0 {
         format!("{}%", whole)
-    } else if frac % 10 == 0 {
+    } else if frac.is_multiple_of(10) {
         format!("{}.{}%", whole, frac / 10)
     } else {
         format!("{}.{:02}%", whole, frac)

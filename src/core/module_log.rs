@@ -879,7 +879,7 @@ pub async fn execute_module_ops_with_hook(
 ) -> Result<Vec<ModuleReceipt>, String> {
     let verifications = verify_module_ops_parallel(ops, None);
     let mut receipts = Vec::with_capacity(ops.len());
-    for (index, (op, verification)) in ops.iter().zip(verifications.into_iter()).enumerate() {
+    for (index, (op, verification)) in ops.iter().zip(verifications).enumerate() {
         let op_id = op.id();
         let failed = |status: u16, msg: String| ModuleReceipt {
             op_id: op_id.clone(),
@@ -3314,7 +3314,8 @@ mod tests {
             http_status: 200,
             response: json!({"ok": true}),
         };
-        pool.record_finalized(&[op.clone()], &[receipt]).await;
+        pool.record_finalized(std::slice::from_ref(&op), &[receipt])
+            .await;
         assert_eq!(pool.size().await, 0);
         let waited = pool
             .wait_receipt(&op.id(), Duration::from_millis(50))
@@ -3526,9 +3527,10 @@ mod tests {
         let op = signed_op("/validator/stake", &body, 1, 100);
         let hash_before = state.module_state_hash().await.unwrap();
         let _guard = execution_guard().await;
-        let outcome = speculative_execute(&state, None, None, &[], &[op.clone()], 1, 100)
-            .await
-            .unwrap();
+        let outcome =
+            speculative_execute(&state, None, None, &[], std::slice::from_ref(&op), 1, 100)
+                .await
+                .unwrap();
         assert!(outcome.module_receipts[0].success);
         // Post hash differs from prev, and matches itself; a tampered
         // commitment does not match the computed hash.
@@ -3654,9 +3656,7 @@ mod tests {
             let st = dispatch_state.clone();
             Box::pin(async move {
                 st.set_balance("nusa1alice", 1).await;
-                st.save_module_state("token", &json!({"v": 2}))
-                    .await
-                    .map_err(|e| e)?;
+                st.save_module_state("token", &json!({"v": 2})).await?;
                 Ok((200, json!({"ok": true})))
             })
         });
@@ -3676,7 +3676,7 @@ mod tests {
             Some(&dispatch),
             Some(&hook),
             &[],
-            &[op.clone()],
+            std::slice::from_ref(&op),
             1,
             100,
         )
@@ -3715,8 +3715,7 @@ mod tests {
             Box::pin(async move {
                 st.set_balance("nusa1alice", 1).await;
                 st.save_module_state("token", &json!({"evil": true}))
-                    .await
-                    .map_err(|e| e)?;
+                    .await?;
                 Err("loopback unreachable".to_string())
             })
         });
@@ -4140,7 +4139,9 @@ mod tests {
             http_status: 200,
             response: json!({"ok": true}),
         };
-        pool2.record_finalized(&[op.clone()], &[receipt]).await;
+        pool2
+            .record_finalized(std::slice::from_ref(&op), &[receipt])
+            .await;
         assert!(state.load_pending_ops().await.unwrap().is_empty());
         let pool3 = ModuleMempool::new();
         pool3.attach_state(state.clone());
@@ -4423,7 +4424,7 @@ mod tests {
         // Auto-jail after missing 2 of 2 blocks in a 2-block window.
         for h in 2..=3u64 {
             state
-                .record_block_liveness(&[validator.clone()], &HashSet::new(), h, 2, 50)
+                .record_block_liveness(std::slice::from_ref(&validator), &HashSet::new(), h, 2, 50)
                 .await
                 .unwrap();
         }

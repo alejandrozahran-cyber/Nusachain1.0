@@ -244,7 +244,7 @@ fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
-    if stripped.len() % 2 != 0 {
+    if !stripped.len().is_multiple_of(2) {
         return Err("hex string must have an even number of digits".to_string());
     }
     hex::decode(stripped).map_err(|e| format!("invalid hex: {e}"))
