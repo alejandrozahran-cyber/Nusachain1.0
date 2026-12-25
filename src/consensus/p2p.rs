@@ -13,7 +13,7 @@
 //!
 //! Consensus (honest naming): this is a *minimal BFT quorum* protocol —
 //! deterministic round-robin proposer per (height, round), prevote then
-//! precommit, block finalized only with ceil(2n/3) distinct validator
+//! precommit, block finalized only with floor(2n/3)+1 distinct validator
 //! precommit signatures, round timeout = view change to the next
 //! proposer. It is NOT TurboBFT (the orphaned Go turbobft.go simulation
 //! is not used). Validator set is static, configured via env; there is
@@ -45,7 +45,7 @@
 //! floor(2*total/3)+1) using weights + suspended set snapshotted
 //! into `validator_epochs` at each epoch boundary — never live
 //! stakes mid-epoch. Epoch 0 and all-equal weights fall back to
-//! the phase 3-5 ceil(2n/3) count quorum. `GET /p2p/status`
+//! the strict floor(2n/3)+1 count quorum. `GET /p2p/status`
 //! exposes `validator_weights`, `suspended_validators`,
 //! `weighted_quorum`, `total_weight`, `quorum_threshold_weight`,
 //! plus batch-22 `config_hash` / `min_block_time_secs`.
@@ -685,6 +685,8 @@ impl ConsensusConfig {
             get("ORACLE_MAX_DEVIATION_PCT").as_deref(),
         );
         let mut material = String::from("nusa-consensus-config:v1\n");
+        // Reject peers accepting the previous ceil(2n/3) count certificates.
+        material.push_str("quorum_policy=gt-two-thirds-v1\n");
         material.push_str(&format!(
             "chain_id={}\n",
             crate::core::nusa_tx::active_chain_id()
@@ -4898,7 +4900,7 @@ mod wave2_p0_regression_tests {
         let p_r0 = build_signed_transfer_proposal(&state, &val_key(2), 1, 0, now, 10, 11).await;
 
         node_r1.on_proposal(p_r0.clone()).await;
-        // Inject 2/3 prevote polka at round 0 for p_r0.
+        // Inject strict >2/3 prevote polka at round 0 for p_r0.
         for seed in [1u8, 2u8, 3u8] {
             let v = sign_vote_with_state_hash(
                 &val_key(seed),
@@ -5057,6 +5059,14 @@ mod wave2_p0_regression_tests {
                 ),
                 sign_vote_with_state_hash(
                     &val_key(2),
+                    VotePhase::Precommit,
+                    1,
+                    0,
+                    &prop.block_hash,
+                    &prop.module_state_hash_post,
+                ),
+                sign_vote_with_state_hash(
+                    &val_key(3),
                     VotePhase::Precommit,
                     1,
                     0,
@@ -5717,6 +5727,14 @@ mod wave2_p0_regression_tests {
             &block.hash,
             &state_hash,
         );
+        let v3 = sign_vote_with_state_hash(
+            &val_key(3),
+            VotePhase::Precommit,
+            1,
+            0,
+            &block.hash,
+            &state_hash,
+        );
         let payload = BlockPayload {
             height: 1,
             hash: block.hash.clone(),
@@ -5726,7 +5744,7 @@ mod wave2_p0_regression_tests {
             block_proposer: None,
             round: 0,
             txs: Vec::new(),
-            precommits: vec![v1.clone(), v2],
+            precommits: vec![v1.clone(), v2.clone(), v3],
             module_ops: Vec::new(),
             module_state_hash_prev: state_hash.clone(),
             module_state_hash: String::new(),
@@ -5843,9 +5861,12 @@ mod wave2_p0_regression_tests {
         assert_eq!(dst_state.get_balance("nusa1user").await, Some(75_000));
         assert_eq!(dst_state.latest_block().await.unwrap().height, 1);
 
-        // Insufficient quorum (1 of 3 precommits) MUST be rejected.
+        // Exactly two thirds (2 of 3 precommits) MUST be rejected.
         let mut weak = reassembled.clone();
-        weak.precommits = vec![serde_json::to_value(v1).unwrap()];
+        weak.precommits = vec![
+            serde_json::to_value(v1).unwrap(),
+            serde_json::to_value(v2).unwrap(),
+        ];
         weak.apply_snapshot_mac().unwrap();
         let dst_weak = mk_node(
             Arc::new(WorldState::new_in_memory()),
@@ -5897,7 +5918,7 @@ mod wave2_p0_regression_tests {
             &future.module_state_hash_post,
             &[],
         );
-        future.precommits = [1u8, 2u8]
+        future.precommits = [1u8, 2u8, 3u8]
             .iter()
             .map(|&idx| {
                 serde_json::to_value(sign_vote_with_state_hash(
