@@ -16,8 +16,8 @@
 //! precommit, block finalized only with floor(2n/3)+1 distinct validator
 //! precommit signatures, round timeout = view change to the next
 //! proposer. It is NOT TurboBFT (the orphaned Go turbobft.go simulation
-//! is not used). Validator set is static, configured via env; there is
-//! no staking/slashing/validator-set rotation yet.
+//! is not used). Epoch 0 uses the static configured validator set;
+//! subsequent epochs use the locally committed stake-derived set.
 //!
 //! Env config:
 //! - VALIDATORS="nusa1...,nusa1...,nusa1..." ordered validator set.
@@ -44,8 +44,10 @@
 //! Phase 6: quorum is stake-weighted (`bft::vote_tally`, threshold
 //! floor(2*total/3)+1) using weights + suspended set snapshotted
 //! into `validator_epochs` at each epoch boundary — never live
-//! stakes mid-epoch. Epoch 0 and all-equal weights fall back to
-//! the strict floor(2n/3)+1 count quorum. `GET /p2p/status`
+//! stakes mid-epoch. Missing or invalid later epoch records stop
+//! consensus instead of choosing a substitute set. Epoch 0 and
+//! all-equal weights use the strict floor(2n/3)+1 count quorum.
+//! `GET /p2p/status`
 //! exposes `validator_weights`, `suspended_validators`,
 //! `weighted_quorum`, `total_weight`, `quorum_threshold_weight`,
 //! plus batch-22 `config_hash` / `min_block_time_secs`.
@@ -687,6 +689,7 @@ impl ConsensusConfig {
         let mut material = String::from("nusa-consensus-config:v1\n");
         // Reject peers accepting the previous ceil(2n/3) count certificates.
         material.push_str("quorum_policy=gt-two-thirds-v1\n");
+        material.push_str("epoch_trust_policy=committed-only-v1\n");
         material.push_str(&format!(
             "chain_id={}\n",
             crate::core::nusa_tx::active_chain_id()
@@ -1375,11 +1378,9 @@ impl P2pNode {
     /// current stake state. Weights come from
     /// `bft::weights_from_stakes` with base weight
     /// MIN_VALIDATOR_STAKE for static validators without a stake
-    /// row. This live derivation is used (a) at an epoch boundary,
-    /// where the result is snapshotted into `validator_epochs`
-    /// inside the boundary block's transaction, and (b) as the
-    /// fallback when no epoch row exists. Normal quorum arithmetic
-    /// uses the snapshot, never live stakes.
+    /// row. This live derivation is used at an epoch boundary, where
+    /// the result is recorded inside the boundary block's transaction.
+    /// Quorum arithmetic uses only committed epoch records.
     /// Permissionless Top-N validator rotation: selects up to `max_active` active
     /// non-jailed staked validators sorted deterministically by `(stake DESC, address ASC)`.
     /// Falls back to non-excluded `static_genesis` validators during bootstrap when no
@@ -1594,7 +1595,7 @@ impl P2pNode {
             }
         }
         let round = precommits[0].round;
-        let (active, weights, suspended) = self.snapshot_validator_set(snap.height).await?;
+        let (active, weights, suspended) = self.committed_validator_set_locked(snap.height).await?;
         let tally = vote_tally_certified(
             &precommits,
             &active,
@@ -1671,10 +1672,10 @@ impl P2pNode {
         Ok(())
     }
 
-    /// Use only a locally committed epoch record to authorize a snapshot.
-    /// Never derive a future validator set from current stakes, trust the
-    /// incoming snapshot's epoch rows, or fall back on a failed DB read.
-    async fn snapshot_validator_set(
+    /// Shared validator trust rule for consensus and certified snapshots.
+    /// Caller must hold the execution guard for epoch > 0, so reads cannot
+    /// join a process-global speculative/ambient transaction.
+    async fn committed_validator_set_locked(
         &self,
         height: u64,
     ) -> Result<(Vec<String>, Option<ValidatorWeights>, HashSet<String>), String> {
@@ -1689,33 +1690,43 @@ impl P2pNode {
                 .await?
                 .ok_or_else(|| {
                     format!(
-                        "snapshot epoch {} is not locally committed; sync blocks first",
+                        "epoch {} is not locally committed; sync blocks first",
                         epoch
                     )
                 })?;
             let boundary = epoch * epoch_blocks;
             if record.epoch != epoch || record.effective_height != boundary {
-                return Err("snapshot epoch effective height mismatch".to_string());
+                return Err("epoch effective height mismatch".to_string());
             }
             let tip = self
                 .state
                 .try_latest_block()
                 .await?
-                .ok_or_else(|| "snapshot epoch has no locally committed tip".to_string())?;
+                .ok_or_else(|| "epoch has no locally committed tip".to_string())?;
             if tip.height < (boundary - 1) as u128 {
-                return Err("snapshot epoch boundary is not locally committed".to_string());
+                return Err("epoch boundary is not locally committed".to_string());
             }
             let suspended: HashSet<String> = record.suspended.into_iter().collect();
             (record.validators, Some(record.weights), suspended)
         };
+        Self::validate_epoch_voters(&active, weights.as_ref(), &suspended)?;
+        Ok((active, weights, suspended))
+    }
+
+    fn validate_epoch_voters(
+        active: &[String],
+        weights: Option<&ValidatorWeights>,
+        suspended: &HashSet<String>,
+    ) -> Result<(), String> {
         let unique: HashSet<&String> = active.iter().collect();
         if active.is_empty()
+            || active.iter().any(|v| v.is_empty())
             || unique.len() != active.len()
             || active.iter().all(|v| suspended.contains(v))
         {
-            return Err("snapshot epoch has invalid or empty validator set".to_string());
+            return Err("epoch has invalid or empty validator set".to_string());
         }
-        if let Some(ref weights) = weights {
+        if let Some(weights) = weights {
             // Incomplete, zero-weight or overflowed records must not
             // trigger vote_tally's equal-weight fallback.
             let mut total = 0u128;
@@ -1724,77 +1735,41 @@ impl P2pNode {
                     .get(validator)
                     .copied()
                     .filter(|w| *w > 0)
-                    .ok_or_else(|| {
-                        "snapshot epoch missing positive validator weight".to_string()
-                    })?;
+                    .ok_or_else(|| "epoch missing positive validator weight".to_string())?;
                 total = total
                     .checked_add(weight)
-                    .ok_or_else(|| "snapshot epoch weight overflow".to_string())?;
+                    .ok_or_else(|| "epoch weight overflow".to_string())?;
             }
         }
-        Ok((active, weights, suspended))
+        Ok(())
     }
 
-    /// Phase 5: active validator set for `height`. Epoch 0 is the
-    /// static set; later epochs use the set recorded deterministically
-    /// when the previous epoch's last block applied, so stake/slash
-    /// changes only take effect at epoch boundaries and every node
-    /// derives the identical set. Missing epoch row (EPOCH_BLOCKS
-    /// changed, or boundary predates phase 5) falls back to deriving
-    /// from current stakes.
-    pub async fn active_validators(&self, height: u64) -> Vec<String> {
-        self.active_set_and_weights(height).await.0
+    /// Read the locally committed active validator set at this height.
+    pub async fn active_validators(&self, height: u64) -> Result<Vec<String>, String> {
+        Ok(self.active_set_and_weights(height).await?.0)
     }
 
-    /// Phase 6: epoch-snapshotted voting weights + suspended set
-    /// for `height`. Epoch 0 is equal-weight (`None` weights, empty
-    /// suspended: the static set votes as in phase 5, suspension
-    /// takes effect from epoch 1). Later epochs read the
-    /// `validator_epochs` snapshot recorded at the boundary; a
-    /// legacy row without weights yields `None` (equal fallback).
-    /// Missing row falls back to live derivation (same fallback as
-    /// the active set).
+    /// Read the locally committed epoch weights and suspended set.
     pub async fn active_validator_weights(
         &self,
         height: u64,
-    ) -> (Option<ValidatorWeights>, HashSet<String>) {
-        let (_, weights, suspended) = self.active_set_and_weights(height).await;
-        (weights, suspended)
+    ) -> Result<(Option<ValidatorWeights>, HashSet<String>), String> {
+        let (_, weights, suspended) = self.active_set_and_weights(height).await?;
+        Ok((weights, suspended))
     }
 
-    /// Active set + weights + suspended for `height`, from one
-    /// epoch-snapshot read so quorum sites never mix a set from one
-    /// source with weights from another.
+    /// Epoch 0 is configuration-only. For later epochs serialize the
+    /// short state read against execution, then release the guard before
+    /// signature verification, network I/O or speculative execution.
     pub async fn active_set_and_weights(
         &self,
         height: u64,
-    ) -> (Vec<String>, Option<ValidatorWeights>, HashSet<String>) {
-        let epoch = height / self.config.epoch_blocks.max(1);
-        if epoch == 0 {
-            return (self.config.validators.clone(), None, HashSet::new());
+    ) -> Result<(Vec<String>, Option<ValidatorWeights>, HashSet<String>), String> {
+        if height / self.config.epoch_blocks.max(1) == 0 {
+            return self.committed_validator_set_locked(height).await;
         }
-        match self.state.load_validator_epoch(epoch).await {
-            Ok(Some(record)) if !record.validators.is_empty() => {
-                let weights = if record.weights.is_empty() {
-                    None
-                } else {
-                    Some(record.weights)
-                };
-                let suspended: HashSet<String> = record.suspended.into_iter().collect();
-                (record.validators, weights, suspended)
-            }
-            _ => match self.derive_validator_set_and_weights().await {
-                Ok((set, weights, suspended)) => (set, Some(weights), suspended),
-                Err(e) => {
-                    eprintln!(
-                        "⛔ active_set_and_weights h{}: stakes read \
-                         failed ({}); static set fallback",
-                        height, e
-                    );
-                    (self.config.validators.clone(), None, HashSet::new())
-                }
-            },
-        }
+        let _guard = execution_guard().await;
+        self.committed_validator_set_locked(height).await
     }
 
     /// Batch 20: valid state-bound precommits for height-1 from
@@ -1808,6 +1783,7 @@ impl P2pNode {
         if height <= 1 {
             return None;
         }
+        let _guard = execution_guard().await;
         let prev_payload_val = self
             .state
             .load_block_payload((height - 1) as u128)
@@ -1817,7 +1793,7 @@ impl P2pNode {
         if prev_bp.height != height - 1 {
             return None;
         }
-        let (act, _, _) = self.active_set_and_weights(height - 1).await;
+        let (act, _, _) = self.committed_validator_set_locked(height - 1).await.ok()?;
         let mut seen: HashSet<String> = HashSet::new();
         let mut votes: Vec<Vote> = Vec::new();
         for v in &prev_bp.precommits {
@@ -1884,7 +1860,7 @@ impl P2pNode {
                 ));
             }
         }
-        let (active, weights, suspended) = self.active_set_and_weights(height - 1).await;
+        let (active, weights, suspended) = self.active_set_and_weights(height - 1).await?;
         let tally = vote_tally_certified(
             votes,
             &active,
@@ -1931,7 +1907,12 @@ impl P2pNode {
             .and_then(|t| crate::core::state::height_u64(t.height))
             .map(|h| h.saturating_add(1))
             .unwrap_or(if tip.is_some() { u64::MAX } else { 1 });
-        let (active, weights, suspended) = self.active_set_and_weights(next_height).await;
+        // The REST dispatcher already owns the committed read guard.
+        let (active, weights, suspended, epoch_error) =
+            match self.committed_validator_set_locked(next_height).await {
+                Ok((active, weights, suspended)) => (active, weights, suspended, None),
+                Err(e) => (Vec::new(), None, HashSet::new(), Some(e)),
+            };
         // Phase 6: expose the epoch weight snapshot + quorum math
         // for the next height. Empty-vote tally reports total /
         // threshold / weighted-mode exactly as vote counting sees it.
@@ -1977,6 +1958,7 @@ impl P2pNode {
             "height": tip.as_ref().map(|t| t.height),
             "tip_hash": tip.as_ref().map(|t| t.hash.clone()),
             "tip_error": tip_error,
+            "epoch_error": epoch_error,
             "consensus_height": cs.height,
             "round": cs.round,
             "locked_round": cs.lock_state.locked_round,
@@ -2851,7 +2833,14 @@ impl P2pNode {
 
     async fn on_proposal(&self, proposal: Proposal) {
         self.consensus_notify.notify_waiters();
-        let (active, weights, suspended) = self.active_set_and_weights(proposal.height).await;
+        let (active, weights, suspended) = match self.active_set_and_weights(proposal.height).await
+        {
+            Ok(set) => set,
+            Err(e) => {
+                eprintln!("⚠️ Rejecting proposal h{}: {}", proposal.height, e);
+                return;
+            }
+        };
         if let Err(e) = proposal.verify_proposal_weighted(&active, weights.as_ref(), &suspended) {
             eprintln!(
                 "⚠️ Rejecting proposal h{} r{}: {}",
@@ -3034,7 +3023,13 @@ impl P2pNode {
         let (active_prev, prev_signers_set): (Vec<String>, HashSet<String>) = if proposal.height > 1
             && !proposal.last_commit_signers.is_empty()
         {
-            let (act, _, _) = self.active_set_and_weights(proposal.height - 1).await;
+            let (act, _, _) = match self.active_set_and_weights(proposal.height - 1).await {
+                Ok(set) => set,
+                Err(e) => {
+                    eprintln!("⚠️ Rejecting proposal h{}: {}", proposal.height, e);
+                    return;
+                }
+            };
             for s in &proposal.last_commit_signers {
                 if !act.contains(s) {
                     eprintln!(
@@ -3319,7 +3314,13 @@ impl P2pNode {
 
     async fn on_vote(&self, vote: Vote) {
         self.consensus_notify.notify_waiters();
-        let (active, weights, suspended) = self.active_set_and_weights(vote.height).await;
+        let (active, weights, suspended) = match self.active_set_and_weights(vote.height).await {
+            Ok(set) => set,
+            Err(e) => {
+                eprintln!("⚠️ Rejecting vote h{}: {}", vote.height, e);
+                return;
+            }
+        };
         if let Err(e) = vote.verify_vote(&active) {
             eprintln!("⚠️ Rejecting vote from {}: {}", vote.validator, e);
             return;
@@ -3520,7 +3521,13 @@ impl P2pNode {
         // Phase 5/6: proposer from the epoch active set; quorum by
         // epoch-snapshotted stake weights (equal-weight fallback in
         // epoch 0 / equal stakes, see bft::vote_tally).
-        let (active, weights, suspended) = self.active_set_and_weights(next_height).await;
+        let (active, weights, suspended) = match self.active_set_and_weights(next_height).await {
+            Ok(set) => set,
+            Err(e) => {
+                eprintln!("⛔ consensus paused at h{}: {}", next_height, e);
+                return;
+            }
+        };
         let i_am_active = self
             .config
             .my_address()
@@ -3870,9 +3877,9 @@ impl P2pNode {
         }
     }
 
-    async fn epoch_weights_hash(&self, height: u64) -> String {
-        let (active, weights, suspended) = self.active_set_and_weights(height).await;
-        weights_hash(&active, weights.as_ref(), &suspended)
+    async fn epoch_weights_hash(&self, height: u64) -> Result<String, String> {
+        let (active, weights, suspended) = self.active_set_and_weights(height).await?;
+        Ok(weights_hash(&active, weights.as_ref(), &suspended))
     }
 
     async fn propose_block(&self, height: u64, prev_hash: &str) -> Result<(), String> {
@@ -3917,7 +3924,7 @@ impl P2pNode {
                     polka_votes,
                     Some(orig_proposer),
                     vp.last_commit_signers.clone(),
-                    self.epoch_weights_hash(height).await,
+                    self.epoch_weights_hash(height).await?,
                 );
                 reproposed.last_commit_votes = vp.last_commit_votes.clone();
                 Some(reproposed)
@@ -4030,7 +4037,7 @@ impl P2pNode {
         let mut last_commit_votes: Vec<Vote> = Vec::new();
         let mut active_prev: Vec<String> = Vec::new();
         if let Some(votes) = self.prev_commit_votes(height).await {
-            let (act, _, _) = self.active_set_and_weights(height - 1).await;
+            let (act, _, _) = self.active_set_and_weights(height - 1).await?;
             last_commit_signers = votes.iter().map(|v| v.validator.clone()).collect();
             last_commit_signers.sort();
             last_commit_votes = votes;
@@ -4114,7 +4121,7 @@ impl P2pNode {
             Vec::new(),
             None,
             last_commit_signers,
-            self.epoch_weights_hash(height).await,
+            self.epoch_weights_hash(height).await?,
         );
         proposal.last_commit_votes = last_commit_votes;
         Ok(Some(proposal))
@@ -4179,7 +4186,7 @@ impl P2pNode {
             }
             // Phase 6: weighted tally against the epoch snapshot
             // for this height (equal-weight fallback epoch 0).
-            let (active, weights, suspended) = self.active_set_and_weights(payload.height).await;
+            let (active, weights, suspended) = self.active_set_and_weights(payload.height).await?;
             // Batch 20: state-bound tally, matching the snapshot
             // certification path — precommits for this block hash
             // but a different post-state hash must not finalize it.
@@ -4255,7 +4262,7 @@ impl P2pNode {
         .await?;
         let (active_prev_apply, prev_signers_apply): (Vec<String>, HashSet<String>) =
             if payload.height > 1 && !payload.last_commit_signers.is_empty() {
-                let (act, _, _) = self.active_set_and_weights(payload.height - 1).await;
+                let (act, _, _) = self.active_set_and_weights(payload.height - 1).await?;
                 for s in &payload.last_commit_signers {
                     if !act.contains(s) {
                         return Err(format!(
@@ -4370,6 +4377,9 @@ impl P2pNode {
                     // retry) instead of persisting a set
                     // derived from an empty stake list.
                     let (set, weights, suspended) = self.derive_validator_set_and_weights().await?;
+                    if self.config.enabled() {
+                        Self::validate_epoch_voters(&set, Some(&weights), &suspended)?;
+                    }
                     let suspended_vec: Vec<String> = suspended.into_iter().collect();
                     self.state
                         .save_validator_epoch(
@@ -4747,9 +4757,10 @@ mod phase6_weights_tests {
     #[tokio::test]
     async fn epoch_zero_equal_then_snapshot_weights() {
         let state = Arc::new(WorldState::new_in_memory());
-        let node = node(state.clone());
+        let mut node = node(state.clone());
+        node.config.epoch_blocks = 2;
         // Epoch 0: static set, equal quorum (no weights).
-        let (set, weights, suspended) = node.active_set_and_weights(50).await;
+        let (set, weights, suspended) = node.active_set_and_weights(1).await.unwrap();
         assert_eq!(set.len(), 3);
         assert!(weights.is_none());
         assert!(suspended.is_empty());
@@ -4760,22 +4771,37 @@ mod phase6_weights_tests {
             ("nusa1c".to_string(), 20u128),
         ]);
         state
-            .save_validator_epoch(1, &set, &weights_map, &["nusa1z".to_string()], 100)
+            .save_validator_epoch(1, &set, &weights_map, &["nusa1z".to_string()], 2)
             .await
             .unwrap();
-        let (set1, weights1, suspended1) = node.active_set_and_weights(150).await;
+        assert!(node.active_set_and_weights(2).await.is_err());
+        let tip = state.latest_block().await.unwrap();
+        state
+            .insert_block(1, "0xboundary1", &tip.hash, 1_700_000_001, 0)
+            .await
+            .unwrap();
+        let (set1, weights1, suspended1) = node.active_set_and_weights(2).await.unwrap();
         assert_eq!(set1, set);
         assert_eq!(weights1, Some(weights_map));
         assert!(suspended1.contains("nusa1z"));
-        let (weights2, _) = node.active_validator_weights(150).await;
+        let (weights2, _) = node.active_validator_weights(2).await.unwrap();
         assert!(weights2.is_some());
-        // Legacy epoch row (empty weights) falls back to equal.
+        // Legacy epoch row (empty weights) must fail closed even
+        // with its boundary present locally.
         state
-            .save_validator_epoch(2, &set, &HashMap::new(), &[], 200)
+            .save_validator_epoch(2, &set, &HashMap::new(), &[], 4)
             .await
             .unwrap();
-        let (_, weights_legacy, _) = node.active_set_and_weights(250).await;
-        assert!(weights_legacy.is_none());
+        state
+            .insert_block(2, "0xepoch1", "0xboundary1", 1_700_000_002, 0)
+            .await
+            .unwrap();
+        state
+            .insert_block(3, "0xboundary2", "0xepoch1", 1_700_000_003, 0)
+            .await
+            .unwrap();
+        let err = node.active_set_and_weights(4).await.unwrap_err();
+        assert!(err.contains("missing positive validator weight"));
     }
 }
 
@@ -6142,8 +6168,8 @@ mod wave2_p0_regression_tests {
         let state = Arc::new(WorldState::new_in_memory());
         let mut node = mk_node(state.clone(), vals.clone(), None, "snapshot-epoch-test");
         node.config.epoch_blocks = 2;
-        assert!(node.snapshot_validator_set(1).await.is_ok());
-        let err = node.snapshot_validator_set(2).await.unwrap_err();
+        assert!(node.active_set_and_weights(1).await.is_ok());
+        let err = node.active_set_and_weights(2).await.unwrap_err();
         assert!(err.contains("not locally committed"));
 
         // Legacy empty weights may not silently become equal votes.
@@ -6156,17 +6182,137 @@ mod wave2_p0_regression_tests {
             .insert_block(1, "0xepoch-boundary", &tip.hash, 1_700_000_001, 0)
             .await
             .unwrap();
-        assert!(node.snapshot_validator_set(2).await.is_err());
+        assert!(node.active_set_and_weights(2).await.is_err());
 
         let weights: ValidatorWeights = vals.iter().map(|v| (v.clone(), 10u128)).collect();
+        let mut partial = weights.clone();
+        partial.remove(&vals[2]);
+        let mut zero = weights.clone();
+        zero.insert(vals[2].clone(), 0);
+        let mut overflow = weights.clone();
+        overflow.insert(vals[0].clone(), u128::MAX);
+        for invalid in [partial, zero, overflow] {
+            state
+                .save_validator_epoch(1, &vals, &invalid, &[], 2)
+                .await
+                .unwrap();
+            assert!(node.active_set_and_weights(2).await.is_err());
+        }
+        let duplicate = vec![vals[0].clone(), vals[0].clone(), vals[1].clone()];
+        state
+            .save_validator_epoch(1, &duplicate, &weights, &[], 2)
+            .await
+            .unwrap();
+        assert!(node.active_set_and_weights(2).await.is_err());
+        state
+            .save_validator_epoch(1, &vals, &weights, &vals, 2)
+            .await
+            .unwrap();
+        assert!(node.active_set_and_weights(2).await.is_err());
+        state
+            .save_validator_epoch(1, &vals, &weights, &[], 3)
+            .await
+            .unwrap();
+        assert!(node.active_set_and_weights(2).await.is_err());
+
         state
             .save_validator_epoch(1, &vals, &weights, &[], 2)
             .await
             .unwrap();
-        let (active, saved_weights, suspended) = node.snapshot_validator_set(2).await.unwrap();
+        let (active, saved_weights, suspended) = node.active_set_and_weights(2).await.unwrap();
         assert_eq!(active, vals);
         assert_eq!(saved_weights, Some(weights));
         assert!(suspended.is_empty());
+    }
+
+    #[tokio::test]
+    async fn consensus_refuses_uncommitted_epoch_and_waits_for_rollback() {
+        let vals = vec![val_addr(1), val_addr(2), val_addr(3)];
+        let state = Arc::new(WorldState::new_in_memory());
+        let mut node = mk_node(state.clone(), vals.clone(), Some(val_key(1)), "epoch-guard");
+        node.config.epoch_blocks = 2;
+        let tip = state.latest_block().await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        state
+            .insert_block(1, "0xepoch-boundary", &tip.hash, now - 12, 0)
+            .await
+            .unwrap();
+        node.consensus.lock().await.height = 2;
+        let prev = state.latest_block().await.unwrap();
+        let root = state.module_state_hash().await.unwrap();
+        let mut block = Block::new(2, prev.hash.clone(), vals[0].clone());
+        block.timestamp = now;
+        block.set_module_state_hashes(root.clone(), root.clone());
+        let votes: Vec<Vote> = (1..=3)
+            .map(|seed| {
+                sign_vote_with_state_hash(
+                    &val_key(seed),
+                    VotePhase::Precommit,
+                    2,
+                    0,
+                    &block.hash,
+                    &root,
+                )
+            })
+            .collect();
+
+        // A genuine old static-set certificate is not a valid later
+        // epoch certificate until its validator record is committed.
+        for vote in &votes {
+            node.on_vote(vote.clone()).await;
+        }
+        assert!(node.consensus.lock().await.precommits.is_empty());
+        let payload = BlockPayload {
+            height: 2,
+            hash: block.hash.clone(),
+            prev_hash: prev.hash,
+            timestamp: now,
+            proposer: vals[0].clone(),
+            block_proposer: None,
+            round: 0,
+            txs: Vec::new(),
+            precommits: votes.clone(),
+            module_ops: Vec::new(),
+            module_state_hash_prev: root.clone(),
+            module_state_hash: String::new(),
+            module_state_hash_post: root,
+            last_commit_signers: Vec::new(),
+            last_commit_votes: Vec::new(),
+        };
+        let err = node.apply_block_payload(payload, true).await.unwrap_err();
+        assert!(err.contains("not locally committed"));
+        assert_eq!(state.latest_block().await.unwrap().height, 1);
+
+        // An ambient transaction must not appear to authorize votes.
+        let weights: ValidatorWeights = vals.iter().map(|v| (v.clone(), 10u128)).collect();
+        let exec = execution_guard().await;
+        let tx = state.begin_ambient_tx_guard().await.unwrap();
+        state
+            .save_validator_epoch(1, &vals, &weights, &[], 2)
+            .await
+            .unwrap();
+        let reading = node.active_set_and_weights(2);
+        tokio::pin!(reading);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut reading)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        drop(exec);
+        let err = tokio::time::timeout(Duration::from_secs(10), &mut reading)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("not locally committed"));
+        state
+            .save_validator_epoch(1, &vals, &weights, &[], 2)
+            .await
+            .unwrap();
+        for vote in votes {
+            node.on_vote(vote).await;
+        }
+        assert_eq!(node.consensus.lock().await.precommits.len(), 3);
     }
 
     #[test]
