@@ -33,7 +33,8 @@ pub const ETH_TRANSFER_GAS: u128 = 21_000;
 /// block gas limit the eth adapter reports; calldata cap keeps
 /// a single tx well inside the 4 MiB block cap once hex-encoded
 /// for gossip. Initcode additionally obeys EIP-3860 (49,152).
-pub const MAX_EVM_GAS_LIMIT: u128 = 30_000_000;
+pub const MAX_EVM_BLOCK_GAS_LIMIT: u128 = 30_000_000;
+pub const MAX_EVM_GAS_LIMIT: u128 = MAX_EVM_BLOCK_GAS_LIMIT;
 pub const MAX_ETH_DATA_BYTES: usize = 128 * 1024;
 pub const MAX_ETH_INITCODE_BYTES: usize = 49_152;
 /// Batch 76 (EIP-2930): access-list bounds. The RLP input cap
@@ -1168,6 +1169,46 @@ impl NusaTxV1 {
     }
 }
 
+/// Reserve the declared gas for every v3 transaction (including a
+/// failed/reverted execution). Native v1/v4 transactions have no EVM
+/// gas reservation. This is a deterministic upper bound, not a fee.
+fn accumulate_evm_block_gas(total: u128, tx: &NusaTxV1) -> Result<u128, String> {
+    if tx.version != VERSION_SECP256K1 {
+        return Ok(total);
+    }
+    let gas = tx.eth_gas_limit.ok_or("missing EVM gas limit")?;
+    if !(ETH_TRANSFER_GAS..=MAX_EVM_GAS_LIMIT).contains(&gas) {
+        return Err("invalid EVM transaction gas limit".to_string());
+    }
+    let next = total
+        .checked_add(gas)
+        .ok_or_else(|| "EVM block gas reservation overflow".to_string())?;
+    if next > MAX_EVM_BLOCK_GAS_LIMIT {
+        return Err(format!(
+            "EVM block gas reservation {} exceeds limit {}",
+            next, MAX_EVM_BLOCK_GAS_LIMIT
+        ));
+    }
+    Ok(next)
+}
+
+pub(crate) fn validate_evm_block_gas(txs: &[NusaTxV1]) -> Result<u128, String> {
+    txs.iter().try_fold(0u128, accumulate_evm_block_gas)
+}
+
+/// Select a FIFO prefix so the next transaction (and all subsequent
+/// ones) remain queued for a later block. Do not reorder nonce chains.
+pub(crate) fn evm_gas_bounded_prefix_len(txs: &[NusaTxV1]) -> usize {
+    let mut total = 0u128;
+    for (index, tx) in txs.iter().enumerate() {
+        match accumulate_evm_block_gas(total, tx) {
+            Ok(next) => total = next,
+            Err(_) => return index,
+        }
+    }
+    txs.len()
+}
+
 pub fn sign_nusa_tx(
     signing_key: &SigningKey,
     to: String,
@@ -1272,7 +1313,7 @@ pub fn require_pq() -> bool {
 }
 
 #[cfg(test)]
-mod wallet_v3_tests {
+pub(crate) mod wallet_v3_tests {
     use super::*;
 
     #[test]
@@ -1285,6 +1326,15 @@ mod wallet_v3_tests {
     }
 
     fn signed_v3(tx_type: u8, chain_id: u32, sequence: u64) -> NusaTxV1 {
+        signed_v3_with_gas(tx_type, chain_id, sequence, ETH_TRANSFER_GAS)
+    }
+
+    pub(crate) fn signed_v3_with_gas(
+        tx_type: u8,
+        chain_id: u32,
+        sequence: u64,
+        gas_limit: u128,
+    ) -> NusaTxV1 {
         let mut key = [0u8; 32];
         key[31] = 1;
         let signing_key = k256::ecdsa::SigningKey::from_slice(&key).unwrap();
@@ -1303,7 +1353,7 @@ mod wallet_v3_tests {
             pq_pubkey: None,
             pq_signature: None,
             eth_tx_type: Some(tx_type),
-            eth_gas_limit: Some(ETH_TRANSFER_GAS),
+            eth_gas_limit: Some(gas_limit),
             eth_gas_price: if tx_type == 0 {
                 Some(WALLET_GAS_PRICE_WEI)
             } else {
@@ -1334,6 +1384,73 @@ mod wallet_v3_tests {
         tx.from = tx.expected_from().unwrap();
         tx.hash = tx.calculate_hash();
         tx
+    }
+
+    #[test]
+    fn evm_block_gas_budget_allows_exact_cap_and_rejects_over() {
+        let chain_id = active_chain_id();
+        let first = signed_v3_with_gas(0, chain_id, 0, 20_000_000);
+        let second = signed_v3_with_gas(2, chain_id, 1, 10_000_000);
+        let third = signed_v3(0, chain_id, 2);
+        let native = sign_nusa_tx(
+            &SigningKey::from_bytes(&[9u8; 32]),
+            first.to.clone(),
+            1,
+            1_000,
+            0,
+            Vec::new(),
+            chain_id,
+        );
+        let txs = vec![first, native, second, third];
+        assert_eq!(
+            validate_evm_block_gas(&txs[..3]),
+            Ok(MAX_EVM_BLOCK_GAS_LIMIT)
+        );
+        assert_eq!(evm_gas_bounded_prefix_len(&txs), 3);
+        assert!(validate_evm_block_gas(&txs).is_err());
+        let raw: Vec<String> = txs
+            .iter()
+            .map(|tx| format!("0x{}", hex::encode(tx.encode_signed())))
+            .collect();
+        let verified = NusaTxV1::decode_and_verify_batch(&raw).unwrap();
+        assert_eq!(
+            validate_evm_block_gas(&verified[..3]),
+            Ok(MAX_EVM_BLOCK_GAS_LIMIT)
+        );
+        let err = validate_evm_block_gas(&verified).unwrap_err();
+        assert!(err.contains("EVM block gas reservation"));
+
+        let mut invalid = txs[0].clone();
+        invalid.eth_gas_limit = Some(u128::MAX);
+        assert!(validate_evm_block_gas(&[invalid]).is_err());
+    }
+
+    #[tokio::test]
+    async fn over_budget_evm_block_aborts_before_any_effects() {
+        let state = crate::core::WorldState::new_in_memory();
+        let chain_id = active_chain_id();
+        let txs = vec![
+            signed_v3_with_gas(0, chain_id, 0, 20_000_000),
+            signed_v3_with_gas(2, chain_id, 1, 20_000_000),
+        ];
+        state
+            .create_account(txs[0].from.clone(), 2_000_000_000_000)
+            .await;
+        let before = state.module_state_hash().await.unwrap();
+        let err = crate::core::module_log::execute_block_effects(
+            &state,
+            None,
+            &txs,
+            &[],
+            1,
+            1_700_000_001,
+        )
+        .await
+        .err()
+        .expect("over-budget block rejected");
+        assert!(err.contains("EVM block gas reservation"));
+        assert_eq!(state.module_state_hash().await.unwrap(), before);
+        assert_eq!(state.get_sequence(&txs[0].from).await, Some(0));
     }
 
     #[test]

@@ -679,7 +679,7 @@ async fn block_context(
         gas_price: U256::from_u128(WALLET_GAS_PRICE_WEI),
         coinbase: [0u8; 20],
         base_fee: U256::from_u128(WALLET_GAS_PRICE_WEI),
-        block_gas_limit: 30_000_000,
+        block_gas_limit: super::nusa_tx::MAX_EVM_BLOCK_GAS_LIMIT as u64,
         prevrandao,
         block_hashes,
     }

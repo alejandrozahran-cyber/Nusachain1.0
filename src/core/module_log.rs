@@ -2644,6 +2644,9 @@ pub async fn execute_block_effects_with_context_and_hook(
     proposer: Option<&str>,
     last_commit_liveness: Option<(&[String], &std::collections::HashSet<String>)>,
 ) -> Result<BlockExecution, String> {
+    // Reject a block whose aggregate declared EVM gas exceeds the
+    // consensus resource budget before unbonding or any other effects.
+    crate::core::nusa_tx::validate_evm_block_gas(txs)?;
     // Batch 7: native txs execute through the configured executor
     // mode (NUSA_EXECUTOR_MODE, default sequential). All modes are
     // sequential-equivalent except `extreme` (rejects invalid
