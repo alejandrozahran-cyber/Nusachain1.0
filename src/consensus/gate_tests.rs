@@ -1664,7 +1664,11 @@ async fn agreed_epoch(
     replicas: &[Replica],
     height: u64,
 ) -> (Vec<String>, Option<ValidatorWeights>, HashSet<String>) {
-    let first = replicas[0].node.active_set_and_weights(height).await.unwrap();
+    let first = replicas[0]
+        .node
+        .active_set_and_weights(height)
+        .await
+        .unwrap();
     for replica in &replicas[1..] {
         let got = replica.node.active_set_and_weights(height).await.unwrap();
         assert_eq!(got.0, first.0, "active set divergence at h{}", height);

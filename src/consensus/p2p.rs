@@ -2833,14 +2833,14 @@ impl P2pNode {
 
     async fn on_proposal(&self, proposal: Proposal) {
         self.consensus_notify.notify_waiters();
-        let (active, weights, suspended) =
-            match self.active_set_and_weights(proposal.height).await {
-                Ok(set) => set,
-                Err(e) => {
-                    eprintln!("⚠️ Rejecting proposal h{}: {}", proposal.height, e);
-                    return;
-                }
-            };
+        let (active, weights, suspended) = match self.active_set_and_weights(proposal.height).await
+        {
+            Ok(set) => set,
+            Err(e) => {
+                eprintln!("⚠️ Rejecting proposal h{}: {}", proposal.height, e);
+                return;
+            }
+        };
         if let Err(e) = proposal.verify_proposal_weighted(&active, weights.as_ref(), &suspended) {
             eprintln!(
                 "⚠️ Rejecting proposal h{} r{}: {}",
