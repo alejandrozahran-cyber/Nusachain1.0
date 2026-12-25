@@ -51,10 +51,13 @@ class CaddyAllowlistTest(unittest.TestCase):
         self.assertNotIn("admin_blocked", self.text)
 
     def test_injects_public_key_never_internal(self):
-        self.assertIn("header_up x-api-key {$RPC_PUBLIC_API_KEY}", self.text)
+        self.assertEqual(self.text.count("header_up x-api-key {$RPC_PUBLIC_API_KEY}"), 2)
         self.assertNotIn("{$RPC_API_KEY}", self.text)
-        self.assertIn("header_up -x-nusa-internal", self.text)
-        self.assertIn("header_up -x-api-key", self.text)
+        self.assertEqual(self.text.count("header_up -x-nusa-internal"), 2)
+        # Bare header_up set overwrites client values. A simultaneous
+        # delete of the same header removes Caddy's injected credential.
+        self.assertNotIn("header_up -x-api-key", self.text.lower())
+        self.assertNotIn("header_up +x-api-key", self.text.lower())
 
     def test_public_routes_allowed(self):
         for method, path in [

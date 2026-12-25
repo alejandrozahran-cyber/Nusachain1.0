@@ -24,8 +24,11 @@ This creates:
 - `validator-kit/.env` (`0600`) with randomized `POSTGRES_PASSWORD`, `RPC_API_KEY`, and `NUSA_SNAPSHOT_MAC_KEY`.
 
 Edit `validator-kit/.env` to set:
+- `NUSA_NETWORK` and `NUSA_CHAIN_ID`: for the independent testnet use **testnet / 1313376901** together and an agreed canonical `NUSA_GENESIS_HASH` from the test-only network specification. The existing mainnet pair is mainnet / 1313376900; do not run it before launch approval. The initializer refuses a crossed pair. Use a new checkout with distinct Compose project/volumes, fresh test-only addresses and credentials, never mainnet/dev database files or real keys.
 - `NUSA_UPGRADE_ADMIN_PUBKEY` (**required before first boot**): the canonical 64-hex Ed25519 admin public key from the Founder/network operator — the node refuses to start in production (mainnet default) without it; `--check-only` validates the format
 - `VALIDATORS` (**required before production boot**): the identical ordered list of at least four distinct canonical genesis validator addresses from independent operators. The shell preflight checks shape and uniqueness; the node also checks the checksum and configured validator limit. Do not use dummy addresses.
+- `NUSA_DEV_FUND_MULTISIG_SIGNERS`, `NUSA_FOUNDER_MULTISIG_SIGNERS`, `NUSA_COMMUNITY_MULTISIG_SIGNERS`, corresponding thresholds (2–128, default 3), and `NUSA_FOUNDER_ADDRESS`: agree on test-only public addresses/thresholds before genesis; the node refuses production/testnet boot without complete configs. The kit validates shape, distinctness and sufficiency; Rust validates checksums. Never share private signing keys.
+- `NUSA_SNAPSHOT_MAC_KEY`: independent random 32-byte hex backup key generated locally by the initializer; must not be shared across operators.
 - `SEED_PEERS`: operator-supplied `host:30303` list. No public ZaraX seed is live yet; placeholder hosts are rejected by `--check-only`
 - `P2P_ADVERTISE_ADDR` (your public `IP:30303` or DNS name if behind NAT/LB)
 - Optional sentry settings (`SENTRY_MODE`, `PRIVATE_PEERS`, `PRIVATE_PEERS_ONLY`)
@@ -35,6 +38,8 @@ Re-validate configuration before starting:
 ```bash
 ./init-validator.sh --check-only
 ```
+
+For release evidence, plan at least ten independently administered validators with separate hosts, credentials and backups. Four is the protocol's minimum bootstrap threshold, not sufficient proof of a decentralized production deployment. Use [the readiness gate](../docs/pre-testnet-hardening-13.md) before any launch.
 
 ## 3. Bootstrap and Certified Snapshot Limitations
 

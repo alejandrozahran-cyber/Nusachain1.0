@@ -53,8 +53,16 @@ advancing heights. Run from the repository root:
 ```bash
 python3 -m unittest scripts.test_verify_testnet_mesh -v
 python3 scripts/verify_testnet_mesh.py /path/to/private-manifest.json \
+  --expected-config-hash "$TESTNET_CONFIG_HASH" \
+  --expected-genesis-hash "$TESTNET_GENESIS_HASH" \
   --seconds 300 --checks 3 > testnet-mesh-evidence.json
 ```
+
+Use the expected hashes from the independently agreed testnet spec, not
+values discovered from the endpoints being tested. Each manifest entry
+requires a separate operator-local API-key environment variable; actual
+credentials never appear in the manifest or output. The probe rejects
+invalid Bech32 identities, epoch errors, node ID changes and regressions.
 
 A successful probe is convergence evidence only, not proof of independent
 operators or Byzantine tolerance. Keep the report private if it contains

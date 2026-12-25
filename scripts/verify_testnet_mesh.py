@@ -11,6 +11,7 @@ import concurrent.futures
 import datetime as dt
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -54,16 +55,41 @@ def number(value, field):
     return result
 
 
+BECH32_ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def bech32_polymod(values):
+    checksum = 1
+    for value in values:
+        top = checksum >> 25
+        checksum = ((checksum & 0x1FFFFFF) << 5) ^ value
+        for i, generator in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)):
+            if (top >> i) & 1:
+                checksum ^= generator
+    return checksum
+
+
+def canonical_validator(value):
+    if not isinstance(value, str) or not re.fullmatch(r"nusa1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{38}", value):
+        return False
+    prefix = [ord(c) >> 5 for c in "nusa"] + [0] + [ord(c) & 31 for c in "nusa"]
+    return bech32_polymod(prefix + [BECH32_ALPHABET.index(c) for c in value[5:]]) == 1
+
+
+def network_hash(value):
+    return isinstance(value, str) and re.fullmatch(r"0x[0-9a-f]{64}", value) is not None
+
+
 def load_manifest(data):
     require(isinstance(data, list) and len(data) >= MIN_VALIDATORS,
             f"manifest must list at least {MIN_VALIDATORS} validators")
-    validators, endpoints = set(), set()
+    validators, endpoints, key_names = set(), set(), set()
     result = []
     for entry in data:
         require(isinstance(entry, dict) and set(entry) <= {"validator", "url", "api_key_env"},
                 "manifest entries accept only validator, url, api_key_env")
         validator = entry.get("validator")
-        require(nonempty(validator) and validator.startswith("nusa1"), "invalid validator identity")
+        require(canonical_validator(validator), "invalid validator identity or checksum")
         require(validator not in validators, "duplicate validator identity")
         url = entry.get("url")
         require(nonempty(url), "missing RPC URL")
@@ -78,11 +104,24 @@ def load_manifest(data):
                     (443 if parsed.scheme == "https" else 80))
         require(endpoint not in endpoints, "duplicate RPC endpoint")
         key_env = entry.get("api_key_env")
-        require(key_env is None or nonempty(key_env), "invalid api_key_env")
+        require(isinstance(key_env, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env) is not None,
+                "api_key_env must name an operator-local environment variable")
+        require(key_env not in key_names, "duplicate api_key_env")
         validators.add(validator)
         endpoints.add(endpoint)
+        key_names.add(key_env)
         result.append({"validator": validator, "url": url.rstrip("/"), "api_key_env": key_env})
     return result
+
+
+def validate_credentials(entries):
+    values = set()
+    for entry in entries:
+        name = entry["api_key_env"]
+        value = os.environ.get(name)
+        require(nonempty(value), f"missing configured key environment variable {name}")
+        require(value not in values, "validator credentials must be distinct")
+        values.add(value)
 
 
 def fetch(entry, path, body, timeout):
@@ -97,7 +136,9 @@ def fetch(entry, path, body, timeout):
         payload = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(entry["url"] + path, data=payload, headers=headers)
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+    # Never send operator credentials through a proxy inherited from the
+    # environment, and never follow redirects to another origin.
+    with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
         raw = response.read(MAX_RESPONSE + 1)
     require(len(raw) <= MAX_RESPONSE, "oversized response")
     result = json.loads(raw)
@@ -114,7 +155,8 @@ def extract_sample(entry, chain, before, roots, after):
         raise ProbeError("invalid chain ID") from None
     require(chain_id == TESTNET_CHAIN_ID, "not the ZaraX testnet chain ID")
     for status in (before, after):
-        require(status.get("tip_error") is None, "node reported a tip error")
+        require("tip_error" in status and status["tip_error"] is None, "node reported a tip error")
+        require("epoch_error" in status and status["epoch_error"] is None, "node reported an epoch error")
         require(status.get("validator") == entry["validator"] and status.get("is_validator") is True,
                 "RPC is not the expected active validator")
     heights = [number(v.get("height"), "height") for v in (before, roots, after)]
@@ -130,8 +172,9 @@ def extract_sample(entry, chain, before, roots, after):
             roots.get("module_state_hash") == state_root and
             before.get("module_state_hash") == state_root and after.get("module_state_hash") == state_root,
             "live root does not match the finalized stored root")
-    for field in ("config_hash", "genesis_hash", "node_id"):
-        require(nonempty(before.get(field)) and after.get(field) == before[field], f"invalid or changed {field}")
+    for field in ("config_hash", "genesis_hash"):
+        require(network_hash(before.get(field)) and after.get(field) == before[field], f"invalid or changed {field}")
+    require(nonempty(before.get("node_id")) and after.get("node_id") == before["node_id"], "invalid or changed node_id")
     active = before.get("active_validators")
     active_after = after.get("active_validators")
     require(all(isinstance(v, list) and all(nonempty(item) for item in v) and
@@ -176,17 +219,43 @@ def assess(samples, expected, observed):
     return {k: samples[0][k] for k in ("height", "tip_hash", "root", "config_hash", "genesis_hash", "active_validators")}
 
 
-def run(entries, checks, seconds, interval, timeout):
+def run(entries, checks, seconds, interval, timeout, expected_config, expected_genesis):
+    require(network_hash(expected_config) and network_hash(expected_genesis),
+            "expected configuration/genesis hashes must be canonical 0x-prefixed SHA-256 hex")
     end = time.monotonic() + seconds
     expected = {e["validator"] for e in entries}
-    observed, evidence = {}, []
+    observed, evidence, node_ids, last_heights = {}, [], {}, {}
     last_wait = "no observations"
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(entries), 32)) as pool:
         while time.monotonic() < end:
-            futures = [pool.submit(sample, e, timeout) for e in entries]
+            request_timeout = min(timeout, max(0.1, (end - time.monotonic()) / 4))
+            futures = [pool.submit(sample, e, request_timeout) for e in entries]
             try:
-                samples = [f.result() for f in futures]
+                samples, retry = [], None
+                for future in futures:
+                    try:
+                        samples.append(future.result())
+                    except RetrySample as exc:
+                        retry = exc
+                # Check every coherent partial observation even if another
+                # validator's tip moved, so a retry cannot hide a conflict.
+                for node in samples:
+                    require(node["config_hash"] == expected_config and node["genesis_hash"] == expected_genesis,
+                            "node does not match independently supplied testnet identity")
+                    validator = node["validator"]
+                    require(node_ids.setdefault(validator, node["node_id"]) == node["node_id"],
+                            "validator node ID changed during test")
+                    require(node["height"] >= last_heights.get(validator, 0), "validator tip regressed")
+                    last_heights[validator] = node["height"]
+                    value = (node["tip_hash"], node["root"])
+                    require(observed.setdefault(node["height"], value) == value,
+                            f"conflicting finalized commitments at height {node['height']}")
+                require(len(set(node_ids.values())) == len(node_ids), "duplicate node IDs")
+                if retry is not None:
+                    raise retry
                 accepted = assess(samples, expected, observed)
+                if time.monotonic() >= end:
+                    break
                 if not evidence or accepted["height"] > evidence[-1]["height"]:
                     if evidence:
                         require(accepted["config_hash"] == evidence[0]["config_hash"] and
@@ -209,7 +278,9 @@ def run(entries, checks, seconds, interval, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", help="JSON list of validator, url, and optional api_key_env")
+    parser.add_argument("manifest", help="JSON list of validator, url, and distinct api_key_env")
+    parser.add_argument("--expected-config-hash", required=True, help="config hash from agreed testnet spec")
+    parser.add_argument("--expected-genesis-hash", required=True, help="genesis hash from agreed testnet spec")
     parser.add_argument("--checks", type=int, default=3)
     parser.add_argument("--seconds", type=int, default=180)
     parser.add_argument("--interval", type=int, default=2)
@@ -220,7 +291,9 @@ def main():
                 "require at least 3 distinct heights and positive time bounds")
         with open(args.manifest, encoding="utf-8") as f:
             entries = load_manifest(json.load(f))
-        evidence = run(entries, args.checks, args.seconds, args.interval, args.timeout)
+        validate_credentials(entries)
+        evidence = run(entries, args.checks, args.seconds, args.interval, args.timeout,
+                       args.expected_config_hash, args.expected_genesis_hash)
         print(json.dumps({"result": "pass", "chain_id": TESTNET_CHAIN_ID,
                           "checked_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
                           "validator_count": len(entries), "validators": [e["validator"] for e in entries],

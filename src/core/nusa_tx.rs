@@ -65,6 +65,50 @@ pub fn active_chain_id_from(raw: Option<&str>) -> u32 {
         .unwrap_or(NUSA_CHAIN_ID)
 }
 pub const TESTNET_CHAIN_ID: u32 = 1_313_376_901;
+
+/// Validate explicit production network/chain pairs before opening state.
+/// The existing local/dev default stays unchanged, but malformed configured
+/// chain IDs must not silently fall back to mainnet.
+pub fn validate_network_chain_id(
+    network: Option<&str>,
+    raw_id: Option<&str>,
+) -> Result<(), String> {
+    let configured = raw_id.map(str::trim).filter(|s| !s.is_empty());
+    let chain_id = match configured {
+        Some(value) => value
+            .parse::<u32>()
+            .map_err(|_| "NUSA_CHAIN_ID must be a valid u32".to_string())?,
+        None => MAINNET_CHAIN_ID,
+    };
+    let name = network.unwrap_or("").trim();
+    let expected = if name.eq_ignore_ascii_case("mainnet") {
+        Some(MAINNET_CHAIN_ID)
+    } else if name.eq_ignore_ascii_case("testnet") {
+        Some(TESTNET_CHAIN_ID)
+    } else {
+        None
+    };
+    if let Some(expected) = expected {
+        if expected != chain_id {
+            return Err(format!(
+                "NUSA_NETWORK={name} requires NUSA_CHAIN_ID={expected}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn production_network_chain_ids_cannot_be_crossed() {
+    assert!(validate_network_chain_id(Some("mainnet"), Some("1313376900")).is_ok());
+    assert!(validate_network_chain_id(Some("testnet"), Some("1313376901")).is_ok());
+    assert!(validate_network_chain_id(Some("testnet"), None).is_err());
+    assert!(validate_network_chain_id(Some("testnet"), Some("1313376900")).is_err());
+    assert!(validate_network_chain_id(Some("mainnet"), Some("1313376901")).is_err());
+    assert!(validate_network_chain_id(Some("dev"), Some("invalid")).is_err());
+    assert!(validate_network_chain_id(None, None).is_ok());
+}
 const ADDR_LEN: usize = 20;
 const PUBKEY_LEN: usize = 32;
 const SIG_LEN: usize = SIGNATURE_LENGTH;

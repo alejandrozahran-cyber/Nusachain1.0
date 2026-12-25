@@ -56,6 +56,7 @@ from __future__ import annotations
 import argparse
 import glob
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -85,6 +86,10 @@ FAUCET_AMOUNT = 5_000_000_000_000  # 5 ZRAX, under the 10 ZRAX faucet cap
 TX_AMOUNT = 10_000
 TX_FEE = 1_000
 API_KEY = "boot-test-scratch-key"  # local scratch node only
+PUBLIC_API_KEY = "boot-test-scratch-public-key"
+SERVICE_API_KEY = "boot-test-scratch-service-key"
+WALLET_ORIGIN = "https://wallet.scratch.invalid"
+MAX_TEST_RESPONSE = 32 * 1024 * 1024
 
 
 def log(msg: str) -> None:
@@ -482,6 +487,14 @@ class Node:
             # Enables POST /v1/control/produce_block; with a key set,
             # every POST (JSON-RPC included) needs the x-api-key header.
             "RPC_API_KEY": API_KEY,
+            "RPC_API_KEYS": SERVICE_API_KEY,
+            "RPC_PUBLIC_API_KEY": PUBLIC_API_KEY,
+            "RPC_CORS_ORIGINS": WALLET_ORIGIN,
+            "NUSA_NETWORK": "dev",
+            "NUSA_CHAIN_ID": str(CHAIN_ID),
+            "TRUSTED_RPC": "false",
+            "NUSA_ALLOW_UNVERIFIED_SNAPSHOT_IMPORT": "false",
+            "NUSA_SNAPSHOT_MAC_KEY": "11" * 32,
         })
         self._log_file = open(self.log_path, "wb")
         self.proc = subprocess.Popen(
@@ -513,12 +526,12 @@ class Node:
         raise Failure(f"node did not answer /health in {timeout:.0f}s; "
                       f"log tail:\n{self._tail()}")
 
-    def rpc(self, method: str, params=None):
+    def rpc(self, method: str, params=None, key=API_KEY):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
                            "params": params if params is not None else []}).encode()
         req = urllib.request.Request(
             self.base + "/", data=body,
-            headers={"Content-Type": "application/json", "x-api-key": API_KEY})
+            headers={"Content-Type": "application/json", "x-api-key": key})
         with urllib.request.urlopen(req, timeout=10) as r:
             payload = json.loads(r.read())
         if payload.get("error"):
@@ -544,7 +557,7 @@ class Node:
         """
         sequence = int(self.rpc("nusa_getSequence", [DEV_SENDER]))
         raw = build_signed_tx(DEV_ADDRESS, TX_AMOUNT, TX_FEE, sequence)
-        tx_hash = self.rpc("nusa_sendRawTx", [raw])
+        tx_hash = self.rpc("nusa_sendRawTx", [raw], key=PUBLIC_API_KEY)
         log(f"transfer accepted: seq={sequence} hash={tx_hash}")
         produced = self.produce_block()
         log(f"produce_block API: {produced}")
@@ -580,10 +593,223 @@ class Node:
         log(f"node stopped (exit {self.proc.returncode})")
 
 
+# -------------------------------------- real direct RPC / proxy authorization
+
+def rpc_body(method, params=None):
+    return {"jsonrpc": "2.0", "id": 1, "method": method,
+            "params": [] if params is None else params}
+
+
+def http_request(port, method, path, body=None, key=None, extra=None):
+    """Loopback only, no redirects or environment proxy, bounded response."""
+    headers = dict(extra or {})
+    if key is not None:
+        headers["x-api-key"] = key
+    payload = None
+    if body is not None:
+        payload = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        conn.request(method, path, body=payload, headers=headers)
+        response = conn.getresponse()
+        try:
+            data = response.read(MAX_TEST_RESPONSE + 1)
+            if len(data) > MAX_TEST_RESPONSE:
+                raise Failure("oversized RPC test response")
+            return response.status, response.headers, data
+        finally:
+            response.close()
+    finally:
+        conn.close()
+
+
+def expect_status(port, method, path, status, body=None, key=None, extra=None):
+    actual, headers, data = http_request(port, method, path, body, key, extra)
+    if actual != status:
+        raise Failure(f"{method} {path}: expected HTTP {status}, got {actual}")
+    return headers, data
+
+
+def expect_rpc(port, method, params=None, key=None, error=None, extra=None):
+    _, data = expect_status(port, "POST", "/", 200, rpc_body(method, params), key, extra)
+    result = json.loads(data)
+    if result.get("id") != 1 or (error is None and result.get("error") is not None):
+        raise Failure(f"unexpected JSON-RPC response for {method}")
+    if error is not None:
+        if result.get("result") is not None or (result.get("error") or {}).get("code") != error:
+            raise Failure(f"expected JSON-RPC denial {error} for {method}")
+    return result.get("result")
+
+
+def check_cors_and_ws(port, *, proxied):
+    preflight = {"Origin": WALLET_ORIGIN, "Access-Control-Request-Method": "POST",
+                 "Access-Control-Request-Headers": "content-type,x-nusa-signature"}
+    headers, _ = expect_status(port, "OPTIONS", "/", 204, extra=preflight)
+    if headers.get_all("access-control-allow-origin") != [WALLET_ORIGIN]:
+        raise Failure("allowed CORS origin missing or duplicated")
+    preflight["Origin"] = "https://untrusted.scratch.invalid"
+    headers, _ = expect_status(port, "OPTIONS", "/", 204, extra=preflight)
+    if headers.get("access-control-allow-origin") is not None:
+        raise Failure("unapproved CORS origin accepted")
+
+    for origin, allowed in ((WALLET_ORIGIN, True), ("https://untrusted.scratch.invalid", False)):
+        headers, _ = expect_status(port, "POST", "/", 200, rpc_body("eth_chainId"),
+                                   None if proxied else PUBLIC_API_KEY, {"Origin": origin})
+        expected = [origin] if allowed else None
+        if headers.get_all("access-control-allow-origin") != expected:
+            raise Failure("POST CORS origin policy violated")
+
+    ws_headers = {"Connection": "Upgrade", "Upgrade": "websocket",
+                  "Sec-WebSocket-Version": "13",
+                  "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+                  "Origin": WALLET_ORIGIN}
+    if not proxied:
+        expect_status(port, "GET", "/events/ws", 401, extra=ws_headers)
+        expect_status(port, "GET", "/events/ws", 401, key="wrong-key", extra=ws_headers)
+    headers, _ = expect_status(port, "GET", "/events/ws", 101,
+                               key=None if proxied else PUBLIC_API_KEY, extra=ws_headers)
+    if headers.get("sec-websocket-accept") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=":
+        raise Failure("invalid WebSocket handshake")
+    ws_headers["Origin"] = "https://untrusted.scratch.invalid"
+    expect_status(port, "GET", "/events/ws", 403,
+                  key=None if proxied else PUBLIC_API_KEY, extra=ws_headers)
+
+
+def start_caddy(binary, node, workdir):
+    """Run the committed proxy rules, changing only listener/upstream for CI."""
+    port = free_port()
+    source = (REPO_ROOT / "deploy/vps/Caddyfile").read_text()
+    site = "rpc.zahran.live {"
+    upstream = "reverse_proxy 127.0.0.1:8545 {"
+    if source.count(site) != 1 or source.count(upstream) != 2:
+        raise Failure("Caddyfile listener/upstream shape changed; review the live test")
+    config = ("{\n\tadmin off\n}\n" + source
+              .replace(site, f"http://127.0.0.1:{port} {{\n\tbind 127.0.0.1")
+              .replace(upstream, f"reverse_proxy 127.0.0.1:{node.port} {{"))
+    path = workdir / "Caddyfile"
+    path.write_text(config)
+    env = dict(os.environ, RPC_PUBLIC_API_KEY=PUBLIC_API_KEY,
+               HOME=str(workdir), XDG_DATA_HOME=str(workdir / "caddy-data"),
+               XDG_CONFIG_HOME=str(workdir / "caddy-config"))
+    subprocess.run([str(binary), "validate", "--config", str(path), "--adapter", "caddyfile"],
+                   env=env, cwd=workdir, check=True, timeout=30)
+    logfile = (workdir / "caddy.log").open("wb")
+    try:
+        proc = subprocess.Popen([str(binary), "run", "--config", str(path), "--adapter", "caddyfile"],
+                                env=env, cwd=workdir, stdout=logfile, stderr=subprocess.STDOUT)
+    finally:
+        logfile.close()
+    return proc, port
+
+
+def stop_caddy(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def verify_rpc_policy(node, workdir, caddy_bin):
+    original_tip = node.latest_block()
+    original_balance = node.rpc("nusa_getBalance", [DEV_SENDER])
+    faucet = [DEV_SENDER, "1"]
+    for key in (None, "wrong-key"):
+        expect_status(node.port, "POST", "/", 401, rpc_body("eth_chainId"), key)
+    for key in (API_KEY, SERVICE_API_KEY, PUBLIC_API_KEY):
+        if expect_rpc(node.port, "eth_chainId", key=key) != hex(CHAIN_ID):
+            raise Failure("authorized read returned unexpected chain ID")
+    expect_rpc(node.port, "nusa_faucet", faucet, PUBLIC_API_KEY, error=-32601)
+    expect_rpc(node.port, "nusa_sendTx", [], PUBLIC_API_KEY, error=-32601)
+    expect_rpc(node.port, "eth_futureMethod", [], PUBLIC_API_KEY, error=-32601)
+    # The real internal export provides a structurally valid import body.
+    # Never enable uncertified import, and never submit a real external snapshot.
+    _, snapshot_data = expect_status(node.port, "GET", "/state/snapshot/export", 200, key=API_KEY)
+    snapshot = json.loads(snapshot_data)
+    for key in (None, "wrong-key", PUBLIC_API_KEY):
+        expect_status(node.port, "GET", "/state/snapshot/export", 401, key=key)
+        expect_status(node.port, "POST", "/state/snapshot/import", 401, snapshot, key)
+        expect_status(node.port, "POST", "/v1/control/produce_block", 401, {}, key)
+    expect_status(node.port, "POST", "/state/snapshot/import", 403, snapshot, API_KEY)
+    expect_status(node.port, "POST", "/token/transfer", 401, {}, PUBLIC_API_KEY,
+                  {"x-nusa-internal": "not-the-process-secret"})
+    mixed = [rpc_body("eth_chainId"), rpc_body("nusa_faucet", faucet)]
+    # The root currently accepts single requests, not batch arrays.
+    status, _, _ = http_request(node.port, "POST", "/", mixed, PUBLIC_API_KEY)
+    if status not in (400, 422):
+        raise Failure(f"mixed bulk JSON-RPC must fail parsing, got {status}")
+    check_cors_and_ws(node.port, proxied=False)
+    log("direct RPC authorization, CORS and WebSocket checks passed")
+
+    if caddy_bin is not None:
+        proc, port = start_caddy(caddy_bin, node, workdir)
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise Failure("Caddy exited before proxy health check")
+                try:
+                    status, _, _ = http_request(port, "GET", "/health")
+                    if status == 200:
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.2)
+            else:
+                raise Failure("Caddy loopback proxy did not become healthy")
+            if expect_rpc(port, "eth_chainId") != hex(CHAIN_ID):
+                raise Failure("Caddy failed to inject public RPC key")
+            spoof = {"x-nusa-internal": "not-the-process-secret"}
+            # Even a supplied operator key must be replaced by public scope.
+            expect_rpc(port, "nusa_faucet", faucet, API_KEY, error=-32601, extra=spoof)
+            expect_rpc(port, "nusa_sendTx", [], API_KEY, error=-32601, extra=spoof)
+            for key in (None, PUBLIC_API_KEY, API_KEY):
+                for method, path, body in (
+                    ("GET", "/state/snapshot/export", None),
+                    ("POST", "/state/snapshot/import", snapshot),
+                    ("POST", "/v1/control/produce_block", {}),
+                    ("POST", "/dex/pool/bootstrap", {}),
+                    ("POST", "/bridge/mint", {}),
+                    ("GET", "/p2p/status", None),
+                    ("GET", "/metrics", None),
+                    ("POST", "/unknown", {}),
+                ):
+                    expect_status(port, method, path, 403, body, key, spoof)
+            expect_status(port, "POST", "/token/transfer", 401, {}, API_KEY, spoof)
+            status, _, _ = http_request(port, "POST", "/", mixed, API_KEY)
+            if status not in (400, 422):
+                raise Failure(f"proxied mixed bulk JSON-RPC must fail parsing, got {status}")
+            check_cors_and_ws(port, proxied=True)
+            log("live Caddy public proxy authorization, CORS and WebSocket checks passed")
+        finally:
+            stop_caddy(proc)
+    else:
+        log("Caddy proxy test not requested; direct RPC only")
+
+    if node.latest_block() != original_tip or node.rpc("nusa_getBalance", [DEV_SENDER]) != original_balance:
+        raise Failure("denied RPC attempts changed committed scratch state")
+    log("denied RPC attempts left committed tip and sender balance unchanged")
+
+
 # ---------------------------------------------------------------- test
 
-def run_boot_test(binary: Path, pg: Postgres, workdir: Path) -> None:
+def verify_network_boot_refusal(binary, workdir):
+    for network, chain_id in (("testnet", 1313376900), ("mainnet", 1313376901)):
+        env = dict(os.environ, NUSA_NETWORK=network, NUSA_CHAIN_ID=str(chain_id),
+                   DATABASE_URL="postgres://invalid:invalid@127.0.0.1:1/never-open")
+        result = subprocess.run([str(binary)], cwd=workdir, env=env, capture_output=True,
+                                text=True, timeout=15)
+        if result.returncode != 1 or "Network config refused:" not in result.stderr:
+            raise Failure("node did not fail closed before state access on crossed network/chain ID")
+    log("crossed network/chain IDs refused before database access")
+
+
+def run_boot_test(binary: Path, pg: Postgres, workdir: Path, caddy_bin=None) -> None:
     _signer_self_check()
+    verify_network_boot_refusal(binary, workdir)
     log(f"postgres: {pg.description}")
     node = Node(binary, pg.url, workdir, "first")
     try:
@@ -613,6 +839,7 @@ def run_boot_test(binary: Path, pg: Postgres, workdir: Path) -> None:
 
         height, block_hash = int(tip["height"]), tip["hash"]
         log(f"pre-restart tip: height={height} hash={block_hash}")
+        verify_rpc_policy(node, workdir, caddy_bin)
     finally:
         node.stop()
 
@@ -692,6 +919,7 @@ def main() -> int:
     ap.add_argument("--allow-remote-db", action="store_true",
                     help="allow a non-local DATABASE_URL (writes blocks!)")
     ap.add_argument("--node-bin", help="path to nusa-node binary")
+    ap.add_argument("--caddy-bin", type=Path, help="test the actual Caddyfile via this installed binary")
     ap.add_argument("--build", action="store_true",
                     help="cargo build the node binary if missing")
     ap.add_argument("--governance-test", action="store_true",
@@ -715,7 +943,10 @@ def main() -> int:
         if args.check_only:
             log(f"CHECK OK: postgres={pg.description}")
             return 0
-        run_boot_test(binary, pg, workdir)
+        caddy_bin = args.caddy_bin.resolve() if args.caddy_bin else None
+        if caddy_bin is not None and not (caddy_bin.is_file() and os.access(caddy_bin, os.X_OK)):
+            raise Blocked("requested Caddy binary is not executable")
+        run_boot_test(binary, pg, workdir, caddy_bin)
         if args.pg_integration_tests:
             run_pg_integration_tests(pg)
         elif args.governance_test:

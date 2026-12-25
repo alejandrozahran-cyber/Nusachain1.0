@@ -5,10 +5,11 @@
 #   1. ./init-validator.sh            # generates hybrid Ed25519 + ML-DSA-44 keys & .env
 #   2. ./init-validator.sh --check-only
 #   3. docker compose -f docker-compose.validator.yml up -d
-#   4. Bootstrap state sync from a trusted RPC endpoint (optional fast-sync):
-#        curl -fsS -H "x-api-key: $SEED_OPERATOR_RPC_API_KEY" "$SEED_RPC_URL/state/snapshot/export" > snapshot.json  # fail-closed: needs seed operator internal RPC_API_KEY
-#        curl -fsS -X POST -H "x-api-key: $RPC_API_KEY" -H "Content-Type: application/json" \
-#          --data-binary @snapshot.json http://127.0.0.1:8545/state/snapshot/import
+#   4. Independent validators bootstrap by finalized block sync. Snapshots
+#      are operator-controlled backup/recovery only; never share MAC keys.
+#      For the testnet use NUSA_NETWORK=testnet / NUSA_CHAIN_ID=1313376901
+#      with separate fresh state and an agreed NUSA_GENESIS_HASH. No live
+#      network is provisioned here. See validator-kit/README.md.
 
 services:
   nusa-validator:

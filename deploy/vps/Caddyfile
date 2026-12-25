@@ -14,7 +14,11 @@
 # node accepts it for general public POSTs only; it cannot call
 # /v1/control/produce_block or /state/snapshot/export (internal
 # RPC_API_KEY / RPC_API_KEYS scope). Never give Caddy an internal
-# per-service or operator key.
+# per-service or operator key. At the JSON-RPC root, the node
+# additionally allows only explicit public methods: read queries
+# and signed raw transaction submission, never the local dev
+# faucet or trusted unsigned transaction method. Batch arrays
+# are not implemented and are rejected before dispatch.
 # See deploy/vps/README.md for exact setup instructions.
 # ==============================================================================
 
@@ -57,7 +61,8 @@ rpc.zahran.live {
 	handle @public_read {
 		reverse_proxy 127.0.0.1:8545 {
 			header_up -x-nusa-internal
-			header_up -x-api-key
+			# A bare set overwrites every incoming value. Do not also delete
+			# x-api-key: Caddy applies the deletion to the injected key.
 			header_up x-api-key {$RPC_PUBLIC_API_KEY}
 		}
 	}
@@ -65,7 +70,8 @@ rpc.zahran.live {
 	handle @public_write {
 		reverse_proxy 127.0.0.1:8545 {
 			header_up -x-nusa-internal
-			header_up -x-api-key
+			# A bare set overwrites every incoming value. Do not also delete
+			# x-api-key: Caddy applies the deletion to the injected key.
 			header_up x-api-key {$RPC_PUBLIC_API_KEY}
 		}
 	}
