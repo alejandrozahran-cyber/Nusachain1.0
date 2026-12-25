@@ -12846,25 +12846,41 @@ mod phase5_state_tests {
         assert_eq!(state.load_tokenomics_state().await.unwrap(), tok1);
         assert_eq!(state.get_balance(&genesis_addr).await, Some(77_000));
 
-        // Tampered persisted tokenomics fail closed on load, then
-        // the original row is restored exactly (restore before
-        // asserting so a failure cannot leave the DB tampered).
-        let original = state
-            .load_module_state(TOKENOMICS_STATE_KEY)
+        // Tokenomics is persisted as per-entity rows. Tamper with the
+        // actual persisted counter row (bypassing the validated tokenomics
+        // writer), then restore it before asserting on the load result.
+        use crate::core::module_rows;
+        assert!(
+            state
+                .load_module_state(TOKENOMICS_STATE_KEY)
+                .await
+                .unwrap()
+                .is_none(),
+            "legacy tokenomics blob must have been migrated"
+        );
+        let original = module_rows::load_module_snapshot(&state, TOKENOMICS_STATE_KEY)
             .await
             .unwrap()
-            .expect("tokenomics row persisted by mint/genesis above");
+            .expect("tokenomics rows persisted by mint/genesis above");
+        let original_rows = module_rows::decompose(TOKENOMICS_STATE_KEY, &original).unwrap();
         let mut tampered = original.clone();
         tampered["total_minted"] = serde_json::Value::String((MAX_SUPPLY + 1).to_string());
-        state
-            .save_module_state(TOKENOMICS_STATE_KEY, &tampered)
+        let tampered_rows = module_rows::decompose(TOKENOMICS_STATE_KEY, &tampered).unwrap();
+        let changed: Vec<_> = tampered_rows
+            .iter()
+            .filter(|(key, value)| original_rows.get(*key) != Some(*value))
+            .collect();
+        assert_eq!(changed.len(), 1, "only the counter row should change");
+        let (key, value) = changed[0];
+        let persisted = state
+            .load_module_state(key)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("counter row must physically exist");
+        assert_eq!(Some(&persisted), original_rows.get(key));
+        state.save_module_state(key, value).await.unwrap();
         let load_result = state.load_tokenomics_state().await;
-        state
-            .save_module_state(TOKENOMICS_STATE_KEY, &original)
-            .await
-            .unwrap();
+        state.save_module_state(key, &persisted).await.unwrap();
         let err = load_result.expect_err("over-cap persisted total_minted must fail closed");
         assert!(err.contains("supply invariant"), "unexpected: {}", err);
         assert_eq!(state.load_tokenomics_state().await.unwrap(), tok1);

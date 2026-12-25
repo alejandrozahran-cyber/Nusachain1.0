@@ -1397,16 +1397,6 @@ impl P2pNode {
                 expected_chain, snap.chain_id
             ));
         }
-        // Batch 41: a corrupt tip row must not read as "no
-        // tip" and bypass the not-newer-than-tip guard.
-        if let Some(tip) = self.state.try_latest_block().await? {
-            if (snap.height as u128) <= tip.height {
-                return Err(format!(
-                    "snapshot height {} is not newer than local tip {}",
-                    snap.height, tip.height
-                ));
-            }
-        }
         if snap.precommits.is_empty() {
             return Err("snapshot missing +2/3 precommit quorum certificate".to_string());
         }
@@ -1438,6 +1428,21 @@ impl P2pNode {
                 ));
             }
         }
+        // Match apply_block_payload's lock order. Check the tip and
+        // validator set only once both locks are held: a competing block
+        // apply/import must not invalidate the certificate or height check.
+        let _apply = self.apply_lock.lock().await;
+        let _exec_guard = execution_guard().await;
+        // Batch 41: a corrupt tip row must not read as "no
+        // tip" and bypass the not-newer-than-tip guard.
+        if let Some(tip) = self.state.try_latest_block().await? {
+            if (snap.height as u128) <= tip.height {
+                return Err(format!(
+                    "snapshot height {} is not newer than local tip {}",
+                    snap.height, tip.height
+                ));
+            }
+        }
         let round = precommits[0].round;
         let (active, weights, suspended) = self.active_set_and_weights(snap.height).await;
         if active.is_empty() {
@@ -1460,8 +1465,6 @@ impl P2pNode {
                 tally.weight, tally.threshold_weight, tally.weighted
             ));
         }
-        let _exec_guard = execution_guard().await;
-        let _apply = self.apply_lock.lock().await;
         let hash = self.state.import_state_snapshot(snap).await?;
         if let Some(hook) = self.restore_hook() {
             let mod_snaps = self.state.load_all_module_states().await?;
@@ -5719,19 +5722,56 @@ mod wave2_p0_regression_tests {
             ))
             .unwrap(),
         ];
-        let fresh = mk_node(
+        let fresh = Arc::new(mk_node(
             Arc::new(WorldState::new_in_memory()),
             vals.clone(),
             None,
             "fresh",
-        );
+        ));
         assert!(fresh
             .import_certified_snapshot(&unbound_snap)
             .await
             .is_err());
 
-        // Valid import succeeds on fresh node.
-        fresh.import_certified_snapshot(&snap).await.unwrap();
+        // Exercise the RPC import path and direct P2P import concurrently.
+        // Hold apply_lock while polling both futures so the test cannot
+        // accidentally run the imports sequentially on the memory backend.
+        let state = fresh.state.clone();
+        let mempool = Arc::new(Mempool::new(100));
+        let producer = Arc::new(crate::consensus::BlockProducer::new(
+            mempool.clone(),
+            state.clone(),
+            "0xValidator".to_string(),
+            500,
+            false,
+        ));
+        let server = crate::rpc::server::RpcServer::new_with_state(state, mempool, producer);
+        server.set_p2p(fresh.clone()).await;
+        let held_apply = fresh.apply_lock.lock().await;
+        let rpc_import = server.import_state_snapshot_reply(&snap);
+        let peer_import = fresh.import_certified_snapshot(&snap);
+        tokio::pin!(rpc_import, peer_import);
+        tokio::select! {
+            biased;
+            _ = &mut rpc_import => panic!("RPC import must wait for apply_lock"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::select! {
+            biased;
+            _ = &mut peer_import => panic!("peer import must wait for apply_lock"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(held_apply);
+        let (first, second) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(rpc_import, peer_import)
+        })
+        .await
+        .expect("concurrent snapshot imports must not deadlock");
+        assert_ne!(
+            first.is_ok(),
+            second.is_ok(),
+            "exactly one import must succeed"
+        );
         // Re-importing same or older height must be rejected (anti-rollback).
         assert!(fresh.import_certified_snapshot(&snap).await.is_err());
         assert_eq!(state_a.latest_block().await.unwrap().height, 2);

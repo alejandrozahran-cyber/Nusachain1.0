@@ -127,7 +127,8 @@ struct BridgeFeeEstimateRequest {
 /// it satisfies the general POST gate for public wallet/dApp
 /// traffic but deliberately does NOT authorize the fail-closed
 /// operator endpoints (`POST /v1/control/produce_block`,
-/// `GET /state/snapshot/export`), which require an internal key.
+/// `GET /state/snapshot/export`, `POST /state/snapshot/import`),
+/// which require an internal key.
 #[derive(Debug, Clone, Default)]
 struct RpcApiKeys {
     internal: Vec<String>,
@@ -4741,22 +4742,28 @@ impl RpcServer {
         let snap_import_self = self.clone();
         let state_snapshot_import = warp::path!("state" / "snapshot" / "import")
             .and(warp::post())
+            .and(require_api_key(self.api_keys.internal.clone()))
             .and(warp::body::json::<crate::core::state::ExportedStateSnapshot>())
-            .and_then(move |snap: crate::core::state::ExportedStateSnapshot| {
-                let server = snap_import_self.clone();
-                async move {
-                    match server.import_state_snapshot_reply(&snap).await {
-                        Ok(body) => Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&body),
-                            warp::http::StatusCode::OK,
-                        )),
-                        Err((status, msg)) => Ok(warp::reply::with_status(
-                            warp::reply::json(&json!({"error": msg})),
-                            status,
-                        )),
+            .and_then(
+                move |authorized: bool, snap: crate::core::state::ExportedStateSnapshot| {
+                    let server = snap_import_self.clone();
+                    async move {
+                        if !authorized {
+                            return Ok::<_, warp::Rejection>(unauthorized_reply());
+                        }
+                        match server.import_state_snapshot_reply(&snap).await {
+                            Ok(body) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&body),
+                                warp::http::StatusCode::OK,
+                            )),
+                            Err((status, msg)) => Ok(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": msg})),
+                                status,
+                            )),
+                        }
                     }
-                }
-            });
+                },
+            );
 
         // Phase 4: live module state hash + finalized op receipts (strictly read-only).
         let module_hash_self = self.clone();
@@ -6151,7 +6158,7 @@ impl RpcServer {
         if self.api_keys.is_configured() {
             println!("🔐 RPC API keys set ({} internal, public proxy key {}): POST requests require x-api-key header", self.api_keys.internal.len(), if self.api_keys.public.is_some() { "configured" } else { "not configured" });
         } else {
-            println!("🔐 RPC API keys unset: POST /v1/control/produce_block and GET /state/snapshot/export are fail-closed (401) until an internal RPC_API_KEY is set");
+            println!("🔐 RPC API keys unset: POST /v1/control/produce_block and GET /state/snapshot/export and POST /state/snapshot/import are fail-closed (401) until an internal RPC_API_KEY is set");
         }
         println!("🔏 Signed-request auth ON for mutating module endpoints (x-nusa-* headers, window {}s)", self.auth_window_secs);
         // Phase 3 auth layer: hyper service in front of warp so the raw
@@ -6805,6 +6812,9 @@ impl RpcServer {
                         ));
                     }
                 }
+                // Certified imports own their apply/execution locks.
+                // Only local recovery acquires the execution lock here.
+                let _guard = local_mutation_guard().await;
                 let hash = self
                     .state
                     .import_state_snapshot(snap)
@@ -7014,13 +7024,14 @@ pub(crate) fn needs_local_mutation_guard(
     // execution lock while waiting for finalization (block
     // execution needs it); mining mode is covered by the
     // replicated-path branch above. v1/wasm stays local.
+    // Snapshot import owns its lock(s) in the handler; taking this
+    // non-reentrant mutex in the outer HTTP dispatcher deadlocks BFT.
     trimmed == "v1/wasm/deploy"
         // Batch 16: v1 executes commit per-contract host storage
         // to module_state, so they are local mutations, not
         // read/CPU-only. `wasm/call` stays read-only.
         || trimmed == "v1/wasm/execute"
         || trimmed.starts_with("v1/contract/")
-        || trimmed == "state/snapshot/import"
 }
 
 /// Read an HTTP request body with a strict byte cap and timeout, failing with
@@ -7817,7 +7828,7 @@ mod wave1_p0_regression_tests {
 
     #[tokio::test]
     async fn state_snapshot_export_import_and_guard_regression() {
-        assert!(needs_local_mutation_guard(
+        assert!(!needs_local_mutation_guard(
             "POST",
             "/state/snapshot/import",
             false,
@@ -7859,7 +7870,13 @@ mod wave1_p0_regression_tests {
         );
 
         let (dst_state, dst_server) = test_server();
-        let reply = dst_server.import_state_snapshot_reply(&snap).await.unwrap();
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            dst_server.import_state_snapshot_reply(&snap),
+        )
+        .await
+        .expect("local snapshot import must not deadlock")
+        .unwrap();
         assert_eq!(reply["status"], "imported");
         assert_eq!(dst_state.get_balance("0xSnapUser").await, Some(77_000));
         assert!(dst_server
@@ -8345,8 +8362,8 @@ mod wave1_surface_tests {
     }
 
     /// Route-shape test of the gate filter exactly as wired into the
-    /// produce_block (POST) and snapshot-export (GET) routes:
-    /// unauthenticated -> 401, authenticated -> handler runs.
+    /// produce_block (POST), snapshot-export (GET), and snapshot-import
+    /// (POST) routes: unauthenticated -> 401, authenticated -> handler runs.
     #[tokio::test]
     async fn api_key_filter_rejects_unauthenticated_accepts_authenticated() {
         fn gated(
@@ -8367,6 +8384,19 @@ mod wave1_surface_tests {
                 })
                 .or(warp::path!("state" / "snapshot" / "export")
                     .and(warp::get())
+                    .and(require_api_key(api_key.clone()))
+                    .map(|authorized: bool| {
+                        if authorized {
+                            warp::reply::with_status(
+                                warp::reply::json(&json!({"ok": true})),
+                                warp::http::StatusCode::OK,
+                            )
+                        } else {
+                            unauthorized_reply()
+                        }
+                    }))
+                .or(warp::path!("state" / "snapshot" / "import")
+                    .and(warp::post())
                     .and(require_api_key(api_key))
                     .map(|authorized: bool| {
                         if authorized {
@@ -8380,12 +8410,13 @@ mod wave1_surface_tests {
                     }))
         }
 
-        // Key configured: missing/wrong header -> 401 on both routes,
+        // Key configured: missing/wrong/public header -> 401 on all routes,
         // correct header -> 200.
         let routes = gated(vec!["s3cret".to_string()]);
         for (method, path) in [
             ("POST", "/v1/control/produce_block"),
             ("GET", "/state/snapshot/export"),
+            ("POST", "/state/snapshot/import"),
         ] {
             let resp = warp::test::request()
                 .method(method)
@@ -8400,6 +8431,13 @@ mod wave1_surface_tests {
                 .reply(&routes)
                 .await;
             assert_eq!(resp.status(), 401, "{method} {path} wrong key");
+            let resp = warp::test::request()
+                .method(method)
+                .path(path)
+                .header("x-api-key", "public-key")
+                .reply(&routes)
+                .await;
+            assert_eq!(resp.status(), 401, "{method} {path} public key");
             let resp = warp::test::request()
                 .method(method)
                 .path(path)
@@ -8421,6 +8459,13 @@ mod wave1_surface_tests {
         let resp = warp::test::request()
             .method("GET")
             .path("/state/snapshot/export")
+            .reply(&routes)
+            .await;
+        assert_eq!(resp.status(), 401);
+        let resp = warp::test::request()
+            .method("POST")
+            .path("/state/snapshot/import")
+            .header("x-api-key", "s3cret")
             .reply(&routes)
             .await;
         assert_eq!(resp.status(), 401);
