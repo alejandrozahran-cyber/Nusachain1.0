@@ -2375,6 +2375,16 @@ impl P2pNode {
         }
     }
 
+    /// Batch 80: true when consensus has already moved past
+    /// this proposal's height/round, so validating it can
+    /// no longer lead to a vote in its round. Checked
+    /// before expensive validation and again after queueing
+    /// for the execution guard.
+    async fn proposal_round_is_stale(&self, height: u64, round: u64) -> bool {
+        let cs = self.consensus.lock().await;
+        cs.height > height || (cs.height == height && round < cs.round)
+    }
+
     async fn on_proposal(&self, proposal: Proposal) {
         self.consensus_notify.notify_waiters();
         let (active, weights, suspended) = self.active_set_and_weights(proposal.height).await;
@@ -2395,6 +2405,16 @@ impl P2pNode {
         }
         if proposal.height as u128 > tip.height + 1 {
             // We are behind; status/hello sync will pull missing blocks.
+            return;
+        }
+        // Batch 80: shed stale-round proposals before the
+        // expensive signature verification + speculative
+        // execution. At 400/600 tx/block validation can span
+        // a round timeout; without this, queued stale
+        // proposals each pay full validation serially behind
+        // the execution guard and the current round's
+        // proposal never gets processed in time (livelock).
+        if self.proposal_round_is_stale(proposal.height, proposal.round).await {
             return;
         }
         if proposal.prev_hash != tip.hash {
@@ -2449,6 +2469,21 @@ impl P2pNode {
         // Phase 4 + High-TPS: check timestamp bounds relative to proposal
         // timestamp, then batch-verify all tx (Ed25519 + Dilithium2) and
         // module op signatures in parallel via rayon before execution.
+        // Batch 80: the prev-state check runs under the
+        // execution guard. The ambient block transaction is
+        // process-global, so a prev-hash read taken while
+        // another proposal's speculation/apply is in flight
+        // joins that transaction and returns its partial/post
+        // root — a transient false "module state divergence"
+        // rejection (observed at 400/600 tx/block even after
+        // the cache-poisoning fix). The guard is released for
+        // parallel signature verification (holding it across
+        // verification serializes competing proposals behind
+        // full validation and livelocks at 600 tx/block), then
+        // re-acquired for speculation with a prev re-check, so
+        // the speculation still observes exactly the committed
+        // parent state the proposal commits to.
+        let _prev_guard = execution_guard().await;
         {
             for op in &proposal.module_ops {
                 let age = proposal.timestamp - op.timestamp;
@@ -2480,6 +2515,7 @@ impl P2pNode {
                 }
             }
         }
+        drop(_prev_guard);
         // Validate txs + module_ops in parallel and recompute block hash once.
         let verified_txs = match Self::validate_block_signatures(&proposal.txs, &proposal.module_ops)
         {
@@ -2568,7 +2604,31 @@ impl P2pNode {
                 .block_proposer
                 .as_deref()
                 .unwrap_or(&proposal.proposer);
-            let _guard = execution_guard().await;
+            let _exec_guard = execution_guard().await;
+            // Batch 80: shed proposals that went stale while
+            // queued for the guard, and re-check prev under
+            // the guard (state may have advanced via an apply
+            // while signatures verified outside it).
+            if self
+                .proposal_round_is_stale(proposal.height, proposal.round)
+                .await
+            {
+                return;
+            }
+            match self.state.module_state_hash().await {
+                Ok(ours) if ours == proposal.module_state_hash_prev => {}
+                Ok(ours) => {
+                    eprintln!(
+                        "⚠️ Rejecting proposal h{}: module state divergence (proposer prev {} != ours {})",
+                        proposal.height, proposal.module_state_hash_prev, ours
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("⚠️ Module state hash check failed: {}", e);
+                    return;
+                }
+            }
             match speculative_execute_with_context(
                 &self.state,
                 dispatch.as_ref(),
@@ -3469,10 +3529,6 @@ impl P2pNode {
         for op in &kept_ops {
             block.add_module_op(op.id());
         }
-        let module_state_hash_prev = self.state.module_state_hash().await?;
-        if module_state_hash_prev.is_empty() {
-            return Err("empty module_state_hash_prev".to_string());
-        }
         let mut last_commit_signers: Vec<String> = Vec::new();
         let mut last_commit_votes: Vec<Vote> = Vec::new();
         let mut active_prev: Vec<String> = Vec::new();
@@ -3491,8 +3547,27 @@ impl P2pNode {
                 None
             };
         let dispatch = self.module_dispatch.lock().unwrap().clone();
-        let module_state_hash_post = {
+        // Batch 80: prev hash and speculative post hash under
+        // one execution guard. Reading prev outside the guard
+        // could join another proposal's in-flight ambient
+        // transaction and commit to its partial/post root as
+        // "prev" — every voter then rejects this proposal for
+        // module-state divergence (observed at 400/600
+        // tx/block). Under the guard both hashes describe
+        // the same committed parent state.
+        let (module_state_hash_prev, module_state_hash_post) = {
             let _guard = execution_guard().await;
+            // Batch 80: if the round moved on while queueing
+            // for the guard, do not spend a full speculative
+            // execution on a proposal voters will shed as
+            // stale; the next round's proposer builds fresh.
+            if self.proposal_round_is_stale(height, round).await {
+                return Ok(None);
+            }
+            let prev = self.state.module_state_hash().await?;
+            if prev.is_empty() {
+                return Err("empty module_state_hash_prev".to_string());
+            }
             let outcome = speculative_execute_with_context(
                 &self.state,
                 dispatch.as_ref(),
@@ -3505,7 +3580,7 @@ impl P2pNode {
                 liveness_ctx,
             )
             .await?;
-            outcome.post_state_hash
+            (prev, outcome.post_state_hash)
         };
         let module_state_hash_post = if self.config.tamper_post_state_hash {
             eprintln!(

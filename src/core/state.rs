@@ -3187,7 +3187,13 @@ fn merkle_entries_from_db(db: &MemoryDb) -> Vec<(String, Vec<u8>)> {
 ///   one code path;
 /// - a rolled-back transaction (ambient block rollback,
 ///   savepoint, crash) rolls its dirty rows back with it,
-///   so no stale dirty survives a rollback;
+///   so no stale dirty survives a rollback. Batch 80: the
+///   in-memory cached tree does NOT roll back, so a root
+///   computed inside an ambient transaction must not
+///   advance the cache or consume dirty rows — otherwise
+///   the speculative tree is stranded as the committed
+///   base with no dirty rows left to re-derive from
+///   (the 400/600 tx/block module-state divergence);
 /// - each upsert bumps a monotonic `revision`, and the
 ///   root consumer deletes a dirty row only if its
 ///   revision is unchanged since it was read — a writer
@@ -3542,6 +3548,24 @@ impl WorldState {
     /// committed max. This assumes no concurrent local inserts into
     /// those tables during execution (local-mutation lock wiring).
     pub async fn begin_ambient_tx(&self) -> Result<(), String> {
+        // Batch 80: on Postgres, serialize against Merkle root
+        // computation while the ambient flag flips. A root that
+        // started before this transaction must finish against
+        // committed state (it may consume dirty rows / advance
+        // the cached tree); a root that starts after must see
+        // `ambient_tx_active()` and take the non-mutating
+        // in-transaction path in `pg_merkle_tree_current`.
+        // Without this, a root straddling begin could read
+        // partial execution state yet still consume dirty rows
+        // and cache the partial tree as the committed base.
+        // Lock order: pg_merkle_lock before tx_ctx.inner (the
+        // root path takes inner briefly per query under the
+        // Merkle lock, never the reverse).
+        let _pg_merkle_guard = if matches!(self.backend, Backend::Pg(_)) {
+            Some(self.pg_merkle_lock.lock().await)
+        } else {
+            None
+        };
         let mut guard = self.tx_ctx.inner.lock().await;
         if guard.is_some() {
             return Err("ambient block transaction already active (nested begin)".to_string());
@@ -3608,6 +3632,16 @@ impl WorldState {
     /// before retrying (apply paths already do / are idempotent by
     /// height).
     pub async fn commit_ambient_tx(&self) -> Result<(), String> {
+        // Batch 80: hold the Merkle lock across the ambient
+        // flag flip + commit (see `begin_ambient_tx`): a root
+        // computation either completes inside the transaction
+        // (non-mutating path) or starts after the commit is
+        // visible, never straddling it.
+        let _pg_merkle_guard = if matches!(self.backend, Backend::Pg(_)) {
+            Some(self.pg_merkle_lock.lock().await)
+        } else {
+            None
+        };
         let ambient = {
             let mut guard = self.tx_ctx.inner.lock().await;
             self.tx_ctx.active.store(false, Ordering::SeqCst);
@@ -3655,6 +3689,16 @@ impl WorldState {
     /// state is NOT touched here — the caller reloads it via the
     /// restore hook after rollback (module_log does).
     pub async fn rollback_ambient_tx(&self) -> Result<(), String> {
+        // Batch 80: same Merkle-lock serialization as commit:
+        // a root either completes inside the transaction
+        // (non-mutating path, so the rollback cannot strand a
+        // speculative tree in the cache) or starts after the
+        // rollback is visible.
+        let _pg_merkle_guard = if matches!(self.backend, Backend::Pg(_)) {
+            Some(self.pg_merkle_lock.lock().await)
+        } else {
+            None
+        };
         let ambient = {
             let mut guard = self.tx_ctx.inner.lock().await;
             self.tx_ctx.active.store(false, Ordering::SeqCst);
@@ -6565,7 +6609,24 @@ impl WorldState {
             ),
         };
         let root = format!("0x{}", tree.root_hex());
-        {
+        // Batch 80: inside an ambient transaction this tree
+        // may describe uncommitted (speculative / partial /
+        // about-to-roll-back) state. The cached `pg_tree` is
+        // process memory — a rollback does NOT undo storing
+        // it here, while the dirty rows that would let the
+        // next root re-derive the committed leaves ARE
+        // rolled back with the transaction. Storing it
+        // therefore stranded the speculative tree as the
+        // committed base: the next root returned the
+        // speculative post-state hash as the current hash
+        // (module-state divergence at 400/600 tx/block,
+        // where a round timeout interposes a fresh proposal
+        // between speculation and apply). Inside a
+        // transaction, compute and return the tree only;
+        // the pre-transaction (base, dirty) pair stays
+        // untouched and consistent under commit, rollback
+        // and ambiguous commit error alike.
+        if !self.ambient_tx_active() {
             let mut cache = self
                 .merkle_cache
                 .lock()
@@ -6901,8 +6962,26 @@ impl WorldState {
     ) -> Result<(String, Arc<super::merkle::IncrementalTree>), String>
     {
         let _guard = self.pg_merkle_lock.lock().await;
+        // Batch 80: a root computed inside an ambient
+        // transaction (speculative execution, block apply,
+        // or a concurrent status/proof read joining the
+        // process-global transaction) must not mutate the
+        // committed tracking pair: neither consume dirty
+        // rows (their deletes would roll back while the
+        // in-memory tree advance would not — or, on commit,
+        // leave the cache describing state whose dirty
+        // evidence is gone) nor store the resulting tree /
+        // trust flag in the cache. It computes the exact
+        // root of the in-transaction state and returns it;
+        // the first root after commit/rollback re-derives
+        // the same dirty keys against the then-committed
+        // state. Checked under `pg_merkle_lock`, which
+        // begin/commit/rollback also hold while flipping
+        // the ambient flag, so this cannot straddle a
+        // transaction boundary.
+        let in_ambient = self.ambient_tx_active();
         let mut snapshot = self.pg_merkle_dirty_snapshot().await;
-        if snapshot.is_err() && !self.ambient_tx_active() {
+        if snapshot.is_err() && !in_ambient {
             // Repair: schema dropped/never installed (e.g.
             // boot DDL failed). Additive DDL on the pool,
             // then re-claim ownership and re-read.
@@ -6938,10 +7017,12 @@ impl WorldState {
                 let entries = self.state_merkle_entries().await?;
                 let (root, tree) =
                     self.pg_merkle_tree_from_entries(&entries);
-                self.merkle_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .pg_tracking_trusted = false;
+                if !in_ambient {
+                    self.merkle_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pg_tracking_trusted = false;
+                }
                 return Ok((root, tree));
             }
         };
@@ -6986,15 +7067,20 @@ impl WorldState {
             let mut arc = base;
             let stats = Arc::make_mut(&mut arc).apply_updates(updates);
             let root = format!("0x{}", arc.root_hex());
-            // Consume only after the tree reflects the
-            // capture; a consume failure leaves the rows
-            // for an idempotent re-derive next root, but
-            // the in-memory tree already advanced — that
-            // is safe precisely because re-deriving the
-            // same keys against current state converges to
-            // the same tree.
-            self.pg_merkle_dirty_consume(&dirty).await?;
-            {
+            if !in_ambient {
+                // Consume only after the tree reflects the
+                // capture; a consume failure leaves the rows
+                // for an idempotent re-derive next root, but
+                // the in-memory tree already advanced — that
+                // is safe precisely because re-deriving the
+                // same keys against current state converges
+                // to the same tree. (Batch 80: that argument
+                // fails inside an ambient transaction, where
+                // a rollback deletes the speculative dirty
+                // rows themselves, so nothing remains to
+                // re-derive from; hence the in-transaction
+                // path above mutates neither side.)
+                self.pg_merkle_dirty_consume(&dirty).await?;
                 let mut cache = self
                     .merkle_cache
                     .lock()
@@ -7009,11 +7095,14 @@ impl WorldState {
             return Ok((root, arc));
         }
         // Full-scan path. Claim ownership first when it is
-        // not ours, so the next root can go incremental
-        // (the claim joins the ambient tx when open; a
-        // rollback un-claims, and the next root simply
-        // full-scans again — correct either way).
-        if !owner_ok {
+        // not ours, so the next root can go incremental.
+        // Batch 80: never inside an ambient transaction —
+        // the claim would roll back while the in-memory
+        // trust flag below would not, and consuming the
+        // dirty capture has the same asymmetry. The scan
+        // still returns the exact in-transaction root; the
+        // first post-transaction root claims + consumes.
+        if !owner_ok && !in_ambient {
             if let Some(owner) = &self.pg_merkle_owner {
                 sqlx::query(
                     "INSERT INTO merkle_dirty_meta (id, owner) \
@@ -7032,11 +7121,13 @@ impl WorldState {
         // exactly that capture (revision-conditional).
         let entries = self.state_merkle_entries().await?;
         let (root, tree) = self.pg_merkle_tree_from_entries(&entries);
-        self.pg_merkle_dirty_consume(&dirty).await?;
-        self.merkle_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pg_tracking_trusted = true;
+        if !in_ambient {
+            self.pg_merkle_dirty_consume(&dirty).await?;
+            self.merkle_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pg_tracking_trusted = true;
+        }
         Ok((root, tree))
     }
 
@@ -16144,16 +16235,59 @@ mod batch60_tests {
 
         // Ambient rollback: speculative root inside the tx,
         // then rollback restores dirty rows and the root.
+        // Batch 80 regression: the dirty set is EMPTY here
+        // (consumed by the root above), which is exactly
+        // the consensus shape — prev-hash root, speculative
+        // execution, post-hash root, rollback. The old code
+        // advanced the in-memory cached tree to the
+        // speculative tree and consumed the speculative
+        // dirty rows inside the tx; rollback restored the
+        // balance but deleted those dirty rows with the
+        // tx, so the next root returned the speculative
+        // root as the committed root (module-state
+        // divergence / livelock at 400/600 tx per block).
         let root_committed = state.state_merkle_root().await.unwrap();
+        assert_eq!(dirty_count(&pool).await, 0);
         state.begin_ambient_tx().await.unwrap();
         state.set_balance("nusa1dirtya", 1).await;
         let speculative = state.state_merkle_root().await.unwrap();
         assert_ne!(speculative, root_committed);
+        assert_eq!(speculative, full_root(&state).await);
+        state.rollback_ambient_tx().await.unwrap();
+        assert_eq!(
+            state.state_merkle_root().await.unwrap(),
+            root_committed,
+            "root after speculative rollback must be the committed root"
+        );
+        assert_eq!(dirty_count(&pool).await, 0);
+
+        // A second, different speculation after the first
+        // rollback must not compound the poisoning: each
+        // validator speculates on competing proposals with
+        // different post roots before one finalizes.
+        state.begin_ambient_tx().await.unwrap();
+        state.set_balance("nusa1dirtya", 2).await;
+        let speculative2 = state.state_merkle_root().await.unwrap();
+        assert_ne!(speculative2, root_committed);
+        assert_ne!(speculative2, speculative);
         state.rollback_ambient_tx().await.unwrap();
         assert_eq!(
             state.state_merkle_root().await.unwrap(),
             root_committed
         );
+        assert_eq!(dirty_count(&pool).await, 0);
+
+        // Commit path: root inside the tx, then commit —
+        // the first root after commit re-derives the dirty
+        // keys the in-tx root deliberately did not consume
+        // and must land on exactly the in-tx root.
+        state.begin_ambient_tx().await.unwrap();
+        state.set_balance("nusa1dirtya", 4242).await;
+        let in_tx_root = state.state_merkle_root().await.unwrap();
+        assert_ne!(in_tx_root, root_committed);
+        state.commit_ambient_tx().await.unwrap();
+        assert_eq!(state.state_merkle_root().await.unwrap(), in_tx_root);
+        assert_eq!(in_tx_root, full_root(&state).await);
         assert_eq!(dirty_count(&pool).await, 0);
 
         // Corrupt dirty row: explicit full-scan fallback,
