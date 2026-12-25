@@ -106,6 +106,21 @@ async fn async_main() {
         std::process::exit(1);
     }
     println!("🗄️  Storage backend: {}", state.storage_backend_name());
+    match state.try_latest_block().await {
+        Ok(Some(tip)) => println!("⛓️  Chain tip: block #{} {}", tip.height, tip.hash),
+        Ok(None) => {
+            eprintln!("⛔ Genesis block missing; refusing startup");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("⛔ Chain tip unreadable: {}", e);
+            std::process::exit(1);
+        }
+    }
+    if let Err(e) = state.initialize_genesis_system_accounts().await {
+        eprintln!("❌ Genesis system accounts refused: {e}");
+        std::process::exit(1);
+    }
 
     // Genesis allocations for real (bech32) accounts, configured via env:
     //   GENESIS_ALLOCATIONS="nusa1...=1000000000000000,nusa1...=500000000000000"
@@ -150,14 +165,6 @@ async fn async_main() {
         _ => println!("🔐 No GENESIS_ALLOCATIONS set (use FAUCET_ENABLED=true + nusa_faucet for local dev funds)"),
     }
 
-    match state.try_latest_block().await {
-        Ok(Some(tip)) => {
-            println!("⛓️  Chain tip: block #{} {}", tip.height, tip.hash)
-        }
-        Ok(None) => println!("⛓️  Chain tip: none yet (empty chain)"),
-        Err(e) => eprintln!("⛔ Chain tip unreadable: {}", e),
-    }
-
     // 💼 Genesis buckets (batch 66, locked allocation):
     // dev fund 2,000,000 + Founder 1,000,000, both inside the
     // 19M cap and already counted in total_minted via
@@ -167,45 +174,14 @@ async fn async_main() {
     // `POST /vesting/release` module ops. No personal address
     // is hardcoded; Founder payout goes only to
     // NUSA_FOUNDER_ADDRESS once configured.
-    println!(
-        "💼 Creating genesis vesting accounts (dev 2M + Founder 1M + community airdrop 2M)..."
-    );
-    state
-        .create_account(
-            core::state::DEV_FUND_ACCOUNT.to_string(),
-            core::state::DEV_FUND_GENESIS_ALLOCATION,
-        )
-        .await;
-    state
-        .create_account(
-            core::state::FOUNDER_VESTING_ACCOUNT.to_string(),
-            core::state::FOUNDER_GENESIS_ALLOCATION,
-        )
-        .await;
-    state
-        .create_account(
-            core::state::COMMUNITY_AIRDROP_ACCOUNT.to_string(),
-            core::state::COMMUNITY_AIRDROP_ALLOCATION,
-        )
-        .await;
-    println!("✅ Genesis vesting accounts created");
+    println!("✅ Genesis vesting accounts initialized or verified");
     println!("   💰 Dev Fund: 2,000,000 ZRAX (multisig + vesting)");
     println!("   👤 Founder: 1,000,000 ZRAX (multisig + vesting)");
     println!("   🎁 Community airdrop: 2,000,000 ZRAX (multisig + vesting)");
     println!("   🌐 Public emission: 14,000,000 ZRAX via BFT validator block rewards (5 ZRAX, halving every 1,400,000 blocks, 12s; cap 19,000,000; PoW mining disabled)");
 
-    // 🌍 Initialize Sustainable UBI Pool (no pre-allocation, funded by block-reward share)
-    println!("🌍 Creating Sustainable UBI Pool account...");
-
-    // UBI Pool account (starts at 0, funded by 2% of BFT block reward + 30% tx fees)
-    state
-        .create_account(
-            "system:ubi-pool".to_string(),
-            0, // No pre-allocation! Funded sustainably
-        )
-        .await;
-
-    println!("✅ Sustainable UBI Pool created");
+    // UBI Pool account (starts at 0, funded by 2% of BFT block reward + 30% tx fees).
+    println!("✅ Sustainable UBI Pool initialized or verified");
     println!("   🌱 Funding: 2% of BFT block rewards + 30% of transaction fees");
     println!("   👤 Distribution: 5 ZRAX/verified person/day");
     println!("   ♻️  Model: Self-sustaining, no pre-mine needed");
