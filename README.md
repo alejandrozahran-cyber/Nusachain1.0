@@ -57,8 +57,19 @@ Sustained multi-block (batch 85, same harness): 800 tx/block x
 converged on all 3 validators, **55.65 finalized TPS** over
 43.13s elapsed (block interval 14.38s — validation of an
 800-tx block stretches the 12s target on this shared VM).
-Capacity above 800 tx/block is **not measured** and must not be
-quoted. Older figures (~149 TPS, ~50,000 TPS) came from different
+PR #16 repeated the strict release benchmark (one shared GitHub Actions
+runner, 4 logical CPUs, 15.7 GB reported RAM, separate Postgres databases,
+800 senders, 100 concurrent submissions):
+
+| Validators | Finalized | Elapsed | Finalized TPS |
+| --- | --- | --- | --- |
+| 3 | 2,400/2,400 | 41.84 s | 57.36 |
+| 4 | 2,400/2,400 | 40.72 s | 58.94 |
+
+Zero rejected, failed or unresolved; every committed receipt matched on
+every node. These are same-host native-transfer measurements, not a
+production-network TPS guarantee. Capacity above 800 tx/block is
+**not measured** and must not be quoted. Older figures (~149 TPS, ~50,000 TPS) came from different
 harnesses (in-process / in-memory micro-benchmark) and are not
 chain throughput — do not quote them.
 

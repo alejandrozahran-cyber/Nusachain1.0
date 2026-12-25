@@ -448,7 +448,7 @@ fn normalize_path(path: &str) -> &str {
     no_query.trim_start_matches('/').trim_end_matches('/')
 }
 
-fn body_field<'a>(body_json: &'a serde_json::Value, field: &str) -> Option<String> {
+fn body_field(body_json: &serde_json::Value, field: &str) -> Option<String> {
     body_json
         .get(field)
         .and_then(|v| v.as_str())

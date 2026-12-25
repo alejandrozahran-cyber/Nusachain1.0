@@ -2180,7 +2180,10 @@ impl KvBackend {
         let mut encodes = 0usize;
         if full {
             let records = kv_encode_records(&db)?;
-            encodes = records.len();
+            #[cfg(test)]
+            {
+                encodes = records.len();
+            }
             let mut present: HashMap<String, HashSet<String>> = HashMap::new();
             for (full_key, blob) in records {
                 let rest = full_key.strip_prefix("rec/").unwrap_or(&full_key);
@@ -3399,8 +3402,8 @@ fn parse_pg_dirty_key(key: &str) -> Option<PgDirtyKey> {
     None
 }
 
-/// Batch 60 additive DDL: dirty table + revision sequence
-/// + owner meta + trigger functions + row/TRUNCATE
+/// Batch 60 additive DDL: dirty table + revision sequence,
+/// owner meta, trigger functions, and row/TRUNCATE
 /// triggers on every table feeding a Merkle leaf
 /// (accounts, module_state, governance_proposals,
 /// governance_votes, validator_stakes,
@@ -4716,12 +4719,7 @@ async fn persist_receipts_pg(
                 })?,
             );
             successes.push(receipt.success);
-            http_statuses.push(i32::try_from(receipt.http_status).map_err(|_| {
-                format!(
-                    "module_receipts.http_status {} out of i32 range",
-                    receipt.http_status
-                )
-            })?);
+            http_statuses.push(i32::from(receipt.http_status));
             responses.push(receipt.response.to_string());
             signers.push(signer.to_string());
             paths.push(path.to_string());
@@ -6814,11 +6812,7 @@ impl WorldState {
         let tok = self.load_tokenomics_state().await?;
         let pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
         let est_daily = ubi_daily_amount(pool_bal, ubi.verified_identities.len());
-        let can_fund_claims = if est_daily == 0 {
-            0
-        } else {
-            pool_bal / est_daily
-        };
+        let can_fund_claims = pool_bal.checked_div(est_daily).unwrap_or(0);
         Ok(serde_json::json!({
             "pool_account": UBI_POOL_ACCOUNT,
             "pool_balance": pool_bal.to_string(),
@@ -11157,10 +11151,6 @@ impl WorldState {
             .collect()
     }
 
-    /// Debit `amount` from the validator's account into locked stake.
-    /// Returns the new total stake. A suspended validator may top up
-    /// but stays suspended.
-
     /// Batch 76: load replicated delegation records
     /// (fail-closed on malformed state).
     pub async fn load_delegations(&self) -> Result<Vec<DelegationEntry>, String> {
@@ -11549,6 +11539,9 @@ impl WorldState {
         Ok((active_cut_total, unbonding_cut_total))
     }
 
+    /// Debit `amount` from the validator's account into locked stake.
+    /// Returns the new total stake. A suspended validator may top up
+    /// but stays suspended.
     pub async fn validator_stake_apply(
         &self,
         validator: &str,
@@ -12002,17 +11995,6 @@ impl WorldState {
         Ok(row.map(|(v,)| v))
     }
 
-    // ---- Phase 5/6: epoch validator sets + weights ----
-
-    /// Record the active validator set + stake weights + suspended
-    /// set for `epoch` (effective from `effective_height`). Written
-    /// deterministically by every node when it applies the last
-    /// block of the previous epoch (inside that block's ambient
-    /// transaction), so the snapshot is identical everywhere and
-    /// stake/slash/unsuspend changes only take effect at epoch
-    /// boundaries. Weights JSON column shape:
-    /// `{"v":1,"weights":{"<addr>":"<base units>"},"suspended":["<addr>"]}`
-    /// (decimal strings: weights can exceed u64).
     // ---- Batch 20: governance store (in-memory backend) ----
     // The rpc::governance handler keeps all validation/escrow/
     // tally logic shared; only these persistence seams branch.
@@ -12083,7 +12065,7 @@ impl WorldState {
             .filter(|p| status.is_none_or(|st| p.status == st))
             .cloned()
             .collect();
-        rows.sort_by(|a, b| b.id.cmp(&a.id));
+        rows.sort_by_key(|row| std::cmp::Reverse(row.id));
         rows.truncate(100);
         Ok(rows)
     }
@@ -12192,6 +12174,17 @@ impl WorldState {
         }
     }
 
+    // ---- Phase 5/6: epoch validator sets + weights ----
+
+    /// Record the active validator set + stake weights + suspended
+    /// set for `epoch` (effective from `effective_height`). Written
+    /// deterministically by every node when it applies the last
+    /// block of the previous epoch (inside that block's ambient
+    /// transaction), so the snapshot is identical everywhere and
+    /// stake/slash/unsuspend changes only take effect at epoch
+    /// boundaries. Weights JSON column shape:
+    /// `{"v":1,"weights":{"<addr>":"<base units>"},"suspended":["<addr>"]}`
+    /// (decimal strings: weights can exceed u64).
     pub async fn save_validator_epoch(
         &self,
         epoch: u64,
@@ -12380,7 +12373,7 @@ impl WorldState {
                 .values()
                 .filter(|t| t.from_addr == addr || t.to_addr == addr)
                 .collect();
-            txs.sort_by(|a, b| b.height.cmp(&a.height));
+            txs.sort_by_key(|tx| std::cmp::Reverse(tx.height));
             txs.truncate(limit as usize);
             return Ok(serde_json::json!({
                 "address": addr,
@@ -13341,7 +13334,7 @@ mod phase5_state_tests {
             Some(serde_json::json!(2))
         );
         state
-            .apply_module_state_delta(&delta, &[remove_key.clone()])
+            .apply_module_state_delta(&delta, std::slice::from_ref(&remove_key))
             .await
             .unwrap();
         assert_eq!(

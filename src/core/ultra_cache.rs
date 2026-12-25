@@ -18,6 +18,12 @@ pub struct UltraCache {
     misses: AtomicU64,
 }
 
+impl Default for UltraCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl UltraCache {
     pub fn new() -> Self {
         Self {
