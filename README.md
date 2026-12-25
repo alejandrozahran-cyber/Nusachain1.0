@@ -162,7 +162,8 @@ history (see [`docs/archive/README.md`](docs/archive/README.md)).
 
 - [`TOKENOMICS.md`](TOKENOMICS.md) — cap, allocation, vesting, emission, UBI math.
 - [`ROADMAP.md`](ROADMAP.md) — honest current state, publication gates, open decisions.
-- [`AUDIT.md`](AUDIT.md) — latest internal audit (batch 83) and known gaps.
+- [Full-system internal audit (26 Dec)](docs/full-system-audit-2026-12-26.md) — all layers, measured evidence, remaining risks.
+- [`AUDIT.md`](AUDIT.md) — earlier internal audit and known gaps.
 - [`SECURITY.md`](SECURITY.md) — how to report vulnerabilities.
 - [`CHANGELOG.md`](CHANGELOG.md) — condensed history; per-batch records in `docs/archive/`.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)

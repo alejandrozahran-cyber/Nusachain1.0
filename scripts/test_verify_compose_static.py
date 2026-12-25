@@ -58,6 +58,22 @@ class ParserTest(unittest.TestCase):
                 theirs["on"] = theirs.pop(True)
             self.assertEqual(mine, theirs, rel)
 
+    def test_block_scalar_preserves_shell_literals(self):
+        doc = vcs.parse_yaml(
+            "steps:\n"
+            "  - run: |\n"
+            "      if true; then\n"
+            "        # comment within shell script\n"
+            "        echo 'a # b'\n"
+            "      fi\n"
+            "  - run: >-\n"
+            "      echo hello\n"
+            "      world\n"
+        )
+        self.assertEqual(doc["steps"][0]["run"],
+                         "if true; then\n  # comment within shell script\n  echo 'a # b'\nfi\n")
+        self.assertEqual(doc["steps"][1]["run"], "echo hello world")
+
     def test_anchor_rejected_loudly(self):
         with self.assertRaises(vcs.YamlError):
             vcs.parse_yaml("a: &x 1\nb: *x\n")

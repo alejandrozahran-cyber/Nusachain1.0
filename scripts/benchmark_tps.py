@@ -6,6 +6,7 @@ Postgres cluster from the acceptance harness, in two topologies:
 
   single  one dev node (BlockProducer interval path, no BFT)
   3val    three BFT validators, separate DBs, P2P gossip
+  4val    four BFT validators, same CI host, separate DBs, P2P gossip
 
 and drives two kinds of load, each pre-signed BEFORE the timed window
 (client signing cost is excluded and stated as such; submission,
@@ -41,7 +42,7 @@ post-state hash (NUSA_TAMPER_POST_STATE_HASH=1) and submits a batch of
 module ops concurrently: they must still finalize exactly once via
 honest proposers, with mismatch rejections in the honest logs.
 """
-import argparse, concurrent.futures, json, os, subprocess, sys, time
+import argparse, concurrent.futures, json, os, re, subprocess, sys, tempfile, time
 import urllib.request, urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -49,7 +50,37 @@ import acceptance_phase4 as h
 
 ROOT = h.ROOT
 ZRAX = 1_000_000_000_000
-SENDER_POOL = int(os.environ.get("TPS_SENDER_POOL", "200"))  # batch 79: raise to measure >200/block
+SENDER_POOL = int(os.environ.get("TPS_SENDER_POOL", "200"))
+CI_PG = "postgres://zarax_ci:zarax-ci-scratch@127.0.0.1:5432"
+
+
+def configure_ci_postgres():
+    """Use only the dedicated ephemeral GitHub Actions service; never DROP."""
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("ZARAX_AUDIT_SCRATCH") != "1":
+        raise RuntimeError("--ci-postgres requires the dedicated scratch CI service")
+    h.PG = CI_PG
+    def execute(sql):
+        subprocess.run(["psql", CI_PG + "/postgres", "-v", "ON_ERROR_STOP=1",
+                        "-c", sql], check=True, timeout=30)
+    def fresh(names):
+        for name in names:
+            if not re.fullmatch(r"nusa_bench_[a-z0-9_]+", name):
+                raise RuntimeError("refusing a non-benchmark database name")
+            # Collision fails closed. The ephemeral CI service is destroyed
+            # by Actions, not by our script.
+            execute(f'CREATE DATABASE "{name}"')
+    h.ensure_postgres = lambda: execute("SELECT 1")
+    h.fresh_dbs = fresh
+    h.stop_postgres = lambda: None
+
+
+def receipt_matches(row, tx_hash, sender, recipient, last_height):
+    """Cross-check a committed native transfer independently of balance delta."""
+    return (isinstance(row, dict) and row.get("hash") == tx_hash
+            and row.get("from") == sender and row.get("to") == recipient
+            and str(row.get("amount")) == "1" and str(row.get("fee")) == "1"
+            and row.get("status") == "success" and isinstance(row.get("height"), int)
+            and 0 < row["height"] <= last_height)
 
 
 def pct(values, q):
@@ -87,6 +118,16 @@ class Bench:
         self.sender_keys = []
         self.sender_addrs = []
         self.sender_seq = {}
+        self.scratch = tempfile.TemporaryDirectory(prefix="zarax-bench-")
+
+    def node_environment(self, name):
+        return {
+            "NUSA_NETWORK": "dev",
+            "NUSA_PRODUCTION": "false",
+            "NUSA_CHAIN_ID": "1313376900",
+            "NUSA_MIN_BLOCK_TIME_SECS": "12",
+            "NUSA_UPGRADE_STATE_FILE": os.path.join(self.scratch.name, name + "-upgrade.json"),
+        }
 
     # ---------- signing (pre-timing) ----------
     def helper(self, name, env):
@@ -171,11 +212,13 @@ class Bench:
 
     def snapshot(self, ports):
         tips = [h.latest(p) for p in ports]
-        hashes = [h.state_hash(p)["module_state_hash"] for p in ports]
+        states = [h.state_hash(p) for p in ports]
+        hashes = [s["module_state_hash"] for s in states]
         native = [(h.balance(p, h.ADDR["alice"]), h.balance(p, h.ADDR["bob"])) for p in ports]
         demo = [(self.demo_balance(p, h.ADDR["alice"]),
                  self.demo_balance(p, h.ADDR["bob"])) for p in ports]
-        return {"tips": tips, "state_hashes": hashes, "native": native, "demo": demo}
+        return {"tips": tips, "state_hashes": hashes, "states": states,
+                "native": native, "demo": demo}
 
     def wait_converged(self, ports, min_height, timeout=120):
         """Poll tip heights (50ms) until all >= min_height and equal,
@@ -189,6 +232,11 @@ class Bench:
                     ok = (len({t["hash"] for t in snap["tips"]}) == 1
                           and len(set(snap["state_hashes"])) == 1
                           and snap["state_hashes"][0]
+                          and all(s["module_state_hash"] == s.get("stored_module_state_hash")
+                                  and s.get("height") == t["height"]
+                                  and s.get("tip_hash") == t["hash"]
+                                  and s.get("merkle_root_committed") is True
+                                  for s, t in zip(snap["states"], snap["tips"]))
                           and len(set(snap["native"])) == 1
                           and len(set(snap["demo"])) == 1)
                     if ok:
@@ -262,6 +310,7 @@ class Bench:
                 body = h.rpc(port, "nusa_sendRawTx", [raw])
                 ok = bool(body.get("result")) and not body.get("error")
                 results[i] = {"t0": t0, "t1": time.time(), "ok": ok,
+                              "hash": body.get("result") if ok else None,
                               "error": body.get("error"), "sender": idx}
                 if ok:
                     with lock:
@@ -361,7 +410,26 @@ class Bench:
             ports, h.latest(ports[0])["height"])
         t_end = time.time()
         stop.set()
+        mon.join(timeout=1)
         finalized_success = snap["native"][0][1] - bob0
+        # On every node, verify every admitted hash reached a matching
+        # committed successful receipt. This untimed audit never inflates TPS.
+        admitted_rows = [r for r in results if r["ok"]]
+        hashes = [r["hash"] for r in admitted_rows]
+        receipt_ok = len(set(hashes)) == len(hashes)
+        if receipt_ok:
+            def verify(item):
+                port, r = item
+                row = h.rpc(port, "nusa_getTx", [r["hash"]]).get("result")
+                return receipt_matches(row, r["hash"], self.sender_addrs[r["sender"]],
+                                       h.ADDR["bob"], snap["tips"][0]["height"])
+            try:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                    receipt_ok = all(ex.map(verify, ((p, r) for p in ports for r in admitted_rows)))
+            except Exception:
+                receipt_ok = False
+        converged = converged and receipt_ok
+        print(f"native receipt verification: {len(hashes)} hashes across {len(ports)} nodes, ok={receipt_ok}", flush=True)
         if not crossings or crossings[-1][1] < finalized_success:
             crossings.append((t_end, finalized_success))
         rejected = count - admitted[0]
@@ -403,8 +471,10 @@ class Bench:
             "block_interval_s": round(elapsed / blocks, 3) if blocks else None,
             "latency_p50_ms": round(pct(lat_ms, 0.50), 1) if lat_ms else None,
             "latency_p95_ms": round(pct(lat_ms, 0.95), 1) if lat_ms else None,
+            "latency_p99_ms": round(pct(lat_ms, 0.99), 1) if lat_ms else None,
             "converged_all_nodes": converged,
-            "accounting_ok": (submitted == finalized + failed_receipt
+            "accounting_ok": (min(finalized, failed_receipt, rejected, unresolved) >= 0
+                              and submitted == finalized + failed_receipt
                               + rejected + unresolved),
         }
         self.results.append(rec)
@@ -413,7 +483,7 @@ class Bench:
               f"elapsed={elapsed:7.2f}s TPS={rec['finalized_tps']:>8} "
               f"blocks={blocks:<4} ops/blk={rec['ops_per_block']} "
               f"blk_int={rec['block_interval_s']}s "
-              f"p50={rec['latency_p50_ms']}ms p95={rec['latency_p95_ms']}ms "
+              f"p50={rec['latency_p50_ms']}ms p95={rec['latency_p95_ms']}ms p99={rec['latency_p99_ms']}ms "
               f"conv={converged} acct={rec['accounting_ok']}", flush=True)
         return rec
 
@@ -421,7 +491,8 @@ class Bench:
     def genesis(self):
         parts = [f"{h.ADDR['alice']}=10000000000000000",
                  f"{h.ADDR['bob']}=10000000000000000"]
-        parts += [f"{h.ADDR[f'val{i}']}=1000000000000000" for i in (1, 2, 3)]
+        parts += [f"{addr}=1000000000000000" for name, addr in h.ADDR.items()
+                  if name.startswith("val")]
         parts += [f"{a}=1000000" for a in self.sender_addrs]
         return ",".join(parts)
 
@@ -430,6 +501,7 @@ class Bench:
         self.nonce = 5000
         self.sender_seq = {}
         h.start_node("bench-single", 18660, "nusa_bench_single", {
+            **self.node_environment("bench-single"),
             "GENESIS_ALLOCATIONS": self.genesis(),
             "MODULE_OP_WAIT_SECS": "60",
             "CONSENSUS_ROUND_TIMEOUT_MS": "3000",
@@ -437,14 +509,19 @@ class Bench:
         })
         return [18660]
 
-    def boot_3val(self, tamper_val1=False):
-        h.fresh_dbs(["nusa_bench_1", "nusa_bench_2", "nusa_bench_3"])
+    def boot_3val(self, tamper_val1=False, count=3):
+        if count not in (3, 4):
+            raise ValueError("unsupported validator count")
+        indices = range(1, count + 1)
+        h.fresh_dbs([f"nusa_bench_{count}val_{i}" for i in indices])
         self.nonce = 5000
         self.sender_seq = {}
-        ports, p2p = [18661, 18662, 18663], [30421, 30422, 30423]
-        validators = ",".join(h.ADDR[f"val{i}"] for i in (1, 2, 3))
-        for i in (1, 2, 3):
+        ports = [18660 + i for i in indices]
+        p2p = [30420 + i for i in indices]
+        validators = ",".join(h.ADDR[f"val{i}"] for i in indices)
+        for i in indices:
             env = {
+                **self.node_environment(f"bench-{count}val-{i}"),
                 "GENESIS_ALLOCATIONS": self.genesis(),
                 "VALIDATORS": validators,
                 "VALIDATOR_PRIVKEY": h.KEYS[f"val{i}"],
@@ -463,7 +540,7 @@ class Bench:
             }
             if tamper_val1 and i == 1:
                 env["NUSA_TAMPER_POST_STATE_HASH"] = "1"
-            h.start_node(f"bench-val{i}", ports[i-1], f"nusa_bench_{i}", env)
+            h.start_node(f"bench-{count}val-{i}", ports[i-1], f"nusa_bench_{count}val_{i}", env)
         time.sleep(3)
         return ports
 
@@ -516,6 +593,8 @@ class Bench:
         return 10 if conc == 1 else max(100, conc)
 
     def run(self):
+        if "4val" in self.args.topologies.split(","):
+            h.KEYS["val4"] = (bytes([6]) * 32).hex()
         for name, key in h.KEYS.items():
             h.ADDR[name] = self.address_of(key)
         # sender pool keys: deterministic, distinct from named keys
@@ -529,7 +608,7 @@ class Bench:
             if self.args.tamper_check:
                 return self.run_tamper_check()
             for topo in self.args.topologies.split(","):
-                ports = self.boot_single() if topo == "single" else self.boot_3val()
+                ports = self.boot_single() if topo == "single" else self.boot_3val(count=int(topo[0]))
                 try:
                     self.setup_token_and_warmup(ports)
                     for kind in self.args.kinds.split(","):
@@ -544,6 +623,7 @@ class Bench:
         finally:
             self.stop_nodes()
             h.stop_postgres()
+            self.scratch.cleanup()
         print("\n| topology | kind | conc | submitted | finalized | elapsed_s | finalized TPS | ops/block | block interval s | p50 ms | p95 ms | converged |")
         print("|---|---|---|---|---|---|---|---|---|---|---|---|")
         for r in self.results:
@@ -551,7 +631,9 @@ class Bench:
                   f"{r['finalized']} | {r['elapsed_s']} | {r['finalized_tps']} | {r['ops_per_block']} | "
                   f"{r['block_interval_s']} | {r['latency_p50_ms']} | {r['latency_p95_ms']} | {r['converged_all_nodes']} |")
         bad = [r for r in self.results
-               if not r["converged_all_nodes"] or not r["accounting_ok"] or r["unresolved"]]
+               if not r["converged_all_nodes"] or not r["accounting_ok"] or r["unresolved"]
+               or (self.args.strict and (r["admission_rejected"] or r["finalized_failed_receipt"]
+                                        or r["finalized"] != r["submitted"]))]
         print(f"\nlabel={self.args.label} profile={self.args.profile} "
               f"scenarios={len(self.results)} bad={len(bad)}")
         if self.args.out:
@@ -588,6 +670,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--profile", default="release", choices=["release", "debug"])
     ap.add_argument("--skip-build", action="store_true")
+    ap.add_argument("--ci-postgres", action="store_true",
+                    help="use fixed dedicated scratch Actions service (no DROP)")
+    ap.add_argument("--strict", action="store_true",
+                    help="require every submitted transaction to finalize successfully")
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--topologies", default="single,3val")
     ap.add_argument("--kinds", default="module,native")
@@ -598,6 +684,13 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--tamper-check", action="store_true")
     args = ap.parse_args()
+    if (not set(args.topologies.split(",")) <= {"single", "3val", "4val"}
+            or not set(args.kinds.split(",")) <= {"module", "native"}
+            or not 1 <= SENDER_POOL <= 2500 or args.count < 0
+            or any(not 1 <= int(c) <= 800 for c in args.concurrencies.split(","))):
+        ap.error("invalid topology, kind, sender pool, count or concurrency")
+    if args.ci_postgres:
+        configure_ci_postgres()
     if not args.skip_build:
         cmd = [os.path.expanduser("~/.cargo/bin/cargo"), "build", "--bins"]
         if args.profile == "release":

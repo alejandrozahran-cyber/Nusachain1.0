@@ -418,6 +418,47 @@ class L3SecurityTests(unittest.TestCase):
         self.assertTrue(dog._is_challenged(("opt1", 1)))
 
 
+class WatchdogReplayCoverageTests(unittest.TestCase):
+    def test_pruned_history_does_not_trigger_false_fraud(self):
+        client = nusa_client.NusaClient(keypair=nusa_client.NusaKeypair.from_hex("08" * 32),
+                                        dry_run=True)
+        previous = "a" * 64
+        pre = {"balances": {"alice": 10}, "storage": {}}
+        tx = {"batch_id": 5, "tx_hash": "tx", "from": "alice", "to": "bob",
+              "value": 1, "data": []}
+        expected = nusa_client.compute_l2_state_root(previous, {"alice": 9, "bob": 1},
+                                                     {}, [("tx", "transfer:1")])
+        rollup = {"rollup_id": "opt", "rollup_type": "Optimistic",
+                  "pruned_through_batch_id": 4, "transactions": [tx],
+                  "batches": [{"batch_id": 5, "prev_state_root": previous,
+                               "state_root": expected, "tx_count": 1,
+                               "pre_batch_state": pre}]}
+        client.list_rollups = lambda: [rollup]
+        result = auditor.RollupWatchdogAuditor(client).scan_and_challenge()
+        self.assertFalse(result["anomalies"])
+        self.assertEqual(result["coverage_limitations"][0]["pruned_through_batch_id"], 4)
+
+    def test_storage_write_cap_unicode_and_key_order(self):
+        import json
+        payload = {"kv": {str(i).zfill(4): {"z": "é", "a": True}
+                          for i in reversed(range(1025))}}
+        writes = auditor._extract_kv_writes(json.dumps(payload))
+        self.assertEqual(len(writes), 1024)
+        self.assertNotIn("1024", writes)
+        self.assertEqual(writes["0000"], '{"a":true,"z":"é"}')
+        with self.assertRaises(auditor.ReplayCoverageLimit):
+            auditor._extract_kv_writes('{"kv":{"a":1.25}}')
+
+    def test_recipient_balance_overflow_is_detected(self):
+        client = nusa_client.NusaClient(keypair=nusa_client.NusaKeypair.from_hex("08" * 32),
+                                        dry_run=True)
+        dog = auditor.RollupWatchdogAuditor(client)
+        pre = {"balances": {"alice": 1, "bob": (1 << 128) - 1}, "storage": {}}
+        with self.assertRaises(auditor.BatchExecutionAnomaly):
+            dog._recompute_batch_root("genesis_root", pre,
+                [{"tx_hash": "t", "from": "alice", "to": "bob", "value": 1, "data": []}])
+
+
 class L3HttpCompatibilityTests(unittest.IsolatedAsyncioTestCase):
     """Exercise the deployed ASGI app, not just the middleware in isolation."""
 

@@ -192,6 +192,56 @@ def _parse_block(lines, raw, i, indent):
     return _scalar(first.content), i + 1
 
 
+def _block_scalar(lines, raw, i, indent, lineno, style):
+    """Read raw content, not stripped structural tokens.
+
+    Shell scripts and config literals can contain indentation and # characters;
+    losing either changes the value being audited.
+    """
+    end = lineno
+    while end < len(raw):
+        line = raw[end]
+        if line.strip() and len(line) - len(line.lstrip(" ")) <= indent:
+            break
+        end += 1
+    while i < len(lines) and lines[i].lineno <= end:
+        i += 1
+    content = raw[lineno:end]
+    nonempty = [line for line in content if line.strip()]
+    if not nonempty:
+        return ("\n" * len(content) if style.endswith("+") else ""), i
+    base = len(nonempty[0]) - len(nonempty[0].lstrip(" "))
+    if any(len(line) - len(line.lstrip(" ")) < base for line in nonempty):
+        raise YamlError(f"line {lineno}: inconsistent block scalar indentation")
+    values = [line[base:] if line.strip() else "" for line in content]
+    if style.startswith("|"):
+        value = "\n".join(values) + "\n"
+    else:
+        # Fold between ordinary adjacent lines, preserve breaks next to
+        # more-indented lines and retain blank paragraphs.
+        parts = []
+        for index, line in enumerate(values):
+            parts.append(line)
+            if index + 1 == len(values):
+                parts.append("\n")
+                continue
+            nxt = values[index + 1]
+            if line and nxt and not line.startswith((" ", "\t")) and not nxt.startswith((" ", "\t")):
+                parts.append(" ")
+            elif line and not nxt and not line.startswith((" ", "\t")):
+                # The following blank line supplies the paragraph break.
+                if not any(values[index + 1:]):
+                    parts.append("\n")
+            else:
+                parts.append("\n")
+        value = "".join(parts)
+    if style.endswith("-"):
+        value = value.rstrip("\n")
+    elif not style.endswith("+"):
+        value = value.rstrip("\n") + "\n"
+    return value, i
+
+
 def _parse_map(lines, raw, i, indent):
     out = {}
     while i < len(lines) and lines[i].indent == indent:
@@ -205,14 +255,7 @@ def _parse_map(lines, raw, i, indent):
         lineno = lines[i].lineno
         i += 1
         if rest in ("|", ">", "|-", ">-", "|+", ">+"):
-            block, i = [], i
-            while i < len(lines) and lines[i].indent > indent:
-                block.append(lines[i].content)
-                i += 1
-            sep = " " if rest.startswith(">") else "\n"
-            out[key] = sep.join(block)
-            if not rest.endswith("-"):
-                out[key] += "\n"  # clip chomping (default)
+            out[key], i = _block_scalar(lines, raw, i, indent, lineno, rest)
         elif rest != "":
             out[key] = _scalar(rest)
         elif i < len(lines) and lines[i].indent > indent:

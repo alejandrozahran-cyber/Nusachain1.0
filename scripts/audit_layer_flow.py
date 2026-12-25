@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Live L1/Pg + L2 VM + L3 watchdog smoke test, only dedicated CI scratch."""
+import os
+import pathlib
+import sys
+import tempfile
+
+import acceptance_phase4 as h
+import benchmark_tps as bench
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "l3-ai" / "src"))
+from auditor import RollupWatchdogAuditor
+from nusa_client import NusaClient, NusaKeypair
+
+# (module (func (export "run") (result i32) i32.const 42))
+WASM_RETURN_42 = bytes.fromhex("0061736d010000000105016000017f030201000707010372756e00000a06010400412a0b")
+
+
+def require(condition, label):
+    if not condition:
+        raise RuntimeError(label)
+    print("PASS " + label, flush=True)
+
+
+def main():
+    bench.configure_ci_postgres()
+    h.BIN = str(ROOT / "target" / "release")
+    h.ensure_postgres()
+    h.fresh_dbs(["nusa_bench_layer_flow"])
+    for name in ("alice", "bob"):
+        h.ADDR[name] = h.address_of(h.KEYS[name])
+    alice, bob = h.ADDR["alice"], h.ADDR["bob"]
+    port = 18670
+    url = f"http://127.0.0.1:{port}"
+    with tempfile.TemporaryDirectory(prefix="zarax-layer-flow-") as temp:
+        env = {
+            "NUSA_NETWORK": "dev", "NUSA_PRODUCTION": "false",
+            "NUSA_CHAIN_ID": "1313376900",
+            "VALIDATORS": "", "NUSA_UPGRADE_STATE_FILE": os.path.join(temp, "upgrade.json"),
+            "GENESIS_ALLOCATIONS": f"{alice}=1000000000000",
+            "MODULE_OP_WAIT_SECS": "60",
+        }
+        try:
+            h.start_node("audit-layer-flow", port, "nusa_bench_layer_flow", env)
+            operator = NusaClient(rpc_url=url, api_key="", chain_id=1313376900,
+                                  keypair=NusaKeypair.from_hex(h.KEYS["alice"]),
+                                  dry_run=False, timeout=85,
+                                  nonce_file=os.path.join(temp, "operator-nonce"))
+            watchdog = NusaClient(rpc_url=url, api_key="", chain_id=1313376900,
+                                  keypair=NusaKeypair.from_hex(h.KEYS["bob"]),
+                                  dry_run=False, timeout=85,
+                                  nonce_file=os.path.join(temp, "watchdog-nonce"))
+            dog = RollupWatchdogAuditor(watchdog)
+
+            def op(path, payload, ok=True):
+                res = operator.post_signed(path, payload)
+                require((res.get("success") is True) == ok,
+                        f"{path} {'accepted' if ok else 'denied'}")
+                return res.get("data")
+
+            rid = op("/rollups/deploy", {"name": "CI smoke", "rollup_type": "optimistic",
+                                         "operator": alice})
+            require(isinstance(rid, str), "rollup ID issued")
+            op("/rollups/bridge/deposit", {"rollup_id": rid, "address": alice, "amount": 1000})
+            require(operator.get_balance(alice) <= 1000000000000 - 1000,
+                    "L1 escrow debit after L2 deposit")
+
+            def submit(value, data):
+                return op("/rollups/transaction/submit", {"rollup_id": rid, "from": alice,
+                                                          "to": bob, "value": value,
+                                                          "data": list(data)})
+            def batch(root):
+                return int(op("/rollups/batch/create", {"rollup_id": rid, "operator": alice,
+                                                       "tx_count": 0, "new_state_root": root}))
+            txhash = submit(40, WASM_RETURN_42)
+            honest = batch("auto")
+            before = operator.get_rollup(rid)
+            require(any(t.get("tx_hash") == txhash and t.get("execution_output") == "ok:42"
+                        for t in before["transactions"]), "L2 actual Wasmtime output ok:42")
+            scan = dog.scan_and_challenge(dry_run=True)
+            require(not scan["anomalies"] and not scan["challenges"], "L3 honest batch not challenged")
+            bad_proof = watchdog.submit_fraud_proof(rid, honest, b"invalid-proof")
+            require(bad_proof.get("success") is not True, "L1 refuses invalid fraud proof")
+            require(not operator.get_rollup_batch(rid, honest)["reverted"],
+                    "honest L2 batch remains intact")
+            submit(30, b"")
+            dishonest = batch("f" * 64)
+            preview = dog.scan_and_challenge(dry_run=True)
+            require(any(a["batch_id"] == dishonest for a in preview["anomalies"]),
+                    "L3 detects dishonest state root in dry run")
+            require(not operator.get_rollup_batch(rid, dishonest)["reverted"],
+                    "dry run did not mutate L1")
+            actual = dog.scan_and_challenge()
+            require(any(c["batch_id"] == dishonest and c["result"].get("success") is True
+                        for c in actual["challenges"]), "L3 real scratch signature accepted by L1")
+            require(operator.get_rollup_batch(rid, dishonest)["reverted"],
+                    "dishonest L2 batch reverted by L1 re-execution")
+            require(not operator.get_rollup_batch(rid, honest)["reverted"],
+                    "honest predecessor not reverted")
+            # Rebatch the valid pending transaction after fraud reversion.
+            repaired = batch("auto")
+            require(repaired > dishonest, "re-batch gets a new ID")
+            require(not dog.scan_and_challenge(dry_run=True)["anomalies"],
+                    "repaired L2 batch root matches L3 replay")
+            print("PASS live L1/L2/L3 scratch flow (no external network or assets)", flush=True)
+        finally:
+            for _, proc in reversed(h.procs):
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            h.procs.clear()
+            h.stop_postgres()
+
+
+if __name__ == "__main__":
+    main()
