@@ -1621,7 +1621,9 @@ impl P2pNode {
                     .get(validator)
                     .copied()
                     .filter(|w| *w > 0)
-                    .ok_or_else(|| "snapshot epoch missing positive validator weight".to_string())?;
+                    .ok_or_else(|| {
+                        "snapshot epoch missing positive validator weight".to_string()
+                    })?;
                 total = total
                     .checked_add(weight)
                     .ok_or_else(|| "snapshot epoch weight overflow".to_string())?;
