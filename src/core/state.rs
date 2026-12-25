@@ -213,15 +213,30 @@ pub const EVM_SCHEME: &str =
 /// so old nodes are rejected at handshake instead of diverging
 /// silently. A legacy batch-73..77 EVM blob migrates to rows
 /// deterministically on the first EVM save under this format.
+///
+/// Batch 81 (v4): every remaining replicated non-EVM module
+/// (token, marketplace, dex, lending, stablecoin, bridge,
+/// oracle, rollups, gamefi, shielded, private-contracts,
+/// wasm-rpc-registry, validator delegations, system UBI and
+/// tokenomics) persists as per-entity rows
+/// (`module-row-v4:<module>:<path…>`, see `core::module_rows`)
+/// instead of one whole-module JSON blob. The leaf set
+/// changes versus batch 80, so pre-81 nodes are rejected at
+/// handshake instead of diverging; a legacy blob migrates
+/// deterministically to rows on the first save under this
+/// format (boot persist for the RPC modules). Local-only
+/// `wasm-storage` remains a blob (excluded from the hash).
 pub const MODULE_STATE_FORMAT: &str =
-    "module-state-v3:evm-per-account-rows-receipt-per-tx-rows-order-row-legacy-migrates-on-first-evm-save";
+    "module-state-v4:evm-per-account-rows-receipt-per-tx-rows-non-evm-per-entity-rows-legacy-migrates-on-first-save";
 /// Batch 76: stake delegation scheme, bound into `config_hash`.
 pub const DELEGATION_SCHEME: &str =
     "delegation-v1:pro-rata-reward-slash-unbonding-no-commission";
-/// Replicated delegation records (batch 76), stored as one
-/// canonical JSON value like other module state, so they are
-/// bound into `module_state_hash`/Merkle root and snapshot/
-/// restore with the rest of replicated state.
+/// Replicated delegation records (batch 76). Batch 81: this
+/// key is the legacy blob key; records now persist as
+/// per-delegation rows under `module-row-v4:` (see
+/// `core::module_rows`), bound into
+/// `module_state_hash`/Merkle root and snapshot/restore with
+/// the rest of replicated state.
 pub const DELEGATIONS_STATE_KEY: &str = "validator-delegations-v1";
 pub const LOCAL_ONLY_MODULE_STATE_KEYS: &[&str] = &[WASM_STORAGE_STATE_KEY];
 
@@ -5649,16 +5664,69 @@ impl WorldState {
         Ok(())
     }
 
+    /// Batch 81: all module-state rows whose key starts with
+    /// `prefix`, sorted by key. Backs the per-entity row
+    /// layer (`core::module_rows`); joins the ambient block
+    /// transaction on Postgres like every other module-state
+    /// read, so speculative execution sees its own row writes.
+    pub async fn load_module_states_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, serde_json::Value)>, String> {
+        if let Some(db) = self.mem() {
+            let db = db.lock().unwrap();
+            let mut out: Vec<(String, serde_json::Value)> = db
+                .module_state
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            return Ok(out);
+        }
+        sqlx::query_as(
+            "SELECT module, state FROM module_state \
+             WHERE starts_with(module, $1) ORDER BY module COLLATE \"C\" ASC",
+        )
+        .bind(prefix)
+        .fetch_all_on(self)
+        .await
+        .map_err(|e| format!("load_module_states_with_prefix({}): {}", prefix, e))
+    }
+
+    /// Batch 81: delete many module-state rows in one statement
+    /// (pruned entity rows + migrated legacy blob).
+    pub async fn delete_module_states(&self, modules: &[String]) -> Result<(), String> {
+        if modules.is_empty() {
+            return Ok(());
+        }
+        if let Some(db) = self.mem() {
+            let mut db = db.lock().unwrap();
+            for m in modules {
+                db.module_state.remove(m);
+            }
+            return Ok(());
+        }
+        sqlx::query("DELETE FROM module_state WHERE module = ANY($1)")
+            .bind(modules)
+            .exec_on(self)
+            .await
+            .map_err(|e| format!("delete_module_states: {}", e))?;
+        Ok(())
+    }
+
     pub async fn load_tokenomics_state(&self) -> Result<TokenomicsState, String> {
-        match self.load_module_state(TOKENOMICS_STATE_KEY).await? {
+        // Batch 81: per-entity rows (legacy blob still loads).
+        match super::module_rows::load_module_snapshot(self, TOKENOMICS_STATE_KEY).await? {
             Some(v) => TokenomicsState::from_json(&v),
             None => Ok(TokenomicsState::default()),
         }
     }
 
     pub async fn save_tokenomics_state(&self, s: &TokenomicsState) -> Result<(), String> {
-        self.save_module_state(TOKENOMICS_STATE_KEY, &s.to_json())
+        super::module_rows::save_module_snapshot(self, TOKENOMICS_STATE_KEY, &s.to_json())
             .await
+            .map(|_| ())
     }
 
     /// Create account with `balance` only if absent; returns whether
@@ -6166,14 +6234,17 @@ impl WorldState {
     }
 
     pub async fn load_ubi_state(&self) -> Result<UbiState, String> {
-        match self.load_module_state(UBI_STATE_KEY).await? {
+        // Batch 81: per-identity rows (legacy blob still loads).
+        match super::module_rows::load_module_snapshot(self, UBI_STATE_KEY).await? {
             Some(v) => UbiState::from_json(&v),
             None => Ok(UbiState::default()),
         }
     }
 
     pub async fn save_ubi_state(&self, s: &UbiState) -> Result<(), String> {
-        self.save_module_state(UBI_STATE_KEY, &s.to_json()).await
+        super::module_rows::save_module_snapshot(self, UBI_STATE_KEY, &s.to_json())
+            .await
+            .map(|_| ())
     }
 
     fn normalize_ubi_provider(raw: &str) -> Result<String, String> {
@@ -10688,7 +10759,8 @@ impl WorldState {
     /// Batch 76: load replicated delegation records
     /// (fail-closed on malformed state).
     pub async fn load_delegations(&self) -> Result<Vec<DelegationEntry>, String> {
-        match self.load_module_state(DELEGATIONS_STATE_KEY).await? {
+        // Batch 81: per-delegation rows (legacy blob still loads).
+        match super::module_rows::load_module_snapshot(self, DELEGATIONS_STATE_KEY).await? {
             None => Ok(Vec::new()),
             Some(v) => serde_json::from_value(v)
                 .map_err(|e| format!("delegations state malformed: {e}")),
@@ -10725,11 +10797,13 @@ impl WorldState {
                 release_height,
             })
             .collect();
-        self.save_module_state(
+        super::module_rows::save_module_snapshot(
+            self,
             DELEGATIONS_STATE_KEY,
             &serde_json::to_value(&canonical).map_err(|e| e.to_string())?,
         )
         .await
+        .map(|_| ())
     }
 
     /// (locked stake, status) for a validator, if a stake

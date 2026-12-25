@@ -2417,7 +2417,10 @@ impl RpcServer {
     pub async fn load_module_states(&self) -> Result<(), String> {
         macro_rules! load {
             ($name:expr, $svc:expr) => {
-                if let Some(v) = self.state.load_module_state($name).await? {
+                // Batch 81: per-entity rows, legacy blob loads.
+                if let Some(v) =
+                    crate::core::module_rows::load_module_snapshot(&self.state, $name).await?
+                {
                     $svc.restore(v)
                         .await
                         .map_err(|e| format!("restore {} failed: {}", $name, e))?;
@@ -2434,7 +2437,7 @@ impl RpcServer {
         load!("oracle", self.oracle);
         // Shielded pool: sync restore; snapshot denomination wins
         // over env (warn on mismatch — validators must agree).
-        if let Some(v) = self.state.load_module_state("shielded").await? {
+        if let Some(v) = crate::core::module_rows::load_module_snapshot(&self.state, "shielded").await? {
             let env_denomination = crate::rpc::privacy::denomination_from_env();
             let escrow_bal = self
                 .state
@@ -2453,20 +2456,20 @@ impl RpcServer {
                 );
             }
         }
-        if let Some(v) = self.state.load_module_state("private-contracts").await? {
+        if let Some(v) = crate::core::module_rows::load_module_snapshot(&self.state, "private-contracts").await? {
             let mut registry = self.private_contracts.lock().await;
             registry.restore(v).map_err(|e| format!("restore private-contracts failed: {}", e))?;
             println!("💾 Restored module state: private-contracts");
         }
         // Rollups/GameFi use sync Mutex state.
-        if let Some(v) = self.state.load_module_state("rollups").await? {
+        if let Some(v) = crate::core::module_rows::load_module_snapshot(&self.state, "rollups").await? {
             self.rollups
                 .restore_checked(v)
                 .await
                 .map_err(|e| format!("restore rollups failed: {}", e))?;
             println!("💾 Restored module state: rollups");
         }
-        if let Some(v) = self.state.load_module_state("gamefi").await? {
+        if let Some(v) = crate::core::module_rows::load_module_snapshot(&self.state, "gamefi").await? {
             self.gamefi
                 .restore(v)
                 .await
@@ -2527,8 +2530,21 @@ impl RpcServer {
         &self,
         snapshots: Vec<(String, serde_json::Value)>,
     ) -> Result<(), String> {
+        // Batch 81: `snapshots` is the raw module_state listing
+        // (per-entity rows, or a legacy blob per module);
+        // reassemble each module's snapshot JSON from it. Rows
+        // win over a stale blob; absent module = empty state.
         let mut by_name: std::collections::HashMap<String, serde_json::Value> =
-            snapshots.into_iter().collect();
+            std::collections::HashMap::new();
+        for name in ALL_PERSISTED_MODULES
+            .iter()
+            .copied()
+            .chain([crate::rpc::wasm::WASM_RPC_REGISTRY_KEY])
+        {
+            if let Some(v) = crate::core::module_rows::reassemble_from_all(name, &snapshots)? {
+                by_name.insert(name.to_string(), v);
+            }
+        }
 
         macro_rules! restore_async {
             ($name:expr, $svc:expr, $empty:expr) => {{
@@ -2681,18 +2697,25 @@ impl RpcServer {
             items
         };
 
-        let mut batch: Vec<(String, serde_json::Value)> = Vec::new();
+        // Batch 81: persist each dirty module as per-entity
+        // rows (diff-write changed entities, delete pruned
+        // rows, migrate a legacy blob on first save). Inside
+        // the ambient block transaction this is atomic with
+        // the block; a failure re-marks every pending module
+        // dirty so the save is retried/rolled back, never
+        // silently dropped.
         for name in &pending {
             if let Some(v) = self.snapshot_module(name).await {
-                batch.push((name.clone(), v));
+                if let Err(e) =
+                    crate::core::module_rows::save_module_snapshot(&self.state, name, &v).await
+                {
+                    let mut guard = self.dirty_modules.lock().unwrap();
+                    for rem in &pending {
+                        guard.insert(rem.clone());
+                    }
+                    return Err(e);
+                }
             }
-        }
-        if let Err(e) = self.state.save_module_states(&batch).await {
-            let mut guard = self.dirty_modules.lock().unwrap();
-            for rem in &pending {
-                guard.insert(rem.clone());
-            }
-            return Err(e);
         }
         Ok(())
     }
@@ -6971,7 +6994,7 @@ mod phase6_shielded_tests {
             .await;
         assert_eq!(resp["success"], false, "{:?}", resp);
         server.persist_module_states_inner().await.unwrap();
-        let snap = state.load_module_state("shielded").await.unwrap().unwrap();
+        let snap = crate::core::module_rows::load_module_snapshot(&state, "shielded").await.unwrap().unwrap();
         let mut restored = ShieldedPool::new(1);
         restored.restore(snap).unwrap();
         assert_eq!(restored.leaf_count(), 1);
@@ -7114,8 +7137,8 @@ mod wave1_p0_regression_tests {
         let (state, server) = test_server();
         // Clean baseline persisted at boot.
         server.init_module_states_at_boot().await.unwrap();
-        let baseline_token = state.load_module_state("token").await.unwrap().unwrap();
-        let baseline_lending = state.load_module_state("lending").await.unwrap().unwrap();
+        let baseline_token = crate::core::module_rows::load_module_snapshot(&state, "token").await.unwrap().unwrap();
+        let baseline_lending = crate::core::module_rows::load_module_snapshot(&state, "lending").await.unwrap().unwrap();
 
         // Simulate dirty speculative in-memory mutations.
         server
@@ -7158,11 +7181,11 @@ mod wave1_p0_regression_tests {
         assert_eq!(server.token_registry.snapshot().await, baseline_token);
         assert_eq!(server.lending.snapshot().await, baseline_lending);
         assert_eq!(
-            state.load_module_state("token").await.unwrap().unwrap(),
+            crate::core::module_rows::load_module_snapshot(&state, "token").await.unwrap().unwrap(),
             baseline_token
         );
         assert_eq!(
-            state.load_module_state("lending").await.unwrap().unwrap(),
+            crate::core::module_rows::load_module_snapshot(&state, "lending").await.unwrap().unwrap(),
             baseline_lending
         );
 
@@ -7187,7 +7210,7 @@ mod wave1_p0_regression_tests {
         server.persist_module_states_inner().await.unwrap();
         for m in ALL_PERSISTED_MODULES {
             assert!(
-                state.load_module_state(m).await.unwrap().is_none(),
+                crate::core::module_rows::load_module_snapshot(&state, m).await.unwrap().is_none(),
                 "clean module {} must not be persisted",
                 m
             );
@@ -7197,10 +7220,10 @@ mod wave1_p0_regression_tests {
         server.mark_path_dirty("/oracle/price");
         assert_eq!(server.dirty_modules_snapshot(), vec!["oracle".to_string()]);
         server.persist_module_states_inner().await.unwrap();
-        assert!(state.load_module_state("oracle").await.unwrap().is_some());
+        assert!(crate::core::module_rows::load_module_snapshot(&state, "oracle").await.unwrap().is_some());
         for m in ALL_PERSISTED_MODULES.iter().filter(|&&m| m != "oracle") {
             assert!(
-                state.load_module_state(m).await.unwrap().is_none(),
+                crate::core::module_rows::load_module_snapshot(&state, m).await.unwrap().is_none(),
                 "unmutated module {} must not be persisted",
                 m
             );
@@ -7214,9 +7237,9 @@ mod wave1_p0_regression_tests {
             vec!["dex".to_string(), "token".to_string()]
         );
         server.persist_module_states_inner().await.unwrap();
-        assert!(state.load_module_state("dex").await.unwrap().is_some());
-        assert!(state.load_module_state("token").await.unwrap().is_some());
-        assert!(state.load_module_state("lending").await.unwrap().is_none());
+        assert!(crate::core::module_rows::load_module_snapshot(&state, "dex").await.unwrap().is_some());
+        assert!(crate::core::module_rows::load_module_snapshot(&state, "token").await.unwrap().is_some());
+        assert!(crate::core::module_rows::load_module_snapshot(&state, "lending").await.unwrap().is_none());
         assert!(server.dirty_modules_snapshot().is_empty());
     }
 

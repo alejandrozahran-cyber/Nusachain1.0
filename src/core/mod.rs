@@ -3,6 +3,7 @@ pub mod block;
 pub mod executor;
 pub mod mempool;
 pub mod module_log;
+pub mod module_rows;
 pub mod eth_tx;
 pub mod evm_state;
 pub mod nusa_tx;

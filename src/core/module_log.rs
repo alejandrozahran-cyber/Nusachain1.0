@@ -1846,8 +1846,9 @@ async fn verify_oracle_slash_evidence(
 
     // The record must exist in the replicated oracle snapshot:
     // this binds the median to what the handler actually computed.
-    let snapshot = state
-        .load_module_state("oracle")
+    // Batch 81: oracle state persists as per-entity rows;
+    // reassemble (legacy blob still loads).
+    let snapshot = crate::core::module_rows::load_module_snapshot(state, "oracle")
         .await?
         .ok_or_else(|| {
             "oracle evidence not found: no oracle module snapshot".to_string()

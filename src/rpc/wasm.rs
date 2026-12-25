@@ -66,7 +66,10 @@ impl WasmRpc {
         let Some(state) = &self.state else {
             return Ok(0);
         };
-        let Some(value) = state.load_module_state(WASM_RPC_REGISTRY_KEY).await? else {
+        // Batch 81: per-contract rows (legacy blob still loads).
+        let Some(value) =
+            crate::core::module_rows::load_module_snapshot(state, WASM_RPC_REGISTRY_KEY).await?
+        else {
             return Ok(0);
         };
         let mut vm = self.vm.write().await;
@@ -81,9 +84,13 @@ impl WasmRpc {
     async fn persist_locked(&self, vm: &WasmVM) -> Result<(), String> {
         match &self.state {
             Some(state) => {
-                state
-                    .save_module_state(WASM_RPC_REGISTRY_KEY, &vm.registry_snapshot())
-                    .await
+                crate::core::module_rows::save_module_snapshot(
+                    state,
+                    WASM_RPC_REGISTRY_KEY,
+                    &vm.registry_snapshot(),
+                )
+                .await
+                .map(|_| ())
             }
             None => Ok(()),
         }
@@ -541,8 +548,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(called["result"], "ok:0");
-        let snap = state
-            .load_module_state(WASM_RPC_REGISTRY_KEY)
+        let snap = crate::core::module_rows::load_module_snapshot(&state, WASM_RPC_REGISTRY_KEY)
             .await
             .unwrap()
             .unwrap();
@@ -558,8 +564,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(executed["result"], "ok:0");
-        let snap = state
-            .load_module_state(WASM_RPC_REGISTRY_KEY)
+        let snap = crate::core::module_rows::load_module_snapshot(&state, WASM_RPC_REGISTRY_KEY)
             .await
             .unwrap()
             .unwrap();
@@ -583,8 +588,7 @@ mod tests {
             .execute_contract(trap_id.clone(), "run".into(), None)
             .await
             .is_err());
-        let snap = state
-            .load_module_state(WASM_RPC_REGISTRY_KEY)
+        let snap = crate::core::module_rows::load_module_snapshot(&state, WASM_RPC_REGISTRY_KEY)
             .await
             .unwrap()
             .unwrap();
