@@ -69,7 +69,10 @@ pub const TESTNET_CHAIN_ID: u32 = 1_313_376_901;
 /// Validate explicit production network/chain pairs before opening state.
 /// The existing local/dev default stays unchanged, but malformed configured
 /// chain IDs must not silently fall back to mainnet.
-pub fn validate_network_chain_id(network: Option<&str>, raw_id: Option<&str>) -> Result<(), String> {
+pub fn validate_network_chain_id(
+    network: Option<&str>,
+    raw_id: Option<&str>,
+) -> Result<(), String> {
     let configured = raw_id.map(str::trim).filter(|s| !s.is_empty());
     let chain_id = match configured {
         Some(value) => value
@@ -87,7 +90,9 @@ pub fn validate_network_chain_id(network: Option<&str>, raw_id: Option<&str>) ->
     };
     if let Some(expected) = expected {
         if expected != chain_id {
-            return Err(format!("NUSA_NETWORK={name} requires NUSA_CHAIN_ID={expected}"));
+            return Err(format!(
+                "NUSA_NETWORK={name} requires NUSA_CHAIN_ID={expected}"
+            ));
         }
     }
     Ok(())

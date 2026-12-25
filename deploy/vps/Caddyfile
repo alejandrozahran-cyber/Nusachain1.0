@@ -61,7 +61,8 @@ rpc.zahran.live {
 	handle @public_read {
 		reverse_proxy 127.0.0.1:8545 {
 			header_up -x-nusa-internal
-			header_up -x-api-key
+			# A bare set overwrites every incoming value. Do not also delete
+			# x-api-key: Caddy applies the deletion to the injected key.
 			header_up x-api-key {$RPC_PUBLIC_API_KEY}
 		}
 	}
@@ -69,7 +70,8 @@ rpc.zahran.live {
 	handle @public_write {
 		reverse_proxy 127.0.0.1:8545 {
 			header_up -x-nusa-internal
-			header_up -x-api-key
+			# A bare set overwrites every incoming value. Do not also delete
+			# x-api-key: Caddy applies the deletion to the injected key.
 			header_up x-api-key {$RPC_PUBLIC_API_KEY}
 		}
 	}
