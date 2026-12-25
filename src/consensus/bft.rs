@@ -2157,7 +2157,14 @@ mod tests {
         assert!(!has_quorum(&two, &v, VotePhase::Precommit, 10, 0, "abc123"));
         let mut three = two;
         three.push(sign_vote(&key(3), VotePhase::Precommit, 10, 0, "abc123"));
-        assert!(has_quorum(&three, &v, VotePhase::Precommit, 10, 0, "abc123"));
+        assert!(has_quorum(
+            &three,
+            &v,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123"
+        ));
         // Precommit quorum does not imply prevote quorum.
         assert!(!has_quorum(&three, &v, VotePhase::Prevote, 10, 0, "abc123"));
 
@@ -2173,7 +2180,14 @@ mod tests {
             0,
             "abc123"
         ));
-        assert!(has_quorum(&votes, &six, VotePhase::Precommit, 10, 0, "abc123"));
+        assert!(has_quorum(
+            &votes,
+            &six,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123"
+        ));
     }
     #[test]
     fn proposal_v3_post_state_hash_and_valid_round_bound_in_signature() {
