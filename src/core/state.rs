@@ -5860,6 +5860,66 @@ impl WorldState {
         Ok(())
     }
 
+    /// Apply the complete row delta as one storage mutation. A deletion
+    /// wins if a key appears in both lists (the former write-then-delete
+    /// behavior). Keep the PostgreSQL statement's target sets disjoint:
+    /// modifying the same row twice in a data-modifying CTE is undefined.
+    /// The caller still serializes reading the old state and computing
+    /// the delta; this guarantees write/delete atomicity, not isolation
+    /// of a multi-call read/modify/write sequence.
+    pub(crate) async fn apply_module_state_delta(
+        &self,
+        writes: &[(String, serde_json::Value)],
+        deletes: &[String],
+    ) -> Result<(), String> {
+        if writes.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        let deleted: HashSet<&str> = deletes.iter().map(String::as_str).collect();
+        let mut keys = HashSet::new();
+        let mut modules = Vec::new();
+        let mut values = Vec::new();
+        for (key, value) in writes {
+            if deleted.contains(key.as_str()) {
+                continue;
+            }
+            if !keys.insert(key.as_str()) {
+                return Err(format!("duplicate module state delta key: {key}"));
+            }
+            modules.push(key.clone());
+            values.push(value.clone());
+        }
+        if let Some(db) = self.mem() {
+            let mut db = db.lock().unwrap();
+            for (key, value) in modules.into_iter().zip(values) {
+                db.module_state.insert(key, value);
+            }
+            for key in deletes {
+                db.module_state.remove(key);
+            }
+            return Ok(());
+        }
+        // Both actions are part of the same SQL statement, whether
+        // autocommitted or inside an ambient transaction/savepoint.
+        sqlx::query(
+            r#"WITH written AS (
+                   INSERT INTO module_state (module, state, updated_at)
+                   SELECT m, s, NOW() FROM UNNEST($1::text[], $2::jsonb[]) AS t(m, s)
+                   ON CONFLICT (module) DO UPDATE
+                   SET state = EXCLUDED.state, updated_at = NOW()
+                   RETURNING module
+               )
+               DELETE FROM module_state WHERE module = ANY($3::text[])"#,
+        )
+        .bind(&modules)
+        .bind(&values)
+        .bind(deletes)
+        .exec_on(self)
+        .await
+        .map_err(|e| format!("apply_module_state_delta: {}", e))?;
+        Ok(())
+    }
+
     pub async fn load_module_state(
         &self,
         module: &str,
@@ -5875,6 +5935,29 @@ impl WorldState {
                 .await
                 .map_err(|e| format!("load_module_state({}): {}", module, e))?;
         Ok(row.map(|r| r.0))
+    }
+
+    /// Read a bounded caller-selected set of module rows in one storage
+    /// query, without loading all retained receipts or unrelated state.
+    pub(crate) async fn load_module_states_exact(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<(String, serde_json::Value)>, String> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(db) = self.mem() {
+            let db = db.lock().unwrap();
+            return Ok(keys
+                .iter()
+                .filter_map(|key| db.module_state.get(key).map(|v| (key.clone(), v.clone())))
+                .collect());
+        }
+        sqlx::query_as("SELECT module, state FROM module_state WHERE module = ANY($1)")
+            .bind(keys)
+            .fetch_all_on(self)
+            .await
+            .map_err(|e| format!("load_module_states_exact: {}", e))
     }
 
     /// Delete one module-state row (batch 78: pruned EVM
@@ -12156,11 +12239,9 @@ impl WorldState {
     }
 
     /// Load the epoch snapshot recorded at the previous boundary.
-    /// `None` = no row (epoch 0, EPOCH_BLOCKS changed, or boundary
-    /// predates recording); callers fall back to deriving from
-    /// current stakes. A phase 5 row (weights `'{}'`) loads with
-    /// empty weights/suspended, which quorum treats as the
-    /// equal-weight fallback.
+    /// `None` is an absent row, not a substitute validator set.
+    /// The live consensus/snapshot trust rule rejects missing or
+    /// legacy empty-weight records for epochs after zero.
     pub async fn load_validator_epoch(
         &self,
         epoch: u64,
@@ -13231,6 +13312,44 @@ mod phase5_state_tests {
             tx.rollback().await.unwrap();
             assert_eq!(state.total_account_balances().await.unwrap(), sum0);
         }
+
+        // A real PG statement failure must not leave the write half of
+        // a row delta committed. PostgreSQL text rejects embedded NUL.
+        // Unique scratch keys are removed after the check.
+        let delta_key = format!("pg-delta-write-{uniq}");
+        let remove_key = format!("pg-delta-remove-{uniq}");
+        state
+            .save_module_state(&delta_key, &serde_json::json!(1))
+            .await
+            .unwrap();
+        state
+            .save_module_state(&remove_key, &serde_json::json!(2))
+            .await
+            .unwrap();
+        let delta = [(delta_key.clone(), serde_json::json!(3))];
+        let invalid_deletes = [remove_key.clone(), "invalid\0key".to_string()];
+        assert!(state
+            .apply_module_state_delta(&delta, &invalid_deletes)
+            .await
+            .is_err());
+        assert_eq!(
+            state.load_module_state(&delta_key).await.unwrap(),
+            Some(serde_json::json!(1))
+        );
+        assert_eq!(
+            state.load_module_state(&remove_key).await.unwrap(),
+            Some(serde_json::json!(2))
+        );
+        state
+            .apply_module_state_delta(&delta, &[remove_key.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            state.load_module_state(&delta_key).await.unwrap(),
+            Some(serde_json::json!(3))
+        );
+        assert_eq!(state.load_module_state(&remove_key).await.unwrap(), None);
+        state.delete_module_state(&delta_key).await.unwrap();
 
         // Accounted mint: counted once, credited once, PG SUM moves
         // by exactly the minted amount.

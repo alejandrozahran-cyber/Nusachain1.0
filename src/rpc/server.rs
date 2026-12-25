@@ -90,6 +90,14 @@ const PQ_SCHEMES_NOT_IMPLEMENTED: [&str; 14] = [
     "SPHINCS+-SHA2-256s-simple",
 ];
 
+struct EthBlockTx {
+    row: crate::core::state::TxInfo,
+    receipt: Option<crate::core::evm_state::EvmReceiptRecord>,
+    gas: Option<u128>,
+    cumulative: Option<u128>,
+    index: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
@@ -867,28 +875,112 @@ impl RpcServer {
         self.admit_tx(tx, state, true).await
     }
 
+    /// Resolve canonical order from the stored signed block payload when
+    /// available, not the transaction table's per-sender sequence sort.
+    /// Gas is actual EVM execution gas; native transactions consume no
+    /// EVM gas. If a pruned receipt or legacy payload leaves a value
+    /// unknown, report null rather than a synthetic transfer estimate.
+    async fn eth_block_details(
+        &self,
+        state: &Arc<WorldState>,
+        block: &crate::core::state::BlockInfo,
+    ) -> Result<(Vec<EthBlockTx>, Option<u128>), String> {
+        let height = u64::try_from(block.height)
+            .map_err(|_| format!("block height {} out of range", block.height))?;
+        let rows = state.txs_at_height(height).await?;
+        let expected = usize::try_from(block.tx_count)
+            .map_err(|_| "negative block transaction count")?;
+        if rows.len() != expected {
+            return Err("block transaction rows unavailable or inconsistent".to_string());
+        }
+        if rows.is_empty() {
+            return Ok((Vec::new(), Some(0)));
+        }
+        let mut ordered = Vec::with_capacity(rows.len());
+        let mut canonical = false;
+        if let Some(value) = state.load_block_payload(block.height).await? {
+            let payload: crate::consensus::BlockPayload =
+                serde_json::from_value(value).map_err(|e| format!("block payload: {e}"))?;
+            if payload.height != height
+                || payload.hash != block.hash
+                || payload.txs.len() != expected
+            {
+                return Err("block payload and header mismatch".to_string());
+            }
+            let mut by_hash: std::collections::BTreeMap<_, _> =
+                rows.into_iter().map(|row| (row.hash.clone(), row)).collect();
+            for raw in payload.txs {
+                let tx = NusaTxV1::decode_raw(&Self::parse_hex_bytes(&raw)?)?;
+                let row = by_hash
+                    .remove(&tx.hash)
+                    .ok_or("block payload transaction missing")?;
+                ordered.push((row, Some(tx.version)));
+            }
+            canonical = true;
+        } else {
+            ordered.extend(rows.into_iter().map(|row| (row, None)));
+        }
+        let hashes: Vec<String> = ordered.iter().map(|(row, _)| row.hash.clone()).collect();
+        let mut receipts = crate::core::evm_state::evm_receipts_for_hashes(state, &hashes).await?;
+        let mut entries = Vec::with_capacity(ordered.len());
+        let mut cumulative = Some(0u128);
+        for (index, (row, version)) in ordered.into_iter().enumerate() {
+            let receipt = receipts.remove(&row.hash);
+            let gas = if let Some(evm) = &receipt {
+                if evm.height != height {
+                    return Err("EVM receipt height mismatch".to_string());
+                }
+                if version.is_some_and(|v| v != crate::core::nusa_tx::VERSION_SECP256K1) {
+                    return Err("EVM receipt for non-EVM transaction".to_string());
+                }
+                Some(evm.gas_used as u128)
+            } else if version.is_some_and(|v| v != crate::core::nusa_tx::VERSION_SECP256K1) {
+                Some(0)
+            } else {
+                None
+            };
+            cumulative = cumulative.zip(gas).and_then(|(a, b)| a.checked_add(b));
+            entries.push(EthBlockTx {
+                row,
+                receipt,
+                gas,
+                cumulative: if canonical || expected == 1 {
+                    cumulative
+                } else {
+                    None
+                },
+                index: if canonical || expected == 1 {
+                    Some(index)
+                } else {
+                    None
+                },
+            });
+        }
+        Ok((entries, cumulative))
+    }
+
     async fn eth_block_object(
         &self,
         state: &Arc<WorldState>,
         block: &crate::core::state::BlockInfo,
         full_txs: bool,
     ) -> Result<serde_json::Value, String> {
-        // Batch 41: a tx-load failure is an internal error,
-        // never a block that silently shows zero txs.
-        let height_u64 = u64::try_from(block.height)
-            .map_err(|_| format!("block height {} out of range", block.height))?;
-        let txs = state.txs_at_height(height_u64).await?;
-        let hashes: Vec<String> = txs.iter().map(|t| t.hash.clone()).collect();
+        let (txs, gas_used) = self.eth_block_details(state, block).await?;
+        let hashes: Vec<String> = txs.iter().map(|t| t.row.hash.clone()).collect();
         let full = if full_txs {
             Some(
                 txs.iter()
-                    .map(|t| format_tx(t, Some(&block.hash), self.chain_id))
+                    .map(|t| {
+                        let mut tx = format_tx(&t.row, Some(&block.hash), self.chain_id);
+                        tx["transactionIndex"] = json!(t.index.map(|i| hex_quantity(i as u128)));
+                        tx
+                    })
                     .collect(),
             )
         } else {
             None
         };
-        Ok(format_block(block, &hashes, full))
+        Ok(format_block(block, &hashes, full, gas_used))
     }
 
     /// Ethereum JSON-RPC adapter (MetaMask / Trust / Rabby).
@@ -959,11 +1051,11 @@ impl RpcServer {
                     Err(e) => return err(-32603, e),
                 };
                 if parse_block_tag(params, 1) == BlockTag::Pending {
-                    let pending = self.mempool.peek_transactions(10_000).await;
-                    sequence += pending
-                        .iter()
-                        .filter(|tx| tx.from == address && tx.sequence >= sequence)
-                        .count() as u64;
+                    let pending = self.mempool.pending_sender_count(&address, sequence).await;
+                    sequence = match sequence.checked_add(pending) {
+                        Some(value) => value,
+                        None => return err(-32603, "pending nonce overflow".to_string()),
+                    };
                 }
                 (json!(hex_quantity(sequence as u128)), None)
             }
@@ -1079,13 +1171,7 @@ impl RpcServer {
                         Err(e) => return err(-32603, e),
                     };
                     (format_tx(&row, block_hash.as_deref(), self.chain_id), None)
-                } else if let Some(tx) = self
-                    .mempool
-                    .peek_transactions(10_000)
-                    .await
-                    .into_iter()
-                    .find(|tx| tx.hash == hash)
-                {
+                } else if let Some(tx) = self.mempool.find_transaction(&hash).await {
                     (format_pending_tx(&tx), None)
                 } else {
                     (serde_json::Value::Null, None)
@@ -1099,19 +1185,38 @@ impl RpcServer {
                     .to_lowercase();
                 match state.try_get_tx(&hash).await {
                     Ok(Some(row)) => {
-                        let block_hash = match state.try_get_block(row.height).await {
-                            Ok(b) => b.map(|b| b.hash),
+                        let block = match state.try_get_block(row.height).await {
+                            Ok(Some(b)) => b,
+                            Ok(None) => return err(-32603, "receipt block missing".to_string()),
                             Err(e) => return err(-32603, e),
                         };
-                        let receipt = format_receipt(&row, block_hash.as_deref());
-                        match crate::core::evm_state::evm_get_receipt(&state, &hash).await {
-                            Ok(Some(evm)) => (
-                                merge_evm_receipt(receipt, &evm, block_hash.as_deref(), &hash),
-                                None,
-                            ),
-                            Ok(None) => (receipt, None),
-                            Err(e) => err(-32603, e),
+                        let (entries, _) = match self.eth_block_details(&state, &block).await {
+                            Ok(details) => details,
+                            Err(e) => return err(-32603, e),
+                        };
+                        let Some(entry) =
+                            entries.into_iter().find(|entry| entry.row.hash == hash)
+                        else {
+                            return err(
+                                -32603,
+                                "receipt transaction missing from block".to_string(),
+                            );
+                        };
+                        let mut receipt = format_receipt(&row, Some(&block.hash));
+                        if let Some(evm) = &entry.receipt {
+                            receipt = merge_evm_receipt(receipt, evm, Some(&block.hash), &hash);
                         }
+                        receipt["gasUsed"] = json!(entry.gas.map(hex_quantity));
+                        receipt["cumulativeGasUsed"] = json!(entry.cumulative.map(hex_quantity));
+                        receipt["transactionIndex"] =
+                            json!(entry.index.map(|i| hex_quantity(i as u128)));
+                        if let Some(logs) = receipt["logs"].as_array_mut() {
+                            for log in logs {
+                                log["transactionIndex"] =
+                                    json!(entry.index.map(|i| hex_quantity(i as u128)));
+                            }
+                        }
+                        (receipt, None)
                     }
                     // Pending or unknown: Ethereum semantics.
                     Ok(None) => (serde_json::Value::Null, None),
@@ -8466,6 +8571,156 @@ mod eth_wallet_tests {
         )
         .await;
         assert_eq!(resp.result.as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn eth_block_reports_actual_cumulative_gas_in_payload_order() {
+        use crate::core::evm_state::{deploy_initcode, signed_evm_tx};
+        use crate::core::{sign_nusa_tx, TransactionExecutor};
+        use crate::vm::evm::create_address;
+        use ed25519_dalek::SigningKey;
+
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let producer = Arc::new(BlockProducer::new(
+            mempool.clone(),
+            state.clone(),
+            "0xValidator".to_string(),
+            500,
+            false,
+        ));
+        let server = RpcServer::new_with_state(state.clone(), mempool, producer);
+        let deploy = signed_evm_tx(
+            0,
+            true,
+            [0; 20],
+            0,
+            deploy_initcode(&[0x60, 0, 0x60, 0, 0xfd]),
+        );
+        let sender = NusaTxV1::address_to_bytes(&deploy.from).unwrap();
+        let call = signed_evm_tx(1, false, create_address(&sender, 0), 0, vec![1]);
+        let native_key = SigningKey::from_bytes(&[17; 32]);
+        let native = sign_nusa_tx(
+            &native_key,
+            NusaTxV1::address_from_account_bytes(&[19; 20]),
+            1,
+            1,
+            0,
+            Vec::new(),
+            MAINNET_CHAIN_ID,
+        );
+        state
+            .create_account(deploy.from.clone(), 10_000_000)
+            .await;
+        state.create_account(native.from.clone(), 10_000).await;
+        let txs = vec![deploy.clone(), native.clone(), call.clone()];
+        let executor = TransactionExecutor::new(state.clone());
+        let mut receipts = Vec::new();
+        for tx in &txs {
+            receipts.push(executor.execute_at_timestamp(tx, 1, 1_700_000_000).await);
+        }
+        assert!(receipts[0].status && receipts[1].status && !receipts[2].status);
+        let genesis = state.latest_block().await.unwrap();
+        state
+            .insert_block(1, "0xgasblock", &genesis.hash, 1_700_000_000, 3)
+            .await
+            .unwrap();
+        state.insert_transactions(1, &txs, &receipts).await.unwrap();
+        let payload = crate::consensus::BlockPayload {
+            height: 1,
+            hash: "0xgasblock".to_string(),
+            prev_hash: genesis.hash,
+            timestamp: 1_700_000_000,
+            proposer: "test".to_string(),
+            block_proposer: None,
+            round: 0,
+            txs: txs
+                .iter()
+                .map(|tx| format!("0x{}", hex::encode(tx.encode_signed())))
+                .collect(),
+            precommits: Vec::new(),
+            module_ops: Vec::new(),
+            module_state_hash_prev: String::new(),
+            module_state_hash: String::new(),
+            module_state_hash_post: String::new(),
+            last_commit_signers: Vec::new(),
+            last_commit_votes: Vec::new(),
+        };
+        state
+            .save_block_payload(1, &serde_json::to_value(payload).unwrap())
+            .await
+            .unwrap();
+        let deploy_gas = crate::core::evm_state::evm_get_receipt(&state, &deploy.hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .gas_used as u128;
+        let call_gas = crate::core::evm_state::evm_get_receipt(&state, &call.hash)
+            .await
+            .unwrap()
+            .unwrap()
+            .gas_used as u128;
+        let block = rpc(&server, &state, "eth_getBlockByNumber", json!(["0x1", false])).await;
+        assert!(block.error.is_none(), "{:?}", block.error);
+        assert_eq!(
+            block.result["transactions"],
+            json!([deploy.hash, native.hash, call.hash])
+        );
+        assert_eq!(
+            block.result["gasUsed"],
+            json!(hex_quantity(deploy_gas + call_gas))
+        );
+        let native_receipt = rpc(
+            &server,
+            &state,
+            "eth_getTransactionReceipt",
+            json!([native.hash]),
+        )
+        .await;
+        assert_eq!(native_receipt.result["gasUsed"], json!("0x0"));
+        assert_eq!(
+            native_receipt.result["cumulativeGasUsed"],
+            json!(hex_quantity(deploy_gas))
+        );
+        let reverted = rpc(
+            &server,
+            &state,
+            "eth_getTransactionReceipt",
+            json!([call.hash]),
+        )
+        .await;
+        assert_eq!(reverted.result["status"], json!("0x0"));
+        assert_eq!(reverted.result["transactionIndex"], json!("0x2"));
+        assert_eq!(
+            reverted.result["cumulativeGasUsed"],
+            json!(hex_quantity(deploy_gas + call_gas))
+        );
+
+        // Simulate normal pruning of the first EVM receipt: no fabricated
+        // gas for the block or later cumulative values.
+        use crate::core::evm_state::{evm_receipt_row_key, EVM_RECEIPT_ORDER_KEY};
+        state
+            .apply_module_state_delta(
+                &[(
+                    EVM_RECEIPT_ORDER_KEY.into(),
+                    json!({"version": 3, "order": [call.hash]}),
+                )],
+                &[evm_receipt_row_key(&deploy.hash)],
+            )
+            .await
+            .unwrap();
+        let block = rpc(&server, &state, "eth_getBlockByNumber", json!(["0x1", false])).await;
+        assert!(block.error.is_none(), "{:?}", block.error);
+        assert!(block.result["gasUsed"].is_null());
+        let reverted = rpc(
+            &server,
+            &state,
+            "eth_getTransactionReceipt",
+            json!([call.hash]),
+        )
+        .await;
+        assert_eq!(reverted.result["gasUsed"], json!(hex_quantity(call_gas)));
+        assert!(reverted.result["cumulativeGasUsed"].is_null());
     }
 
     #[tokio::test]

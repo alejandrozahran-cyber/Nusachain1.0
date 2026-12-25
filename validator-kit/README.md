@@ -36,25 +36,25 @@ Re-validate configuration before starting:
 ./init-validator.sh --check-only
 ```
 
-## 3. Fast State-Sync Bootstrap (Recommended)
+## 3. Bootstrap and Certified Snapshot Limitations
 
-Instead of replaying from block 0, download a finalized state snapshot certified by `+2/3` active validator precommits:
+For independent pre-testnet validators, synchronize finalized blocks from
+the configured trusted peers. Each installer generates a distinct
+`NUSA_SNAPSHOT_MAC_KEY`; a certified snapshot exported by another node
+will not pass the local backup MAC verification by default. Do not
+distribute the local backup key to unrelated peers to work around this.
 
-1. Start the validator stack:
-   ```bash
-   docker compose -f docker-compose.validator.yml up -d
-   ```
-2. Export from a trusted archive/seed RPC and import locally:
-   ```bash
-   source .env
-   curl -fsS -H "x-api-key: $SEED_OPERATOR_RPC_API_KEY" "$SEED_RPC_URL/state/snapshot/export" > snapshot.json  # set SEED_RPC_URL to a trusted operator endpoint; export is fail-closed and needs that operator's internal RPC_API_KEY
-   curl -fsS -X POST \
-     -H "x-api-key: ${RPC_API_KEY}" \
-     -H "Content-Type: application/json" \
-     --data-binary @snapshot.json \
-     http://127.0.0.1:8545/state/snapshot/import
-   ```
-   Peers lagging behind `FAST_SYNC_LAG_THRESHOLD` (default `50` blocks) will also automatically request chunked state snapshots over P2P (`GetSnapshot` / `SnapshotChunk`) and verify both the `+2/3` quorum certificate and `module_state_hash_post` before switching state.
+Certified import still requires a complete state-bound quorum certificate,
+a valid MAC, the same chain and a strictly newer tip. Epoch records are
+derived after the certified post-state root and must match the locally
+committed epoch history exactly. A snapshot containing a derived next
+epoch at the final block of an epoch is intentionally refused; synchronize
+the boundary block instead. A missing local historical record also
+requires block sync. The P2P fast-sync mechanism is experimental and can
+fall back to sequential block sync; independent-secret snapshot
+authentication and a proof of epoch transition authority remain release
+gates. Treat snapshots as operator-controlled recovery material, not a
+trustless bootstrap protocol.
 
 ## 4. Sentry Node Isolation
 

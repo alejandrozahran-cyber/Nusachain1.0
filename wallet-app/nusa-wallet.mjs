@@ -20,7 +20,6 @@
 // Usage: node nusa-wallet.mjs <command> [options]   (see --help)
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { spawnSync } from "node:child_process";
 import {
   generateKeypair, keypairFromSeed, addressToBytes, addressFromHybridPubkeys,
@@ -163,7 +162,7 @@ async function saveKeyfile(file, kp, opts) {
 }
 
 function keypairFromInlineKey(opts) {
-  const hex = String(opts.key).replace(/^0x/, "");
+  const hex = String(opts.key).trim().replace(/^0x/, "");
   if (!/^[0-9a-fA-F]{64}$/.test(hex)) fail("--key must be 32 bytes hex");
   return keypairFromSeed(Buffer.from(hex, "hex"));
 }
@@ -346,12 +345,7 @@ async function promptMnemonic() {
       "set NUSA_MNEMONIC or run interactively (prefer the prompt: " +
       "--mnemonic and env vars can leak via shell history / process lists)");
   }
-  const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-  try {
-    return await new Promise((resolve) => {
-      rl.question("Enter BIP39 mnemonic (words separated by spaces): ", resolve);
-    });
-  } finally { rl.close(); }
+  return promptPassword("Enter BIP39 mnemonic (hidden): ");
 }
 
 const HELP = `ZaraX CLI wallet — private key stays local, only signatures are sent.
@@ -374,7 +368,7 @@ Commands:
                                          --mnemonic "..." (leaks via shell history — avoid).
                                          Optional BIP39 passphrase: env NUSA_MNEMONIC_PASSPHRASE
                                          (not the keyfile password; wrong passphrase = other address)
-  import --key HEX [--out FILE] [--force] [--plaintext]
+  import [--key HEX] [--out FILE] [--force] [--plaintext]
                                          import an existing 32-byte Ed25519 seed (hex)
   migrate [--keyfile FILE] [--out FILE] [--force]
                                          convert a plaintext v1 keyfile to encrypted v2 (in place by default)
@@ -467,9 +461,18 @@ async function main() {
       break;
     }
     case "import": {
-      if (!opts.key) fail("import needs --key <32-byte hex seed>");
-      const kp = keypairFromInlineKey(opts);
       const file = opts.out || DEFAULT_KEYFILE;
+      if (fs.existsSync(file) && opts.force !== true) {
+        fail(`keyfile already exists: ${file} (use --force to overwrite — the old key would be lost)`);
+      }
+      let seed = opts.key;
+      if (seed) {
+        console.error("warning: --key can leak via shell history / process lists; prefer the hidden import prompt");
+      } else {
+        if (!process.stdin.isTTY) fail("import requires a terminal for hidden key entry (or explicit --key for legacy automation)");
+        seed = await promptPassword("Enter 32-byte hex seed (hidden): ");
+      }
+      const kp = keypairFromInlineKey({ key: seed });
       const { encrypted } = await saveKeyfile(file, kp, opts);
       print({ address: kp.address, public_key: "0x" + kp.publicKeyBytes.toString("hex"),
               keyfile: path.resolve(file), encrypted });

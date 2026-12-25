@@ -94,6 +94,46 @@ pub const P2P_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const P2P_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_P2P_PEERS: usize = 128;
 pub const MAX_P2P_PEERS_PER_IP: usize = 4;
+/// Per-authenticated-connection gossip admission budget. These are
+/// local anti-spam policies, not consensus validation limits. Allow
+/// two full block byte budgets and up to a block's combined tx+op
+/// count within each 12-second window; consensus/sync messages do
+/// not consume the gossip budget.
+const GOSSIP_WINDOW: Duration = Duration::from_secs(12);
+const MAX_GOSSIP_MESSAGES: usize = 5_000;
+const MAX_GOSSIP_BYTES: usize = 8 * 1024 * 1024;
+
+struct GossipBudget {
+    start: Instant,
+    messages: usize,
+    bytes: usize,
+}
+
+impl GossipBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            start: now,
+            messages: 0,
+            bytes: 0,
+        }
+    }
+
+    fn admit(&mut self, now: Instant, bytes: usize) -> bool {
+        if now.saturating_duration_since(self.start) >= GOSSIP_WINDOW {
+            *self = Self::new(now);
+        }
+        let Some(total) = self.bytes.checked_add(bytes) else {
+            return false;
+        };
+        if self.messages >= MAX_GOSSIP_MESSAGES || total > MAX_GOSSIP_BYTES {
+            return false;
+        }
+        self.messages += 1;
+        self.bytes = total;
+        true
+    }
+}
+
 pub const MAX_TXS_PER_BLOCK: usize = 2_500;
 pub const MAX_OPS_PER_BLOCK: usize = 2_500;
 pub const MAX_BLOCK_BYTES: usize = 4 * 1024 * 1024;
@@ -690,6 +730,7 @@ impl ConsensusConfig {
         // Reject peers accepting the previous ceil(2n/3) count certificates.
         material.push_str("quorum_policy=gt-two-thirds-v1\n");
         material.push_str("epoch_trust_policy=committed-only-v1\n");
+        material.push_str("snapshot_epoch_policy=local-history-only-v1\n");
         material.push_str(&format!(
             "chain_id={}\n",
             crate::core::nusa_tx::active_chain_id()
@@ -1613,6 +1654,7 @@ impl P2pNode {
                 tally.weight, tally.threshold_weight, tally.weighted
             ));
         }
+        self.verify_snapshot_epoch_history(snap).await?;
         let hash = self.state.import_state_snapshot(snap).await?;
         if let Some(hook) = self.restore_hook() {
             let mod_snaps = self.state.load_all_module_states().await?;
@@ -1634,6 +1676,52 @@ impl P2pNode {
         cs.proposed_in = None;
         cs.vote_tracker.prune_below_height(snap.height + 1);
         Ok(hash)
+    }
+
+    /// Epoch records are derived after the block post-state root and
+    /// are not themselves committed by that root. A valid certificate
+    /// plus a shared backup MAC must never replace local epoch authority
+    /// with unverified incoming records. At a boundary use block sync
+    /// (which re-derives the next epoch), not a shortcut snapshot.
+    async fn verify_snapshot_epoch_history(
+        &self,
+        snap: &ExportedStateSnapshot,
+    ) -> Result<(), String> {
+        let epoch_blocks = self.config.epoch_blocks.max(1);
+        if (snap.height + 1).is_multiple_of(epoch_blocks) {
+            return Err("snapshot at epoch boundary requires block sync".to_string());
+        }
+        let epoch = snap.height / epoch_blocks;
+        if u64::try_from(snap.validator_epochs.len()).ok() != Some(epoch) {
+            return Err(
+                "snapshot epoch history incomplete or contains future authority; sync blocks"
+                    .to_string(),
+            );
+        }
+        let mut seen = HashSet::new();
+        for incoming in &snap.validator_epochs {
+            if incoming.epoch == 0 || incoming.epoch > epoch || !seen.insert(incoming.epoch) {
+                return Err("snapshot has invalid epoch history".to_string());
+            }
+            let local = self
+                .state
+                .load_validator_epoch(incoming.epoch)
+                .await?
+                .ok_or("snapshot epoch history is not locally committed; sync blocks")?;
+            if incoming.effective_height != local.effective_height
+                || incoming.validators != local.validators
+                || incoming.suspended != local.suspended
+                || incoming.weights.len() != local.weights.len()
+                || incoming.weights.iter().any(|(key, weight)| {
+                    local.weights.get(key).map(u128::to_string).as_ref() != Some(weight)
+                })
+            {
+                return Err(
+                    "snapshot epoch history conflicts with locally committed authority".to_string(),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Certified snapshots must always bind the complete header, including
@@ -2451,6 +2539,7 @@ impl P2pNode {
             self.send_to(conn_id, &P2pMessage::GetPeers).await;
         }
 
+        let mut gossip_budget = GossipBudget::new(Instant::now());
         loop {
             let line =
                 match read_bounded_line(&mut reader, MAX_P2P_FRAME_BYTES, P2P_READ_TIMEOUT).await {
@@ -2511,10 +2600,14 @@ impl P2pNode {
                     }
                 }
                 P2pMessage::Tx { raw } => {
-                    self.on_tx(raw).await;
+                    if gossip_budget.admit(Instant::now(), line.len()) {
+                        self.on_tx(raw).await;
+                    }
                 }
                 P2pMessage::ModuleOp { op } => {
-                    self.on_module_op(op).await;
+                    if gossip_budget.admit(Instant::now(), line.len()) {
+                        self.on_module_op(op).await;
+                    }
                 }
                 P2pMessage::Proposal { proposal } => {
                     self.on_proposal(proposal).await;
@@ -2763,7 +2856,6 @@ impl P2pNode {
     }
 
     async fn on_tx(&self, raw: String) {
-        self.consensus_notify.notify_waiters();
         let bytes = match hex::decode(raw.trim_start_matches("0x")) {
             Ok(b) => b,
             Err(_) => return,
@@ -2776,11 +2868,37 @@ impl P2pNode {
             eprintln!("⚠️ Rejecting gossiped transaction: {}", e);
             return;
         }
-        if tx.verify_signature().is_err() {
+        if tx.fee == 0 {
             return;
         }
-        // Only rebroadcast newly admitted txs (loop prevention).
+        // Read committed balances/sequence, never an ambient speculative
+        // transaction. Future sequences remain queueable; stale and
+        // individually unfunded transactions are rejected. This is local
+        // admission only, not the validity rule for received blocks.
+        let admission =
+            match tokio::time::timeout(Duration::from_secs(5), execution_guard()).await {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
+        let (balance, sequence) = match tokio::time::timeout(
+            Duration::from_secs(5),
+            self.state.try_get_balance_and_sequence(&tx.from),
+        )
+        .await
+        {
+            Ok(Ok(Some(pair))) => pair,
+            _ => return,
+        };
+        if tx.sequence < sequence
+            || tx.amount.checked_add(tx.fee).is_none_or(|cost| cost > balance)
+        {
+            return;
+        }
+        // The mempool validates the signature itself. Release the
+        // committed read lock before verification or network I/O.
+        drop(admission);
         if self.mempool.add_transaction(tx).await.is_ok() {
+            self.consensus_notify.notify_waiters();
             self.broadcast(&P2pMessage::Tx { raw }).await;
         }
     }
@@ -5898,6 +6016,42 @@ mod wave2_p0_regression_tests {
         assert_eq!(dst_state.get_balance("nusa1user").await, Some(75_000));
         assert_eq!(dst_state.latest_block().await.unwrap().height, 1);
 
+        // An authentic epoch-zero certificate and valid backup MAC do not
+        // authorize injecting a future epoch record that is outside the
+        // certified state-root commitment.
+        let mut forged_epoch = reassembled.clone();
+        forged_epoch
+            .validator_epochs
+            .push(crate::core::state::ExportedValidatorEpoch {
+                epoch: 1,
+                validators: vals.clone(),
+                weights: vals
+                    .iter()
+                    .map(|v| (v.clone(), "1".to_string()))
+                    .collect(),
+                suspended: Vec::new(),
+                effective_height: 100,
+            });
+        forged_epoch.apply_snapshot_mac().unwrap();
+        let epoch_dst = mk_node(
+            Arc::new(WorldState::new_in_memory()),
+            vals.clone(),
+            None,
+            "epoch-forgery-node",
+        );
+        let err = epoch_dst
+            .import_certified_snapshot(&forged_epoch)
+            .await
+            .unwrap_err();
+        assert!(err.contains("future authority"));
+        assert_eq!(epoch_dst.state.latest_block().await.unwrap().height, 0);
+        assert!(epoch_dst
+            .state
+            .load_validator_epoch(1)
+            .await
+            .unwrap()
+            .is_none());
+
         // Exactly two thirds (2 of 3 precommits) MUST be rejected.
         let mut weak = reassembled.clone();
         weak.precommits = vec![
@@ -6375,6 +6529,21 @@ mod wave2_p0_regression_tests {
         assert!(excluded.contains("nusa1val058"));
         assert!(excluded.contains("nusa1val059"));
         assert_eq!(weights.get("nusa1tie_a"), Some(&20_000));
+    }
+
+    #[test]
+    fn gossip_budget_bounds_count_and_bytes_and_resets() {
+        let start = Instant::now();
+        let mut budget = GossipBudget::new(start);
+        assert!(budget.admit(start, MAX_GOSSIP_BYTES));
+        assert!(!budget.admit(start, 1));
+        let next = start + GOSSIP_WINDOW;
+        assert!(budget.admit(next, 1));
+        for _ in 1..MAX_GOSSIP_MESSAGES {
+            assert!(budget.admit(next, 1));
+        }
+        assert!(!budget.admit(next, 1));
+        assert!(budget.admit(next + GOSSIP_WINDOW, 1));
     }
 
     #[tokio::test]

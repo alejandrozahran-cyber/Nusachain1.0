@@ -576,8 +576,8 @@ pub async fn load_evm_state(state: &WorldState) -> Result<EvmStateData, String> 
 /// the blob; row mode writes only changed account rows
 /// (deleting pruned ones) and, when a receipt was recorded,
 /// the receipts row. Writes go through the ambient block
-/// transaction like every other module-state save, so a block
-/// rollback undoes migration and row writes together.
+/// transaction like every other module-state save. Migration, updates
+/// and pruning share one storage mutation even outside a block.
 async fn save_evm_state(state: &WorldState, data: &mut EvmStateData) -> Result<(), String> {
     let mut writes: Vec<(String, Value)> =
         vec![(EVM_FORMAT_MARKER_KEY.to_string(), json!({ "version": 2 }))];
@@ -634,10 +634,7 @@ async fn save_evm_state(state: &WorldState, data: &mut EvmStateData) -> Result<(
         writes.push((EVM_RECEIPT_ORDER_KEY.to_string(), data.receipt_order_json()));
         deletes.push(EVM_STATE_KEY.to_string());
     }
-    state.save_module_states(&writes).await?;
-    for key in deletes {
-        state.delete_module_state(&key).await?;
-    }
+    state.apply_module_state_delta(&writes, &deletes).await?;
     data.row_backed = true;
     data.source = None;
     data.account_index.clear();
@@ -1031,13 +1028,65 @@ pub async fn evm_get_storage(
         .unwrap_or_default())
 }
 
+/// Read only requested retained receipts (one batch for row-backed state).
+/// The order record is the authoritative retention set; a missing retained
+/// row is corruption, whereas an absent hash may have been pruned.
+pub(crate) async fn evm_receipts_for_hashes(
+    state: &WorldState,
+    hashes: &[String],
+) -> Result<BTreeMap<String, EvmReceiptRecord>, String> {
+    if hashes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if let Some(value) = state.load_module_state(EVM_RECEIPT_ORDER_KEY).await? {
+        let order = value
+            .get("order")
+            .and_then(Value::as_array)
+            .ok_or("evm state: receipt order row missing order")?;
+        let mut retained = BTreeSet::new();
+        for entry in order {
+            let hash = entry.as_str().ok_or("evm state: bad receipt order entry")?;
+            retained.insert(hash);
+        }
+        let wanted: BTreeSet<String> = hashes
+            .iter()
+            .filter(|h| retained.contains(h.as_str()))
+            .cloned()
+            .collect();
+        let keys: Vec<String> = wanted.iter().map(|h| evm_receipt_row_key(h)).collect();
+        let mut out = BTreeMap::new();
+        for (key, row) in state.load_module_states_exact(&keys).await? {
+            let (hash, record) = parse_receipt_entry(&row)?;
+            if key != evm_receipt_row_key(&hash) || !wanted.contains(&hash) {
+                return Err("evm state: receipt row hash mismatch".to_string());
+            }
+            out.insert(hash, record);
+        }
+        if out.len() != wanted.len() {
+            return Err("evm state: receipt row missing for ordered hash".to_string());
+        }
+        return Ok(out);
+    }
+    // Legacy/combined receipt format; parse the stored snapshot once.
+    let mut data = load_evm_state(state).await?;
+    data.ensure_receipts(state).await?;
+    let mut out = BTreeMap::new();
+    for hash in hashes {
+        if let Some(record) = data.receipt(hash)? {
+            out.insert(hash.clone(), record);
+        }
+    }
+    Ok(out)
+}
+
 pub async fn evm_get_receipt(
     state: &WorldState,
     hash: &str,
 ) -> Result<Option<EvmReceiptRecord>, String> {
-    let mut data = load_evm_state(state).await?;
-    data.ensure_receipts(state).await?;
-    data.receipt(hash)
+    let hash = hash.to_lowercase();
+    Ok(evm_receipts_for_hashes(state, &[hash.clone()])
+        .await?
+        .remove(&hash))
 }
 
 /// Logs in receipt order with (height, tx hash, log index),
