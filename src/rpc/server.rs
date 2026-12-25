@@ -268,6 +268,9 @@ pub struct RpcServer {
     /// behind — or starving — compute endpoints. No fee:
     /// rate/size limits only (anti-spam fee was rejected).
     proof_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Local recovery exports share this small budget. When consensus
+    /// is active, RPC instead uses the P2P node's same outbound slots.
+    local_snapshot_export_slots: Arc<tokio::sync::Semaphore>,
     /// Maximum HTTP request body size (bytes) enforced before auth/JSON parsing.
     max_body_bytes: usize,
     /// Maximum concurrent TCP connections accepted by the RPC listener.
@@ -450,6 +453,9 @@ impl RpcServer {
                     .filter(|&n| n > 0)
                     .map(|n| n.min(8))
                     .unwrap_or(2),
+            )),
+            local_snapshot_export_slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::consensus::p2p::MAX_OUTBOUND_SNAPSHOT_TRANSFERS,
             )),
             max_body_bytes: resolve_capped_usize_env(
                 std::env::var("RPC_MAX_BODY_BYTES").ok().as_deref(),
@@ -4800,17 +4806,15 @@ impl RpcServer {
                 let server = snap_export_self.clone();
                 async move {
                     if !authorized {
-                        return Ok::<_, warp::Rejection>(unauthorized_reply());
+                        return Ok::<_, warp::Rejection>(unauthorized_reply().into_response());
                     }
-                    match server.export_state_snapshot_reply().await {
-                        Ok(snap) => Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&snap),
-                            warp::http::StatusCode::OK,
-                        )),
+                    match server.export_state_snapshot_http_reply().await {
+                        Ok(reply) => Ok::<_, warp::Rejection>(reply),
                         Err((status, msg)) => Ok(warp::reply::with_status(
                             warp::reply::json(&json!({"error": msg})),
                             status,
-                        )),
+                        )
+                        .into_response()),
                     }
                 }
             });
@@ -6878,10 +6882,10 @@ impl RpcServer {
     }
 
     /// Export a finalized state-sync snapshot (certified with +2/3 precommits when P2P is active).
-    pub(crate) async fn export_state_snapshot_reply(
+    async fn export_state_snapshot_from(
         &self,
+        p2p: Option<Arc<P2pNode>>,
     ) -> Result<crate::core::state::ExportedStateSnapshot, (warp::http::StatusCode, String)> {
-        let p2p = self.p2p.lock().await.clone();
         let res = match p2p {
             Some(node) => node.export_certified_snapshot().await,
             None => {
@@ -6890,6 +6894,57 @@ impl RpcServer {
             }
         };
         res.map_err(|e| (warp::http::StatusCode::INTERNAL_SERVER_ERROR, e))
+    }
+
+    #[cfg(test)]
+    async fn export_state_snapshot_reply(
+        &self,
+    ) -> Result<crate::core::state::ExportedStateSnapshot, (warp::http::StatusCode, String)> {
+        let p2p = self.p2p.lock().await.clone();
+        self.export_state_snapshot_from(p2p).await
+    }
+
+    /// Acquire admission before reading state, then retain the same slot
+    /// in the serialized HTTP response bytes until the body is dropped.
+    async fn export_state_snapshot_http_reply(
+        &self,
+    ) -> Result<warp::reply::Response, (warp::http::StatusCode, String)> {
+        use warp::http::StatusCode;
+        let p2p = self.p2p.lock().await.clone();
+        let slot = match &p2p {
+            Some(node) => node.try_snapshot_export_slot(),
+            None => self
+                .local_snapshot_export_slots
+                .clone()
+                .try_acquire_owned()
+                .ok(),
+        }
+        .ok_or_else(|| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "snapshot export busy; retry".to_string(),
+            )
+        })?;
+        let snap = self.export_state_snapshot_from(p2p).await?;
+        let bytes = crate::consensus::p2p::serialize_snapshot_wire(&snap).map_err(|e| {
+            let status = if e.is_io() {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, format!("serialize snapshot: {e}"))
+        })?;
+
+        let body = bytes::Bytes::from_owner(SnapshotExportBody {
+            bytes,
+            _slot: slot,
+        });
+        let mut reply = warp::reply::Response::new(body.into());
+        reply.headers_mut().insert(
+            warp::http::header::CONTENT_TYPE,
+            warp::http::HeaderValue::from_static("application/json"),
+        );
+        Ok(reply)
     }
 
     /// Import a state-sync snapshot and synchronize in-memory module states.
@@ -6941,6 +6996,19 @@ impl RpcServer {
             "height": snap.height,
             "module_state_hash": state_hash,
         }))
+    }
+}
+
+// Keep the export budget alive with the response allocation, including
+// Bytes clones retained by the HTTP writer. Cancellation/error drops it.
+struct SnapshotExportBody {
+    bytes: Vec<u8>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for SnapshotExportBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -8028,6 +8096,41 @@ mod wave1_p0_regression_tests {
             .unwrap();
         assert!(response.error.is_none());
         assert_eq!(response.result, json!("100"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_http_responses_retain_export_slots_through_body_collection() {
+        use http_body_util::BodyExt;
+
+        let (state, server) = test_server();
+        state.create_account("0xSnapBudget".to_string(), 123).await;
+        let first = server.export_state_snapshot_http_reply().await.unwrap();
+        let second = server.export_state_snapshot_http_reply().await.unwrap();
+        assert_eq!(server.local_snapshot_export_slots.available_permits(), 0);
+
+        let err = server.export_state_snapshot_http_reply().await.unwrap_err();
+        assert_eq!(err.0, warp::http::StatusCode::TOO_MANY_REQUESTS);
+
+        // Mirror the real Hyper adapter's single-frame body collection.
+        let body_bytes = first.into_body().collect().await.unwrap().to_bytes();
+        let saved = Full::new(body_bytes);
+        assert_eq!(server.local_snapshot_export_slots.available_permits(), 0);
+        let bytes = saved.collect().await.unwrap().to_bytes();
+        let snap: crate::core::state::ExportedStateSnapshot =
+            serde_json::from_slice(&bytes).unwrap();
+        assert!(snap.accounts.iter().any(|a| a.address == "0xSnapBudget"));
+        let retained = bytes.clone();
+        drop(bytes);
+        assert_eq!(server.local_snapshot_export_slots.available_permits(), 0);
+        drop(retained);
+        assert_eq!(server.local_snapshot_export_slots.available_permits(), 1);
+
+        let third = server.export_state_snapshot_http_reply().await.unwrap();
+        drop((second, third));
+        assert_eq!(
+            server.local_snapshot_export_slots.available_permits(),
+            crate::consensus::p2p::MAX_OUTBOUND_SNAPSHOT_TRANSFERS
+        );
     }
 
     #[tokio::test]

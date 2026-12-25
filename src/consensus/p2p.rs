@@ -115,7 +115,7 @@ pub const SNAPSHOT_CHUNK_BYTES: usize = 512 * 1024;
 pub const MAX_SNAPSHOT_CHUNKS: usize = 64;
 pub const MAX_SNAPSHOT_WIRE_BYTES: usize = SNAPSHOT_CHUNK_BYTES * MAX_SNAPSHOT_CHUNKS;
 const MAX_INBOUND_SNAPSHOT_TRANSFERS: usize = 4;
-const MAX_OUTBOUND_SNAPSHOT_TRANSFERS: usize = 2;
+pub(crate) const MAX_OUTBOUND_SNAPSHOT_TRANSFERS: usize = 2;
 const SNAPSHOT_REQUEST_TTL: Duration = Duration::from_secs(60);
 const MAX_SNAPSHOT_METADATA_BYTES: usize = 128;
 pub const FAST_SYNC_LAG_THRESHOLD: u64 = 50;
@@ -1207,12 +1207,18 @@ impl From<String> for PeerFrame {
     }
 }
 
+pub(crate) fn serialize_snapshot_wire(
+    snap: &ExportedStateSnapshot,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut writer = SnapshotWireBuffer::default();
+    serde_json::to_writer(&mut writer, snap)?;
+    Ok(writer.0)
+}
+
 pub(crate) fn split_snapshot_chunks(
     snap: &ExportedStateSnapshot,
 ) -> Result<Vec<(u32, u32, String, String)>, String> {
-    let mut writer = SnapshotWireBuffer::default();
-    serde_json::to_writer(&mut writer, snap).map_err(|e| format!("serialize snapshot: {}", e))?;
-    let bytes = writer.0;
+    let bytes = serialize_snapshot_wire(snap).map_err(|e| format!("serialize snapshot: {}", e))?;
     let total_hash = format!("0x{}", blake3::hash(&bytes).to_hex());
     let total_chunks = bytes.len().max(1).div_ceil(SNAPSHOT_CHUNK_BYTES) as u32;
     if (total_chunks as usize) > MAX_SNAPSHOT_CHUNKS {
@@ -1486,6 +1492,11 @@ impl P2pNode {
             }
         }
         Ok(newly_discovered)
+    }
+
+    /// Shared outbound budget for peer and authenticated HTTP exports.
+    pub(crate) fn try_snapshot_export_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.snapshot_export_slots.clone().try_acquire_owned().ok()
     }
 
     pub async fn export_certified_snapshot(&self) -> Result<ExportedStateSnapshot, String> {
@@ -2583,7 +2594,7 @@ impl P2pNode {
                     }
                 }
                 P2pMessage::GetSnapshot { .. } => {
-                    let Ok(slot) = self.snapshot_export_slots.clone().try_acquire_owned() else {
+                    let Some(slot) = self.try_snapshot_export_slot() else {
                         continue;
                     };
                     let slot = Arc::new(slot);
@@ -6093,12 +6104,7 @@ mod wave2_p0_regression_tests {
         );
         let (tx, mut rx) = mpsc::channel(1);
         node.peers.lock().await.insert(1, tx);
-        let slot = Arc::new(
-            node.snapshot_export_slots
-                .clone()
-                .try_acquire_owned()
-                .unwrap(),
-        );
+        let slot = Arc::new(node.try_snapshot_export_slot().unwrap());
         assert!(
             node.queue_peer_frame(
                 1,
