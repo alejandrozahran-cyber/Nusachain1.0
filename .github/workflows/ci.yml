@@ -253,3 +253,5 @@ jobs:
         run: python3 -m unittest scripts.test_caddy_allowlist -v
       - name: Validator-kit check-only tests (batch 85)
         run: python3 -m unittest scripts.test_validator_kit -v
+      - name: Testnet mesh verification unit tests
+        run: python3 -m unittest scripts.test_verify_testnet_mesh -v

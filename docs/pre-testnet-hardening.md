@@ -23,3 +23,42 @@ RPC API key, including local recovery. Existing validator-kit recovery
 instructions already supply it. Test missing, wrong, public and internal
 keys; verify concurrent block apply/import and independent validator sync.
 Do not deploy or announce readiness before all release gates pass.
+
+## Operator evidence: committed snapshot exports and testnet mesh
+
+The follow-up adds a guard around certified P2P and single-node snapshot
+exports so they cannot read an active speculative transaction. Regression
+tests hold an ambient transaction, alter a balance, require the export to
+wait, roll back and verify the committed snapshot. This targets M-04;
+full RPC/admission read isolation (H-08) and independent snapshot trust
+(H-04) remain open. Do not share a snapshot MAC master key to bypass H-04.
+
+After the independent testnet hosts are available, create an operator-local
+JSON manifest of at least ten distinct validators, with these fields per
+entry (use actual public validator identities, not placeholders):
+
+```json
+[
+  {"validator": "nusa1...", "url": "http://127.0.0.1:18541", "api_key_env": "VALIDATOR_01_RPC_KEY"}
+]
+```
+
+Use per-host SSH forwards to private RPC ports or authorized HTTPS RPCs;
+never expose private RPC ports or put API-key values in the manifest.
+The probe rejects mainnet chain IDs, checks that each endpoint reports its
+expected active validator, distinct node IDs, matching genesis/config and
+active set, and matching committed block hashes/Merkle roots at three
+advancing heights. Run from the repository root:
+
+```bash
+python3 -m unittest scripts.test_verify_testnet_mesh -v
+python3 scripts/verify_testnet_mesh.py /path/to/private-manifest.json \
+  --seconds 300 --checks 3 > testnet-mesh-evidence.json
+```
+
+A successful probe is convergence evidence only, not proof of independent
+operators or Byzantine tolerance. Keep the report private if it contains
+operator data. Verify ownership/host independence, controlled offline and
+partition scenarios, restart/fast-sync, a sustained mixed-workload soak,
+resource budgets, signed releases, and an external review separately. No
+live endpoints or independent hosts are claimed by the unit tests.

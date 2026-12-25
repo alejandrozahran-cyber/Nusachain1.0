@@ -1387,6 +1387,9 @@ impl P2pNode {
     }
 
     pub async fn export_certified_snapshot(&self) -> Result<ExportedStateSnapshot, String> {
+        // Bind the tip, certificate and exported rows to the same committed
+        // state. The process-global ambient transaction is not a read view.
+        let _exec_guard = execution_guard().await;
         let tip = self
             .state
             .try_latest_block()
@@ -5423,7 +5426,33 @@ mod wave2_p0_regression_tests {
             .await
             .unwrap();
 
-        let snap = src_node.export_certified_snapshot().await.unwrap();
+        // Both P2P and RPC certified export use this path. An export must
+        // not join an uncommitted speculative transaction on the same state.
+        let exec = execution_guard().await;
+        let tx = src_state.begin_ambient_tx_guard().await.unwrap();
+        src_state.set_balance("nusa1user", 999_999).await;
+        let exporting = src_node.export_certified_snapshot();
+        tokio::pin!(exporting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut exporting)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        drop(exec);
+        let snap = tokio::time::timeout(Duration::from_secs(10), &mut exporting)
+            .await
+            .expect("certified snapshot export must resume after rollback")
+            .unwrap();
+        assert_eq!(snap.module_state_hash_post, state_hash);
+        assert_eq!(
+            snap.accounts
+                .iter()
+                .find(|a| a.address == "nusa1user")
+                .unwrap()
+                .balance,
+            "75000"
+        );
         let chunks = split_snapshot_chunks(&snap).unwrap();
         assert!(!chunks.is_empty());
 

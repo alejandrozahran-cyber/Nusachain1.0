@@ -6783,7 +6783,10 @@ impl RpcServer {
         let p2p = self.p2p.lock().await.clone();
         let res = match p2p {
             Some(node) => node.export_certified_snapshot().await,
-            None => self.state.export_state_snapshot(Vec::new()).await,
+            None => {
+                let _guard = local_mutation_guard().await;
+                self.state.export_state_snapshot(Vec::new()).await
+            }
         };
         res.map_err(|e| (warp::http::StatusCode::INTERNAL_SERVER_ERROR, e))
     }
@@ -7860,7 +7863,24 @@ mod wave1_p0_regression_tests {
         src_server.mark_all_modules_dirty();
         src_server.persist_module_states_inner().await.unwrap();
 
-        let snap = src_server.export_state_snapshot_reply().await.unwrap();
+        // Export must wait until the speculative state has rolled back,
+        // rather than reporting an uncommitted value as a valid snapshot.
+        let exec = local_mutation_guard().await;
+        let tx = src_state.begin_ambient_tx_guard().await.unwrap();
+        src_state.set_balance("0xSnapUser", 999_999).await;
+        let exporting = src_server.export_state_snapshot_reply();
+        tokio::pin!(exporting);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut exporting)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        drop(exec);
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(10), &mut exporting)
+            .await
+            .expect("snapshot export must resume after rollback")
+            .unwrap();
         assert_eq!(
             snap.accounts
                 .iter()
