@@ -185,6 +185,33 @@ export function signBridgeClaim(keypair, params) {
   };
 }
 
+// Decode quantities without parseInt's partial-string acceptance or
+// unsafe integer rounding. Numeric input is supported for test helpers.
+function safeQuantity(value, name, min = 0) {
+  let n;
+  if (typeof value === "number") {
+    n = value;
+  } else if (typeof value === "string" && value.length <= 16 &&
+      /^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(value)) {
+    n = Number(BigInt(value));
+  } else {
+    throw new Error(`invalid ${name} quantity`);
+  }
+  if (!Number.isSafeInteger(n) || n < min) throw new Error(`invalid ${name} quantity`);
+  return n;
+}
+
+function depositTopic(cfg) {
+  const topic = String(cfg.depositEventTopic0 || "").trim().toLowerCase();
+  if (topic && !/^0x[0-9a-f]{64}$/.test(topic)) {
+    throw new Error("DEPOSIT_EVENT_TOPIC0 must be a 32-byte event topic");
+  }
+  if (!cfg.dryRun && !topic) {
+    throw new Error("DEPOSIT_EVENT_TOPIC0 is required for live bridge relaying");
+  }
+  return topic;
+}
+
 /**
  * Parse a Deposit log returned by `eth_getLogs`.
  * Expects `contractToAsset` map of lowercase EVM contract address -> canonical symbol ("USDC" | "USDT" | "WETH").
@@ -193,26 +220,19 @@ export function signBridgeClaim(keypair, params) {
 export function parseEvmDepositLog(log, contractToAsset, sourceChain = "Ethereum") {
   if (!log || typeof log !== "object") throw new Error("invalid EVM log");
   const addr = String(log.address || "").toLowerCase();
-  const asset = contractToAsset[addr];
-  if (!asset) {
+  if (!/^0x[0-9a-f]{40}$/.test(addr) || !Object.hasOwn(contractToAsset, addr)) {
     throw new Error(`unregistered EVM bridge contract ${addr}`);
   }
-  const blockNumber = typeof log.blockNumber === "string"
-    ? Number.parseInt(log.blockNumber, 16)
-    : Number(log.blockNumber);
-  if (!Number.isInteger(blockNumber) || blockNumber <= 0) {
-    throw new Error(`invalid blockNumber in EVM log: ${log.blockNumber}`);
+  const asset = contractToAsset[addr];
+  if (!["USDC", "USDT", "WETH"].includes(asset)) {
+    throw new Error(`invalid canonical bridge asset ${asset}`);
   }
+  const blockNumber = safeQuantity(log.blockNumber, "blockNumber", 1);
   const txHash = String(log.transactionHash || "");
   if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
     throw new Error(`invalid transactionHash: ${txHash}`);
   }
-  const logIndex = typeof log.logIndex === "string"
-    ? Number.parseInt(log.logIndex, 16)
-    : Number(log.logIndex ?? 0);
-  if (!Number.isInteger(logIndex) || logIndex < 0) {
-    throw new Error(`invalid logIndex: ${log.logIndex}`);
-  }
+  const logIndex = safeQuantity(log.logIndex, "logIndex");
 
   let amount;
   let recipient;
@@ -223,13 +243,13 @@ export function parseEvmDepositLog(log, contractToAsset, sourceChain = "Ethereum
     // ABI layout: word0 = uint256 amount, word1 = dynamic bytes offset of recipient string,
     // at offset: 32-byte length of UTF-8 recipient string followed by UTF-8 bytes
     const rawHex = String(log.data || "").replace(/^0x/i, "");
-    if (rawHex.length < 192 || !/^[0-9a-fA-F]+$/.test(rawHex)) {
+    if (rawHex.length < 192 || rawHex.length % 64 !== 0 || !/^[0-9a-fA-F]+$/.test(rawHex)) {
       throw new Error("EVM log data must contain ABI-encoded (uint256 amount, string recipient)");
     }
     const buf = Buffer.from(rawHex, "hex");
     amount = BigInt("0x" + buf.subarray(0, 32).toString("hex")).toString();
     const offsetBig = BigInt("0x" + buf.subarray(32, 64).toString("hex"));
-    if (offsetBig < 64n || offsetBig > BigInt(buf.length - 32)) {
+    if (offsetBig < 64n || offsetBig % 32n !== 0n || offsetBig > BigInt(buf.length - 32)) {
       throw new Error(`invalid ABI string offset ${offsetBig}`);
     }
     const strOffset = Number(offsetBig);
@@ -484,6 +504,8 @@ function persist(cfg, state) {
 
 export async function pollOnce(cfg, state) {
   const timeoutMs = cfg.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  // Live relayers must explicitly bind the selected contract ABI event.
+  const topic = depositTopic(cfg);
   if (state.nextBlock <= cfg.checkpointHeight) {
     throw new Error(
       `nextBlock ${state.nextBlock} is at/below checkpoint height ${cfg.checkpointHeight}; ` +
@@ -502,8 +524,7 @@ export async function pollOnce(cfg, state) {
       `to height ${state.lastHeaderHeight} hash ${state.lastHeaderHash} on the validators and in relayer env, then restart`);
   }
   const tipHex = await evmJsonRpc(cfg.evmRpcUrl, "eth_blockNumber", [], timeoutMs);
-  const tip = Number.parseInt(tipHex, 16);
-  if (!Number.isSafeInteger(tip) || tip < 0) throw new Error(`invalid EVM tip: ${tipHex}`);
+  const tip = safeQuantity(tipHex, "EVM tip");
   const safeTip = tip - cfg.confirmations;
   if (safeTip < state.nextBlock) return { processed: 0, safeTip };
 
@@ -515,8 +536,8 @@ export async function pollOnce(cfg, state) {
     toBlock: "0x" + toBlock.toString(16),
     address: contracts,
   };
-  if (cfg.depositEventTopic0) {
-    logFilter.topics = [cfg.depositEventTopic0];
+  if (topic) {
+    logFilter.topics = [topic];
   }
   const logs = await evmJsonRpc(cfg.evmRpcUrl, "eth_getLogs", [logFilter], timeoutMs);
   if (!Array.isArray(logs)) throw new Error("eth_getLogs did not return an array");
@@ -525,44 +546,97 @@ export async function pollOnce(cfg, state) {
   // canonical events_root is identical across retries regardless
   // of RPC return order.
   const byBlock = new Map();
+  const seenIds = new Set();
+  const seenSlots = new Set();
   for (const log of logs) {
     try {
+      if (!log || typeof log !== "object") throw new Error("invalid EVM log");
+      if (log.removed !== undefined && log.removed !== false) {
+        throw new Error("removed or malformed EVM log");
+      }
+      // The JSON-RPC result must carry actual ABI data, not the
+      // permissive decoded args accepted by the standalone test helper.
+      if (log.args !== undefined) throw new Error("unexpected decoded log args");
+      if (topic && (!Array.isArray(log.topics) || typeof log.topics[0] !== "string" ||
+          log.topics[0].toLowerCase() !== topic)) {
+        throw new Error("deposit log topic mismatch");
+      }
+      if (!/^0x[0-9a-f]{64}$/.test(log.transactionHash || "")) {
+        throw new Error("non-canonical transactionHash in EVM RPC log");
+      }
+      if (!/^0x[0-9a-fA-F]{64}$/.test(log.blockHash || "")) {
+        throw new Error("missing or invalid blockHash in EVM log");
+      }
       const parsed = parseEvmDepositLog(log, cfg.contractToAsset, cfg.sourceChain);
       if (parsed.blockNumber < state.nextBlock || parsed.blockNumber > toBlock) {
         throw new Error(`log block ${parsed.blockNumber} outside scanned range`);
       }
+      const slot = `${parsed.blockNumber}:${parsed.logIndex}`;
+      if (seenIds.has(parsed.event.event_id) || seenSlots.has(slot)) {
+        throw new Error("duplicate deposit event identity or block logIndex");
+      }
+      seenIds.add(parsed.event.event_id);
+      seenSlots.add(slot);
       if (!byBlock.has(parsed.blockNumber)) byBlock.set(parsed.blockNumber, []);
-      byBlock.get(parsed.blockNumber).push(parsed);
+      byBlock.get(parsed.blockNumber).push({
+        ...parsed, blockHash: log.blockHash.toLowerCase(),
+      });
     } catch (err) {
-      console.warn(`[relayer] Skipping unparseable log: ${err.message}`);
+      // Never silently commit an empty/partial events root and advance
+      // past an unparseable selected deposit. Retry the entire batch.
+      throw new Error(`invalid selected deposit log; not advancing: ${err.message}`);
     }
   }
   for (const list of byBlock.values()) list.sort((a, b) => a.logIndex - b.logIndex);
 
-  let processed = 0;
-  let skippedProcessed = 0;
+  // Preflight the entire bounded scan window before signing any claim,
+  // changing the state cursor or reserving a submission nonce. Match
+  // log block hashes against the fetched EVM blocks to catch stale
+  // logs, and verify consecutive actual EVM hashes within this scan.
+  const validatedBlocks = new Map();
+  let previousEvmHash = null;
   for (let blkNum = state.nextBlock; blkNum <= toBlock; blkNum++) {
     const blk = await evmJsonRpc(cfg.evmRpcUrl, "eth_getBlockByNumber", [
       "0x" + blkNum.toString(16),
       false,
     ], timeoutMs);
-    if (!blk || Number.parseInt(blk.number, 16) !== blkNum) {
+    if (!blk || safeQuantity(blk.number, "block number", 1) !== blkNum) {
       throw new Error(`EVM block ${blkNum} missing or mismatched; not advancing`);
     }
+    if (!/^0x[0-9a-fA-F]{64}$/.test(blk.hash || "") ||
+        !/^0x[0-9a-fA-F]{64}$/.test(blk.parentHash || "") ||
+        !/^0x[0-9a-fA-F]{64}$/.test(blk.stateRoot || "") ||
+        !/^0x[0-9a-fA-F]{64}$/.test(blk.receiptsRoot || "")) {
+      throw new Error(`EVM block ${blkNum} has malformed hash/roots; not advancing`);
+    }
+    const blockHash = blk.hash.toLowerCase();
+    if (previousEvmHash !== null && blk.parentHash.toLowerCase() !== previousEvmHash) {
+      throw new Error(`EVM scan has discontinuous block hashes at ${blkNum}; not advancing`);
+    }
+    if ((byBlock.get(blkNum) || []).some((parsed) => parsed.blockHash !== blockHash)) {
+      throw new Error(`EVM deposit log blockHash mismatch at ${blkNum}; not advancing`);
+    }
+    previousEvmHash = blockHash;
+    validatedBlocks.set(blkNum, {
+      timestamp: safeQuantity(blk.timestamp, "block timestamp", 1),
+      stateRoot: blk.stateRoot,
+      receiptsRoot: blk.receiptsRoot,
+    });
+  }
+
+  let processed = 0;
+  let skippedProcessed = 0;
+  for (let blkNum = state.nextBlock; blkNum <= toBlock; blkNum++) {
+    const blk = validatedBlocks.get(blkNum);
     const events = (byBlock.get(blkNum) || []).map((p) => p.event);
     const header = {
       height: blkNum,
       prev_hash: state.lastHeaderHash,
       events_root: externalEventsRoot(cfg.externalChainId, events),
-      timestamp: Number.parseInt(blk.timestamp, 16),
+      timestamp: blk.timestamp,
       state_root: blk.stateRoot,
       receipts_root: blk.receiptsRoot,
     };
-    if (!Number.isSafeInteger(header.timestamp) ||
-        !/^0x[0-9a-fA-F]{64}$/.test(header.state_root || "") ||
-        !/^0x[0-9a-fA-F]{64}$/.test(header.receipts_root || "")) {
-      throw new Error(`EVM block ${blkNum} has malformed timestamp/stateRoot/receiptsRoot; not advancing`);
-    }
     // Full continuity chain checkpoint+1..blkNum from the cache.
     const headerChain = [];
     for (let h = cfg.checkpointHeight + 1; h < blkNum; h++) {
@@ -682,6 +756,10 @@ function loadConfigFromEnv() {
   for (const addr of Object.keys(contractToAsset)) {
     if (!/^0x[0-9a-f]{40}$/.test(addr)) throw new Error(`invalid EVM bridge contract address: ${addr}`);
   }
+  const depositEventTopic0 = depositTopic({
+    dryRun,
+    depositEventTopic0: process.env.DEPOSIT_EVENT_TOPIC0,
+  });
   const checkpointHash = process.env.BRIDGE_EXTERNAL_CHECKPOINT_HASH || sha256Hex("genesis");
   if (!/^0x[0-9a-fA-F]{64}$/.test(checkpointHash)) {
     throw new Error("BRIDGE_EXTERNAL_CHECKPOINT_HASH must be 0x + 64 hex chars");
@@ -703,7 +781,7 @@ function loadConfigFromEnv() {
     scanWindow: parseEnvInt("RELAYER_SCAN_WINDOW", process.env.RELAYER_SCAN_WINDOW, DEFAULT_SCAN_WINDOW, 1, MAX_CHECKPOINT_AGE_BLOCKS),
     statePath: process.env.RELAYER_STATE_PATH || "relayer-state.json",
     contractToAsset,
-    depositEventTopic0: process.env.DEPOSIT_EVENT_TOPIC0 || "",
+    depositEventTopic0,
     operatorKeypair: opSeeds[0],
     committeeKeypairs,
     claimCoSigners,

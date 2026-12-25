@@ -4,7 +4,7 @@ Zero-dependency Node.js (>= 18) relayer service for bridging verified canonical 
 
 ## Architecture
 
-1. Polls finalized EVM blocks via `eth_blockNumber` + `eth_getLogs` (with `EVM_CONFIRMATIONS` safety lag).
+1. Polls EVM blocks via `eth_blockNumber` + `eth_getLogs` (with `EVM_CONFIRMATIONS` safety lag). Live mode requires the exact configured deposit event topic. The relayer preflights all returned selected logs and blocks in the bounded scan window before any claim submission or cursor/nonce mutation. Malformed, removed, duplicate, out-of-range, wrong-topic, or mismatched-block logs stop the poll without advancing, so the operator can correct the RPC/ABI configuration and retry. This is consistency checking of committee-trusted RPC data, not receipt-proof verification.
 2. Fetches every block's `stateRoot`/`receiptsRoot` via `eth_getBlockByNumber` and builds a continuous v2 `ExternalHeader` chain (`nusa-ext-header:v2`) from `checkpoint+1` to the event block (empty blocks carry the empty events root), signed by authorized committee Ed25519 keys. The Rust verifier requires this continuity and rejects proofs reaching more than 1024 blocks past the checkpoint — rotate the trusted checkpoint (validators + relayer env) before that; the relayer pauses with the candidate height/hash instead of skipping deposits.
 3. Builds the SHA-256 Merkle inclusion proof over asset-bound `ExternalLockEvent` leaves (`nusa-ext-lock:v2`).
 4. Signs both the bridge threshold claim (`nusa-bridge-claim:v3` (binds `from_address`; empty for mint/deposit), chain-qualified `claim_id = {externalChainId}:{txHash}:{logIndex}`) and the ZaraX RPC envelope (`x-nusa-*`), submitting to `POST /bridge/deposit`.
@@ -17,6 +17,7 @@ Zero-dependency Node.js (>= 18) relayer service for bridging verified canonical 
 | `DRY_RUN` | Logs deposits without broadcasting unless `"false"` | `true` |
 | `EVM_RPC_URL` | EVM JSON-RPC endpoint (Sepolia/Mainnet/Anvil) | `http://127.0.0.1:8546` |
 | `EVM_BRIDGE_CONTRACTS` | Comma-separated `<0xContract>=<SYMBOL>` pairs (e.g. `0x...=USDC,0x...=WETH`) | *(empty)* |
+| `DEPOSIT_EVENT_TOPIC0` | Exact 32-byte EVM deposit event topic from the deployed ABI; required for live mode (recommended for dry-run too) | *(empty)* |
 | `EVM_CONFIRMATIONS` | Finality lag in EVM blocks before relaying | `6` |
 | `EVM_START_BLOCK` | Starting EVM block height | `1` |
 | `BRIDGE_EXTERNAL_CHAIN_ID` | External chain id matching `BRIDGE_EXTERNAL_CHAIN_ID` on ZaraX node | `eth-sepolia` |
@@ -45,6 +46,7 @@ Dry-run against an EVM testnet RPC:
 ```bash
 EVM_RPC_URL=https://sepolia.example.org \
 EVM_BRIDGE_CONTRACTS=0xYourBridgeVault=USDC \
+DEPOSIT_EVENT_TOPIC0=0xYourDepositEventTopic \
 OPERATOR_SEED_HEX=... \
 COMMITTEE_SEEDS_HEX=... \
 node bridge-relayer/relayer.mjs
