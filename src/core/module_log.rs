@@ -811,21 +811,30 @@ impl ModuleMempool {
     pub async fn wait_receipt(&self, op_id: &str, timeout: Duration) -> Option<ModuleReceipt> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let Some(receipt) = self.receipt(op_id).await {
-                return Some(receipt);
-            }
             let notified = self.notify.notified();
             tokio::pin!(notified);
-            // Register before re-checking so a finalize between the
-            // check and the wait cannot be missed.
+            // Register before probing so a finalize cannot be missed.
             let _ = notified.as_mut().enable();
-            if let Some(receipt) = self.receipt(op_id).await {
-                return Some(receipt);
+            // Never read a persisted receipt inside speculative execution:
+            // a rollback would otherwise leave a false finalized cache hit.
+            if self.attached_state().is_none() {
+                // Pure in-memory pool has no WorldState ambient transaction.
+                if let Some(receipt) = self.receipt(op_id).await {
+                    return Some(receipt);
+                }
+            } else if let Some(_read) = try_committed_read_guard() {
+                if let Some(receipt) = self.receipt(op_id).await {
+                    return Some(receipt);
+                }
             }
-            match tokio::time::timeout_at(deadline, notified).await {
-                Ok(()) => continue,
-                Err(_) => return self.receipt(op_id).await,
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
             }
+            // A notification can arrive just before execution releases
+            // its guard. Retry briefly, but never hold it while waiting.
+            let probe = (now + Duration::from_millis(50)).min(deadline);
+            let _ = tokio::time::timeout_at(probe, notified).await;
         }
     }
 }
@@ -2409,6 +2418,12 @@ pub async fn local_mutation_guard() -> tokio::sync::MutexGuard<'static, ()> {
     EXECUTION_LOCK.lock().await
 }
 
+/// Short non-queuing committed read guard. Background watchers and
+/// receipt waiters must never join an ambient speculative transaction.
+pub fn try_committed_read_guard() -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    EXECUTION_LOCK.try_lock().ok()
+}
+
 /// Whether a proposal's committed post-state hash matches the hash
 /// this node computed by speculative execution. Empty committed hash
 /// (legacy proposal) is not a match — callers decide whether to
@@ -3289,6 +3304,33 @@ mod tests {
         // Array order still matters.
         let c = json!({"a": {"c": "x", "d": [2, 1]}, "b": 1});
         assert_ne!(canonical_json(&a), canonical_json(&c));
+    }
+
+    #[tokio::test]
+    async fn receipt_wait_does_not_publish_a_rolled_back_receipt() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let pool = ModuleMempool::new();
+        pool.attach_state(state.clone());
+        let op = signed_op("/token/create", "{}", 5, 100);
+        let op_id = op.id();
+        let _guard = execution_guard().await;
+        state.begin_ambient_tx().await.unwrap();
+        let receipt = ModuleReceipt {
+            op_id: op_id.clone(),
+            height: 1,
+            index: 0,
+            success: true,
+            http_status: 200,
+            response: json!({"ok":true}),
+        };
+        state.persist_receipts(&[], &[receipt]).await.unwrap();
+        assert!(pool
+            .wait_receipt(&op_id, Duration::from_millis(20))
+            .await
+            .is_none());
+        state.rollback_ambient_tx().await.unwrap();
+        drop(_guard);
+        assert!(pool.receipt(&op_id).await.is_none());
     }
 
     #[tokio::test]
