@@ -217,6 +217,21 @@ pub fn resolve_round_timeout_ms(raw: Option<&str>) -> u64 {
         .unwrap_or(3_000)
 }
 
+/// Batch 85: BFT round timeout grows with the round
+/// (Tendermint-style). A fixed 3s timeout livelocked 800-tx
+/// blocks: speculative validation of a large block takes
+/// longer than one round on shared hardware, every view
+/// change discarded the proposal being validated, and the
+/// next proposer restarted validation from zero forever.
+/// Later rounds get proportionally more time (capped), so a
+/// large-but-valid block eventually gets a round long
+/// enough to prevote in.
+pub fn round_timeout_for_round(base: Duration, round: u64) -> Duration {
+    let factor = round.saturating_add(1).min(20);
+    let scaled = base.saturating_mul(factor as u32);
+    scaled.min(Duration::from_millis(MAX_ROUND_TIMEOUT_MS))
+}
+
 pub fn max_txs_per_block() -> usize {
     std::env::var("MAX_TXS_PER_BLOCK")
         .ok()
@@ -3186,7 +3201,8 @@ impl P2pNode {
                 cs.proposal.is_some() || cs.valid_proposal.is_some() || mempool_size > 0;
             if work_pending {
                 if let Some(started) = cs.round_started {
-                    if started.elapsed() > self.config.round_timeout
+                    if started.elapsed()
+                        > round_timeout_for_round(self.config.round_timeout, cs.round)
                         && !cs.finalized.contains(&next_height)
                     {
                         if let Some(next_r) = cs.round.checked_add(1) {
@@ -4919,6 +4935,14 @@ mod wave2_p0_regression_tests {
             DEFAULT_MAX_ACTIVE_VALIDATORS
         );
         assert_eq!(resolve_round_timeout_ms(None), 3_000);
+        // Batch 85: timeout grows per round, capped.
+        let base = Duration::from_millis(3_000);
+        assert_eq!(round_timeout_for_round(base, 0), base);
+        assert_eq!(round_timeout_for_round(base, 3), Duration::from_secs(12));
+        assert_eq!(
+            round_timeout_for_round(base, 1_000),
+            Duration::from_millis(MAX_ROUND_TIMEOUT_MS)
+        );
         assert_eq!(resolve_round_timeout_ms(Some("0")), 3_000);
         assert_eq!(resolve_round_timeout_ms(Some("1")), MIN_ROUND_TIMEOUT_MS);
         assert_eq!(

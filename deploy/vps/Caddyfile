@@ -1,9 +1,20 @@
 # ==============================================================================
-# Zarax Mainnet (nusa-mainnet-1) — Caddy Reverse Proxy (Ubuntu 24.04)
+# ZaraX Mainnet (nusa-mainnet-1) — Caddy Reverse Proxy (Ubuntu 24.04)
 # Exposes automatic Let's Encrypt HTTPS for rpc.zahran.live -> 127.0.0.1:8545.
 #
+# Batch 85: explicit ALLOWLIST, default deny. Only the public
+# wallet/dApp/explorer routes below are proxied; every other path
+# (operator/admin/recovery/compute-heavy/unknown) gets 403 here and
+# never reaches the node. Access operator routes only via SSH
+# tunnel or localhost 127.0.0.1:8545 on the VPS.
+#
 # Required environment variable for Caddy systemd service:
-#   RPC_API_KEY=<exact same RPC_API_KEY from /opt/nusachain/.env>
+#   RPC_PUBLIC_API_KEY=<distinct public-scope key, NOT RPC_API_KEY>
+# The same value must be RPC_PUBLIC_API_KEY in the node .env. The
+# node accepts it for general public POSTs only; it cannot call
+# /v1/control/produce_block or /state/snapshot/export (internal
+# RPC_API_KEY / RPC_API_KEYS scope). Never give Caddy an internal
+# per-service or operator key.
 # See deploy/vps/README.md for exact setup instructions.
 # ==============================================================================
 
@@ -19,21 +30,49 @@ rpc.zahran.live {
 		-Server
 	}
 
-	# Block operator/admin/recovery routes from public internet exposure.
-	# Access these only via SSH tunnel or localhost 127.0.0.1:8545 on the VPS.
-	@admin_blocked {
-		path /state/snapshot/import* /dex/pool/bootstrap* /stablecoin/pause* /stablecoin/unpause* /stablecoin/rebalance* /validator/unsuspend* /bridge/mint* /bridge/unlock* /oracle/price* /ubi/verify* /gamefi/rewards/fund* /gamefi/tournament/complete*
-	}
-	handle @admin_blocked {
-		respond "Forbidden: admin endpoint is loopback-only" 403
+	# Public read routes (GET/OPTIONS). Exact paths and read-only
+	# prefixes only; note /oracle/price is read-only as GET and
+	# signed-oracle-only as POST, so POST is not allowlisted.
+	@public_read {
+		method GET OPTIONS
+		path / /health /events/poll /events/ws /v1/crypto/schemes /supply /circulating-supply /ubi/pool /ubi/status/* /token/list /token/balance/* /token/allowance/* /nft/collections /nft/owner/* /nft/approved/* /nft/is-approved-for-all/* /marketplace/listings /marketplace/auctions /marketplace/nft/* /dex/pools /dex/pool/* /dex/positions/* /dex/quote/* /lending/pools /lending/pool/* /lending/position/* /stablecoin/stats /stablecoin/position/* /stablecoin/positions /bridge/stats /bridge/assets /bridge/transactions /bridge/transaction/* /bridge/withdrawals /shielded/root /shielded/stats /shielded/path/* /wasm/contracts /wasm/contract/* /wasm/stats /v1/wasm/list /v1/contract/code/* /v1/contract/abi/* /governance/proposals /governance/proposal/* /explorer/block/* /explorer/address/* /module/state-hash /module/op/* /oracle/price /upgrade/status /rollups/stats /gamefi/stats /gamefi/games /gamefi/game/* /gamefi/guilds /gamefi/guild/* /gamefi/tournaments /gamefi/tournament/* /gamefi/marketplace/listings /gamefi/player/* /gamefi/nft/* /private-contracts/stats /zkvm/stats
 	}
 
-	# Forward public RPC / Web Wallet / UBI requests to nusa-node loopback port.
-	# Strip any client-spoofed internal/api-key headers and inject server-side RPC_API_KEY.
-	reverse_proxy 127.0.0.1:8545 {
-		header_up -x-nusa-internal
-		header_up -x-api-key
-		header_up x-api-key {$RPC_API_KEY}
+	# Public signed user routes (POST/OPTIONS). Every mutating
+	# route here still requires the user's own signed request
+	# (x-nusa-* headers, actor-bound) or a signed raw tx at the
+	# node; the injected public key alone authorizes nothing
+	# user-specific. Operator/admin routes are deliberately
+	# absent: snapshot import/export, produce_block, dex pool
+	# bootstrap, stablecoin/lending pause+unpause+rebalance,
+	# bridge mint/unlock, oracle price submit, ubi verify,
+	# validator unsuspend/slash, vesting release, upgrade
+	# propose/execute, gamefi rewards fund/tournament complete,
+	# lending pool create, zkvm/private-contract compute.
+	@public_write {
+		method POST OPTIONS
+		path / /token/create /token/transfer /token/approve /token/transfer-from /nft/mint /nft/transfer /nft/approve /nft/set-approval-for-all /nft/transfer-from /marketplace/mint /marketplace/list /marketplace/buy /marketplace/auction/create /marketplace/auction/bid /marketplace/auction/end/* /marketplace/cancel-listing /marketplace/auction/cancel /dex/pool/create /dex/liquidity/add /dex/liquidity/remove /dex/liquidity/transfer /dex/swap /lending/supply /lending/withdraw /lending/borrow /lending/collateral/deposit /lending/collateral/withdraw /lending/withdraw-collateral /lending/repay /lending/flashloan /lending/liquidate /stablecoin/mint /stablecoin/burn /stablecoin/liquidate/* /bridge/lock /bridge/withdraw /bridge/fee/estimate /governance/create_proposal /governance/vote /governance/cancel/* /governance/execute/* /validator/stake /validator/unstake /validator/unjail /validator/delegate /validator/undelegate /ubi/claim /shielded/deposit /shielded/withdraw /wasm/deploy /wasm/execute /wasm/call /v1/wasm/deploy /v1/wasm/execute /v1/contract/deploy /v1/contract/call /rollups/bridge/deposit /rollups/bridge/withdraw /gamefi/player/register /gamefi/nft/mint /gamefi/nft/upgrade /gamefi/guild/create /gamefi/guild/join /gamefi/tournament/create /gamefi/tournament/join /gamefi/marketplace/list /gamefi/marketplace/buy /gamefi/lootbox/open /gamefi/lootbox/claim /gamefi/staking/stake /gamefi/staking/unstake /gamefi/staking/claim/*
+	}
+
+	handle @public_read {
+		reverse_proxy 127.0.0.1:8545 {
+			header_up -x-nusa-internal
+			header_up -x-api-key
+			header_up x-api-key {$RPC_PUBLIC_API_KEY}
+		}
+	}
+
+	handle @public_write {
+		reverse_proxy 127.0.0.1:8545 {
+			header_up -x-nusa-internal
+			header_up -x-api-key
+			header_up x-api-key {$RPC_PUBLIC_API_KEY}
+		}
+	}
+
+	# Default deny: anything not allowlisted above.
+	handle {
+		respond "Forbidden: route is not on the public RPC allowlist" 403
 	}
 }
 

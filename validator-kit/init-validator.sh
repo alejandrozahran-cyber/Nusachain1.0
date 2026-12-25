@@ -36,29 +36,37 @@ generate_keys_with_cargo() {
   local out_file="$1"
   local pq_sig_out
   local ed_priv
+  local key_out
   ed_priv="$(rand_hex 32)"
-  # Uses existing repo binary `gen_nusa_tx` to derive canonical hybrid Ed25519+Dilithium2 keys & nusa1 address.
+  command -v cargo >/dev/null 2>&1 || return 1
+  key_out="$(mktemp "${KEYS_DIR}/.keygen.XXXXXX")"
+  chmod 600 "${key_out}"
+  # Uses existing repo binary `gen_nusa_tx` to derive canonical hybrid
+  # Ed25519+Dilithium2 keys & nusa1 address. Private keys are written
+  # only to the 0600 NUSA_KEY_OUT temp file (never printed), parsed,
+  # then the temp file is removed.
   if ! pq_sig_out="$(
     cd "${REPO_ROOT}" && \
     NUSA_SIG_ALG=dilithium2 \
     NUSA_PRIVKEY="${ed_priv}" \
     NUSA_AMOUNT=0 \
     NUSA_FEE=0 \
+    NUSA_KEY_OUT="${key_out}" \
     cargo run --quiet --bin gen_nusa_tx 2>/dev/null
   )"; then
+    rm -f "${key_out}"
     return 1
   fi
   local addr pq_pub pq_priv ed_pub
   addr="$(printf '%s\n' "${pq_sig_out}" | awk -F': ' '/^From address:/ {print $2}')"
   pq_pub="$(printf '%s\n' "${pq_sig_out}" | awk -F': ' '/^PQ public key:/ {print $2}' | sed 's/^0x//')"
-  pq_priv="$(printf '%s\n' "${pq_sig_out}" | awk -F': ' '/^PQ private key:/ {print $2}' | sed 's/^0x//')"
+  pq_priv="$(grep -E '^NUSA_PQ_PRIVKEY=' "${key_out}" | tail -n 1 | cut -d= -f2- | sed 's/^0x//')"
+  rm -f "${key_out}"
   ed_pub="$(printf '%s\n' "${pq_sig_out}" | awk -F': ' '/^Ed25519 public key:/ {print $2}' | sed 's/^0x//')"
 
-  # Derive Ed25519 pubkey via node/openssl if gen_nusa_tx doesn't print it directly.
-  if [[ -z "${ed_pub}" ]]; then
-    ed_pub="(derive from VALIDATOR_PRIVKEY)"
-  fi
-  if [[ -z "${addr}" || -z "${pq_pub}" || -z "${pq_priv}" ]]; then
+  # Batch 85: no placeholder identities. Dilithium2 public key is
+  # 1312 bytes and secret key 2560 bytes (pq-ffi/README.md).
+  if [[ ! "${addr}" =~ ^nusa1[0-9a-z]{20,}$ || ! "${ed_pub}" =~ ^[0-9a-fA-F]{64}$ || ${#pq_pub} -ne 2624 || ${#pq_priv} -ne 5120 ]]; then
     return 1
   fi
 
@@ -77,31 +85,6 @@ EOF
   return 0
 }
 
-generate_keys_with_node_fallback() {
-  local out_file="$1"
-  command -v node >/dev/null 2>&1 || return 1
-  local wallet_lib="${REPO_ROOT}/wallet-app/lib.mjs"
-  [[ -f "${wallet_lib}" ]] || return 1
-  umask 077
-  node -e '
-    const fs = require("node:fs");
-    const { pathToFileURL } = require("node:url");
-    Promise.all([import(pathToFileURL(process.argv[1]).href)]).then(([lib]) => {
-      const kp = lib.generateKeypair ? lib.generateKeypair() : null;
-      if (!kp || !kp.seed || !kp.publicKeyBytes) process.exit(2);
-      const doc = {
-        address: kp.address,
-        scheme: "ed25519+dilithium2-placeholder",
-        ed25519_privkey_hex: Buffer.from(kp.seed).toString("hex"),
-        ed25519_pubkey_hex: Buffer.from(kp.publicKeyBytes).toString("hex"),
-        dilithium2_pubkey_hex: "REPLACE_WITH_DILITHIUM2_PUBKEY",
-        dilithium2_privkey_hex: "REPLACE_WITH_DILITHIUM2_PRIVKEY"
-      };
-      fs.writeFileSync(process.argv[2], JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
-    }).catch(() => process.exit(1));
-  ' "${wallet_lib}" "${out_file}" || return 1
-  return 0
-}
 
 init_validator_files() {
   mkdir -p "${KEYS_DIR}"
@@ -114,25 +97,9 @@ init_validator_files() {
     log "Generating hybrid Ed25519 + Dilithium2 validator keys..."
     if generate_keys_with_cargo "${key_file}"; then
       log "Generated hybrid Ed25519 + Dilithium2 keypair at ${key_file}"
-    elif generate_keys_with_node_fallback "${key_file}"; then
-      warn "Rust toolchain unavailable; generated Ed25519 keypair via Node fallback."
-      warn "Populate Dilithium2 keys using cargo run --bin gen_nusa_tx before enabling NUSA_REQUIRE_PQ=true."
     else
-      # Pure shell / OpenSSL Ed25519 fallback
-      local ed_priv
-      ed_priv="$(rand_hex 32)"
-      umask 077
-      cat > "${key_file}" <<EOF
-{
-  "address": "nusa1REPLACE_AFTER_CARGO_KEYGEN",
-  "scheme": "ed25519+dilithium2",
-  "ed25519_privkey_hex": "${ed_priv}",
-  "dilithium2_pubkey_hex": "GENERATE_WITH_CARGO_RUN_BIN_GEN_NUSA_TX",
-  "dilithium2_privkey_hex": "GENERATE_WITH_CARGO_RUN_BIN_GEN_NUSA_TX"
-}
-EOF
-      chmod 600 "${key_file}"
-      warn "Neither cargo nor node succeeded; wrote template ${key_file}. Run 'cargo run --bin gen_nusa_tx' to generate Dilithium2 keys and nusa1 address."
+      rm -f "${key_file}"
+      fail "Hybrid key generation failed. Install the Rust toolchain and run from a full ZaraX checkout; placeholder validator keys are never written."
     fi
   fi
 
@@ -262,6 +229,40 @@ validate_env_and_keys() {
   if [[ "${sentry}" == "true" && -z "${priv_peers}" ]]; then
     warn "SENTRY_MODE=true without PRIVATE_PEERS configured; validator connections will not use reserved private slots."
   fi
+
+  # Batch 85 check-only hardening: the key file must be a real
+  # hybrid identity matching .env, never a placeholder template.
+  local key_file="${KEYS_DIR}/validator-key.json"
+  local key_text key_addr key_ed_priv key_pq_pub key_pq_priv env_pq_pub seed_peers
+  key_text="$(cat "${key_file}")"
+  if [[ "${key_text}" == *"REPLACE"* || "${key_text}" == *"GENERATE_WITH"* || "${key_text}" == *"placeholder"* ]]; then
+    fail "validator-key.json contains placeholder key material; regenerate with ./init-validator.sh from a full checkout with Rust"
+  fi
+  json_val() {
+    grep -E "\"$1\" *:" "${key_file}" | head -n 1 | sed -E 's/.*: *"([^"]*)".*/\1/'
+  }
+  key_addr="$(json_val address)"
+  key_ed_priv="$(json_val ed25519_privkey_hex)"
+  key_pq_pub="$(json_val dilithium2_pubkey_hex)"
+  key_pq_priv="$(json_val dilithium2_privkey_hex)"
+  env_pq_pub="$(get_env_val VALIDATOR_PQ_PUBKEY)"
+  [[ "${key_addr}" == "${node_id}" ]] || fail "validator-key.json address does not match NODE_ID in .env"
+  [[ "${key_ed_priv}" == "${privkey}" ]] || fail "validator-key.json Ed25519 private key does not match VALIDATOR_PRIVKEY in .env"
+  [[ ${#key_pq_pub} -eq 2624 && "${key_pq_pub}" =~ ^[0-9a-fA-F]+$ ]] || fail "validator-key.json Dilithium2 public key must be 1312 bytes hex"
+  [[ ${#key_pq_priv} -eq 5120 && "${key_pq_priv}" =~ ^[0-9a-fA-F]+$ ]] || fail "validator-key.json Dilithium2 private key must be 2560 bytes hex"
+  if [[ -n "${env_pq_pub}" && "${env_pq_pub}" != "${key_pq_pub}" ]]; then
+    fail "VALIDATOR_PQ_PUBKEY in .env does not match validator-key.json"
+  fi
+  seed_peers="$(get_env_val SEED_PEERS)"
+  if [[ "${seed_peers}" == *"nusa.network"* || "${seed_peers}" == *"example"* || "${seed_peers}" == *"REPLACE"* ]]; then
+    fail "SEED_PEERS contains a placeholder host; set real operator-supplied seed peers (no public ZaraX seed is live yet)"
+  fi
+  if [[ -z "${seed_peers}" ]]; then
+    warn "SEED_PEERS is empty — no public ZaraX seed is live yet; set operator-supplied peers before joining a network."
+  fi
+  local key_perms
+  key_perms="$(stat -c '%a' "${key_file}" 2>/dev/null || stat -f '%Lp' "${key_file}" 2>/dev/null || echo '600')"
+  [[ "${key_perms}" == "600" || "${key_perms}" == "400" ]] || fail "validator-key.json permissions are ${key_perms}; required 600 (chmod 600 ${key_file})"
 
   local perms
   perms="$(stat -c '%a' "${ENV_FILE}" 2>/dev/null || stat -f '%Lp' "${ENV_FILE}" 2>/dev/null || echo '600')"

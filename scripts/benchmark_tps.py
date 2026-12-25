@@ -323,6 +323,7 @@ class Bench:
             # single-block burst.
             for wave_start in range(0, count, SENDER_POOL):
                 wave = range(wave_start, min(count, wave_start + SENDER_POOL))
+                wave_height0 = h.latest(ports[0])["height"]
                 with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
                     list(ex.map(submit, wave))
                 # Balance can observe finalization before the
@@ -335,10 +336,19 @@ class Bench:
                     time.sleep(0.25)
                     with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
                         list(ex.map(submit, failed))
-                deadline = time.time() + 180
+                # Batch 85: balance reads can observe speculative
+                # (unfinalized) execution, which let later waves
+                # pile into the same height at 800/block and
+                # livelock view changes. Wait for an actual new
+                # converged height plus the balance delta before
+                # admitting the next wave.
+                deadline = time.time() + 240
                 while time.time() < deadline:
                     if h.balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
-                        break
+                        _, converged_wave, _ = self.wait_converged(
+                            ports, wave_height0 + 1, timeout=5)
+                        if converged_wave:
+                            break
                     time.sleep(0.05)
         t_submitted = time.time()
         # Wait until bob delta == admitted (all admitted finalized) or timeout.
@@ -497,6 +507,10 @@ class Bench:
         time.sleep(1)
 
     def count_for(self, conc):
+        # Batch 85: explicit count for sustained multi-block runs
+        # (e.g. TPS_SENDER_POOL=800 --count 2400 = 3 waves/blocks).
+        if getattr(self.args, "count", 0):
+            return self.args.count
         if self.args.quick:
             return 5 if conc == 1 else min(conc, 50)
         return 10 if conc == 1 else max(100, conc)
@@ -578,6 +592,8 @@ def main():
     ap.add_argument("--topologies", default="single,3val")
     ap.add_argument("--kinds", default="module,native")
     ap.add_argument("--concurrencies", default="1,10,50,100,200")
+    ap.add_argument("--count", type=int, default=0,
+                    help="override ops per scenario (sustained runs)")
     ap.add_argument("--label", default="run")
     ap.add_argument("--out", default="")
     ap.add_argument("--tamper-check", action="store_true")

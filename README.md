@@ -11,10 +11,10 @@ a zero-dependency CLI wallet.
   and are kept for compatibility; the repository has not been
   renamed yet.
 
-> **Status (25 Dec 2026, batch 83): not a live mainnet, not
+> **Status (25 Dec 2026, batch 85): not a live mainnet, not
 > production-hardened.** The public testnet is **OFF**, the public
 > RPC is not live, seed peers / the independent validator set are
-> placeholders, and there has been **no external security audit**
+> operator-supplied (none live yet), and there has been **no external security audit**
 > (internal audits only — see [`AUDIT.md`](AUDIT.md)). Publication
 > gates 1–2 (10 validators with identical state roots; safety with
 > offline/equivocating validators) are proven **in-process only**;
@@ -52,9 +52,12 @@ transfers, one wave of distinct senders (batch 80, 25 Dec 2026):
 | 400 | 400/400 | 24.84 |
 | 600 | 600/600 | 34.48 |
 
-Elapsed includes the harness convergence snapshot, so these are
-conservative. Capacity above 600 tx/block and sustained
-multi-block load at 600/block are **not measured** and must not be
+Sustained multi-block (batch 85, same harness): 800 tx/block x
+3 consecutive blocks, 2,400/2,400 finalized, 0 rejected,
+converged on all 3 validators, **55.65 finalized TPS** over
+43.13s elapsed (block interval 14.38s — validation of an
+800-tx block stretches the 12s target on this shared VM).
+Capacity above 800 tx/block is **not measured** and must not be
 quoted. Older figures (~149 TPS, ~50,000 TPS) came from different
 harnesses (in-process / in-memory micro-benchmark) and are not
 chain throughput — do not quote them.
@@ -70,7 +73,7 @@ chain throughput — do not quote them.
 | Explorer | `explorer-backend/` (Go) + `explorer-frontend/` | Indexer + JSON API + static UI (ZaraX Scan) on `127.0.0.1:8090`; not publicly deployed |
 | Wallets | `web-wallet/`, `wallet-app/` | Browser wallet (local keys, QR receive, EIP-3085 add-network) and Node.js CLI wallet (BIP39, encrypted keyfiles) |
 | Bridge | `bridge-relayer/` | One-way EVM→ZaraX committee-attested deposit relayer. **Not** a trustless light client; no withdraw relayer / Solidity vault yet |
-| Validator kit | `validator-kit/` | External operator compose + keygen; seed/validator values are placeholders |
+| Validator kit | `validator-kit/` | External operator compose + hybrid keygen (fail-closed, no placeholder keys); seed/validator values are operator-supplied, none live yet |
 
 Post-quantum coverage is limited: Dilithium2 applies to hybrid
 tx v2 and signed module requests only, is off by default
@@ -83,6 +86,8 @@ bridge or the web wallet. This is not quantum-resistant end-to-end.
 cp .env.example .env
 chmod 600 .env
 # Fill in strong credentials; compose refuses to start without them.
+# Node runs non-root (uid 10001); bind-mounted ./data must be writable by it:
+mkdir -p data && sudo chown 10001:10001 data
 docker compose up -d --build
 curl -s http://127.0.0.1:8545/health
 curl -s http://127.0.0.1:8090/health
@@ -101,6 +106,11 @@ GRAFANA_ADMIN_PASSWORD=
 # port on 127.0.0.1 only, so the RPC stays loopback-only on the host.
 RPC_BIND=0.0.0.0
 RPC_API_KEY=
+EXPLORER_RPC_API_KEY=
+L3_RPC_API_KEY=
+TRADING_RPC_API_KEY=
+GO_SIDECAR_RPC_API_KEY=
+RPC_PUBLIC_API_KEY=
 L3_API_KEY=
 GO_EVENT_TOKEN=
 # Required on mainnet (the compose default): Ed25519 admin PUBLIC
@@ -139,6 +149,7 @@ node explorer-frontend/test.mjs
 node web-wallet/test.mjs
 node wallet-app/test.mjs
 python3 scripts/verify_compose_static.py
+python3 -m unittest scripts.test_caddy_allowlist scripts.test_validator_kit
 ```
 
 ## Documentation

@@ -6,7 +6,7 @@
 #   2. ./init-validator.sh --check-only
 #   3. docker compose -f docker-compose.validator.yml up -d
 #   4. Bootstrap state sync from a trusted RPC endpoint (optional fast-sync):
-#        curl -fsS -H "x-api-key: $RPC_API_KEY" https://rpc.nusa.network/state/snapshot/export > snapshot.json  # fail-closed: needs seed operator RPC_API_KEY
+#        curl -fsS -H "x-api-key: $SEED_OPERATOR_RPC_API_KEY" "$SEED_RPC_URL/state/snapshot/export" > snapshot.json  # fail-closed: needs seed operator internal RPC_API_KEY
 #        curl -fsS -X POST -H "x-api-key: $RPC_API_KEY" -H "Content-Type: application/json" \
 #          --data-binary @snapshot.json http://127.0.0.1:8545/state/snapshot/import
 
@@ -86,6 +86,10 @@ services:
       NUSA_EXECUTOR_MODE: "${NUSA_EXECUTOR_MODE:-}"
       UBI_REQUIRE_OPERATOR_VERIFY: "${UBI_REQUIRE_OPERATOR_VERIFY:-}"
       NUSA_FOUNDER_ADDRESS: "${NUSA_FOUNDER_ADDRESS:-}"
+    # Batch 85: non-root node (uid 10001, docker/Dockerfile).
+    # Existing root-owned validator_data volumes must be chowned
+    # to 10001:10001 once before upgrading.
+    user: "10001:10001"
     ports:
       # RPC is strictly bound to loopback; tunnel over SSH/WireGuard for ops.
       - "127.0.0.1:8545:8545"

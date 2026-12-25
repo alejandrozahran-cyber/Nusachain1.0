@@ -58,10 +58,10 @@ cp deploy/vps/.env.mainnet.example .env
 chmod 600 .env
 ```
 
-Generate 6 secret acak yang kuat dan isi ke `.env` (`POSTGRES_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`, `RPC_API_KEY`, `L3_API_KEY`, `GO_EVENT_TOKEN`, `NUSA_SNAPSHOT_MAC_KEY`) — `GO_EVENT_TOKEN` wajib sejak batch 50, compose gagal start tanpanya (batch 62):
+Generate 11 secret acak yang kuat dan isi ke `.env` (`POSTGRES_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`, `RPC_API_KEY`, `EXPLORER_RPC_API_KEY`, `L3_RPC_API_KEY`, `TRADING_RPC_API_KEY`, `GO_SIDECAR_RPC_API_KEY`, `RPC_PUBLIC_API_KEY`, `L3_API_KEY`, `GO_EVENT_TOKEN`, `NUSA_SNAPSHOT_MAC_KEY`) — semua key RPC harus berbeda per service (batch 85) — `GO_EVENT_TOKEN` wajib sejak batch 50, compose gagal start tanpanya (batch 62):
 
 ```bash
-for k in POSTGRES_PASSWORD GRAFANA_ADMIN_PASSWORD RPC_API_KEY L3_API_KEY GO_EVENT_TOKEN NUSA_SNAPSHOT_MAC_KEY; do
+for k in POSTGRES_PASSWORD GRAFANA_ADMIN_PASSWORD RPC_API_KEY EXPLORER_RPC_API_KEY L3_RPC_API_KEY TRADING_RPC_API_KEY GO_SIDECAR_RPC_API_KEY RPC_PUBLIC_API_KEY L3_API_KEY GO_EVENT_TOKEN NUSA_SNAPSHOT_MAC_KEY; do
   echo "$k=$(openssl rand -hex 32)"
 done
 ```
@@ -96,11 +96,11 @@ sudo apt-get update
 sudo apt-get install -y caddy
 ```
 
-Pasang `Caddyfile` dan injeksikan `RPC_API_KEY` secara aman melalui file env khusus Caddy (jangan taruh secret mentah di `/etc/caddy/Caddyfile`):
+Pasang `Caddyfile` (allowlist publik, default deny) dan injeksikan `RPC_PUBLIC_API_KEY` — bukan key internal/operator — secara aman melalui file env khusus Caddy (jangan taruh secret mentah di `/etc/caddy/Caddyfile`):
 
 ```bash
 sudo cp /opt/nusachain/deploy/vps/Caddyfile /etc/caddy/Caddyfile
-grep '^RPC_API_KEY=' /opt/nusachain/.env | sudo tee /etc/caddy/rpc.env > /dev/null
+grep '^RPC_PUBLIC_API_KEY=' /opt/nusachain/.env | sudo tee /etc/caddy/rpc.env > /dev/null
 sudo chown root:caddy /etc/caddy/rpc.env
 sudo chmod 640 /etc/caddy/rpc.env
 
@@ -124,6 +124,9 @@ sudo systemctl reload caddy
 # 1. Health & Supply via HTTPS
 curl -sS https://rpc.zahran.live/health
 curl -sS https://rpc.zahran.live/supply
+# Allowlist default-deny: operator/unknown routes must be 403 at Caddy.
+curl -sS -o /dev/null -w '%{http_code}\n' https://rpc.zahran.live/state/snapshot/export
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://rpc.zahran.live/v1/control/produce_block
 
 # 2. JSON-RPC tip block & CORS preflight dari wallet.zahran.live
 curl -sS -X POST https://rpc.zahran.live/ \

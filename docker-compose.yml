@@ -26,6 +26,12 @@ services:
       # port to work. A non-empty API key is required.
       RPC_BIND: "${RPC_BIND:-0.0.0.0}"
       RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY is required; set a strong value in .env}"
+      # Batch 85: one internal key per service (rotate independently);
+      # the node accepts RPC_API_KEY + this list as internal scope.
+      RPC_API_KEYS: "${EXPLORER_RPC_API_KEY:?EXPLORER_RPC_API_KEY is required},${L3_RPC_API_KEY:?L3_RPC_API_KEY is required},${TRADING_RPC_API_KEY:?TRADING_RPC_API_KEY is required},${GO_SIDECAR_RPC_API_KEY:?GO_SIDECAR_RPC_API_KEY is required}"
+      # Distinct public-proxy key injected by Caddy (deploy/vps);
+      # general POST scope only, never operator endpoints.
+      RPC_PUBLIC_API_KEY: "${RPC_PUBLIC_API_KEY:?RPC_PUBLIC_API_KEY is required; set a distinct strong value in .env}"
       RPC_CORS_ORIGINS: "${RPC_CORS_ORIGINS:-}"
       MIN_VALIDATOR_STAKE: "${MIN_VALIDATOR_STAKE:-1000000000000000}"
       GOVERNANCE_MIN_PROPOSER_BALANCE: "${GOVERNANCE_MIN_PROPOSER_BALANCE:-1000000000000}"
@@ -66,6 +72,8 @@ services:
       NUSA_MIN_BLOCK_TIME_SECS: "${NUSA_MIN_BLOCK_TIME_SECS:-}"
       NUSA_PRODUCTION: "${NUSA_PRODUCTION:-}"
       NUSA_CHAIN_ID: "${NUSA_CHAIN_ID:-1313376900}"
+    # Batch 85: non-root (matches docker/Dockerfile USER).
+    user: "10001:10001"
     ports:
       - "127.0.0.1:8545:8545"
       - "30303:30303"
@@ -118,7 +126,7 @@ services:
       EXPLORER_RPC_URL: http://nusa-node:8545
       EXPLORER_LISTEN: "0.0.0.0:8090"
       EXPLORER_CORS_ORIGINS: "${EXPLORER_CORS_ORIGINS:-}"
-      RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY is required; set a strong value in .env}"
+      RPC_API_KEY: "${EXPLORER_RPC_API_KEY:?EXPLORER_RPC_API_KEY is required; set a distinct strong value in .env}"
     ports:
       - "127.0.0.1:8090:8090"
     volumes:
@@ -149,7 +157,7 @@ services:
     container_name: nusa-l3-ai
     environment:
       NUSA_L1_RPC: "http://nusa-node:8545"
-      RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY must be set}"
+      RPC_API_KEY: "${L3_RPC_API_KEY:?L3_RPC_API_KEY is required; set a distinct strong value in .env}"
       L3_API_KEY: "${L3_API_KEY:?L3_API_KEY must be set}"
       ALLOWED_RECIPIENTS: "${ALLOWED_RECIPIENTS:-}"
       MAX_TRADE_AMOUNT: "${MAX_TRADE_AMOUNT:-1000000}"
@@ -189,7 +197,7 @@ services:
     environment:
       TRADING_BOT_MODE: "both"
       NUSA_L1_RPC: "http://nusa-node:8545"
-      RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY must be set}"
+      RPC_API_KEY: "${TRADING_RPC_API_KEY:?TRADING_RPC_API_KEY is required; set a distinct strong value in .env}"
       L3_API_KEY: "${L3_API_KEY:?L3_API_KEY must be set}"
       ALLOWED_RECIPIENTS: "${ALLOWED_RECIPIENTS:-}"
       DRY_RUN: "${DRY_RUN:-true}"
@@ -293,7 +301,7 @@ services:
       # requires; event ingestion token is required, not optional,
       # since the sidecar binds 0.0.0.0 on the compose network.
       RUST_RPC_URL: "http://nusa-node:8545"
-      RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY is required; set a strong value in .env}"
+      RPC_API_KEY: "${GO_SIDECAR_RPC_API_KEY:?GO_SIDECAR_RPC_API_KEY is required; set a distinct strong value in .env}"
       NUSA_GO_EVENT_TOKEN: "${GO_EVENT_TOKEN:?GO_EVENT_TOKEN is required; set a strong value in .env}"
       NUSA_GO_CORS_ORIGINS: "${NUSA_GO_CORS_ORIGINS:-}"
     ports:

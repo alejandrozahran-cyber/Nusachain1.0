@@ -8,6 +8,33 @@ must not be quoted as current state. Current state:
 
 ## Unreleased (pre-mainnet; no release has been cut)
 
+### Batch 85 (25 Dec 2026) — proxy/container/key hardening + sustained TPS
+- Caddy public RPC is now an explicit allowlist with default
+  deny (operator/admin/compute routes absent) and injects only
+  the distinct public-scope `RPC_PUBLIC_API_KEY`; the node also
+  refuses operator endpoints for the public key. Allowlist is
+  unit-tested (`scripts/test_caddy_allowlist.py`); live proxy
+  smoke on a deployment host is still required before any
+  public RPC announcement.
+- Node/validator containers run non-root (uid 10001); compose
+  services each get a distinct internal RPC key
+  (`RPC_API_KEYS` keyring), no shared key.
+- Validator kit: no placeholder PQ keys or seed hosts are ever
+  written; keygen is fail-closed and `--check-only` validates
+  key material, .env match, permissions and seed hosts
+  (`scripts/test_validator_kit.py`).
+- Sustained load measured honestly: first 800/block attempt
+  livelocked (fixed 3s round timeout discarded large-block
+  validation every view change; harness also admitted waves on
+  speculative balance reads). Round timeout now grows per round
+  (Tendermint-style, capped 60s) and the harness waits for a
+  converged height per wave. Result: 800 tx/block x 3 blocks,
+  2,400/2,400 finalized, 55.65 finalized TPS, converged.
+  Above 800/block remains unmeasured.
+- GitHub About/topics/release metadata prepared in
+  `.github/repository-metadata.md`, not yet applied (repo
+  rename/website/social preview remain Founder decisions).
+
 ### Batch 84 (25 Dec 2026) — deeper audit, small-detail sweep
 - Clippy triaged by category (385 unique warnings at 875b52d:
   dead_code 181, needless_range_loop 42, doc style 30,

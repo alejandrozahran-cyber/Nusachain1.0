@@ -1,6 +1,6 @@
 # ZaraX — status & roadmap
 
-Honest current state as of 25 Dec 2026 (batch 83). No launch
+Honest current state as of 25 Dec 2026 (batch 85). No launch
 dates are set; anything with a date in `docs/archive/` is history,
 not a plan.
 
@@ -8,8 +8,8 @@ not a plan.
 
 - **Pre-mainnet.** Public testnet OFF, public RPC not live, no
   independent validator set, no external security audit, no
-  market/listing/price. The shipped compose stack is single-node
-  with placeholder seeds/validators.
+  market/listing/price. The shipped compose stack is single-node;
+  seeds/validators are operator-supplied and none are live yet.
 - **Consensus:** Tendermint-style BFT (locking, stake-weighted
   quorum, equivocation slashing, Top-50 rotation, liveness
   auto-jail). BFT-only emission; PoW miner disabled fail-closed.
@@ -23,9 +23,10 @@ not a plan.
 - **Tokenomics locked:** cap 19,000,000 ZRAX = dev 2M + Founder
   1M + community airdrop 2M + public emission 14M (reward 5,
   halving 1,400,000 blocks, 12s). See `TOKENOMICS.md`.
-- **Measured finalized TPS** (batch 80 harness, 3 validators):
-  200 tx/block = 15.73, 400 = 24.84, 600 = 34.48. Above
-  600/block and sustained multi-block load: unmeasured.
+- **Measured finalized TPS** (3 validators): batch 80 one-wave
+  200 tx/block = 15.73, 400 = 24.84, 600 = 34.48; batch 85
+  sustained 800/block x 3 blocks = 2,400/2,400 finalized,
+  55.65 TPS, converged. Above 800/block: unmeasured.
 - **Frontends:** ZaraX Scan explorer (indexer-backed), web
   wallet, CLI wallet, airdrop campaign pages that state plainly
   that eligibility is undecided. Nothing is publicly deployed.

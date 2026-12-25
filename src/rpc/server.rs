@@ -116,6 +116,86 @@ struct BridgeFeeEstimateRequest {
     to_chain: String,
 }
 
+/// Batch 85 scoped RPC API keys.
+///
+/// `RPC_API_KEY` remains the primary internal/operator key and
+/// `RPC_API_KEYS` is a comma-separated list of additional internal
+/// keys, one per compose service (explorer, L3, trading bot, Go
+/// sidecar), so a leaked service key can be rotated without
+/// rotating every service. `RPC_PUBLIC_API_KEY` is the distinct
+/// key injected server-side by the public Caddy allowlist proxy:
+/// it satisfies the general POST gate for public wallet/dApp
+/// traffic but deliberately does NOT authorize the fail-closed
+/// operator endpoints (`POST /v1/control/produce_block`,
+/// `GET /state/snapshot/export`), which require an internal key.
+#[derive(Debug, Clone, Default)]
+struct RpcApiKeys {
+    internal: Vec<String>,
+    public: Option<String>,
+}
+
+impl RpcApiKeys {
+    fn from_parts(
+        primary: Option<&str>,
+        additional_csv: Option<&str>,
+        public: Option<&str>,
+    ) -> Self {
+        let mut internal: Vec<String> = Vec::new();
+        for raw in primary
+            .into_iter()
+            .chain(additional_csv.into_iter().flat_map(|v| v.split(',')))
+        {
+            let key = raw.trim().to_string();
+            if !key.is_empty() && !internal.contains(&key) {
+                internal.push(key);
+            }
+        }
+        let public = public
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .filter(|v| {
+                if internal.contains(v) {
+                    eprintln!("⚠️ RPC_PUBLIC_API_KEY duplicates an internal RPC key; ignoring the public scope (use a distinct public key)");
+                    false
+                } else {
+                    true
+                }
+            });
+        Self { internal, public }
+    }
+
+    fn from_env() -> Self {
+        Self::from_parts(
+            std::env::var("RPC_API_KEY").ok().as_deref(),
+            std::env::var("RPC_API_KEYS").ok().as_deref(),
+            std::env::var("RPC_PUBLIC_API_KEY").ok().as_deref(),
+        )
+    }
+
+    fn is_configured(&self) -> bool {
+        !self.internal.is_empty() || self.public.is_some()
+    }
+
+    fn accepts_internal(&self, provided: Option<&str>) -> bool {
+        api_key_authorized(&self.internal, provided)
+    }
+
+    fn accepts_general(&self, provided: Option<&str>) -> bool {
+        self.accepts_internal(provided)
+            || match (&self.public, provided) {
+                (Some(expected), Some(provided)) => ct_eq(provided, expected.as_str()),
+                _ => false,
+            }
+    }
+
+    fn primary(&self) -> Option<String> {
+        self.internal
+            .first()
+            .cloned()
+            .or_else(|| self.public.clone())
+    }
+}
+
 #[derive(Clone)]
 pub struct RpcServer {
     state: Arc<WorldState>,
@@ -151,14 +231,9 @@ pub struct RpcServer {
     faucet_max_amount: u128,
     faucet_cooldown_secs: u64,
     faucet_last_claim: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
-    /// Optional API key (env RPC_API_KEY). When set, every POST must carry
-    /// header `x-api-key: <key>`. Unset = no general POST auth (local dev
-    /// default, combined with the 127.0.0.1 default bind) — EXCEPT the
-    /// fail-closed control/state endpoints (`POST
-    /// /v1/control/produce_block`, `GET /state/snapshot/export`), which
-    /// reject everyone until a key is configured (see
-    /// `api_key_authorized`).
-    api_key: Option<String>,
+    /// Scoped API keys (batch 85, see `RpcApiKeys`): internal
+    /// per-service keys plus an optional distinct public-proxy key.
+    api_keys: RpcApiKeys,
     p2p: Arc<Mutex<Option<Arc<P2pNode>>>>,
     auth_window_secs: i64,
     /// Phase 4: shared pending module ops + receipts. Replicated
@@ -337,7 +412,7 @@ impl RpcServer {
             faucet_max_amount,
             faucet_cooldown_secs,
             faucet_last_claim: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            api_key: std::env::var("RPC_API_KEY").ok().filter(|v| !v.is_empty()),
+            api_keys: RpcApiKeys::from_env(),
             p2p: Arc::new(Mutex::new(None)),
             auth_window_secs: auth::resolve_auth_window_secs(
                 std::env::var("AUTH_WINDOW_SECS").ok().as_deref(),
@@ -417,7 +492,7 @@ impl RpcServer {
     /// fresh submission.
     fn module_dispatch(&self) -> ModuleDispatch {
         let secret = self.internal_secret.clone();
-        let api_key = self.api_key.clone();
+        let api_key = self.api_keys.primary();
         let port: u16 = std::env::var("RPC_PORT")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -3036,7 +3111,7 @@ impl RpcServer {
         // for unauthenticated callers.
         let control_produce = warp::path!("v1" / "control" / "produce_block")
             .and(warp::post())
-            .and(require_api_key(self.api_key.clone()))
+            .and(require_api_key(self.api_keys.internal.clone()))
             .and_then(move |authorized: bool| {
                 let producer = producer.clone();
                 async move {
@@ -4644,7 +4719,7 @@ impl RpcServer {
         let snap_export_self = self.clone();
         let state_snapshot_export = warp::path!("state" / "snapshot" / "export")
             .and(warp::get())
-            .and(require_api_key(self.api_key.clone()))
+            .and(require_api_key(self.api_keys.internal.clone()))
             .and_then(move |authorized: bool| {
                 let server = snap_export_self.clone();
                 async move {
@@ -6017,23 +6092,19 @@ impl RpcServer {
         #[derive(Debug)]
         struct Unauthorized;
         impl warp::reject::Reject for Unauthorized {}
-        let api_key = self.api_key.clone();
+        let api_keys = self.api_keys.clone();
         let auth = warp::method()
             .and(warp::header::optional::<String>("x-api-key"))
             .and_then(move |method: warp::http::Method, key: Option<String>| {
-                let api_key = api_key.clone();
+                let api_keys = api_keys.clone();
                 async move {
-                    match &api_key {
-                        Some(expected)
-                            if method == warp::http::Method::POST
-                                && !key
-                                    .as_deref()
-                                    .map(|k| ct_eq(k, expected.as_str()))
-                                    .unwrap_or(false) =>
-                        {
-                            Err(warp::reject::custom(Unauthorized))
-                        }
-                        _ => Ok::<(), warp::Rejection>(()),
+                    if method == warp::http::Method::POST
+                        && api_keys.is_configured()
+                        && !api_keys.accepts_general(key.as_deref())
+                    {
+                        Err(warp::reject::custom(Unauthorized))
+                    } else {
+                        Ok::<(), warp::Rejection>(())
                     }
                 }
             });
@@ -6077,10 +6148,10 @@ impl RpcServer {
             "📡 RPC bind: {}:{} (RPC_BIND/RPC_PORT to override)",
             bind_ip, bind_port
         );
-        if self.api_key.is_some() {
-            println!("🔐 RPC_API_KEY set: POST requests require x-api-key header");
+        if self.api_keys.is_configured() {
+            println!("🔐 RPC API keys set ({} internal, public proxy key {}): POST requests require x-api-key header", self.api_keys.internal.len(), if self.api_keys.public.is_some() { "configured" } else { "not configured" });
         } else {
-            println!("🔐 RPC_API_KEY unset: POST /v1/control/produce_block and GET /state/snapshot/export are fail-closed (401) until RPC_API_KEY is set");
+            println!("🔐 RPC API keys unset: POST /v1/control/produce_block and GET /state/snapshot/export are fail-closed (401) until an internal RPC_API_KEY is set");
         }
         println!("🔏 Signed-request auth ON for mutating module endpoints (x-nusa-* headers, window {}s)", self.auth_window_secs);
         // Phase 3 auth layer: hyper service in front of warp so the raw
@@ -6242,7 +6313,7 @@ impl RpcServer {
                                 return Ok::<_, std::convert::Infallible>(
                                     handle_ws_upgrade(
                                         req,
-                                        server.api_key.clone(),
+                                        server.api_keys.clone(),
                                         req_origin.as_deref(),
                                         &cors_origins,
                                         &ws_limiter,
@@ -6308,17 +6379,15 @@ impl RpcServer {
                                     .map(|v| ct_eq(v.as_str(), server.internal_secret.as_str()))
                                     .unwrap_or(false);
                             if method == "POST" && !internal_dispatch {
-                                if let Some(expected) = &server.api_key {
-                                    if !headers
-                                        .get("x-api-key")
-                                        .map(|v| ct_eq(v.as_str(), expected.as_str()))
-                                        .unwrap_or(false)
-                                    {
-                                        return Ok(json_err(
-                                            401,
-                                            "unauthorized: missing or wrong x-api-key".to_string(),
-                                        ));
-                                    }
+                                if server.api_keys.is_configured()
+                                    && !server.api_keys.accepts_general(
+                                        headers.get("x-api-key").map(|v| v.as_str()),
+                                    )
+                                {
+                                    return Ok(json_err(
+                                        401,
+                                        "unauthorized: missing or wrong x-api-key".to_string(),
+                                    ));
                                 }
                             }
                             // Phase 6 local-mutation guard: only actual state-mutating
@@ -6370,14 +6439,12 @@ impl RpcServer {
                                             // for finalization. The nonce is
                                             // NOT claimed here; execution
                                             // claims it on every node.
-                                            if let Some(expected) = &server.api_key {
-                                                if !headers
-                                                    .get("x-api-key")
-                                                    .map(|v| ct_eq(v.as_str(), expected.as_str()))
-                                                    .unwrap_or(false)
-                                                {
-                                                    return Ok(json_err(401, "unauthorized: missing or wrong x-api-key".to_string()));
-                                                }
+                                            if server.api_keys.is_configured()
+                                                && !server.api_keys.accepts_general(
+                                                    headers.get("x-api-key").map(|v| v.as_str()),
+                                                )
+                                            {
+                                                return Ok(json_err(401, "unauthorized: missing or wrong x-api-key".to_string()));
                                             }
                                             let body = match String::from_utf8(body_bytes.to_vec()) {
                                                 Ok(b) => b,
@@ -7071,7 +7138,7 @@ impl Drop for EventPollGuard {
 #[allow(clippy::too_many_arguments)]
 async fn handle_ws_upgrade(
     mut req: warp::http::Request<hyper::body::Incoming>,
-    api_key: Option<String>,
+    api_keys: RpcApiKeys,
     req_origin: Option<&str>,
     cors_origins: &[String],
     limiter: &Arc<crate::rpc::websocket::WsConnectionLimiter>,
@@ -7111,11 +7178,20 @@ async fn handle_ws_upgrade(
         Err((status, msg)) => return json_err(status, &msg),
     };
     let query = req.uri().query().unwrap_or("").to_string();
-    if !ws::ws_authorized(
-        api_key.as_deref(),
-        headers.get("x-api-key").map(|s| s.as_str()),
-        &query,
-    ) {
+    let ws_key_ok = !api_keys.is_configured()
+        || api_keys
+            .internal
+            .iter()
+            .map(|k| Some(k.as_str()))
+            .chain(api_keys.public.as_deref().into_iter().map(Some))
+            .any(|expected| {
+                ws::ws_authorized(
+                    expected,
+                    headers.get("x-api-key").map(|s| s.as_str()),
+                    &query,
+                )
+            });
+    if !ws_key_ok {
         return json_err(
             401,
             "unauthorized: websocket requires RPC_API_KEY via x-api-key header or api_key query",
@@ -7210,10 +7286,12 @@ fn pq_schemes_body() -> serde_json::Value {
 /// set, for local-dev ergonomics), these endpoints reject everyone
 /// when no key is configured: producing blocks and exporting full
 /// state must never be unauthenticated by default.
-fn api_key_authorized(expected: Option<&str>, provided: Option<&str>) -> bool {
-    match (expected, provided) {
-        (Some(expected), Some(provided)) => ct_eq(provided, expected),
-        _ => false,
+fn api_key_authorized(expected: &[String], provided: Option<&str>) -> bool {
+    match provided {
+        Some(provided) => expected
+            .iter()
+            .any(|expected| ct_eq(provided, expected.as_str())),
+        None => false,
     }
 }
 
@@ -7221,10 +7299,10 @@ fn api_key_authorized(expected: Option<&str>, provided: Option<&str>) -> bool {
 /// satisfies [`api_key_authorized`]. Handlers check the bool first
 /// and return [`unauthorized_reply`] when it is false.
 fn require_api_key(
-    api_key: Option<String>,
+    internal_keys: Vec<String>,
 ) -> impl Filter<Extract = (bool,), Error = warp::Rejection> + Clone {
     warp::header::optional::<String>("x-api-key").map(move |provided: Option<String>| {
-        api_key_authorized(api_key.as_deref(), provided.as_deref())
+        api_key_authorized(&internal_keys, provided.as_deref())
     })
 }
 
@@ -8233,12 +8311,37 @@ mod wave1_surface_tests {
     /// the exact configured key passes.
     #[test]
     fn api_key_gate_is_fail_closed() {
-        assert!(!api_key_authorized(None, None));
-        assert!(!api_key_authorized(None, Some("anything")));
-        assert!(!api_key_authorized(Some("s3cret"), None));
-        assert!(!api_key_authorized(Some("s3cret"), Some("wrong")));
-        assert!(!api_key_authorized(Some("s3cret"), Some("s3cret2")));
-        assert!(api_key_authorized(Some("s3cret"), Some("s3cret")));
+        let keys = vec!["s3cret".to_string(), "explorer-key".to_string()];
+        assert!(!api_key_authorized(&[], None));
+        assert!(!api_key_authorized(&[], Some("anything")));
+        assert!(!api_key_authorized(&keys, None));
+        assert!(!api_key_authorized(&keys, Some("wrong")));
+        assert!(!api_key_authorized(&keys, Some("s3cret2")));
+        assert!(api_key_authorized(&keys, Some("s3cret")));
+        assert!(api_key_authorized(&keys, Some("explorer-key")));
+    }
+
+    /// Batch 85: per-service internal keys all pass the general
+    /// gate; the distinct public-proxy key passes general POSTs
+    /// but never the internal/operator scope, and a public key
+    /// duplicating an internal key is dropped.
+    #[test]
+    fn rpc_api_keys_scopes_are_separate() {
+        let keys = RpcApiKeys::from_parts(
+            Some("operator-key"),
+            Some("explorer-key, l3-key,,explorer-key"),
+            Some("public-key"),
+        );
+        assert_eq!(keys.internal.len(), 3);
+        assert!(keys.accepts_general(Some("explorer-key")));
+        assert!(keys.accepts_general(Some("l3-key")));
+        assert!(keys.accepts_general(Some("public-key")));
+        assert!(keys.accepts_internal(Some("operator-key")));
+        assert!(!keys.accepts_internal(Some("public-key")));
+        assert!(!keys.accepts_general(Some("wrong")));
+        let dup = RpcApiKeys::from_parts(Some("same"), None, Some("same"));
+        assert!(dup.public.is_none());
+        assert!(dup.accepts_internal(Some("same")));
     }
 
     /// Route-shape test of the gate filter exactly as wired into the
@@ -8247,7 +8350,7 @@ mod wave1_surface_tests {
     #[tokio::test]
     async fn api_key_filter_rejects_unauthenticated_accepts_authenticated() {
         fn gated(
-            api_key: Option<String>,
+            api_key: Vec<String>,
         ) -> impl Filter<Extract = impl Reply, Error = warp::Rejection> + Clone {
             warp::path!("v1" / "control" / "produce_block")
                 .and(warp::post())
@@ -8279,7 +8382,7 @@ mod wave1_surface_tests {
 
         // Key configured: missing/wrong header -> 401 on both routes,
         // correct header -> 200.
-        let routes = gated(Some("s3cret".to_string()));
+        let routes = gated(vec!["s3cret".to_string()]);
         for (method, path) in [
             ("POST", "/v1/control/produce_block"),
             ("GET", "/state/snapshot/export"),
@@ -8307,7 +8410,7 @@ mod wave1_surface_tests {
         }
 
         // No key configured: fail closed even with a header present.
-        let routes = gated(None);
+        let routes = gated(Vec::new());
         let resp = warp::test::request()
             .method("POST")
             .path("/v1/control/produce_block")
@@ -8674,7 +8777,7 @@ mod batch61_ws_http_tests {
     /// hyper stack + handle_ws_upgrade the real listener uses,
     /// on an ephemeral port. Returns the bound address.
     async fn spawn_ws_server(
-        api_key: Option<String>,
+        api_key: RpcApiKeys,
         tip: Option<ws::TipEvent>,
     ) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8818,7 +8921,7 @@ mod batch61_ws_http_tests {
     #[tokio::test]
     async fn batch61_ws_upgrade_over_real_hyper() {
         let addr = spawn_ws_server(
-            None,
+            RpcApiKeys::default(),
             Some(ws::TipEvent {
                 height: Some(42),
                 hash: Some("hash42".to_string()),
@@ -8876,7 +8979,7 @@ mod batch61_ws_http_tests {
 
     #[tokio::test]
     async fn batch61_ws_upgrade_auth_rejected_when_key_configured() {
-        let addr = spawn_ws_server(Some("s3cret".to_string()), None).await;
+        let addr = spawn_ws_server(RpcApiKeys::from_parts(Some("s3cret"), None, None), None).await;
 
         // No key -> 401, no upgrade.
         let mut s = raw_request(addr, &format!("{UPGRADE_REQ}\r\n")).await;

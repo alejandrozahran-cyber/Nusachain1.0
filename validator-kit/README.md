@@ -16,7 +16,7 @@ This profile intentionally excludes dev services (`faucet`, `l3-ai`, public Post
 ```bash
 cd validator-kit
 chmod +x init-validator.sh
-./init-validator.sh
+./init-validator.sh  # requires Rust/cargo from a full checkout; placeholder keys are never written
 ```
 
 This creates:
@@ -25,7 +25,7 @@ This creates:
 
 Edit `validator-kit/.env` to set:
 - `NUSA_UPGRADE_ADMIN_PUBKEY` (**required before first boot**): the canonical 64-hex Ed25519 admin public key from the Founder/network operator — the node refuses to start in production (mainnet default) without it; `--check-only` validates the format
-- `SEED_PEERS` (e.g. `seed1.nusa.network:30303,seed2.nusa.network:30303`)
+- `SEED_PEERS`: operator-supplied `host:30303` list. No public ZaraX seed is live yet; placeholder hosts are rejected by `--check-only`
 - `P2P_ADVERTISE_ADDR` (your public `IP:30303` or DNS name if behind NAT/LB)
 - Optional sentry settings (`SENTRY_MODE`, `PRIVATE_PEERS`, `PRIVATE_PEERS_ONLY`)
 
@@ -46,7 +46,7 @@ Instead of replaying from block 0, download a finalized state snapshot certified
 2. Export from a trusted archive/seed RPC and import locally:
    ```bash
    source .env
-   curl -fsS -H "x-api-key: $RPC_API_KEY" https://seed-rpc.nusa.network/state/snapshot/export > snapshot.json  # export is fail-closed: needs the seed operator's RPC_API_KEY
+   curl -fsS -H "x-api-key: $SEED_OPERATOR_RPC_API_KEY" "$SEED_RPC_URL/state/snapshot/export" > snapshot.json  # set SEED_RPC_URL to a trusted operator endpoint; export is fail-closed and needs that operator's internal RPC_API_KEY
    curl -fsS -X POST \
      -H "x-api-key: ${RPC_API_KEY}" \
      -H "Content-Type: application/json" \

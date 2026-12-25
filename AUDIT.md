@@ -1,4 +1,4 @@
-# ZaraX — internal audit (batches 83–84)
+# ZaraX — internal audit (batches 83–85)
 
 Date: 25 Dec 2026. Head before: `868b099` (batch 82).
 Scope: consensus/BFT, supply invariant on every mint path,
@@ -104,8 +104,9 @@ here certifies the chain for real value.
   left untouched: renaming seeded module state can change state
   hashes, so it needs a coordinated/Founder decision, unlike the
   cosmetic strings fixed above.
-- Capacity above 600 tx/block and sustained multi-block load
-  are unmeasured; do not quote TPS beyond batch-80 figures.
+- Capacity above 800 tx/block is unmeasured; batch 85 measured
+  sustained 800/block x 3 = 2,400/2,400 finalized (55.65 TPS).
+  Do not quote TPS beyond measured figures.
 
 ## Founder decisions still open
 
@@ -160,9 +161,16 @@ wrong chain/reward/CORS/faucet) and destructive
 `docs/API|PARALLEL_EXECUTION|TPS_OPTIMIZATION|WHITEPAPER`
 archived; token-standards EVM line; ZaraX branding leftovers.
 
-Still open (documented, not patched blind): Caddy denylist +
-server-side RPC_API_KEY injection (needs allowlist redesign +
-live proxy test before any public RPC); node container runs
-root; one RPC_API_KEY shared across compose services;
-validator-kit init placeholder PQ key + check-only gaps;
-gates 1–2 multi-machine, public testnet, external audit.
+Batch 85 closed the batch-84 proxy/container/key/validator-kit
+items: Caddy is now an explicit public allowlist with default
+deny and injects only the distinct public-scope
+RPC_PUBLIC_API_KEY (operator endpoints require an internal key
+at the node as well); node/validator containers run non-root
+(uid 10001); compose services each get a distinct internal RPC
+key; validator-kit writes no placeholder PQ/seed values and
+--check-only validates key material, .env match, permissions and
+seed hosts. GitHub About/topics/release metadata is prepared in
+.github/repository-metadata.md, not yet applied. Still open:
+live Caddy/Docker proxy smoke on a deployment host (no Caddy or
+Docker binary in the dev VM; allowlist is unit-tested), gates
+1–2 multi-machine, public testnet, external audit.

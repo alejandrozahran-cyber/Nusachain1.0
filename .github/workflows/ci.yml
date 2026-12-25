@@ -249,3 +249,7 @@ jobs:
         run: python3 -m unittest scripts.test_verify_compose_static -v
       - name: Existing compose sidecar wiring test
         run: python3 scripts/test_compose_sidecar.py
+      - name: Public Caddy RPC allowlist tests (batch 85)
+        run: python3 -m unittest scripts.test_caddy_allowlist -v
+      - name: Validator-kit check-only tests (batch 85)
+        run: python3 -m unittest scripts.test_validator_kit -v
