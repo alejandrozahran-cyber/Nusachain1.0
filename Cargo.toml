@@ -26,7 +26,8 @@ rand_core = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 pqcrypto-dilithium = "0.5"
 pqcrypto-traits = "0.3"
-wasmtime = "14.0"
+# Keep L1 and L2 on the same patched runtime; omit unused WASI/component/async features.
+wasmtime = { version = "=36.0.25", default-features = false, features = ["cranelift", "runtime", "std"] }
 mime_guess = "2.0"
 lru = "0.12"
 bincode = "1.3"

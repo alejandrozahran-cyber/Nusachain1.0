@@ -62,3 +62,21 @@ operator data. Verify ownership/host independence, controlled offline and
 partition scenarios, restart/fast-sync, a sustained mixed-workload soak,
 resource budgets, signed releases, and an external review separately. No
 live endpoints or independent hosts are claimed by the unit tests.
+
+## H-01 dependency remediation: Wasmtime runtime
+
+L1 and L2 pin Wasmtime 36.0.25 (the 36.x security release dated 17 December
+2026; see https://github.com/bytecodealliance/wasmtime/releases/tag/v36.0.25).
+The build enables only Cranelift, the core runtime and std, instead of the
+old default feature set. The fuel API is migrated to set/get fuel, with
+L2 consumption computed via checked subtraction. Host import signatures
+remain exact (not subtype matches). The consensus config hash binds the
+runtime version so old and new peers will not silently mix; coordinate any
+upgrade before starting the network. No reward, fee, allocation or chain-ID
+changes are made.
+
+Local `cargo check --workspace --locked`, `cargo fmt --all -- --check`,
+and `git diff --check` pass. Full execution/regression tests, PostgreSQL
+restart, Docker builds, and blocking dependency audits must still pass in
+CI before merge. The other cryptography and database dependency findings
+remain open; no advisory exceptions have been added.

@@ -897,6 +897,9 @@ impl ConsensusConfig {
         // is rejected at handshake instead of diverging
         // receipts/state on EVM transactions.
         material.push_str(&format!("evm_scheme={}\n", crate::core::state::EVM_SCHEME));
+        // VM validation and fuel behavior can differ between releases.
+        // Reject mixed runtime peers before executing replicated WASM.
+        material.push_str("wasm_runtime=wasmtime-36.0.25-cranelift-runtime-std-v1\n");
         // Batch 76: module-state storage format + delegation
         // scheme are consensus identity. A pre-76 peer (no
         // EIP-2930 access lists, no delegation reward split)

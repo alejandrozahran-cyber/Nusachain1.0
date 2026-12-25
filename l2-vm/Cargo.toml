@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-wasmtime = "14.0"
+# Keep L1 and L2 on the same patched runtime; omit unused WASI/component/async features.
+wasmtime = { version = "=36.0.25", default-features = false, features = ["cranelift", "runtime", "std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
 blake3 = "1"

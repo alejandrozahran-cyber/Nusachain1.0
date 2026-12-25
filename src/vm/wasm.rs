@@ -124,6 +124,12 @@ struct WasmStoreState {
 /// working copy and are committed by the caller only after the
 /// whole execution succeeds. Any other import is rejected before
 /// instantiation.
+// Wasmtime 36 uses explicit equality for engine-owned value types.
+// Host ABI signatures must match exactly, not via subtype matching.
+fn exact_val_types(actual: impl ExactSizeIterator<Item = ValType>, expected: &[ValType]) -> bool {
+    actual.len() == expected.len() && actual.zip(expected).all(|(a, b)| ValType::eq(&a, b))
+}
+
 fn contract_import_signature(name: &str) -> Option<(Vec<ValType>, Vec<ValType>)> {
     match name {
         "input_len" | "caller_len" => Some((vec![], vec![ValType::I32])),
@@ -188,8 +194,8 @@ pub fn validate_contract_imports(module: &Module) -> Result<(), String> {
             .ok_or_else(|| format!("unsupported contract host import nusa.{}", import.name()))?;
         match import.ty() {
             ExternType::Func(ft)
-                if ft.params().collect::<Vec<_>>() == params
-                    && ft.results().collect::<Vec<_>>() == results => {}
+                if exact_val_types(ft.params(), &params)
+                    && exact_val_types(ft.results(), &results) => {}
             _ => {
                 return Err(format!(
                     "contract host import nusa.{} has the wrong signature",
@@ -719,7 +725,7 @@ impl WasmVM {
         );
         store.limiter(|state| &mut state.limits);
         store
-            .add_fuel(fuel_limit)
+            .set_fuel(fuel_limit)
             .map_err(|err| format!("wasm fuel setup error: {err}"))?;
         let mut linker = Linker::new(engine);
         let define = |err: wasmtime::Error| format!("wasm host import definition error: {err}");
@@ -1130,8 +1136,8 @@ fn load_flash_loan_module(engine: &Engine, code: &[u8]) -> Result<Module, String
             .ok_or_else(|| format!("unsupported flash-loan host import nusa.{}", import.name()))?;
         match import.ty() {
             ExternType::Func(ft)
-                if ft.params().collect::<Vec<_>>() == params
-                    && ft.results().collect::<Vec<_>>() == results => {}
+                if exact_val_types(ft.params(), &params)
+                    && exact_val_types(ft.results(), &results) => {}
             _ => {
                 return Err(format!(
                     "flash-loan host import nusa.{} has the wrong signature",
@@ -1144,8 +1150,7 @@ fn load_flash_loan_module(engine: &Engine, code: &[u8]) -> Result<Module, String
 
     match module.get_export(FLASH_LOAN_WASM_ENTRYPOINT) {
         Some(ExternType::Func(ft))
-            if ft.params().len() == 0 && ft.results().collect::<Vec<_>>() == vec![ValType::I32] => {
-        }
+            if ft.params().len() == 0 && exact_val_types(ft.results(), &[ValType::I32]) => {}
         Some(_) => {
             return Err(format!(
                 "flash-loan entrypoint {} must be () -> i32",
@@ -1199,7 +1204,7 @@ pub fn execute_flash_loan_callback(
     let mut store = Store::new(&engine, FlashStoreState { limits, host });
     store.limiter(|state| &mut state.limits);
     store
-        .add_fuel(if fuel_limit == 0 {
+        .set_fuel(if fuel_limit == 0 {
             DEFAULT_WASM_FUEL
         } else {
             fuel_limit
