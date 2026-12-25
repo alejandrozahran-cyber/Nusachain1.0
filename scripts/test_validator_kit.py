@@ -63,6 +63,35 @@ def check(kit):
 
 
 class ValidatorKitTest(unittest.TestCase):
+    def test_production_requires_four_distinct_genesis_validators(self):
+        for network, validators in (
+            ("mainnet", ""),
+            ("testnet", "nusa1" + "a" * 38),
+            ("testnet", ",".join(["nusa1" + "a" * 38] * 4)),
+            ("testnet", "nusa1invalid"),
+        ):
+            with self.subTest(network=network, validators=validators):
+                with tempfile.TemporaryDirectory() as td:
+                    kit = fixture(pathlib.Path(td))
+                    env = kit / ".env"
+                    env.write_text(
+                        env.read_text().replace("NUSA_NETWORK=dev", f"NUSA_NETWORK={network}")
+                        .replace("VALIDATORS=\n", f"VALIDATORS={validators}\n")
+                    )
+                    result = check(kit)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("VALIDATORS", result.stdout + result.stderr)
+
+    def test_production_marker_requires_genesis_even_in_dev(self):
+        with tempfile.TemporaryDirectory() as td:
+            kit = fixture(pathlib.Path(td))
+            env = kit / ".env"
+            with env.open("a") as f:
+                f.write("NUSA_PRODUCTION=true\n")
+            result = check(kit)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("VALIDATORS", result.stdout + result.stderr)
+
     def test_valid_fixture_passes(self):
         with tempfile.TemporaryDirectory() as td:
             result = check(fixture(pathlib.Path(td)))

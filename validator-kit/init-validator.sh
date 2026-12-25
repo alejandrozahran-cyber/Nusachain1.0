@@ -147,7 +147,7 @@ NUSA_SNAPSHOT_MAC_KEY=${snapshot_mac_key}
 NODE_ID=${addr}
 VALIDATOR_PRIVKEY=${ed_priv}
 VALIDATOR_PQ_PUBKEY=${pq_pub}
-# Populate with genesis/bootstrap validators if bootstrapping alongside genesis:
+# Mainnet/testnet: at least four distinct canonical genesis validator addresses:
 VALIDATORS=
 
 # Network peers: set SEED_PEERS to bootstrap via P2P Peer Exchange (PEX)
@@ -205,14 +205,38 @@ validate_env_and_keys() {
   [[ "${chain_id}" == "1313376900" ]] || fail "NUSA_CHAIN_ID must be 1313376900 for mainnet (got '${chain_id}')"
   [[ ${#pg_pass} -ge 16 ]] || fail "POSTGRES_PASSWORD must be at least 16 characters"
   [[ ${#rpc_key} -ge 24 ]] || fail "RPC_API_KEY must be at least 24 characters"
-  if [[ -z "${network}" || "${network}" == "mainnet" || -n "${validators}" ]]; then
+  local production_flag production=false
+  production_flag="$(get_env_val NUSA_PRODUCTION || true)"
+  network="$(printf '%s' "${network}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+  production_flag="$(printf '%s' "${production_flag}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+  if [[ -z "${network}" || "${network}" == "mainnet" || "${network}" == "testnet" ||
+        "${production_flag}" == "true" || "${production_flag}" == "1" ]]; then
+    production=true
+  fi
+  if [[ "${production}" == "true" || -n "${validators}" ]]; then
     [[ "${upgrade_pubkey}" =~ ^(0x)?[0-9a-fA-F]{64}$ ]] || fail "NUSA_UPGRADE_ADMIN_PUBKEY must be the 64-hex Ed25519 admin public key (node refuses to start in production without it); get the canonical value from the Founder/network operator"
   fi
   [[ "${node_id}" =~ ^nusa1[0-9a-z]{20,}$ ]] || fail "NODE_ID must be a valid nusa1... address (got '${node_id}')"
   [[ "${privkey}" =~ ^(0x)?[0-9a-fA-F]{64}$ ]] || fail "VALIDATOR_PRIVKEY must be a 32-byte (64 hex chars) Ed25519 secret"
 
-  if [[ -z "${validators}" ]]; then
-    warn "VALIDATORS is empty — P2P BFT consensus and +2/3 Fast State-Sync certification are disabled until VALIDATORS is set."
+  if [[ "${production}" == "true" ]]; then
+    local -a genesis_addrs=()
+    local -A seen_addrs=()
+    local validator_addr count=0
+    IFS=',' read -r -a genesis_addrs <<< "${validators}"
+    for validator_addr in "${genesis_addrs[@]}"; do
+      validator_addr="$(printf '%s' "${validator_addr}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      [[ -n "${validator_addr}" ]] || continue
+      [[ "${validator_addr}" =~ ^nusa1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{38}$ ]] || fail "VALIDATORS must contain canonical nusa1 addresses"
+      [[ -z "${seen_addrs[${validator_addr}]:-}" ]] || fail "VALIDATORS contains a duplicate address"
+      seen_addrs["${validator_addr}"]=1
+      count=$((count + 1))
+    done
+    [[ "${count}" -ge 4 ]] || fail "VALIDATORS must contain at least four distinct genesis validator addresses for production"
+    # This shell preflight checks syntax and uniqueness only. Rust startup
+    # validates the Bech32 checksum, canonical encoding and configured cap.
+  elif [[ -z "${validators}" ]]; then
+    warn "VALIDATORS is empty — local development only; BFT and quorum state-sync are disabled."
   fi
 
   if [[ "${req_pq}" == "true" ]]; then

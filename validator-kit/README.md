@@ -25,6 +25,7 @@ This creates:
 
 Edit `validator-kit/.env` to set:
 - `NUSA_UPGRADE_ADMIN_PUBKEY` (**required before first boot**): the canonical 64-hex Ed25519 admin public key from the Founder/network operator — the node refuses to start in production (mainnet default) without it; `--check-only` validates the format
+- `VALIDATORS` (**required before production boot**): the identical ordered list of at least four distinct canonical genesis validator addresses from independent operators. The shell preflight checks shape and uniqueness; the node also checks the checksum and configured validator limit. Do not use dummy addresses.
 - `SEED_PEERS`: operator-supplied `host:30303` list. No public ZaraX seed is live yet; placeholder hosts are rejected by `--check-only`
 - `P2P_ADVERTISE_ADDR` (your public `IP:30303` or DNS name if behind NAT/LB)
 - Optional sentry settings (`SENTRY_MODE`, `PRIVATE_PEERS`, `PRIVATE_PEERS_ONLY`)

@@ -27,6 +27,14 @@ async fn async_main() {
     // ✅ LOAD .env PERTAMA
     dotenv().ok();
 
+    // Production cannot fall back to the local single-node producer.
+    // Check before opening state or applying any genesis allocations.
+    let consensus_config = ConsensusConfig::from_env();
+    if let Err(e) = consensus_config.validate_production_boot(core::auth::production_env()) {
+        eprintln!("❌ Consensus config refused: {e}");
+        std::process::exit(1);
+    }
+
     // Batch 66: genesis allocation locked (19M = dev 2M +
     // Founder 1M + public emission 14M). In production the
     // vesting multisig must be fully configured before boot
@@ -216,9 +224,8 @@ async fn async_main() {
 
     // Batch 71: no mining mode. BFT consensus (when
     // configured) is the block producer; otherwise the
-    // single-node validator producer runs. MINING_MODE was
-    // already refused at startup above.
-    let consensus_config = ConsensusConfig::from_env();
+    // local development-only producer runs. Production BFT and
+    // MINING_MODE were checked before opening state.
     let consensus_mode = consensus_config.enabled();
     if consensus_mode {
         println!(
@@ -238,7 +245,7 @@ async fn async_main() {
         );
     } else {
         println!();
-        println!("🏭 Validator mode (single-node; BFT consensus when VALIDATORS configured)");
+        println!("🏭 Local development mode (single-node; not for public networks)");
         println!("   PoW mining disabled (batch 71): MINING_MODE is refused at startup");
     }
     let producer = Arc::new(BlockProducer::new(
@@ -249,7 +256,7 @@ async fn async_main() {
         !consensus_mode,
     ));
 
-    println!("⚡ Block producer starting (0.5s block time)...");
+    println!("⚡ Block producer service starting...");
 
     let producer_clone = producer.clone();
     tokio::spawn(async move {

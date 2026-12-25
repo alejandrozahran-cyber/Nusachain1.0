@@ -418,5 +418,45 @@ class L3SecurityTests(unittest.TestCase):
         self.assertTrue(dog._is_challenged(("opt1", 1)))
 
 
+class L3HttpCompatibilityTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the deployed ASGI app, not just the middleware in isolation."""
+
+    async def test_auditor_http_auth_and_health(self):
+        import httpx
+
+        self.assertIsNotNone(auditor.app)
+        # ASGITransport deliberately does not run lifespan/watchdog threads.
+        with mock.patch.dict(os.environ, {"L3_API_KEY": "test-only-key"}):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=auditor.app),
+                base_url="http://testserver",
+            ) as client:
+                health = await client.get("/health")
+                self.assertEqual(health.status_code, 200)
+                self.assertEqual(health.json()["status"], "healthy")
+                self.assertEqual(
+                    (await client.get("/rollups/status")).status_code, 401
+                )
+                self.assertEqual(
+                    (await client.get(
+                        "/rollups/status", headers={"X-API-Key": "incorrect"}
+                    )).status_code,
+                    401,
+                )
+                self.assertEqual(
+                    (await client.get(
+                        "/rollups/status", headers={"Authorization": "Bearer test-only-key"}
+                    )).status_code,
+                    200,
+                )
+                # An authenticated malformed request must be rejected by schema validation.
+                self.assertEqual(
+                    (await client.post(
+                        "/audit", json={"extra_field": "bad"}, headers={"X-API-Key": "test-only-key"}
+                    )).status_code,
+                    422,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

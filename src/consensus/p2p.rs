@@ -437,7 +437,50 @@ pub struct ConsensusConfig {
     pub max_peers_per_ip: usize,
 }
 
+/// Production BFT requires at least four distinct canonical genesis validators.
+pub const MIN_PRODUCTION_GENESIS_VALIDATORS: usize = 4;
+
+fn validate_production_genesis_validators(
+    validators: &[String],
+    max_active_validators: usize,
+    production: bool,
+) -> Result<(), String> {
+    if !production {
+        return Ok(());
+    }
+    if validators.len() < MIN_PRODUCTION_GENESIS_VALIDATORS {
+        return Err(format!(
+            "production requires at least {MIN_PRODUCTION_GENESIS_VALIDATORS} genesis validators"
+        ));
+    }
+    if max_active_validators < validators.len() {
+        return Err("MAX_ACTIVE_VALIDATORS must cover the complete genesis validator set".into());
+    }
+    let mut seen = HashSet::new();
+    for address in validators {
+        let raw = NusaTxV1::address_to_bytes(address)
+            .map_err(|_| "VALIDATORS contains an invalid account address".to_string())?;
+        if NusaTxV1::address_from_account_bytes(&raw).as_str() != address.as_str() {
+            return Err("VALIDATORS must use canonical nusa1 addresses".into());
+        }
+        if !seen.insert(raw) {
+            return Err("VALIDATORS contains a duplicate account address".into());
+        }
+    }
+    Ok(())
+}
+
 impl ConsensusConfig {
+    /// Fail before opening or mutating persistent state. Observers can boot
+    /// with the same validator set without possessing a validator private key.
+    pub fn validate_production_boot(&self, production: bool) -> Result<(), String> {
+        validate_production_genesis_validators(
+            &self.validators,
+            self.max_active_validators,
+            production,
+        )
+    }
+
     fn parse_socket_addrs(env_name: &str) -> Vec<SocketAddr> {
         std::env::var(env_name)
             .unwrap_or_default()
@@ -4431,6 +4474,26 @@ mod wave2_p0_regression_tests {
 
     fn val_addr(seed: u8) -> String {
         NusaTxV1::address_from_pubkey(&val_key(seed).verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn production_boot_rejects_unsafe_genesis_validator_config() {
+        let validators: Vec<String> = (1..=4).map(val_addr).collect();
+        assert!(validate_production_genesis_validators(&[], 50, false).is_ok());
+        assert!(validate_production_genesis_validators(&[], 50, true).is_err());
+        assert!(validate_production_genesis_validators(&validators[..1], 50, true).is_err());
+        assert!(validate_production_genesis_validators(&validators[..3], 50, true).is_err());
+        assert!(validate_production_genesis_validators(&validators, 3, true).is_err());
+        let mut duplicate = validators.clone();
+        duplicate[3] = duplicate[0].clone();
+        assert!(validate_production_genesis_validators(&duplicate, 50, true).is_err());
+        let mut invalid = validators.clone();
+        invalid[3] = "nusa1invalid".into();
+        assert!(validate_production_genesis_validators(&invalid, 50, true).is_err());
+        let mut noncanonical = validators.clone();
+        noncanonical[3] = noncanonical[3].to_uppercase();
+        assert!(validate_production_genesis_validators(&noncanonical, 50, true).is_err());
+        assert!(validate_production_genesis_validators(&validators, 4, true).is_ok());
     }
 
     fn mk_node(
