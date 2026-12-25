@@ -184,9 +184,9 @@ pub fn collateral_escrow_account(asset: &str) -> String {
 /// lossless for full u128) or, for robustness, as a JSON number.
 fn parse_u128_value(v: &serde_json::Value) -> Result<u128, String> {
     match v {
-        serde_json::Value::String(s) => {
-            s.parse::<u128>().map_err(|_| format!("invalid u128 in snapshot: {}", s))
-        }
+        serde_json::Value::String(s) => s
+            .parse::<u128>()
+            .map_err(|_| format!("invalid u128 in snapshot: {}", s)),
         serde_json::Value::Number(n) => n
             .as_u64()
             .map(|x| x as u128)
@@ -204,7 +204,9 @@ fn amount_map_json(map: &HashMap<String, u128>) -> serde_json::Value {
 }
 
 fn parse_amount_map(v: &serde_json::Value) -> Result<HashMap<String, u128>, String> {
-    let obj = v.as_object().ok_or("snapshot amount map must be an object")?;
+    let obj = v
+        .as_object()
+        .ok_or("snapshot amount map must be an object")?;
     let mut out = HashMap::new();
     for (k, val) in obj {
         out.insert(k.clone(), parse_u128_value(val)?);
@@ -217,12 +219,12 @@ fn parse_amount_map(v: &serde_json::Value) -> Result<HashMap<String, u128>, Stri
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LendingPool {
     pub asset: String,
-    pub total_supplied: String,      // u128 as string
-    pub total_borrowed: String,      // u128 as string
+    pub total_supplied: String, // u128 as string
+    pub total_borrowed: String, // u128 as string
     pub supply_apy: f64,
     pub borrow_apy: f64,
     pub utilization_rate: f64,
-    pub collateral_factor: f64,      // 0.75 = 75% LTV
+    pub collateral_factor: f64, // 0.75 = 75% LTV
     pub available_liquidity: String,
     pub last_accrual_block: u64,
     pub supply_index: String,
@@ -234,9 +236,9 @@ pub struct LendingPool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserPosition {
     pub user: String,
-    pub supplied: HashMap<String, String>,    // asset -> amount
-    pub borrowed: HashMap<String, String>,    // asset -> amount
-    pub collateral: HashMap<String, String>,  // asset -> amount
+    pub supplied: HashMap<String, String>,   // asset -> amount
+    pub borrowed: HashMap<String, String>,   // asset -> amount
+    pub collateral: HashMap<String, String>, // asset -> amount
     pub health_factor: f64,
     pub borrow_power: String,
     pub total_supplied_value: String,
@@ -258,14 +260,14 @@ pub struct CreatePoolRequest {
 pub struct SupplyRequest {
     pub user: String,
     pub asset: String,
-    pub amount: String,  // u128 as string
+    pub amount: String, // u128 as string
 }
 
 #[derive(Debug, Deserialize)]
 pub struct WithdrawRequest {
     pub user: String,
     pub asset: String,
-    pub amount: String,  // u128 as string
+    pub amount: String, // u128 as string
 }
 
 #[derive(Debug, Deserialize)]
@@ -391,7 +393,7 @@ pub struct PositionResponse {
     pub collateral: HashMap<String, String>,
     pub health_factor: f64,
     pub borrow_power: String,
-    pub liquidation_risk: String,  // "safe", "warning", "critical"
+    pub liquidation_risk: String, // "safe", "warning", "critical"
     pub accrued_supply_interest: HashMap<String, String>,
     pub accrued_borrow_interest: HashMap<String, String>,
     pub last_accrual_block: u64,
@@ -494,10 +496,12 @@ impl FlashLoanContext {
         self.lending
             .move_leg(&self.asset, &self.user, to, amount)
             .await?;
-        self.journal
-            .lock()
-            .await
-            .push((self.asset.clone(), self.user.clone(), to.to_string(), amount));
+        self.journal.lock().await.push((
+            self.asset.clone(),
+            self.user.clone(),
+            to.to_string(),
+            amount,
+        ));
         Ok(())
     }
 }
@@ -525,9 +529,9 @@ impl Drop for FlashLoanGuard {
 
 #[derive(Debug, Clone, Copy)]
 struct LendingParams {
-    liquidation_threshold: f64,  // 1.2 = 120%
-    liquidation_bonus: f64,      // 0.05 = 5%
-    flash_loan_fee: f64,         // 0.0009 = 0.09%
+    liquidation_threshold: f64, // 1.2 = 120%
+    liquidation_bonus: f64,     // 0.05 = 5%
+    flash_loan_fee: f64,        // 0.0009 = 0.09%
     /// Batch 25 emergency pause (risk-increasing ops only).
     paused: bool,
 }
@@ -565,11 +569,7 @@ impl LendingProtocol {
         )
     }
 
-    pub fn with_deps(
-        state: Arc<WorldState>,
-        tokens: TokenRegistry,
-        oracle: OracleService,
-    ) -> Self {
+    pub fn with_deps(state: Arc<WorldState>, tokens: TokenRegistry, oracle: OracleService) -> Self {
         Self {
             state,
             tokens,
@@ -638,7 +638,12 @@ impl LendingProtocol {
     /// Remove a borrower's flash-loan callback (either kind), if any.
     pub async fn unregister_flash_loan_callback(&self, user: &str) -> bool {
         let in_process = self.flash_callbacks.write().await.remove(user).is_some();
-        let wasm = self.flash_wasm_callbacks.write().await.remove(user).is_some();
+        let wasm = self
+            .flash_wasm_callbacks
+            .write()
+            .await
+            .remove(user)
+            .is_some();
         in_process || wasm
     }
 
@@ -689,20 +694,13 @@ impl LendingProtocol {
             fee_amount: fee,
             repay_amount: total_repayment,
             callback_data: callback_data.unwrap_or_default().into_bytes(),
-            balance_fn: Box::new(move || {
-                balance_snapshot
-                    .lock()
-                    .map(|state| state.0)
-                    .unwrap_or(0)
-            }),
+            balance_fn: Box::new(move || balance_snapshot.lock().map(|state| state.0).unwrap_or(0)),
             transfer_fn: Box::new(move |recipient: &str, leg_amount: u128| {
                 if leg_amount == 0 {
                     return Err("Amount must be greater than zero".to_string());
                 }
                 if recipient.is_empty() || recipient == transfer_user {
-                    return Err(
-                        "Invalid flash-loan callback transfer recipient".to_string()
-                    );
+                    return Err("Invalid flash-loan callback transfer recipient".to_string());
                 }
                 if recipient == escrow {
                     return Err(
@@ -712,8 +710,7 @@ impl LendingProtocol {
                 }
                 if recipient.starts_with("system:") {
                     return Err(
-                        "flash-loan callback cannot transfer to a system account"
-                            .to_string(),
+                        "flash-loan callback cannot transfer to a system account".to_string()
                     );
                 }
                 let mut state = transfer_snapshot
@@ -755,12 +752,10 @@ impl LendingProtocol {
                         leg_amount, recipient, e
                     )
                 })?;
-            journal.lock().await.push((
-                asset.to_string(),
-                user.to_string(),
-                recipient,
-                leg_amount,
-            ));
+            journal
+                .lock()
+                .await
+                .push((asset.to_string(), user.to_string(), recipient, leg_amount));
         }
         Ok(())
     }
@@ -1023,7 +1018,9 @@ impl LendingProtocol {
         ),
         String,
     > {
-        let obj = v.as_object().ok_or("lending snapshot must be a JSON object")?;
+        let obj = v
+            .as_object()
+            .ok_or("lending snapshot must be a JSON object")?;
         if obj.get("v").and_then(|x| x.as_u64()) != Some(1) {
             return Err("unsupported lending snapshot version".to_string());
         }
@@ -1061,9 +1058,9 @@ impl LendingProtocol {
                 ));
             }
             let last_accrual_block = match p.get("last_accrual_block") {
-                Some(val) => val
-                    .as_u64()
-                    .ok_or_else(|| format!("lending snapshot pool {} invalid last_accrual_block", asset))?,
+                Some(val) => val.as_u64().ok_or_else(|| {
+                    format!("lending snapshot pool {} invalid last_accrual_block", asset)
+                })?,
                 None => 0,
             };
             let total_supplied = get_u128("total_supplied")?;
@@ -1205,9 +1202,12 @@ impl LendingProtocol {
                 }
             };
             let last_accrual_block = match p.get("last_accrual_block") {
-                Some(val) => val
-                    .as_u64()
-                    .ok_or_else(|| format!("lending snapshot position {} invalid last_accrual_block", user))?,
+                Some(val) => val.as_u64().ok_or_else(|| {
+                    format!(
+                        "lending snapshot position {} invalid last_accrual_block",
+                        user
+                    )
+                })?,
                 None => 0,
             };
             positions.insert(
@@ -1351,7 +1351,6 @@ impl LendingProtocol {
             paused,
         ))
     }
-    
 
     /// Move one asset leg: native via WorldState, non-native via
     /// TokenRegistry. Zero is a no-op.
@@ -1378,8 +1377,7 @@ impl LendingProtocol {
 
     /// Oracle symbol for a lending asset name (`0xTOKEN_DEMO` -> `DEMO`).
     fn price_key(asset: &str) -> String {
-        crate::rpc::oracle::normalize_asset(asset)
-            .unwrap_or_else(|_| asset.trim().to_uppercase())
+        crate::rpc::oracle::normalize_asset(asset).unwrap_or_else(|_| asset.trim().to_uppercase())
     }
 
     /// Fetch fresh oracle prices for every asset in `assets`
@@ -1487,7 +1485,9 @@ impl LendingProtocol {
         decimals: &HashMap<String, u8>,
     ) -> u128 {
         let key = Self::price_key(asset);
-        let Some(price) = prices.get(&key) else { return 0 };
+        let Some(price) = prices.get(&key) else {
+            return 0;
+        };
         if !price.is_finite() || *price <= 0.0 {
             return 0;
         }
@@ -1507,7 +1507,9 @@ impl LendingProtocol {
         decimals: &HashMap<String, u8>,
     ) -> u128 {
         let key = Self::price_key(asset);
-        let Some(price) = prices.get(&key) else { return 0 };
+        let Some(price) = prices.get(&key) else {
+            return 0;
+        };
         if !price.is_finite() || *price <= 0.0 || usd_e9 == 0 {
             return 0;
         }
@@ -1566,10 +1568,12 @@ impl LendingProtocol {
             pool.supply_apy = 0.0;
             return;
         }
-        pool.utilization_rate = (pool.total_borrowed as f64 / pool.total_supplied as f64).clamp(0.0, 1.0);
+        pool.utilization_rate =
+            (pool.total_borrowed as f64 / pool.total_supplied as f64).clamp(0.0, 1.0);
         pool.borrow_apy = 2.0 + (pool.utilization_rate * 20.0);
         let reserve_keep = (10_000 - RESERVE_FACTOR_BPS) as f64 / 10_000.0;
-        pool.supply_apy = (pool.borrow_apy * pool.utilization_rate * reserve_keep).min(pool.borrow_apy);
+        pool.supply_apy =
+            (pool.borrow_apy * pool.utilization_rate * reserve_keep).min(pool.borrow_apy);
     }
 
     /// Accrue pool borrow & supply interest indices over
@@ -1600,7 +1604,8 @@ impl LendingProtocol {
         let delta_secs = (now_secs - pool.last_accrual_time) as u128;
         let mut borrow_interest = 0u128;
         if pool.total_borrowed > 0 && pool.borrow_apy > 0.0 {
-            let borrow_rate_annual = ((pool.borrow_apy / 100.0) * INDEX_SCALE as f64).round() as u128;
+            let borrow_rate_annual =
+                ((pool.borrow_apy / 100.0) * INDEX_SCALE as f64).round() as u128;
             let borrow_factor = mul_div_u128(borrow_rate_annual, delta_secs, SECONDS_PER_YEAR)?;
             borrow_interest = mul_div_u128(pool.total_borrowed, borrow_factor, INDEX_SCALE)?;
             let borrow_idx_delta = mul_div_u128(pool.borrow_index, borrow_factor, INDEX_SCALE)?;
@@ -1609,7 +1614,8 @@ impl LendingProtocol {
                 .checked_add(borrow_idx_delta)
                 .ok_or("Overflow updating borrow index")?;
             if pool.total_borrow_shares > 0 {
-                pool.total_borrowed = mul_div_u128(pool.total_borrow_shares, pool.borrow_index, INDEX_SCALE)?;
+                pool.total_borrowed =
+                    mul_div_u128(pool.total_borrow_shares, pool.borrow_index, INDEX_SCALE)?;
             } else {
                 pool.total_borrowed = pool
                     .total_borrowed
@@ -1618,15 +1624,18 @@ impl LendingProtocol {
             }
         }
         if pool.total_supplied > 0 && borrow_interest > 0 {
-            let supply_interest = mul_div_u128(borrow_interest, 10_000 - RESERVE_FACTOR_BPS, 10_000)?;
+            let supply_interest =
+                mul_div_u128(borrow_interest, 10_000 - RESERVE_FACTOR_BPS, 10_000)?;
             if supply_interest > 0 {
-                let supply_idx_delta = mul_div_u128(pool.supply_index, supply_interest, pool.total_supplied)?;
+                let supply_idx_delta =
+                    mul_div_u128(pool.supply_index, supply_interest, pool.total_supplied)?;
                 pool.supply_index = pool
                     .supply_index
                     .checked_add(supply_idx_delta)
                     .ok_or("Overflow updating supply index")?;
                 if pool.total_supply_shares > 0 {
-                    pool.total_supplied = mul_div_u128(pool.total_supply_shares, pool.supply_index, INDEX_SCALE)?;
+                    pool.total_supplied =
+                        mul_div_u128(pool.total_supply_shares, pool.supply_index, INDEX_SCALE)?;
                 } else {
                     pool.total_supplied = pool
                         .total_supplied
@@ -1778,7 +1787,7 @@ impl LendingProtocol {
     }
 
     // ===== Pool Management =====
-    
+
     pub async fn create_pool(&self, req: CreatePoolRequest) -> Result<LendingPool, String> {
         self.ensure_no_flash_loan_active("create_pool")?;
         self.ensure_not_paused("create_pool").await?;
@@ -1797,12 +1806,12 @@ impl LendingProtocol {
         let current_block = self.current_block().await?;
         let now_secs = self.current_accrual_time().await?;
         let mut pools = self.pools.write().await;
-        
+
         // Validation
         if pools.contains_key(&asset) {
             return Err("Pool already exists".to_string());
         }
-        
+
         let pool = PoolData {
             asset: asset.clone(),
             total_supplied: 0,
@@ -1819,12 +1828,12 @@ impl LendingProtocol {
             borrow_index: INDEX_SCALE,
             bad_debt: 0,
         };
-        
+
         pools.insert(asset, pool.clone());
-        
+
         Ok(self.pool_to_response(&pool))
     }
-    
+
     pub async fn get_pool(&self, asset: &str) -> Result<LendingPool, String> {
         let asset = canonical_asset(asset)?;
         let current_block = self.current_block().await?;
@@ -1837,28 +1846,29 @@ impl LendingProtocol {
         Self::accrue_pool_at(&mut pool, current_block, now_secs)?;
         Ok(self.pool_to_response(&pool))
     }
-    
+
     pub async fn list_pools(&self) -> Result<PoolListResponse, String> {
         let current_block = self.current_block().await?;
         let now_secs = self.current_accrual_time().await?;
         let pools = self.pools.read().await;
-        
-        let pool_list: Vec<LendingPool> = pools.values()
+
+        let pool_list: Vec<LendingPool> = pools
+            .values()
             .map(|p| {
                 let mut cloned = p.clone();
                 let _ = Self::accrue_pool_at(&mut cloned, current_block, now_secs);
                 self.pool_to_response(&cloned)
             })
             .collect();
-        
+
         Ok(PoolListResponse {
             count: pool_list.len(),
             pools: pool_list,
         })
     }
-    
+
     // ===== Supply & Borrow =====
-    
+
     /// Supply asset to a pool: accrues interest up to the current block,
     /// then debits the user into the pool escrow holder before any ledger
     /// mutation; insufficient balance (or unknown token) fails with
@@ -1867,7 +1877,9 @@ impl LendingProtocol {
         self.ensure_no_flash_loan_active("supply")?;
         self.ensure_not_paused("supply").await?;
         let asset = canonical_asset(&req.asset)?;
-        let amount = req.amount.parse::<u128>()
+        let amount = req
+            .amount
+            .parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
 
         if amount == 0 {
@@ -1933,10 +1945,13 @@ impl LendingProtocol {
             .total_supply_shares
             .checked_add(minted_shares)
             .ok_or("Overflow in supply shares")?;
-        let new_pool_supplied = pool.total_supplied.checked_add(amount)
+        let new_pool_supplied = pool
+            .total_supplied
+            .checked_add(amount)
             .ok_or("Overflow in calculation")?;
         let current_supplied = pos.supplied.get(&asset).copied().unwrap_or(0);
-        let new_balance = current_supplied.checked_add(amount)
+        let new_balance = current_supplied
+            .checked_add(amount)
             .ok_or("Overflow in calculation")?;
         let current_shares = pos.supply_shares.get(&asset).copied().unwrap_or(0);
         let new_user_shares = current_shares
@@ -1978,7 +1993,9 @@ impl LendingProtocol {
     pub async fn withdraw(&self, req: WithdrawRequest) -> Result<WithdrawResponse, String> {
         self.ensure_no_flash_loan_active("withdraw")?;
         let asset = canonical_asset(&req.asset)?;
-        let amount = req.amount.parse::<u128>()
+        let amount = req
+            .amount
+            .parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
 
         if amount == 0 {
@@ -1997,8 +2014,13 @@ impl LendingProtocol {
             .get(&req.user)
             .ok_or_else(|| "User has no position".to_string())?;
 
-        let (mut accrued_pools, mut pos) =
-            Self::accrue_cloned_for_position(&pools, orig_pos, &[asset.as_str()], current_block, now_secs)?;
+        let (mut accrued_pools, mut pos) = Self::accrue_cloned_for_position(
+            &pools,
+            orig_pos,
+            &[asset.as_str()],
+            current_block,
+            now_secs,
+        )?;
 
         let user_supplied = pos.supplied.get(&asset).copied().unwrap_or(0);
         if user_supplied < amount {
@@ -2010,7 +2032,8 @@ impl LendingProtocol {
 
         let (available, supply_index) = {
             let pool = accrued_pools.get(&asset).unwrap();
-            let avail = pool.total_supplied
+            let avail = pool
+                .total_supplied
                 .checked_sub(pool.total_borrowed)
                 .ok_or("Pool accounting inconsistent: borrowed exceeds supplied")?;
             (avail, pool.supply_index)
@@ -2049,7 +2072,8 @@ impl LendingProtocol {
         *pools = accrued_pools;
 
         pos.supplied.insert(asset.clone(), remaining_balance);
-        pos.supply_shares.insert(asset.clone(), cur_shares.saturating_sub(burn_shares));
+        pos.supply_shares
+            .insert(asset.clone(), cur_shares.saturating_sub(burn_shares));
         positions.insert(req.user.clone(), pos);
 
         Ok(WithdrawResponse {
@@ -2070,7 +2094,9 @@ impl LendingProtocol {
         self.ensure_no_flash_loan_active("borrow")?;
         self.ensure_not_paused("borrow").await?;
         let asset_name = canonical_asset(&req.asset)?;
-        let amount = req.amount.parse::<u128>()
+        let amount = req
+            .amount
+            .parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
 
         if amount == 0 {
@@ -2090,13 +2116,20 @@ impl LendingProtocol {
             .get(&req.user)
             .ok_or_else(|| "User has no collateral deposited".to_string())?;
 
-        let (mut accrued_pools, mut pos) =
-            Self::accrue_cloned_for_position(&pools, orig_pos, &[asset_name.as_str()], current_block, now_secs)?;
+        let (mut accrued_pools, mut pos) = Self::accrue_cloned_for_position(
+            &pools,
+            orig_pos,
+            &[asset_name.as_str()],
+            current_block,
+            now_secs,
+        )?;
 
         // Check pool and liquidity after accrual
         let (borrow_apy, borrow_index) = {
             let pool = accrued_pools.get(&asset_name).unwrap();
-            let available = pool.total_supplied.checked_sub(pool.total_borrowed)
+            let available = pool
+                .total_supplied
+                .checked_sub(pool.total_borrowed)
                 .ok_or("Pool accounting inconsistent: borrowed exceeds supplied")?;
             if available < amount {
                 return Err("Insufficient liquidity in pool".to_string());
@@ -2117,7 +2150,8 @@ impl LendingProtocol {
         let decimals = self.decimals_for(&price_assets).await;
 
         // Check user position and calculate power (USD) with accrued debt.
-        let borrow_power = self.calculate_borrow_power_internal(&pos, &accrued_pools, &prices, &decimals);
+        let borrow_power =
+            self.calculate_borrow_power_internal(&pos, &accrued_pools, &prices, &decimals);
         let current_borrowed = self.calculate_total_borrowed_internal(&pos, &prices, &decimals);
 
         let new_borrowed_value =
@@ -2130,14 +2164,21 @@ impl LendingProtocol {
         }
 
         let current_asset_borrowed = pos.borrowed.get(&asset_name).copied().unwrap_or(0);
-        let total_borrowed = current_asset_borrowed.checked_add(amount)
+        let total_borrowed = current_asset_borrowed
+            .checked_add(amount)
             .ok_or("Overflow in calculation")?;
         let added_shares = mul_div_u128_ceil(amount, INDEX_SCALE, borrow_index)?;
 
         let mut projected_pos = pos.clone();
-        projected_pos.borrowed.insert(asset_name.clone(), total_borrowed);
-        let projected_hf =
-            self.calculate_health_factor_internal(&projected_pos, &accrued_pools, &prices, &decimals);
+        projected_pos
+            .borrowed
+            .insert(asset_name.clone(), total_borrowed);
+        let projected_hf = self.calculate_health_factor_internal(
+            &projected_pos,
+            &accrued_pools,
+            &prices,
+            &decimals,
+        );
         // Batch 25: decision on fixed-point bps, not f64.
         let projected_bps =
             self.health_bps_internal(&projected_pos, &accrued_pools, &prices, &decimals);
@@ -2150,9 +2191,14 @@ impl LendingProtocol {
         }
 
         // Pay out from pool escrow first; failure = no mutation.
-        self.move_leg(&asset_name, &pool_escrow_account(&asset_name), &req.user, amount)
-            .await
-            .map_err(|e| format!("Borrow payout failed (escrow insufficient?): {}", e))?;
+        self.move_leg(
+            &asset_name,
+            &pool_escrow_account(&asset_name),
+            &req.user,
+            amount,
+        )
+        .await
+        .map_err(|e| format!("Borrow payout failed (escrow insufficient?): {}", e))?;
 
         // Mutate ledger (cannot fail from here on).
         {
@@ -2165,7 +2211,8 @@ impl LendingProtocol {
 
         let cur_bshares = pos.borrow_shares.get(&asset_name).copied().unwrap_or(0);
         pos.borrowed.insert(asset_name.clone(), total_borrowed);
-        pos.borrow_shares.insert(asset_name.clone(), cur_bshares.saturating_add(added_shares));
+        pos.borrow_shares
+            .insert(asset_name.clone(), cur_bshares.saturating_add(added_shares));
         pos.borrow_index.insert(asset_name.clone(), borrow_index);
         pos.health_factor = projected_hf;
         let health_factor = pos.health_factor;
@@ -2184,11 +2231,16 @@ impl LendingProtocol {
     /// Deposit collateral: accrues any existing supply/borrow interest
     /// first, then debits the user into the collateral escrow holder before
     /// any ledger mutation; insufficient balance fails with position unchanged.
-    pub async fn deposit_collateral(&self, req: DepositCollateralRequest) -> Result<PositionResponse, String> {
+    pub async fn deposit_collateral(
+        &self,
+        req: DepositCollateralRequest,
+    ) -> Result<PositionResponse, String> {
         self.ensure_no_flash_loan_active("deposit_collateral")?;
         self.ensure_not_paused("deposit_collateral").await?;
         let asset = canonical_asset(&req.asset)?;
-        let amount = req.amount.parse::<u128>()
+        let amount = req
+            .amount
+            .parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
 
         if amount == 0 {
@@ -2226,12 +2278,18 @@ impl LendingProtocol {
             Self::accrue_cloned_for_position(&pools, &orig_pos, &[], current_block, now_secs)?;
 
         let current = pos.collateral.get(&asset).copied().unwrap_or(0);
-        let new_collateral = current.checked_add(amount)
+        let new_collateral = current
+            .checked_add(amount)
             .ok_or("Overflow in calculation")?;
 
-        self.move_leg(&asset, &req.user, &collateral_escrow_account(&asset), amount)
-            .await
-            .map_err(|e| format!("Collateral debit failed: {}", e))?;
+        self.move_leg(
+            &asset,
+            &req.user,
+            &collateral_escrow_account(&asset),
+            amount,
+        )
+        .await
+        .map_err(|e| format!("Collateral debit failed: {}", e))?;
 
         *pools = accrued_pools;
         pos.collateral.insert(asset, new_collateral);
@@ -2332,9 +2390,14 @@ impl LendingProtocol {
                 .await
         };
 
-        self.move_leg(&asset, &collateral_escrow_account(&asset), &req.user, amount)
-            .await
-            .map_err(|e| format!("Collateral withdrawal payout failed: {}", e))?;
+        self.move_leg(
+            &asset,
+            &collateral_escrow_account(&asset),
+            &req.user,
+            amount,
+        )
+        .await
+        .map_err(|e| format!("Collateral withdrawal payout failed: {}", e))?;
 
         *pools = accrued_pools;
         let resp = self.position_to_response(&pos, &pools, prices.as_ref(), &decimals);
@@ -2349,7 +2412,9 @@ impl LendingProtocol {
     pub async fn repay(&self, req: RepayRequest) -> Result<SupplyResponse, String> {
         self.ensure_no_flash_loan_active("repay")?;
         let asset_name = canonical_asset(&req.asset)?;
-        let amount = req.amount.parse::<u128>()
+        let amount = req
+            .amount
+            .parse::<u128>()
             .map_err(|_| "Invalid amount".to_string())?;
 
         if amount == 0 {
@@ -2369,8 +2434,13 @@ impl LendingProtocol {
             .get(&req.user)
             .ok_or_else(|| "User has no position".to_string())?;
 
-        let (mut accrued_pools, mut pos) =
-            Self::accrue_cloned_for_position(&pools, orig_pos, &[asset_name.as_str()], current_block, now_secs)?;
+        let (mut accrued_pools, mut pos) = Self::accrue_cloned_for_position(
+            &pools,
+            orig_pos,
+            &[asset_name.as_str()],
+            current_block,
+            now_secs,
+        )?;
 
         let borrowed = pos.borrowed.get(&asset_name).copied().unwrap_or(0);
         if borrowed == 0 {
@@ -2380,9 +2450,14 @@ impl LendingProtocol {
         let repay_amount = std::cmp::min(amount, borrowed);
         let new_balance = borrowed - repay_amount;
 
-        self.move_leg(&asset_name, &req.user, &pool_escrow_account(&asset_name), repay_amount)
-            .await
-            .map_err(|e| format!("Repay debit failed: {}", e))?;
+        self.move_leg(
+            &asset_name,
+            &req.user,
+            &pool_escrow_account(&asset_name),
+            repay_amount,
+        )
+        .await
+        .map_err(|e| format!("Repay debit failed: {}", e))?;
 
         // Mutate ledger (cannot fail from here on).
         let borrow_index = accrued_pools.get(&asset_name).unwrap().borrow_index;
@@ -2390,7 +2465,10 @@ impl LendingProtocol {
         let burn_shares = if new_balance == 0 {
             cur_bshares
         } else {
-            std::cmp::min(cur_bshares, mul_div_u128(repay_amount, INDEX_SCALE, borrow_index)?)
+            std::cmp::min(
+                cur_bshares,
+                mul_div_u128(repay_amount, INDEX_SCALE, borrow_index)?,
+            )
         };
 
         let supply_apy = {
@@ -2403,7 +2481,8 @@ impl LendingProtocol {
         *pools = accrued_pools;
 
         pos.borrowed.insert(asset_name.clone(), new_balance);
-        pos.borrow_shares.insert(asset_name.clone(), cur_bshares.saturating_sub(burn_shares));
+        pos.borrow_shares
+            .insert(asset_name.clone(), cur_bshares.saturating_sub(burn_shares));
         pos.borrow_index.insert(asset_name.clone(), borrow_index);
         let price_assets: Vec<String> = pos
             .collateral
@@ -2544,9 +2623,7 @@ impl LendingProtocol {
             return Err("Invalid flash loan fee parameter".to_string());
         }
         let fee = mul_div_u128_ceil(amount, fee_bps as u128, 10_000)?;
-        let total_repayment = amount
-            .checked_add(fee)
-            .ok_or("Overflow in calculation")?;
+        let total_repayment = amount.checked_add(fee).ok_or("Overflow in calculation")?;
         // Pre-validate fee distribution so it cannot fail after the
         // repayment leg has moved.
         {
@@ -2681,9 +2758,7 @@ impl LendingProtocol {
                     // snapshot below; native legs need the journal.)
                     let legs = journal.lock().await.clone();
                     for (leg_asset, from, to, leg_amount) in legs.iter().rev() {
-                        if let Err(re) =
-                            self.move_leg(leg_asset, to, from, *leg_amount).await
-                        {
+                        if let Err(re) = self.move_leg(leg_asset, to, from, *leg_amount).await {
                             rollback_errors.push(format!(
                                 "journal reversal {} {} -> {}: {}",
                                 leg_amount, to, from, re
@@ -2733,7 +2808,7 @@ impl LendingProtocol {
     }
 
     // ===== Liquidations =====
-    
+
     /// Liquidate an unhealthy position at oracle median prices
     /// (batch 25 partial): close factor 50% of the debt asset (full
     /// close only when total collateral value < total debt value),
@@ -2764,8 +2839,13 @@ impl LendingProtocol {
             return Err("Pool not found".to_string());
         }
 
-        let (mut accrued_pools, mut pos) =
-            Self::accrue_cloned_for_position(&pools, orig_pos, &[debt_asset.as_str()], current_block, now_secs)?;
+        let (mut accrued_pools, mut pos) = Self::accrue_cloned_for_position(
+            &pools,
+            orig_pos,
+            &[debt_asset.as_str()],
+            current_block,
+            now_secs,
+        )?;
 
         // Fresh prices for debt asset + every collateral/debt asset.
         let mut price_assets = vec![debt_asset.clone()];
@@ -2814,13 +2894,8 @@ impl LendingProtocol {
         let max_seize_value_e9 = collateral_value_e9;
         let max_repay_value_e9 =
             mul_div_u128(max_seize_value_e9, 10_000, 10_000 + bonus_bps).unwrap_or(0);
-        let max_repay = Self::amount_for_usd_e9(
-            &debt_asset,
-            max_repay_value_e9,
-            &prices,
-            &decimals,
-        )
-        .min(debt);
+        let max_repay =
+            Self::amount_for_usd_e9(&debt_asset, max_repay_value_e9, &prices, &decimals).min(debt);
         let repay = close_target.min(max_repay);
         let repay_value_e9 = Self::value_usd_e9(&debt_asset, repay, &prices, &decimals);
         // If repay was capped by collateral value, seize ALL
@@ -2884,12 +2959,17 @@ impl LendingProtocol {
         let mut done: Vec<(String, String, u128)> = Vec::new();
         for (asset, amount) in &seize_legs {
             let col_escrow = collateral_escrow_account(asset);
-            if let Err(e) = self.move_leg(asset, &col_escrow, &req.liquidator, *amount).await {
+            if let Err(e) = self
+                .move_leg(asset, &col_escrow, &req.liquidator, *amount)
+                .await
+            {
                 for (a, esc, amt) in done.iter().rev() {
                     let _ = self.move_leg(a, &req.liquidator, esc, *amt).await;
                 }
                 if repay > 0 {
-                    let _ = self.move_leg(&debt_asset, &debt_escrow, &req.liquidator, repay).await;
+                    let _ = self
+                        .move_leg(&debt_asset, &debt_escrow, &req.liquidator, repay)
+                        .await;
                 }
                 return Err(format!(
                     "Liquidation payout failed (escrow insufficient?): {}",
@@ -2919,8 +2999,8 @@ impl LendingProtocol {
             })
             .collect();
         remaining_borrowed.sort();
-        let write_off_all = collateral_exhausted
-            && remaining_borrowed.iter().any(|(_, amt)| *amt > 0);
+        let write_off_all =
+            collateral_exhausted && remaining_borrowed.iter().any(|(_, amt)| *amt > 0);
         for (asset, remaining) in &remaining_borrowed {
             let cleared = if *asset == debt_asset {
                 repay + if write_off_all { *remaining } else { 0 }
@@ -2947,23 +3027,19 @@ impl LendingProtocol {
             };
             if let Some(pool) = accrued_pools.get_mut(asset) {
                 pool.total_borrowed = pool.total_borrowed.saturating_sub(cleared);
-                pool.total_borrow_shares =
-                    pool.total_borrow_shares.saturating_sub(shares_cleared);
+                pool.total_borrow_shares = pool.total_borrow_shares.saturating_sub(shares_cleared);
                 pool.bad_debt = pool.bad_debt.saturating_add(bad);
                 Self::update_pool_rates_static(pool);
             }
-            pos.borrow_shares.insert(
-                asset.clone(),
-                cur_bshares.saturating_sub(shares_cleared),
-            );
-            pos.borrowed.insert(
-                asset.clone(),
-                pos_debt_before.saturating_sub(cleared),
-            );
+            pos.borrow_shares
+                .insert(asset.clone(), cur_bshares.saturating_sub(shares_cleared));
+            pos.borrowed
+                .insert(asset.clone(), pos_debt_before.saturating_sub(cleared));
         }
         // Borrow index refresh for the debt asset.
         if let Some(pool) = accrued_pools.get(&debt_asset) {
-            pos.borrow_index.insert(debt_asset.clone(), pool.borrow_index);
+            pos.borrow_index
+                .insert(debt_asset.clone(), pool.borrow_index);
         }
         *pools = accrued_pools;
         for (asset, amount) in &seize_legs {
@@ -2971,8 +3047,7 @@ impl LendingProtocol {
             pos.collateral
                 .insert(asset.clone(), current.saturating_sub(*amount));
         }
-        pos.health_factor =
-            self.calculate_health_factor_internal(&pos, &pools, &prices, &decimals);
+        pos.health_factor = self.calculate_health_factor_internal(&pos, &pools, &prices, &decimals);
         let new_health_factor = pos.health_factor;
         let debt_remaining = pos.borrowed.get(&debt_asset).copied().unwrap_or(0);
         positions.insert(req.user.clone(), pos);
@@ -2993,14 +3068,15 @@ impl LendingProtocol {
     }
 
     // ===== User Position =====
-    
+
     pub async fn get_position(&self, user: &str) -> Result<PositionResponse, String> {
         let current_block = self.current_block().await?;
         let now_secs = self.current_accrual_time().await?;
         let pools = self.pools.read().await;
         let positions = self.positions.read().await;
 
-        let orig_pos = positions.get(user)
+        let orig_pos = positions
+            .get(user)
             .ok_or_else(|| "User has no position".to_string())?;
         let (accrued_pools, mut pos) =
             Self::accrue_cloned_for_position(&pools, orig_pos, &[], current_block, now_secs)?;
@@ -3021,9 +3097,9 @@ impl LendingProtocol {
         }
         Ok(self.position_to_response(&pos, &accrued_pools, prices.as_ref(), &decimals))
     }
-    
+
     // ===== Helper Functions =====
-    
+
     /// Borrow power in USD at the given oracle prices (per asset).
     fn calculate_borrow_power_internal(
         &self,
@@ -3044,10 +3120,10 @@ impl LendingProtocol {
                 total += value * pool.collateral_factor;
             }
         }
-        
+
         total
     }
-    
+
     /// Total borrowed value in USD at the given oracle prices.
     fn calculate_total_borrowed_internal(
         &self,
@@ -3063,7 +3139,7 @@ impl LendingProtocol {
             .map(|(asset, &v)| Self::value_usd(asset, v, prices, decimals))
             .sum()
     }
-    
+
     /// Batch 25 fixed-point health in bps: borrow power (collateral
     /// value * collateral factor, per asset) / total borrowed value
     /// * 10_000, integer arithmetic, sorted iteration. No debt =
@@ -3079,8 +3155,8 @@ impl LendingProtocol {
         let mut borrowed: Vec<(&String, &u128)> = position.borrowed.iter().collect();
         borrowed.sort_by(|a, b| a.0.cmp(b.0));
         for (asset, &amount) in borrowed {
-            borrowed_e9 = borrowed_e9
-                .saturating_add(Self::value_usd_e9(asset, amount, prices, decimals));
+            borrowed_e9 =
+                borrowed_e9.saturating_add(Self::value_usd_e9(asset, amount, prices, decimals));
         }
         if borrowed_e9 == 0 {
             return 1_000_000;
@@ -3092,8 +3168,8 @@ impl LendingProtocol {
             if let Some(pool) = pools.get(asset) {
                 let cf_bps = (pool.collateral_factor * 10_000.0).round() as u128;
                 let value = Self::value_usd_e9(asset, amount, prices, decimals);
-                power_e9 = power_e9
-                    .saturating_add(mul_div_u128(value, cf_bps, 10_000).unwrap_or(0));
+                power_e9 =
+                    power_e9.saturating_add(mul_div_u128(value, cf_bps, 10_000).unwrap_or(0));
             }
         }
         mul_div_u128(power_e9, 10_000, borrowed_e9).unwrap_or(u128::MAX)
@@ -3114,14 +3190,14 @@ impl LendingProtocol {
             bps as f64 / 10_000.0
         }
     }
-    
+
     fn update_pool_rates_internal(&self, pool: &mut PoolData) {
         Self::update_pool_rates_static(pool);
     }
-    
+
     fn pool_to_response(&self, pool: &PoolData) -> LendingPool {
         let available = pool.total_supplied.saturating_sub(pool.total_borrowed);
-        
+
         LendingPool {
             asset: pool.asset.clone(),
             total_supplied: pool.total_supplied.to_string(),
@@ -3137,7 +3213,7 @@ impl LendingProtocol {
             bad_debt: pool.bad_debt.to_string(),
         }
     }
-    
+
     fn position_to_response(
         &self,
         position: &Position,
@@ -3145,26 +3221,36 @@ impl LendingProtocol {
         prices: Option<&HashMap<String, f64>>,
         decimals: &HashMap<String, u8>,
     ) -> PositionResponse {
-        let supplied: HashMap<String, String> = position.supplied.iter()
-            .map(|(k, v)| (k.clone(), v.to_string()))
-            .collect();
-        
-        let borrowed: HashMap<String, String> = position.borrowed.iter()
-            .map(|(k, v)| (k.clone(), v.to_string()))
-            .collect();
-        
-        let collateral: HashMap<String, String> = position.collateral.iter()
+        let supplied: HashMap<String, String> = position
+            .supplied
+            .iter()
             .map(|(k, v)| (k.clone(), v.to_string()))
             .collect();
 
-        let accrued_supply_interest: HashMap<String, String> = position.accrued_supply_interest.iter()
+        let borrowed: HashMap<String, String> = position
+            .borrowed
+            .iter()
             .map(|(k, v)| (k.clone(), v.to_string()))
             .collect();
 
-        let accrued_borrow_interest: HashMap<String, String> = position.accrued_borrow_interest.iter()
+        let collateral: HashMap<String, String> = position
+            .collateral
+            .iter()
             .map(|(k, v)| (k.clone(), v.to_string()))
             .collect();
-        
+
+        let accrued_supply_interest: HashMap<String, String> = position
+            .accrued_supply_interest
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_string()))
+            .collect();
+
+        let accrued_borrow_interest: HashMap<String, String> = position
+            .accrued_borrow_interest
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_string()))
+            .collect();
+
         // Borrow power in USD; "0" when any needed oracle price is
         // missing/stale (stored health is then the last computed one).
         let borrow_power = prices
@@ -3178,7 +3264,7 @@ impl LendingProtocol {
         } else {
             "safe"
         };
-        
+
         PositionResponse {
             user: position.user.clone(),
             supplied,
@@ -3196,7 +3282,8 @@ impl LendingProtocol {
 
 // Helper to parse u128 strings
 fn parse_amount(s: &str) -> Result<u128, String> {
-    s.parse::<u128>().map_err(|_| "Invalid amount format".to_string())
+    s.parse::<u128>()
+        .map_err(|_| "Invalid amount format".to_string())
 }
 
 #[cfg(test)]
@@ -3250,7 +3337,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.get_balance("supplier").await, Some(90_000));
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_000)
+        );
 
         // Collateral 10_000 ZRAX: borrower -> isolated collateral escrow.
         lending
@@ -3262,8 +3352,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.get_balance("borrower").await, Some(90_000));
-        assert_eq!(state.get_balance("system:lending:collateral:ZRAX").await, Some(10_000));
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
+        assert_eq!(
+            state.get_balance("system:lending:collateral:ZRAX").await,
+            Some(10_000)
+        );
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_000)
+        );
 
         // Borrow 5_000: pool escrow -> borrower.
         lending
@@ -3275,7 +3371,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.get_balance("borrower").await, Some(95_000));
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(5_000));
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(5_000)
+        );
 
         // Repay 2_000: borrower -> pool escrow.
         lending
@@ -3287,7 +3386,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.get_balance("borrower").await, Some(93_000));
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(7_000));
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(7_000)
+        );
         let pos = lending.get_position("borrower").await.unwrap();
         assert_eq!(pos.borrowed.get("ZRAX").map(|s| s.as_str()), Some("3000"));
     }
@@ -3318,7 +3420,10 @@ mod tests {
             .is_err());
         assert_eq!(lending.snapshot().await, before);
         assert_eq!(state.get_balance("poor").await, Some(10));
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_000)
+        );
 
         // Legacy no-callback flash loan 10_000 (fee 9): escrow nets
         // +9 and the fee is distributed to suppliers (pool supplied
@@ -3336,8 +3441,14 @@ mod tests {
         assert_eq!(resp.fee, "9");
         assert!(!resp.callback_invoked);
         assert_eq!(state.get_balance("flasher").await, Some(91));
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
-        assert_eq!(lending.get_pool("ZRAX").await.unwrap().total_supplied, "10009");
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_009)
+        );
+        assert_eq!(
+            lending.get_pool("ZRAX").await.unwrap().total_supplied,
+            "10009"
+        );
 
         // Flash loan without user, and under-repay (borrower cannot
         // cover amount + fee): fail clean, whole loan reverted.
@@ -3361,7 +3472,10 @@ mod tests {
             .await
             .is_err());
         assert_eq!(state.get_balance("broke").await, Some(1));
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_009)
+        );
     }
 
     /// Register a callback built from an async closure body helper:
@@ -3434,10 +3548,16 @@ mod tests {
         // 1_000 + 10_000 - 500 (callback) - 10_009 (repayment pull).
         assert_eq!(state.get_balance("flasher").await, Some(491));
         assert_eq!(state.get_balance("counterparty").await, Some(500));
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_009)
+        );
         // Fee distributed to suppliers: pool supplied + supplier
         // position both grow by the fee.
-        assert_eq!(lending.get_pool("ZRAX").await.unwrap().total_supplied, "10009");
+        assert_eq!(
+            lending.get_pool("ZRAX").await.unwrap().total_supplied,
+            "10009"
+        );
         let pos = lending.get_position("supplier").await.unwrap();
         assert_eq!(pos.supplied.get("ZRAX").map(|s| s.as_str()), Some("10009"));
     }
@@ -3459,8 +3579,14 @@ mod tests {
         // Whole loan reverted: borrower, sink and escrow restored.
         assert_eq!(state.get_balance("flasher").await, Some(100));
         assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
-        assert_eq!(lending.get_pool("ZRAX").await.unwrap().total_supplied, "10000");
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_000)
+        );
+        assert_eq!(
+            lending.get_pool("ZRAX").await.unwrap().total_supplied,
+            "10000"
+        );
 
         // No-repay: callback spends everything including the fee.
         let (state, lending) = flash_setup().await;
@@ -3476,7 +3602,10 @@ mod tests {
         assert!(err.contains("under-repaid"), "unexpected: {}", err);
         assert_eq!(state.get_balance("flasher").await, Some(100));
         assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_000)
+        );
 
         // Callback error also reverts, including its transfers.
         let (state, lending) = flash_setup().await;
@@ -3495,7 +3624,10 @@ mod tests {
         assert!(err.contains("callback failed"), "unexpected: {}", err);
         assert_eq!(state.get_balance("flasher").await, Some(100));
         assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_000)
+        );
     }
 
     #[tokio::test]
@@ -3520,9 +3652,10 @@ mod tests {
                                 user: Some("flasher".to_string()),
                             })
                             .await;
-                        inner.lock().await.push(
-                            nested.map(|_| "ok".to_string()).unwrap_or_else(|e| e),
-                        );
+                        inner
+                            .lock()
+                            .await
+                            .push(nested.map(|_| "ok".to_string()).unwrap_or_else(|e| e));
                         // Other lending mutations are rejected too.
                         let supply = ctx
                             .lending()
@@ -3532,9 +3665,10 @@ mod tests {
                                 amount: "100".to_string(),
                             })
                             .await;
-                        inner.lock().await.push(
-                            supply.map(|_| "ok".to_string()).unwrap_or_else(|e| e),
-                        );
+                        inner
+                            .lock()
+                            .await
+                            .push(supply.map(|_| "ok".to_string()).unwrap_or_else(|e| e));
                         Ok(())
                     }
                 }),
@@ -3545,10 +3679,17 @@ mod tests {
         let resp = lending.flash_loan(flash_req("flasher")).await.unwrap();
         assert!(resp.callback_invoked);
         let inner = inner.lock().await;
-        assert!(inner[0].contains("reentrant flash loan"), "unexpected: {}", inner[0]);
+        assert!(
+            inner[0].contains("reentrant flash loan"),
+            "unexpected: {}",
+            inner[0]
+        );
         assert!(inner[1].contains("reentrant"), "unexpected: {}", inner[1]);
         assert_eq!(state.get_balance("flasher").await, Some(991));
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_009)
+        );
     }
 
     #[tokio::test]
@@ -3556,9 +3697,16 @@ mod tests {
         let (state, lending) = flash_setup().await;
         state.set_balance("flasher", 1_000).await;
         let err = lending.flash_loan(flash_req("flasher")).await.unwrap_err();
-        assert!(err.contains("no callback is registered"), "unexpected: {}", err);
+        assert!(
+            err.contains("no callback is registered"),
+            "unexpected: {}",
+            err
+        );
         assert_eq!(state.get_balance("flasher").await, Some(1_000));
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_000)
+        );
     }
 
     #[tokio::test]
@@ -3782,8 +3930,14 @@ mod tests {
         // 1_000 + 10_000 - 500 (wasm leg) - 10_009 (repayment pull).
         assert_eq!(state.get_balance("flasher").await, Some(491));
         assert_eq!(state.get_balance("counterparty").await, Some(500));
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
-        assert_eq!(lending.get_pool("ZRAX").await.unwrap().total_supplied, "10009");
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_009)
+        );
+        assert_eq!(
+            lending.get_pool("ZRAX").await.unwrap().total_supplied,
+            "10009"
+        );
     }
 
     #[tokio::test]
@@ -3813,8 +3967,14 @@ mod tests {
         assert!(err.contains("under-repaid"), "unexpected: {}", err);
         assert_eq!(state.get_balance("flasher").await, Some(100));
         assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
-        assert_eq!(lending.get_pool("ZRAX").await.unwrap().total_supplied, "10000");
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_000)
+        );
+        assert_eq!(
+            lending.get_pool("ZRAX").await.unwrap().total_supplied,
+            "10000"
+        );
     }
 
     #[tokio::test]
@@ -3849,7 +4009,10 @@ mod tests {
             assert!(err.contains(expect), "expected {:?} in: {}", expect, err);
             assert_eq!(state.get_balance("flasher").await, Some(1_000));
             assert_eq!(state.get_balance("sink").await.unwrap_or(0), 0);
-            assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_000));
+            assert_eq!(
+                state.get_balance("system:lending:pool:ZRAX").await,
+                Some(10_000)
+            );
         }
     }
 
@@ -3889,7 +4052,10 @@ mod tests {
         assert!(resp.callback_invoked);
         assert_eq!(state.get_balance("flasher").await, Some(991));
         assert_eq!(state.get_balance("system:evil").await.unwrap_or(0), 0);
-        assert_eq!(state.get_balance("system:lending:pool:ZRAX").await, Some(10_009));
+        assert_eq!(
+            state.get_balance("system:lending:pool:ZRAX").await,
+            Some(10_009)
+        );
     }
 
     #[tokio::test]
@@ -3923,15 +4089,27 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("() -> i32"), "unexpected: {}", err);
         // Unknown import module / name, and wrong host signature.
-        let env_import =
-            wasm_flash_module(&[("env", "foo", 3)], None, "on_flash_loan", 3, true, ok_body);
+        let env_import = wasm_flash_module(
+            &[("env", "foo", 3)],
+            None,
+            "on_flash_loan",
+            3,
+            true,
+            ok_body,
+        );
         let err = lending
             .register_flash_loan_wasm_callback("flasher", env_import)
             .await
             .unwrap_err();
         assert!(err.contains("unsupported import"), "unexpected: {}", err);
-        let bad_sig =
-            wasm_flash_module(&[("nusa", "transfer", 3)], None, "on_flash_loan", 3, true, ok_body);
+        let bad_sig = wasm_flash_module(
+            &[("nusa", "transfer", 3)],
+            None,
+            "on_flash_loan",
+            3,
+            true,
+            ok_body,
+        );
         let err = lending
             .register_flash_loan_wasm_callback("flasher", bad_sig)
             .await
@@ -4301,7 +4479,11 @@ mod tests {
     }
 
     async fn advance_blocks(state: &WorldState, target_height: u64) {
-        let start = state.latest_block().await.map(|b| b.height as u64).unwrap_or(0);
+        let start = state
+            .latest_block()
+            .await
+            .map(|b| b.height as u64)
+            .unwrap_or(0);
         let mut prev = state
             .latest_block()
             .await
@@ -4413,7 +4595,10 @@ mod tests {
             .unwrap();
         assert_eq!(withdrawn.remaining_balance, "0");
         assert_eq!(withdrawn.amount, sup_1.to_string());
-        assert_eq!(state.get_balance("supplier").await, Some(100 * whole + sup_1));
+        assert_eq!(
+            state.get_balance("supplier").await,
+            Some(100 * whole + sup_1)
+        );
     }
 
     #[tokio::test]
@@ -4452,12 +4637,23 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(lending.get_position("borrower").await.unwrap().health_factor >= 1.2);
+        assert!(
+            lending
+                .get_position("borrower")
+                .await
+                .unwrap()
+                .health_factor
+                >= 1.2
+        );
 
         // Advance 500 blocks at ~14.5% borrow APY -> debt crosses 62.5 ZRAX -> HF < 1.2!
         advance_blocks(&state, 500).await;
         let pos = lending.get_position("borrower").await.unwrap();
-        assert!(pos.health_factor < 1.2, "HF should drop below 1.2: {}", pos.health_factor);
+        assert!(
+            pos.health_factor < 1.2,
+            "HF should drop below 1.2: {}",
+            pos.health_factor
+        );
 
         let liq_before = state.get_balance("liquidator").await.unwrap();
         let pool_escrow_before = state.get_balance("system:lending:pool:ZRAX").await.unwrap();
@@ -4481,11 +4677,7 @@ mod tests {
         assert_eq!(liq.bad_debt_recorded, "0");
         let cleared: u128 = liq.debt_cleared.parse().unwrap();
         assert!(cleared > initial_debt / 2 && cleared < initial_debt);
-        let remaining: u128 = lending
-            .get_position("borrower")
-            .await
-            .unwrap()
-            .borrowed["ZRAX"]
+        let remaining: u128 = lending.get_position("borrower").await.unwrap().borrowed["ZRAX"]
             .parse()
             .unwrap();
         assert!(remaining > 0 && remaining < initial_debt);
@@ -4501,7 +4693,10 @@ mod tests {
             .get_balance("system:lending:collateral:ZRAX")
             .await
             .unwrap();
-        assert_eq!(liq_after - liq_before, (col_escrow_before - col_escrow_after) - cleared);
+        assert_eq!(
+            liq_after - liq_before,
+            (col_escrow_before - col_escrow_after) - cleared
+        );
     }
 
     #[tokio::test]
@@ -4601,7 +4796,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            lending.get_position("borrower_u").await.unwrap().borrow_power,
+            lending
+                .get_position("borrower_u")
+                .await
+                .unwrap()
+                .borrow_power,
             "80"
         );
 
@@ -4631,7 +4830,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            lending.get_position("borrower_w").await.unwrap().borrow_power,
+            lending
+                .get_position("borrower_w")
+                .await
+                .unwrap()
+                .borrow_power,
             "1500"
         );
     }
@@ -4951,7 +5154,10 @@ mod tests {
         let lending3 = LendingProtocol::new(state2.clone());
         lending3.restore(snap).await.unwrap();
         assert!(lending3.is_paused().await);
-        assert_eq!(lending3.get_pool("ZRAX").await.unwrap().bad_debt, pool.bad_debt);
+        assert_eq!(
+            lending3.get_pool("ZRAX").await.unwrap().bad_debt,
+            pool.bad_debt
+        );
     }
 
     #[test]
@@ -4975,14 +5181,16 @@ mod tests {
         // One year of chain time at 12% APY: debt +12%
         // regardless of how many blocks that year contained.
         let mut a = mk(1_700_000_000);
-        LendingProtocol::accrue_pool_at(
-            &mut a, 11, 1_700_000_000 + SECONDS_PER_YEAR as i64,
-        ).unwrap();
+        LendingProtocol::accrue_pool_at(&mut a, 11, 1_700_000_000 + SECONDS_PER_YEAR as i64)
+            .unwrap();
         assert_eq!(a.total_borrowed, 56_000_000);
         let mut b = mk(1_700_000_000);
         LendingProtocol::accrue_pool_at(
-            &mut b, 10_000_000, 1_700_000_000 + SECONDS_PER_YEAR as i64,
-        ).unwrap();
+            &mut b,
+            10_000_000,
+            1_700_000_000 + SECONDS_PER_YEAR as i64,
+        )
+        .unwrap();
         assert_eq!(a.total_borrowed, b.total_borrowed);
         assert_eq!(a.borrow_index, b.borrow_index);
         // Pre-batch-57 snapshot (time 0): clock initializes,

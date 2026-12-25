@@ -101,15 +101,29 @@ fn main() {
     let timestamp: i64 = parse_env("NUSA_TIMESTAMP", now);
     let chain_id: u32 = parse_env("NUSA_CHAIN_ID", active_chain_id());
 
-    let pq_pk_env = std::env::var("NUSA_PQ_PUBKEY").ok().filter(|v| !v.trim().is_empty());
-    let pq_sk_env = std::env::var("NUSA_PQ_PRIVKEY").ok().filter(|v| !v.trim().is_empty());
+    let pq_pk_env = std::env::var("NUSA_PQ_PUBKEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let pq_sk_env = std::env::var("NUSA_PQ_PRIVKEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
 
     let (signer, headers) = match (pq_pk_env, pq_sk_env) {
         (Some(pk_hex), Some(sk_hex)) => {
-            let pk_bytes = hex::decode(pk_hex.trim().trim_start_matches("0x").trim_start_matches("0X"))
-                .unwrap_or_else(|_| fail("NUSA_PQ_PUBKEY is not valid hex".to_string()));
-            let sk_bytes = hex::decode(sk_hex.trim().trim_start_matches("0x").trim_start_matches("0X"))
-                .unwrap_or_else(|_| fail("NUSA_PQ_PRIVKEY is not valid hex".to_string()));
+            let pk_bytes = hex::decode(
+                pk_hex
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X"),
+            )
+            .unwrap_or_else(|_| fail("NUSA_PQ_PUBKEY is not valid hex".to_string()));
+            let sk_bytes = hex::decode(
+                sk_hex
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X"),
+            )
+            .unwrap_or_else(|_| fail("NUSA_PQ_PRIVKEY is not valid hex".to_string()));
             let pq_pk = dilithium2::PublicKey::from_bytes(&pk_bytes)
                 .unwrap_or_else(|_| fail("invalid NUSA_PQ_PUBKEY".to_string()));
             let pq_sk = dilithium2::SecretKey::from_bytes(&sk_bytes)

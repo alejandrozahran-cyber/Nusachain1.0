@@ -67,13 +67,13 @@ pub fn precompile_gas(addr: &[u8; 20], input: &[u8]) -> u64 {
         // tables are not reproduced — the per-point base is
         // charged undiscounted, a documented overcharge on a
         // call that fails anyway.
-        0x0b => 375,                                        // G1ADD
-        0x0c => 12_000 * (input.len() as u64 / 160).max(1), // G1MSM
-        0x0d => 600,                                        // G2ADD
-        0x0e => 22_500 * (input.len() as u64 / 288).max(1), // G2MSM
+        0x0b => 375,                                          // G1ADD
+        0x0c => 12_000 * (input.len() as u64 / 160).max(1),   // G1MSM
+        0x0d => 600,                                          // G2ADD
+        0x0e => 22_500 * (input.len() as u64 / 288).max(1),   // G2MSM
         0x0f => 37_700 + 32_600 * (input.len() as u64 / 384), // PAIRING
-        0x10 => 5_500,                                      // MAP_FP_TO_G1
-        0x11 => 23_800,                                     // MAP_FP2_TO_G2
+        0x10 => 5_500,                                        // MAP_FP_TO_G1
+        0x11 => 23_800,                                       // MAP_FP2_TO_G2
         _ => 0,
     }
 }
@@ -258,8 +258,13 @@ pub fn ripemd160(data: &[u8]) -> [u8; 20] {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_le_bytes());
-    let (mut h0, mut h1, mut h2, mut h3, mut h4) =
-        (0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0);
+    let (mut h0, mut h1, mut h2, mut h3, mut h4) = (
+        0x67452301u32,
+        0xefcdab89,
+        0x98badcfe,
+        0x10325476,
+        0xc3d2e1f0,
+    );
     for block in msg.chunks_exact(64) {
         let mut x = [0u32; 16];
         for i in 0..16 {
@@ -421,7 +426,11 @@ struct Jacobian {
 
 impl Jacobian {
     fn infinity() -> Self {
-        Self { x: U256::ZERO, y: U256::ONE, z: U256::ZERO }
+        Self {
+            x: U256::ZERO,
+            y: U256::ONE,
+            z: U256::ZERO,
+        }
     }
     fn from_affine(x: U256, y: U256) -> Self {
         if x.is_zero() && y.is_zero() {
@@ -454,7 +463,11 @@ impl Jacobian {
             &fp_mul(&U256::from_u64(8), &y4),
         );
         let z3 = fp_mul(&U256::from_u64(2), &fp_mul(&self.y, &self.z));
-        Self { x: x3, y: y3, z: z3 }
+        Self {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
     }
     fn add(&self, other: &Self) -> Self {
         if self.z.is_zero() {
@@ -488,7 +501,11 @@ impl Jacobian {
             &fp_mul(&s1, &h3),
         );
         let z3 = fp_mul(&h, &fp_mul(&self.z, &other.z));
-        Self { x: x3, y: y3, z: z3 }
+        Self {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
     }
     fn mul(&self, scalar: &U256) -> Self {
         let mut result = Self::infinity();
@@ -506,9 +523,7 @@ fn bn_point(input: &[u8], idx: usize) -> Option<(U256, U256)> {
     let x = word(input, idx * 2);
     let y = word(input, idx * 2 + 1);
     let p = bn_p();
-    if x.cmp_limbs(&p) != std::cmp::Ordering::Less
-        || y.cmp_limbs(&p) != std::cmp::Ordering::Less
-    {
+    if x.cmp_limbs(&p) != std::cmp::Ordering::Less || y.cmp_limbs(&p) != std::cmp::Ordering::Less {
         return None;
     }
     if x.is_zero() && y.is_zero() {
@@ -580,16 +595,28 @@ struct Fp2 {
 }
 
 impl Fp2 {
-    const ZERO: Self = Self { c0: U256::ZERO, c1: U256::ZERO };
-    const ONE: Self = Self { c0: U256::ONE, c1: U256::ZERO };
+    const ZERO: Self = Self {
+        c0: U256::ZERO,
+        c1: U256::ZERO,
+    };
+    const ONE: Self = Self {
+        c0: U256::ONE,
+        c1: U256::ZERO,
+    };
     fn is_zero(&self) -> bool {
         self.c0.is_zero() && self.c1.is_zero()
     }
     fn add(&self, o: &Self) -> Self {
-        Self { c0: fp_add(&self.c0, &o.c0), c1: fp_add(&self.c1, &o.c1) }
+        Self {
+            c0: fp_add(&self.c0, &o.c0),
+            c1: fp_add(&self.c1, &o.c1),
+        }
     }
     fn sub(&self, o: &Self) -> Self {
-        Self { c0: fp_sub(&self.c0, &o.c0), c1: fp_sub(&self.c1, &o.c1) }
+        Self {
+            c0: fp_sub(&self.c0, &o.c0),
+            c1: fp_sub(&self.c1, &o.c1),
+        }
     }
     fn neg(&self) -> Self {
         Self::ZERO.sub(self)
@@ -605,7 +632,10 @@ impl Fp2 {
         }
     }
     fn mul_fp(&self, s: &U256) -> Self {
-        Self { c0: fp_mul(&self.c0, s), c1: fp_mul(&self.c1, s) }
+        Self {
+            c0: fp_mul(&self.c0, s),
+            c1: fp_mul(&self.c1, s),
+        }
     }
     fn inv(&self) -> Self {
         let norm = fp_add(&fp_mul(&self.c0, &self.c0), &fp_mul(&self.c1, &self.c1));
@@ -634,16 +664,36 @@ struct Fp6 {
 }
 
 impl Fp6 {
-    const ZERO: Self = Self { c0: Fp2::ZERO, c1: Fp2::ZERO, c2: Fp2::ZERO };
-    const ONE: Self = Self { c0: Fp2::ONE, c1: Fp2::ZERO, c2: Fp2::ZERO };
+    const ZERO: Self = Self {
+        c0: Fp2::ZERO,
+        c1: Fp2::ZERO,
+        c2: Fp2::ZERO,
+    };
+    const ONE: Self = Self {
+        c0: Fp2::ONE,
+        c1: Fp2::ZERO,
+        c2: Fp2::ZERO,
+    };
     fn add(&self, o: &Self) -> Self {
-        Self { c0: self.c0.add(&o.c0), c1: self.c1.add(&o.c1), c2: self.c2.add(&o.c2) }
+        Self {
+            c0: self.c0.add(&o.c0),
+            c1: self.c1.add(&o.c1),
+            c2: self.c2.add(&o.c2),
+        }
     }
     fn sub(&self, o: &Self) -> Self {
-        Self { c0: self.c0.sub(&o.c0), c1: self.c1.sub(&o.c1), c2: self.c2.sub(&o.c2) }
+        Self {
+            c0: self.c0.sub(&o.c0),
+            c1: self.c1.sub(&o.c1),
+            c2: self.c2.sub(&o.c2),
+        }
     }
     fn neg(&self) -> Self {
-        Self { c0: self.c0.neg(), c1: self.c1.neg(), c2: self.c2.neg() }
+        Self {
+            c0: self.c0.neg(),
+            c1: self.c1.neg(),
+            c2: self.c2.neg(),
+        }
     }
     fn mul(&self, o: &Self) -> Self {
         // Schoolbook with v^3 = xi reduction.
@@ -664,7 +714,11 @@ impl Fp6 {
     }
     fn mul_v(&self) -> Self {
         // v * (c0 + c1 v + c2 v^2) = xi*c2 + c0 v + c1 v^2
-        Self { c0: self.c2.mul_xi(), c1: self.c0, c2: self.c1 }
+        Self {
+            c0: self.c2.mul_xi(),
+            c1: self.c0,
+            c2: self.c1,
+        }
     }
     fn inv(&self) -> Self {
         // Solve via the standard adjugate formulas for
@@ -674,15 +728,8 @@ impl Fp6 {
         //   C = c1^2 - c0 c2
         //   F = c0 A + xi (c2 B + c1 C)
         // inverse = (A, B, C) / F.
-        let a = self
-            .c0
-            .mul(&self.c0)
-            .sub(&self.c1.mul(&self.c2).mul_xi());
-        let b = self
-            .c2
-            .mul(&self.c2)
-            .mul_xi()
-            .sub(&self.c0.mul(&self.c1));
+        let a = self.c0.mul(&self.c0).sub(&self.c1.mul(&self.c2).mul_xi());
+        let b = self.c2.mul(&self.c2).mul_xi().sub(&self.c0.mul(&self.c1));
         let c = self.c1.mul(&self.c1).sub(&self.c0.mul(&self.c2));
         let f = self
             .c0
@@ -704,7 +751,10 @@ struct Fp12 {
 }
 
 impl Fp12 {
-    const ONE: Self = Self { c0: Fp6::ONE, c1: Fp6::ZERO };
+    const ONE: Self = Self {
+        c0: Fp6::ONE,
+        c1: Fp6::ZERO,
+    };
     fn mul(&self, o: &Self) -> Self {
         let ac = self.c0.mul(&o.c0);
         let bd = self.c1.mul(&o.c1);
@@ -718,10 +768,7 @@ impl Fp12 {
         self.mul(self)
     }
     fn inv(&self) -> Self {
-        let den = self
-            .c0
-            .mul(&self.c0)
-            .sub(&self.c1.mul(&self.c1).mul_v());
+        let den = self.c0.mul(&self.c0).sub(&self.c1.mul(&self.c1).mul_v());
         let den_inv = den.inv();
         Self {
             c0: self.c0.mul(&den_inv),
@@ -730,7 +777,10 @@ impl Fp12 {
     }
     fn conj(&self) -> Self {
         // p^6-Frobenius: c0 + c1 w -> c0 - c1 w.
-        Self { c0: self.c0, c1: self.c1.neg() }
+        Self {
+            c0: self.c0,
+            c1: self.c1.neg(),
+        }
     }
     fn pow_limbs(&self, exp: &[u64]) -> Self {
         let mut result = Self::ONE;
@@ -841,8 +891,14 @@ fn g2_parse(input: &[u8], offset: usize) -> Option<G2Point> {
         Some(w)
     };
     // EIP-197 encoding: (x_imag, x_real, y_imag, y_real).
-    let x = Fp2 { c0: word_at(1)?, c1: word_at(0)? };
-    let y = Fp2 { c0: word_at(3)?, c1: word_at(2)? };
+    let x = Fp2 {
+        c0: word_at(1)?,
+        c1: word_at(0)?,
+    };
+    let y = Fp2 {
+        c0: word_at(3)?,
+        c1: word_at(2)?,
+    };
     if x.is_zero() && y.is_zero() {
         return Some(None);
     }
@@ -863,7 +919,11 @@ struct G2Jacobian {
 
 impl G2Jacobian {
     fn infinity() -> Self {
-        Self { x: Fp2::ZERO, y: Fp2::ONE, z: Fp2::ZERO }
+        Self {
+            x: Fp2::ZERO,
+            y: Fp2::ONE,
+            z: Fp2::ZERO,
+        }
     }
     fn double(&self) -> Self {
         if self.z.is_zero() || self.y.is_zero() {
@@ -877,7 +937,11 @@ impl G2Jacobian {
             .mul(&s.sub(&x3))
             .sub(&y2.mul(&y2).mul_fp(&U256::from_u64(8)));
         let z3 = self.y.mul(&self.z).mul_fp(&U256::from_u64(2));
-        Self { x: x3, y: y3, z: z3 }
+        Self {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
     }
     fn add(&self, other: &Self) -> Self {
         if self.z.is_zero() {
@@ -908,13 +972,21 @@ impl G2Jacobian {
             .sub(&u1.mul(&h2).mul_fp(&U256::from_u64(2)));
         let y3 = r_.mul(&u1.mul(&h2).sub(&x3)).sub(&s1.mul(&h3));
         let z3 = h.mul(&self.z).mul(&other.z);
-        Self { x: x3, y: y3, z: z3 }
+        Self {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
     }
 }
 
 fn g2_mul_r_is_infinity(p: &(Fp2, Fp2)) -> bool {
     let mut result = G2Jacobian::infinity();
-    let mut base = G2Jacobian { x: p.0, y: p.1, z: Fp2::ONE };
+    let mut base = G2Jacobian {
+        x: p.0,
+        y: p.1,
+        z: Fp2::ONE,
+    };
     for i in 0..256 {
         if (BN_R_LIMBS[i / 64] >> (i % 64)) & 1 == 1 {
             result = result.add(&base);
@@ -943,11 +1015,18 @@ fn miller(p: (U256, U256), q: (Fp2, Fp2)) -> Fp12 {
     let line = |c0_const: U256, c0_v: Fp2, c1_v: Fp2| -> Fp12 {
         Fp12 {
             c0: Fp6 {
-                c0: Fp2 { c0: c0_const, c1: U256::ZERO },
+                c0: Fp2 {
+                    c0: c0_const,
+                    c1: U256::ZERO,
+                },
                 c1: c0_v,
                 c2: Fp2::ZERO,
             },
-            c1: Fp6 { c0: Fp2::ZERO, c1: c1_v, c2: Fp2::ZERO },
+            c1: Fp6 {
+                c0: Fp2::ZERO,
+                c1: c1_v,
+                c2: Fp2::ZERO,
+            },
         }
     };
     let doubling_line = |t: &Jacobian| -> Fp12 {
@@ -1165,7 +1244,10 @@ mod tests {
         // ripemd160 precompile output is left-padded to 32 bytes
         let out = run_precompile(&addr(3), b"abc").unwrap();
         assert_eq!(out.len(), 32);
-        assert_eq!(hex::encode(&out[12..]), "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc");
+        assert_eq!(
+            hex::encode(&out[12..]),
+            "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+        );
         // Pairing of infinity with infinity is the empty
         // product identity (batch 74); KZG / BLS fail honestly.
         let out = run_precompile(&addr(8), &[0u8; 192]).unwrap();
@@ -1323,10 +1405,7 @@ mod tests {
         input.extend_from_slice(&g2);
         assert!(run_precompile(&addr(8), &input).is_none());
         // G2 on-twist but outside the subgroup.
-        assert_eq!(
-            pairing_result(&[(G1_HEX, G2_NON_SUBGROUP_HEX)]),
-            None
-        );
+        assert_eq!(pairing_result(&[(G1_HEX, G2_NON_SUBGROUP_HEX)]), None);
         // Coordinate >= p.
         let mut input = hex::decode(G1_HEX).unwrap();
         input[..32].copy_from_slice(&bn_p().to_be_bytes());
@@ -1351,10 +1430,16 @@ mod tests {
             assert_eq!(fp_mul(&a, &b), a.mul_mod(&b, &p), "fp_mul({a:?}, {b:?})");
         }
         // Twist constant really is 3/(9+i).
-        let xi = Fp2 { c0: U256::from_u64(9), c1: U256::ONE };
+        let xi = Fp2 {
+            c0: U256::from_u64(9),
+            c1: U256::ONE,
+        };
         assert_eq!(
             twist_b().mul(&xi),
-            Fp2 { c0: U256::from_u64(3), c1: U256::ZERO }
+            Fp2 {
+                c0: U256::from_u64(3),
+                c1: U256::ZERO
+            }
         );
     }
 
@@ -1364,14 +1449,32 @@ mod tests {
         // square-and-multiply over the 508-bit exponent.
         let f = Fp12 {
             c0: Fp6 {
-                c0: Fp2 { c0: U256::from_u64(3), c1: U256::from_u64(5) },
-                c1: Fp2 { c0: U256::from_u64(7), c1: U256::from_u64(11) },
-                c2: Fp2 { c0: U256::from_u64(13), c1: U256::from_u64(17) },
+                c0: Fp2 {
+                    c0: U256::from_u64(3),
+                    c1: U256::from_u64(5),
+                },
+                c1: Fp2 {
+                    c0: U256::from_u64(7),
+                    c1: U256::from_u64(11),
+                },
+                c2: Fp2 {
+                    c0: U256::from_u64(13),
+                    c1: U256::from_u64(17),
+                },
             },
             c1: Fp6 {
-                c0: Fp2 { c0: U256::from_u64(19), c1: U256::from_u64(23) },
-                c1: Fp2 { c0: U256::from_u64(29), c1: U256::from_u64(31) },
-                c2: Fp2 { c0: U256::from_u64(37), c1: U256::from_u64(41) },
+                c0: Fp2 {
+                    c0: U256::from_u64(19),
+                    c1: U256::from_u64(23),
+                },
+                c1: Fp2 {
+                    c0: U256::from_u64(29),
+                    c1: U256::from_u64(31),
+                },
+                c2: Fp2 {
+                    c0: U256::from_u64(37),
+                    c1: U256::from_u64(41),
+                },
             },
         };
         // p^2 limbs via U256 arithmetic is not available
@@ -1382,9 +1485,7 @@ mod tests {
         for i in 0..4 {
             let mut carry: u128 = 0;
             for j in 0..4 {
-                let cur = p2[i + j] as u128
-                    + p_limbs[i] as u128 * p_limbs[j] as u128
-                    + carry;
+                let cur = p2[i + j] as u128 + p_limbs[i] as u128 * p_limbs[j] as u128 + carry;
                 p2[i + j] = cur as u64;
                 carry = cur >> 64;
             }

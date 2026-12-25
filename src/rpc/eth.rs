@@ -284,8 +284,12 @@ pub fn parse_call_object(value: &Value) -> Result<EthCallObject, String> {
             let mut out = Vec::with_capacity(entries.len());
             let mut total_keys = 0usize;
             for entry in entries {
-                let entry = entry.as_object().ok_or("accessList entry must be an object")?;
-                let addr_value = entry.get("address").ok_or("accessList entry missing address")?;
+                let entry = entry
+                    .as_object()
+                    .ok_or("accessList entry must be an object")?;
+                let addr_value = entry
+                    .get("address")
+                    .ok_or("accessList entry missing address")?;
                 let native = parse_account_address(addr_value)?;
                 let addr = NusaTxV1::address_to_bytes(&native)?;
                 let mut keys = Vec::new();
@@ -305,9 +309,7 @@ pub fn parse_call_object(value: &Value) -> Result<EthCallObject, String> {
                         let bytes = hex::decode(clean)
                             .map_err(|_| "Invalid accessList storage key hex".to_string())?;
                         if bytes.len() != 32 {
-                            return Err(
-                                "accessList storage key must be 32 bytes".to_string()
-                            );
+                            return Err("accessList storage key must be 32 bytes".to_string());
                         }
                         let mut key = [0u8; 32];
                         key.copy_from_slice(&bytes);
@@ -320,7 +322,14 @@ pub fn parse_call_object(value: &Value) -> Result<EthCallObject, String> {
         }
         Some(_) => return Err("accessList must be an array".to_string()),
     };
-    Ok(EthCallObject { from, to, value_wei, data, gas, access_list })
+    Ok(EthCallObject {
+        from,
+        to,
+        value_wei,
+        data,
+        gas,
+        access_list,
+    })
 }
 
 /// Ethereum log object from a replicated EVM log record.

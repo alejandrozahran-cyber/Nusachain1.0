@@ -27,8 +27,11 @@ impl ERC20Token {
         decimals: u8,
     ) -> Self {
         let mut balances = HashMap::new();
-        balances.insert("0x0000000000000000000000000000000000000000".to_string(), total_supply);
-        
+        balances.insert(
+            "0x0000000000000000000000000000000000000000".to_string(),
+            total_supply,
+        );
+
         ERC20Token {
             name,
             symbol,
@@ -39,22 +42,22 @@ impl ERC20Token {
     }
 
     pub async fn balance_of(&self, address: &str) -> u128 {
-        let balances = self.balances. read().await;
+        let balances = self.balances.read().await;
         *balances.get(address).unwrap_or(&0)
     }
 
     pub async fn transfer(&self, from: &str, to: &str, amount: u128) -> Result<bool, String> {
-        let mut balances = self.balances. write().await;
-        
+        let mut balances = self.balances.write().await;
+
         let from_balance = *balances.get(from).unwrap_or(&0);
         if from_balance < amount {
-            return Err("Insufficient balance". to_string());
+            return Err("Insufficient balance".to_string());
         }
-        
+
         balances.insert(from.to_string(), from_balance - amount);
-        let to_balance = *balances. get(to).unwrap_or(&0);
+        let to_balance = *balances.get(to).unwrap_or(&0);
         balances.insert(to.to_string(), to_balance + amount);
-        
+
         Ok(true)
     }
 

@@ -322,128 +322,139 @@ pub fn decode_eth_transfer(raw: &[u8], expected_chain_id: u32) -> Result<NusaTxV
         ));
     };
 
-    let (chain_id, sequence, gas_limit, gas_price, priority, max_fee, to, value_wei, data, access_list, signature) =
-        if tx_type == 0 {
-            if fields.len() != 9 {
-                return Err(format!(
-                    "Legacy transaction must have 9 fields, got {}",
-                    fields.len()
-                ));
-            }
-            let sequence = fields[0].as_u64("nonce")?;
-            let gas_price = fields[1].as_u128("gasPrice")?;
-            let gas_limit = fields[2].as_u128("gasLimit")?;
-            let to = transfer_to(&fields[3])?;
-            let value_wei = fields[4].as_u128("value")?;
-            let data = call_data(&fields[5])?;
-            let v = fields[6].as_u128("v")?;
-            if v == 27 || v == 28 {
-                return Err("Pre-EIP-155 signature without chain_id is not accepted".to_string());
-            }
-            if v < 35 {
-                return Err("Invalid legacy signature v".to_string());
-            }
-            let chain_id = ((v - 35) / 2) as u64;
-            let recovery_id = ((v - 35) % 2) as u8;
-            let r = fields[7].as_signature_part("r")?;
-            let s = fields[8].as_signature_part("s")?;
-            let mut signature = [0u8; 65];
-            signature[..32].copy_from_slice(&r);
-            signature[32..64].copy_from_slice(&s);
-            signature[64] = recovery_id;
-            (
-                chain_id,
-                sequence,
-                gas_limit,
-                Some(gas_price),
-                None,
-                None,
-                to,
-                value_wei,
-                data,
-                Vec::new(),
-                signature,
-            )
-        } else if tx_type == 1 {
-            // EIP-2930: [chainId, nonce, gasPrice, gasLimit, to,
-            // value, data, accessList, yParity, r, s]
-            if fields.len() != 11 {
-                return Err(format!(
-                    "EIP-2930 transaction must have 11 fields, got {}",
-                    fields.len()
-                ));
-            }
-            let chain_id = fields[0].as_u64("chainId")?;
-            let sequence = fields[1].as_u64("nonce")?;
-            let gas_price = fields[2].as_u128("gasPrice")?;
-            let gas_limit = fields[3].as_u128("gasLimit")?;
-            let to = transfer_to(&fields[4])?;
-            let value_wei = fields[5].as_u128("value")?;
-            let data = call_data(&fields[6])?;
-            let access_list = parse_access_list(&fields[7])?;
-            let y_parity = fields[8].as_u128("yParity")?;
-            if y_parity > 1 {
-                return Err("Invalid EIP-2930 yParity".to_string());
-            }
-            let r = fields[9].as_signature_part("r")?;
-            let s = fields[10].as_signature_part("s")?;
-            let mut signature = [0u8; 65];
-            signature[..32].copy_from_slice(&r);
-            signature[32..64].copy_from_slice(&s);
-            signature[64] = y_parity as u8;
-            (
-                chain_id,
-                sequence,
-                gas_limit,
-                Some(gas_price),
-                None,
-                None,
-                to,
-                value_wei,
-                data,
-                access_list,
-                signature,
-            )
-        } else {
-            if fields.len() != 12 {
-                return Err(format!(
-                    "EIP-1559 transaction must have 12 fields, got {}",
-                    fields.len()
-                ));
-            }
-            let chain_id = fields[0].as_u64("chainId")?;
-            let sequence = fields[1].as_u64("nonce")?;
-            let priority = fields[2].as_u128("maxPriorityFeePerGas")?;
-            let max_fee = fields[3].as_u128("maxFeePerGas")?;
-            let gas_limit = fields[4].as_u128("gasLimit")?;
-            let to = transfer_to(&fields[5])?;
-            let value_wei = fields[6].as_u128("value")?;
-            let data = call_data(&fields[7])?;
-            let access_list = parse_access_list(&fields[8])?;
-            let y_parity = fields[9].as_u128("yParity")?;
-            if y_parity > 1 {
-                return Err("Invalid EIP-1559 yParity".to_string());
-            }
-            let r = fields[10].as_signature_part("r")?;
-            let s = fields[11].as_signature_part("s")?;
-            let mut signature = [0u8; 65];
-            signature[..32].copy_from_slice(&r);
-            signature[32..64].copy_from_slice(&s);
-            signature[64] = y_parity as u8;
-            (
-                chain_id,
-                sequence,
-                gas_limit,
-                None,
-                Some(priority),
-                Some(max_fee),
-                to,
-                value_wei,
-                data,
-                access_list,
-                signature,
-            )
-        };
+    let (
+        chain_id,
+        sequence,
+        gas_limit,
+        gas_price,
+        priority,
+        max_fee,
+        to,
+        value_wei,
+        data,
+        access_list,
+        signature,
+    ) = if tx_type == 0 {
+        if fields.len() != 9 {
+            return Err(format!(
+                "Legacy transaction must have 9 fields, got {}",
+                fields.len()
+            ));
+        }
+        let sequence = fields[0].as_u64("nonce")?;
+        let gas_price = fields[1].as_u128("gasPrice")?;
+        let gas_limit = fields[2].as_u128("gasLimit")?;
+        let to = transfer_to(&fields[3])?;
+        let value_wei = fields[4].as_u128("value")?;
+        let data = call_data(&fields[5])?;
+        let v = fields[6].as_u128("v")?;
+        if v == 27 || v == 28 {
+            return Err("Pre-EIP-155 signature without chain_id is not accepted".to_string());
+        }
+        if v < 35 {
+            return Err("Invalid legacy signature v".to_string());
+        }
+        let chain_id = ((v - 35) / 2) as u64;
+        let recovery_id = ((v - 35) % 2) as u8;
+        let r = fields[7].as_signature_part("r")?;
+        let s = fields[8].as_signature_part("s")?;
+        let mut signature = [0u8; 65];
+        signature[..32].copy_from_slice(&r);
+        signature[32..64].copy_from_slice(&s);
+        signature[64] = recovery_id;
+        (
+            chain_id,
+            sequence,
+            gas_limit,
+            Some(gas_price),
+            None,
+            None,
+            to,
+            value_wei,
+            data,
+            Vec::new(),
+            signature,
+        )
+    } else if tx_type == 1 {
+        // EIP-2930: [chainId, nonce, gasPrice, gasLimit, to,
+        // value, data, accessList, yParity, r, s]
+        if fields.len() != 11 {
+            return Err(format!(
+                "EIP-2930 transaction must have 11 fields, got {}",
+                fields.len()
+            ));
+        }
+        let chain_id = fields[0].as_u64("chainId")?;
+        let sequence = fields[1].as_u64("nonce")?;
+        let gas_price = fields[2].as_u128("gasPrice")?;
+        let gas_limit = fields[3].as_u128("gasLimit")?;
+        let to = transfer_to(&fields[4])?;
+        let value_wei = fields[5].as_u128("value")?;
+        let data = call_data(&fields[6])?;
+        let access_list = parse_access_list(&fields[7])?;
+        let y_parity = fields[8].as_u128("yParity")?;
+        if y_parity > 1 {
+            return Err("Invalid EIP-2930 yParity".to_string());
+        }
+        let r = fields[9].as_signature_part("r")?;
+        let s = fields[10].as_signature_part("s")?;
+        let mut signature = [0u8; 65];
+        signature[..32].copy_from_slice(&r);
+        signature[32..64].copy_from_slice(&s);
+        signature[64] = y_parity as u8;
+        (
+            chain_id,
+            sequence,
+            gas_limit,
+            Some(gas_price),
+            None,
+            None,
+            to,
+            value_wei,
+            data,
+            access_list,
+            signature,
+        )
+    } else {
+        if fields.len() != 12 {
+            return Err(format!(
+                "EIP-1559 transaction must have 12 fields, got {}",
+                fields.len()
+            ));
+        }
+        let chain_id = fields[0].as_u64("chainId")?;
+        let sequence = fields[1].as_u64("nonce")?;
+        let priority = fields[2].as_u128("maxPriorityFeePerGas")?;
+        let max_fee = fields[3].as_u128("maxFeePerGas")?;
+        let gas_limit = fields[4].as_u128("gasLimit")?;
+        let to = transfer_to(&fields[5])?;
+        let value_wei = fields[6].as_u128("value")?;
+        let data = call_data(&fields[7])?;
+        let access_list = parse_access_list(&fields[8])?;
+        let y_parity = fields[9].as_u128("yParity")?;
+        if y_parity > 1 {
+            return Err("Invalid EIP-1559 yParity".to_string());
+        }
+        let r = fields[10].as_signature_part("r")?;
+        let s = fields[11].as_signature_part("s")?;
+        let mut signature = [0u8; 65];
+        signature[..32].copy_from_slice(&r);
+        signature[32..64].copy_from_slice(&s);
+        signature[64] = y_parity as u8;
+        (
+            chain_id,
+            sequence,
+            gas_limit,
+            None,
+            Some(priority),
+            Some(max_fee),
+            to,
+            value_wei,
+            data,
+            access_list,
+            signature,
+        )
+    };
 
     if chain_id != expected_chain_id as u64 {
         return Err(format!(
@@ -662,8 +673,7 @@ mod tests {
             key[31] = 1;
             let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
             let signing_hash = tx.eth_signing_hash().unwrap();
-            let (sig, recovery_id) =
-                signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+            let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
             let mut signature = [0u8; 65];
             signature[..64].copy_from_slice(&sig.to_bytes());
             signature[64] = recovery_id.to_byte();
@@ -716,10 +726,7 @@ mod tests {
             // Address 19 bytes.
             rlp_list(&[rlp_list(&[rlp_str(&to[..19]), rlp_list(&[])])]),
             // Storage key 31 bytes.
-            rlp_list(&[rlp_list(&[
-                rlp_str(&to),
-                rlp_list(&[rlp_str(&[7u8; 31])]),
-            ])]),
+            rlp_list(&[rlp_list(&[rlp_str(&to), rlp_list(&[rlp_str(&[7u8; 31])])])]),
             // Entry not a list.
             rlp_list(&[rlp_str(&to)]),
         ] {
@@ -739,7 +746,10 @@ mod tests {
                 sig_s.clone(),
             ]));
             let err = decode_eth_transfer(&raw, MAINNET_CHAIN_ID).unwrap_err();
-            assert!(err.to_lowercase().contains("access"), "unexpected error: {err}");
+            assert!(
+                err.to_lowercase().contains("access"),
+                "unexpected error: {err}"
+            );
         }
         // Access list itself not a list.
         let mut raw = vec![0x01u8];
@@ -843,8 +853,7 @@ mod tests {
             key[31] = 1;
             let signing_key = k256::ecdsa::SigningKey::from_bytes((&key).into()).unwrap();
             let signing_hash = tx.eth_signing_hash().unwrap();
-            let (sig, recovery_id) =
-                signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
+            let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
             let mut signature = [0u8; 65];
             signature[..64].copy_from_slice(&sig.to_bytes());
             signature[64] = recovery_id.to_byte();

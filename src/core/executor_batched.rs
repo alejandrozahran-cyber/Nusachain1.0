@@ -128,9 +128,22 @@ pub(crate) mod equivalence {
             sign_nusa_tx(&alice_key, alice.clone(), 50, 3, 1, vec![], chain), // self
             // Carol cannot afford this: must fail.
             sign_nusa_tx(&carol_key, alice.clone(), 10_000, 1, 0, vec![], chain),
-            sign_nusa_tx(&carol_key, "brand-new-account".to_string(), 5, 1, 0, vec![], chain),
+            sign_nusa_tx(
+                &carol_key,
+                "brand-new-account".to_string(),
+                5,
+                1,
+                0,
+                vec![],
+                chain,
+            ),
         ];
-        Fixture { alice, bob, carol, txs }
+        Fixture {
+            alice,
+            bob,
+            carol,
+            txs,
+        }
     }
 
     pub async fn seeded_state(f: &Fixture) -> Arc<WorldState> {
@@ -141,7 +154,10 @@ pub(crate) mod equivalence {
         state
     }
 
-    pub async fn snapshot(state: &WorldState, f: &Fixture) -> Vec<(String, Option<u128>, Option<u64>)> {
+    pub async fn snapshot(
+        state: &WorldState,
+        f: &Fixture,
+    ) -> Vec<(String, Option<u128>, Option<u64>)> {
         let mut out = Vec::new();
         for addr in [&f.alice, &f.bob, &f.carol, &"brand-new-account".to_string()] {
             out.push((
@@ -171,7 +187,13 @@ pub(crate) mod equivalence {
             .await;
 
         assert_eq!(statuses(&bat_receipts), statuses(&seq_receipts));
-        assert_eq!(statuses(&bat_receipts), vec![true, true, false, true, false, true]);
-        assert_eq!(snapshot(&bat_state, &f).await, snapshot(&seq_state, &f).await);
+        assert_eq!(
+            statuses(&bat_receipts),
+            vec![true, true, false, true, false, true]
+        );
+        assert_eq!(
+            snapshot(&bat_state, &f).await,
+            snapshot(&seq_state, &f).await
+        );
     }
 }

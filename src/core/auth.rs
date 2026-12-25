@@ -143,7 +143,15 @@ pub fn canonical_payload_with_chain_id(
     nonce: u64,
     timestamp: i64,
 ) -> Vec<u8> {
-    canonical_payload_prefixed("nusa-signed-request:v2", chain_id, method, path, body, nonce, timestamp)
+    canonical_payload_prefixed(
+        "nusa-signed-request:v2",
+        chain_id,
+        method,
+        path,
+        body,
+        nonce,
+        timestamp,
+    )
 }
 
 /// Canonical Dilithium2 request payload bound explicitly to `chain_id`
@@ -535,8 +543,11 @@ pub fn actor_for_path(path: &str, body_json: &serde_json::Value) -> Option<Strin
         "nft/set-approval-for-all" => "owner",
         "nft/transfer-from" => "spender",
         "marketplace/mint" | "token/create" => "creator",
-        "marketplace/list" | "marketplace/auction/create" | "marketplace/cancel-listing"
-        | "marketplace/auction/cancel" | "gamefi/marketplace/list" => "seller",
+        "marketplace/list"
+        | "marketplace/auction/create"
+        | "marketplace/cancel-listing"
+        | "marketplace/auction/cancel"
+        | "gamefi/marketplace/list" => "seller",
         "marketplace/buy" | "gamefi/marketplace/buy" => "buyer",
         "marketplace/auction/bid" => "bidder",
         "dex/liquidity/add" | "dex/liquidity/remove" => "provider",
@@ -685,7 +696,6 @@ pub fn is_protected_path(method: &str, path: &str) -> bool {
         .iter()
         .any(|prefix| p.starts_with(prefix))
 }
-
 
 // ---------------------------------------------------------------------
 // Phase 5 roles (see module docs)
@@ -849,9 +859,9 @@ pub fn require_operator(operator: Option<&str>) -> Result<String, String> {
             "403: {} is not an operator (OPERATOR_ADDRESSES)",
             addr
         )),
-        None => Err(
-            "403: operator field required (signer must be in OPERATOR_ADDRESSES)".to_string(),
-        ),
+        None => {
+            Err("403: operator field required (signer must be in OPERATOR_ADDRESSES)".to_string())
+        }
     }
 }
 
@@ -1000,8 +1010,23 @@ pub fn verify_bridge_claim_with(
     threshold: usize,
     allowed: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<String>, String> {
-    let message = bridge_claim_message(action, tx_id, claim_id, recipient, from_address, amount, source_chain);
-    verify_co_signatures(&message, signatures, threshold, allowed, "bridge claim", "operator/validator")
+    let message = bridge_claim_message(
+        action,
+        tx_id,
+        claim_id,
+        recipient,
+        from_address,
+        amount,
+        source_chain,
+    );
+    verify_co_signatures(
+        &message,
+        signatures,
+        threshold,
+        allowed,
+        "bridge claim",
+        "operator/validator",
+    )
 }
 
 /// Generic threshold co-signature verification (batch 66,
@@ -1037,16 +1062,13 @@ pub fn verify_co_signatures(
             .try_into()
             .map_err(|_| format!("{} signer {}: pubkey must be 32 bytes", label, signer))?;
         if NusaTxV1::address_from_pubkey(&pubkey) != signer {
-            return Err(format!(
-                "{} signer {} does not match pubkey",
-                label, signer
-            ));
+            return Err(format!("{} signer {} does not match pubkey", label, signer));
         }
         let signature_bytes = decode_hex(&entry.signature)
             .map_err(|_| format!("{} signer {}: invalid signature hex", label, signer))?;
-        let signature_array: [u8; 64] = signature_bytes.try_into().map_err(|_| {
-            format!("{} signer {}: signature must be 64 bytes", label, signer)
-        })?;
+        let signature_array: [u8; 64] = signature_bytes
+            .try_into()
+            .map_err(|_| format!("{} signer {}: signature must be 64 bytes", label, signer))?;
         let verifying_key = VerifyingKey::from_bytes(&pubkey)
             .map_err(|_| format!("{} signer {}: invalid pubkey", label, signer))?;
         verifying_key
@@ -1057,7 +1079,10 @@ pub fn verify_co_signatures(
     if signers.len() < threshold {
         return Err(format!(
             "{} needs at least {} distinct {} signatures, got {}",
-            label, threshold, allowed_desc, signers.len()
+            label,
+            threshold,
+            allowed_desc,
+            signers.len()
         ));
     }
     Ok(signers)
@@ -1066,12 +1091,22 @@ pub fn verify_co_signatures(
 /// `BRIDGE_THRESHOLD` env (default 2, minimum 1). Identical on every
 /// validator, like the role lists.
 pub fn resolve_bridge_threshold(raw: Option<&str>, production: bool) -> usize {
-    let v = raw.and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1).map(|n| n.min(128)).unwrap_or(2);
-    if production { v.max(2) } else { v }
+    let v = raw
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+        .map(|n| n.min(128))
+        .unwrap_or(2);
+    if production {
+        v.max(2)
+    } else {
+        v
+    }
 }
 pub fn bridge_threshold() -> usize {
-    resolve_bridge_threshold(std::env::var("BRIDGE_THRESHOLD").ok().as_deref(), production_env())
+    resolve_bridge_threshold(
+        std::env::var("BRIDGE_THRESHOLD").ok().as_deref(),
+        production_env(),
+    )
 }
 
 // ---------------------------------------------------------------------
@@ -1103,7 +1138,11 @@ pub fn resolve_vesting_threshold(raw: Option<&str>, production: bool) -> usize {
         .filter(|n| *n >= 1)
         .map(|n| n.min(128))
         .unwrap_or(3);
-    if production { v.max(2) } else { v }
+    if production {
+        v.max(2)
+    } else {
+        v
+    }
 }
 
 /// Pure resolver (unit-testable without env mutation).
@@ -1113,9 +1152,18 @@ pub fn resolve_vesting_multisig(
     production: bool,
 ) -> Result<VestingMultisigConfig, String> {
     let (signers_key, threshold_key) = match bucket {
-        "dev" => ("NUSA_DEV_FUND_MULTISIG_SIGNERS", "NUSA_DEV_FUND_MULTISIG_THRESHOLD"),
-        "founder" => ("NUSA_FOUNDER_MULTISIG_SIGNERS", "NUSA_FOUNDER_MULTISIG_THRESHOLD"),
-        "community" => ("NUSA_COMMUNITY_MULTISIG_SIGNERS", "NUSA_COMMUNITY_MULTISIG_THRESHOLD"),
+        "dev" => (
+            "NUSA_DEV_FUND_MULTISIG_SIGNERS",
+            "NUSA_DEV_FUND_MULTISIG_THRESHOLD",
+        ),
+        "founder" => (
+            "NUSA_FOUNDER_MULTISIG_SIGNERS",
+            "NUSA_FOUNDER_MULTISIG_THRESHOLD",
+        ),
+        "community" => (
+            "NUSA_COMMUNITY_MULTISIG_SIGNERS",
+            "NUSA_COMMUNITY_MULTISIG_THRESHOLD",
+        ),
         other => return Err(format!("unknown vesting bucket {}", other)),
     };
     let signers = parse_address_list(get(signers_key).as_deref());
@@ -1127,7 +1175,11 @@ pub fn resolve_vesting_multisig(
     } else {
         None
     };
-    Ok(VestingMultisigConfig { signers, threshold, founder_address })
+    Ok(VestingMultisigConfig {
+        signers,
+        threshold,
+        founder_address,
+    })
 }
 
 pub fn vesting_multisig_config(bucket: &str) -> Result<VestingMultisigConfig, String> {
@@ -1231,16 +1283,16 @@ pub fn verify_vesting_release(
     if cfg.threshold > cfg.signers.len() {
         return Err(format!(
             "vesting multisig ({}) threshold {} exceeds {} configured signers; release refused",
-            bucket, cfg.threshold, cfg.signers.len()
+            bucket,
+            cfg.threshold,
+            cfg.signers.len()
         ));
     }
     if bucket == "founder" {
         match &cfg.founder_address {
             Some(addr) if addr == recipient => {}
             Some(_) => {
-                return Err(
-                    "founder vesting recipient must equal NUSA_FOUNDER_ADDRESS".to_string(),
-                )
+                return Err("founder vesting recipient must equal NUSA_FOUNDER_ADDRESS".to_string())
             }
             None => {
                 return Err(
@@ -1735,42 +1787,91 @@ mod tests {
 
         // Two distinct allowed signers reach threshold 2.
         let signers = verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", "", 500, "Ethereum",
-            &[a.clone(), b.clone()], 2, &allowed,
+            "mint",
+            "tx-1",
+            "claim-1",
+            "nusa1dest",
+            "",
+            500,
+            "Ethereum",
+            &[a.clone(), b.clone()],
+            2,
+            &allowed,
         )
         .unwrap();
         assert_eq!(signers.len(), 2);
 
         // Single operator is rejected at threshold 2.
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", "", 500, "Ethereum", &[a.clone()], 2, &allowed,
+            "mint",
+            "tx-1",
+            "claim-1",
+            "nusa1dest",
+            "",
+            500,
+            "Ethereum",
+            &[a.clone()],
+            2,
+            &allowed,
         )
         .is_err());
         // Duplicate signer does not count twice.
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", "", 500, "Ethereum",
-            &[a.clone(), a.clone()], 2, &allowed,
+            "mint",
+            "tx-1",
+            "claim-1",
+            "nusa1dest",
+            "",
+            500,
+            "Ethereum",
+            &[a.clone(), a.clone()],
+            2,
+            &allowed,
         )
         .is_err());
         // Signer outside the set is rejected even with a valid sig.
         let outsider = claim_sig(13, &msg);
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", "", 500, "Ethereum",
-            &[a.clone(), outsider], 2, &allowed,
+            "mint",
+            "tx-1",
+            "claim-1",
+            "nusa1dest",
+            "",
+            500,
+            "Ethereum",
+            &[a.clone(), outsider],
+            2,
+            &allowed,
         )
         .is_err());
         // Signature over a different amount does not verify.
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", "", 501, "Ethereum",
-            &[a.clone(), b.clone()], 2, &allowed,
+            "mint",
+            "tx-1",
+            "claim-1",
+            "nusa1dest",
+            "",
+            501,
+            "Ethereum",
+            &[a.clone(), b.clone()],
+            2,
+            &allowed,
         )
         .is_err());
         // Pubkey/signer mismatch is rejected.
         let mut forged = b.clone();
         forged.signer = a.signer.clone();
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "claim-1", "nusa1dest", "", 500, "Ethereum",
-            &[forged], 1, &allowed,
+            "mint",
+            "tx-1",
+            "claim-1",
+            "nusa1dest",
+            "",
+            500,
+            "Ethereum",
+            &[forged],
+            1,
+            &allowed,
         )
         .is_err());
     }
@@ -1784,8 +1885,16 @@ mod tests {
 
         // Mint claim signature cannot replay under "unlock" action.
         assert!(verify_bridge_claim_with(
-            "unlock", "tx-1", "a:b", "c", "nusa1holder", 100, "Ethereum",
-            &[a.clone()], 1, &allowed,
+            "unlock",
+            "tx-1",
+            "a:b",
+            "c",
+            "nusa1holder",
+            100,
+            "Ethereum",
+            &[a.clone()],
+            1,
+            &allowed,
         )
         .is_err());
 
@@ -1795,8 +1904,16 @@ mod tests {
             bridge_claim_message("mint", "tx-1", "a", "b:c", "", 100, "Ethereum")
         );
         assert!(verify_bridge_claim_with(
-            "mint", "tx-1", "a", "b:c", "", 100, "Ethereum",
-            &[a], 1, &allowed,
+            "mint",
+            "tx-1",
+            "a",
+            "b:c",
+            "",
+            100,
+            "Ethereum",
+            &[a],
+            1,
+            &allowed,
         )
         .is_err());
     }
@@ -1870,10 +1987,8 @@ mod tests {
             true,
         )
         .expect("hybrid PQ auth must pass under require_pq=true");
-        let expected = NusaTxV1::address_from_hybrid_pubkeys(
-            &ed.verifying_key().to_bytes(),
-            pq_pk.as_bytes(),
-        );
+        let expected =
+            NusaTxV1::address_from_hybrid_pubkeys(&ed.verifying_key().to_bytes(), pq_pk.as_bytes());
         assert_eq!(verified.address, expected);
         assert_eq!(verified.nonce, 10);
 
@@ -2015,9 +2130,7 @@ mod tests {
 
     #[test]
     fn batch66_vesting_multisig_fail_closed_and_threshold() {
-        let addr = |seed: u8| {
-            NusaTxV1::address_from_pubkey(&key(seed).verifying_key().to_bytes())
-        };
+        let addr = |seed: u8| NusaTxV1::address_from_pubkey(&key(seed).verifying_key().to_bytes());
         let signers = vec![addr(21), addr(22), addr(23)];
         let founder = addr(24);
         let get = |k: &str| match k {
@@ -2039,7 +2152,11 @@ mod tests {
         let cfg = resolve_vesting_multisig("dev", &get, true).unwrap();
         let recipient = addr(25);
         let msg = vesting_release_message("dev", "rel-1", &recipient, 1000);
-        let sigs = vec![claim_sig(21, &msg), claim_sig(22, &msg), claim_sig(23, &msg)];
+        let sigs = vec![
+            claim_sig(21, &msg),
+            claim_sig(22, &msg),
+            claim_sig(23, &msg),
+        ];
         assert_eq!(
             verify_vesting_release("dev", "rel-1", &recipient, 1000, &sigs, &cfg)
                 .unwrap()
@@ -2047,25 +2164,45 @@ mod tests {
             3
         );
         // Below threshold, outsider, and amount-tampered all reject.
-        assert!(verify_vesting_release("dev", "rel-1", &recipient, 1000, &sigs[..2], &cfg).is_err());
+        assert!(
+            verify_vesting_release("dev", "rel-1", &recipient, 1000, &sigs[..2], &cfg).is_err()
+        );
         let outsider = claim_sig(26, &msg);
         assert!(verify_vesting_release(
-            "dev", "rel-1", &recipient, 1000,
-            &[sigs[0].clone(), sigs[1].clone(), outsider], &cfg,
-        ).is_err());
+            "dev",
+            "rel-1",
+            &recipient,
+            1000,
+            &[sigs[0].clone(), sigs[1].clone(), outsider],
+            &cfg,
+        )
+        .is_err());
         assert!(verify_vesting_release("dev", "rel-1", &recipient, 2000, &sigs, &cfg).is_err());
         // Unconfigured bucket can never release.
-        let empty = VestingMultisigConfig { signers: vec![], threshold: 3, founder_address: None };
+        let empty = VestingMultisigConfig {
+            signers: vec![],
+            threshold: 3,
+            founder_address: None,
+        };
         assert!(verify_vesting_release("dev", "rel-1", &recipient, 1000, &sigs, &empty).is_err());
         // Founder bucket pays only the configured Founder address.
         let fcfg = resolve_vesting_multisig("founder", &get, true).unwrap();
         let fmsg = vesting_release_message("founder", "rel-2", &founder, 500);
-        let fsigs = vec![claim_sig(21, &fmsg), claim_sig(22, &fmsg), claim_sig(23, &fmsg)];
+        let fsigs = vec![
+            claim_sig(21, &fmsg),
+            claim_sig(22, &fmsg),
+            claim_sig(23, &fmsg),
+        ];
         assert!(verify_vesting_release("founder", "rel-2", &founder, 500, &fsigs, &fcfg).is_ok());
-        assert!(verify_vesting_release("founder", "rel-2", &recipient, 500, &fsigs, &fcfg).is_err());
+        assert!(
+            verify_vesting_release("founder", "rel-2", &recipient, 500, &fsigs, &fcfg).is_err()
+        );
         // Actor binding: submitter must sign the module op.
         let body = serde_json::json!({"submitter": "nusa1relay"});
-        assert_eq!(actor_for_path("/vesting/release", &body).as_deref(), Some("nusa1relay"));
+        assert_eq!(
+            actor_for_path("/vesting/release", &body).as_deref(),
+            Some("nusa1relay")
+        );
         assert!(is_protected_path("POST", "/vesting/release"));
     }
 }

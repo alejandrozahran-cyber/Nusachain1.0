@@ -2,8 +2,8 @@
 // Zero-overhead account state caching
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 #[derive(Clone, Debug)]
 pub struct CachedAccount {

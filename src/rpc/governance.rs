@@ -252,14 +252,22 @@ fn det_now() -> i64 {
 }
 
 pub fn resolve_min_proposer_balance(raw: Option<&str>, production: bool) -> u128 {
-    let v = raw.and_then(|r| r.trim().parse::<u128>().ok())
+    let v = raw
+        .and_then(|r| r.trim().parse::<u128>().ok())
         .unwrap_or(DEFAULT_MIN_PROPOSER_BALANCE)
         .min(crate::core::state::MAX_SUPPLY);
-    if production { v.max(DEFAULT_MIN_PROPOSER_BALANCE) } else { v }
+    if production {
+        v.max(DEFAULT_MIN_PROPOSER_BALANCE)
+    } else {
+        v
+    }
 }
 fn min_proposer_balance() -> Result<u128, String> {
     Ok(resolve_min_proposer_balance(
-        std::env::var("GOVERNANCE_MIN_PROPOSER_BALANCE").ok().as_deref(), production(),
+        std::env::var("GOVERNANCE_MIN_PROPOSER_BALANCE")
+            .ok()
+            .as_deref(),
+        production(),
     ))
 }
 
@@ -279,7 +287,7 @@ pub fn resolve_quorum(raw: Option<&str>, production: bool) -> Result<i64, String
             })?;
             if value < 0 {
                 return Err(
-                    "Invalid GOVERNANCE_QUORUM: expected a non-negative integer".to_string(),
+                    "Invalid GOVERNANCE_QUORUM: expected a non-negative integer".to_string()
                 );
             }
             value
@@ -310,10 +318,7 @@ fn quorum() -> Result<i64, String> {
 /// Batch 30: resolve minimum voter balance. Default 1 ZRAX
 /// everywhere; explicit `0` is a dev-only opt-out and is
 /// clamped back to the default in production.
-pub fn resolve_min_voter_balance(
-    raw: Option<&str>,
-    production: bool,
-) -> Result<u128, String> {
+pub fn resolve_min_voter_balance(raw: Option<&str>, production: bool) -> Result<u128, String> {
     let parsed = match raw {
         Some(v) => v.trim().parse::<u128>().map_err(|_| {
             "Invalid GOVERNANCE_MIN_VOTER_BALANCE: expected base units \
@@ -332,7 +337,9 @@ pub fn resolve_min_voter_balance(
 
 fn min_voter_balance() -> Result<u128, String> {
     resolve_min_voter_balance(
-        std::env::var("GOVERNANCE_MIN_VOTER_BALANCE").ok().as_deref(),
+        std::env::var("GOVERNANCE_MIN_VOTER_BALANCE")
+            .ok()
+            .as_deref(),
         production(),
     )
 }
@@ -350,7 +357,9 @@ pub fn resolve_zero_period_allowed(raw: Option<&str>, production: bool) -> bool 
 
 fn zero_period_allowed() -> bool {
     resolve_zero_period_allowed(
-        std::env::var("GOVERNANCE_ALLOW_ZERO_PERIOD").ok().as_deref(),
+        std::env::var("GOVERNANCE_ALLOW_ZERO_PERIOD")
+            .ok()
+            .as_deref(),
         production(),
     )
 }
@@ -400,10 +409,7 @@ impl GovernanceRpc {
         }
     }
 
-    async fn fetch_proposal(
-        &self,
-        proposal_id: i64,
-    ) -> Result<Option<ProposalRow>, String> {
+    async fn fetch_proposal(&self, proposal_id: i64) -> Result<Option<ProposalRow>, String> {
         if !self.state.is_postgres() {
             let now = det_now();
             return Ok(self
@@ -431,9 +437,7 @@ impl GovernanceRpc {
                     .bind(now)
                     .fetch_optional(&mut *conn)
                     .await
-                    .map_err(|e| {
-                        format!("Failed to load proposal {}: {}", proposal_id, e)
-                    })
+                    .map_err(|e| format!("Failed to load proposal {}: {}", proposal_id, e))
                 })
             })
             .await
@@ -469,10 +473,7 @@ impl GovernanceRpc {
                     .execute(&mut *conn)
                     .await
                     .map_err(|e| {
-                        format!(
-                            "Failed to update proposal {} status: {}",
-                            proposal_id, e
-                        )
+                        format!("Failed to update proposal {} status: {}", proposal_id, e)
                     })?;
                     Ok(result.rows_affected() == 1)
                 })
@@ -503,7 +504,6 @@ impl GovernanceRpc {
         &self,
         req: CreateProposalRequest,
     ) -> Result<serde_json::Value, String> {
-
         let title = req.title.trim().to_string();
         let description = req.description.trim().to_string();
         if title.is_empty() || title.chars().count() > 200 {
@@ -545,7 +545,11 @@ impl GovernanceRpc {
         // Anti-spam minimum (env-configurable, default 1 ZRAX) plus the
         // proposer must actually cover the escrow amount.
         let min_balance = min_proposer_balance()?;
-        let balance = self.state.try_get_balance(&req.proposer).await?.unwrap_or(0);
+        let balance = self
+            .state
+            .try_get_balance(&req.proposer)
+            .await?
+            .unwrap_or(0);
         if balance < min_balance {
             return Err(format!(
                 "Proposer must have at least {} units ({} ZRAX) to create proposals; \
@@ -712,9 +716,7 @@ impl GovernanceRpc {
                     .bind(now)
                     .fetch_optional(&mut *conn)
                     .await
-                    .map_err(|e| {
-                        format!("Failed to load proposal {}: {}", proposal_id, e)
-                    })?
+                    .map_err(|e| format!("Failed to load proposal {}: {}", proposal_id, e))?
                     .ok_or_else(|| "Proposal not found".to_string())?;
 
                     if proposal.status != "active" {
@@ -753,10 +755,7 @@ impl GovernanceRpc {
                             .map(|code| code == "23505")
                             .unwrap_or(false);
                         if is_unique_violation {
-                            return Err(
-                                "Voter has already voted on this proposal"
-                                    .to_string(),
-                            );
+                            return Err("Voter has already voted on this proposal".to_string());
                         }
                         return Err(format!("Failed to record vote: {}", e));
                     }
@@ -1155,10 +1154,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("Only the proposer"), "{err}");
-        let cancelled = gov
-            .cancel_proposal(id, proposer.to_string())
-            .await
-            .unwrap();
+        let cancelled = gov.cancel_proposal(id, proposer.to_string()).await.unwrap();
         assert_eq!(cancelled["status"], "cancelled");
         assert_eq!(
             state.get_balance(proposer).await,
@@ -1191,7 +1187,10 @@ mod tests {
         assert!(resolve_quorum(Some("x"), true).is_err());
         // Min voter balance: default 1 ZRAX, dev 0 opt-out,
         // production clamps 0 back up.
-        assert_eq!(resolve_min_voter_balance(None, false).unwrap(), UNITS_PER_NUSA);
+        assert_eq!(
+            resolve_min_voter_balance(None, false).unwrap(),
+            UNITS_PER_NUSA
+        );
         assert_eq!(resolve_min_voter_balance(Some("0"), false).unwrap(), 0);
         assert_eq!(
             resolve_min_voter_balance(Some("0"), true).unwrap(),
@@ -1282,7 +1281,9 @@ mod tests {
         let proposer = "nusa1cancelproposer";
         let recipient = "nusa1cancelrecipient";
         let amount: u128 = 5 * UNITS_PER_NUSA;
-        state.create_account(proposer.to_string(), 100 * UNITS_PER_NUSA).await;
+        state
+            .create_account(proposer.to_string(), 100 * UNITS_PER_NUSA)
+            .await;
         state.set_balance(proposer, 100 * UNITS_PER_NUSA).await;
         let treasury_before = state.get_balance(GOVERNANCE_TREASURY).await.unwrap_or(0);
 
@@ -1319,10 +1320,7 @@ mod tests {
         );
 
         // Proposer cancels: full escrow refunded, status cancelled.
-        let cancelled = gov
-            .cancel_proposal(id, proposer.to_string())
-            .await
-            .unwrap();
+        let cancelled = gov.cancel_proposal(id, proposer.to_string()).await.unwrap();
         assert_eq!(cancelled["status"], "cancelled");
         assert_eq!(
             state.get_balance(proposer).await,

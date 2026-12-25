@@ -1,16 +1,15 @@
 #![recursion_limit = "256"]
 
-mod rpc;
-mod core;
 mod consensus;
-mod vm;
+mod core;
 mod crypto;
+mod rpc;
+mod vm;
 
-
-use std::sync::Arc;
-use core::{WorldState, Mempool};
 use consensus::{BlockProducer, ConsensusConfig, P2pNode};
+use core::{Mempool, WorldState};
 use dotenvy::dotenv;
+use std::sync::Arc;
 
 fn main() {
     // Phase 4: the warp route tree + module-log admission layer is
@@ -42,17 +41,14 @@ async fn async_main() {
         // decision, BFT only). MINING_MODE /
         // MINING_POOL_ENABLED refuse startup in every
         // environment, before any state is opened.
-        if let Err(e) =
-            consensus::miner::reject_mining_env(&|k| std::env::var(k).ok())
-        {
+        if let Err(e) = consensus::miner::reject_mining_env(&|k| std::env::var(k).ok()) {
             eprintln!("❌ {e}");
             std::process::exit(1);
         }
         let production = core::auth::production_env();
-        if let Err(e) = core::auth::validate_vesting_multisig_config(
-            &|k| std::env::var(k).ok(),
-            production,
-        ) {
+        if let Err(e) =
+            core::auth::validate_vesting_multisig_config(&|k| std::env::var(k).ok(), production)
+        {
             eprintln!("❌ Vesting multisig config refused: {e}");
             std::process::exit(1);
         }
@@ -98,7 +94,6 @@ async fn async_main() {
     // inisialisasi world state
     let state = Arc::new(WorldState::new().await);
     println!("🗄️  Storage backend: {}", state.storage_backend_name());
-
 
     // Genesis allocations for real (bech32) accounts, configured via env:
     //   GENESIS_ALLOCATIONS="nusa1...=1000000000000000,nusa1...=500000000000000"
@@ -160,7 +155,9 @@ async fn async_main() {
     // `POST /vesting/release` module ops. No personal address
     // is hardcoded; Founder payout goes only to
     // NUSA_FOUNDER_ADDRESS once configured.
-    println!("💼 Creating genesis vesting accounts (dev 2M + Founder 1M + community airdrop 2M)...");
+    println!(
+        "💼 Creating genesis vesting accounts (dev 2M + Founder 1M + community airdrop 2M)..."
+    );
     state
         .create_account(
             core::state::DEV_FUND_ACCOUNT.to_string(),
@@ -187,7 +184,7 @@ async fn async_main() {
 
     // 🌍 Initialize Sustainable UBI Pool (no pre-allocation, funded by block-reward share)
     println!("🌍 Creating Sustainable UBI Pool account...");
-    
+
     // UBI Pool account (starts at 0, funded by 2% of BFT block reward + 30% tx fees)
     state
         .create_account(
@@ -195,7 +192,7 @@ async fn async_main() {
             0, // No pre-allocation! Funded sustainably
         )
         .await;
-    
+
     println!("✅ Sustainable UBI Pool created");
     println!("   🌱 Funding: 2% of BFT block rewards + 30% of transaction fees");
     println!("   👤 Distribution: 5 ZRAX/verified person/day");
@@ -224,14 +221,21 @@ async fn async_main() {
     let consensus_config = ConsensusConfig::from_env();
     let consensus_mode = consensus_config.enabled();
     if consensus_mode {
-        println!("🌐 Consensus mode: {} validators, this node validator={:?}",
-            consensus_config.validators.len(), consensus_config.my_address());
-        println!("🗳️ Phase 5: epoch_blocks={} min_validator_stake={} post-state-hash voting ON{}",
+        println!(
+            "🌐 Consensus mode: {} validators, this node validator={:?}",
+            consensus_config.validators.len(),
+            consensus_config.my_address()
+        );
+        println!(
+            "🗳️ Phase 5: epoch_blocks={} min_validator_stake={} post-state-hash voting ON{}",
             consensus_config.epoch_blocks,
             consensus_config.min_validator_stake,
             if consensus_config.tamper_post_state_hash {
                 " ⚠️ NUSA_TAMPER_POST_STATE_HASH test hook ON"
-            } else { "" });
+            } else {
+                ""
+            }
+        );
     } else {
         println!();
         println!("🏭 Validator mode (single-node; BFT consensus when VALIDATORS configured)");
@@ -252,11 +256,8 @@ async fn async_main() {
         producer_clone.start().await;
     });
 
-    let server = rpc::server::RpcServer::new_with_state(
-        state.clone(),
-        mempool.clone(),
-        producer.clone(),
-    );
+    let server =
+        rpc::server::RpcServer::new_with_state(state.clone(), mempool.clone(), producer.clone());
     // Hand the upgrade manager to the RPC layer (status line was
     // already printed above; disabled dev mode stays fail-closed).
     server.set_upgrade_startup(upgrade_startup);
@@ -273,9 +274,7 @@ async fn async_main() {
         let server = server.clone();
         Arc::new(move |snapshots| {
             let server = server.clone();
-            Box::pin(async move {
-                server.restore_module_states_from_snapshots(snapshots).await
-            })
+            Box::pin(async move { server.restore_module_states_from_snapshots(snapshots).await })
         })
     };
     producer.set_module_state_restore_hook(restore_hook.clone());
@@ -302,7 +301,7 @@ async fn async_main() {
         }
     }
 
-    println!("🚀 Zarax RPC Server starting...");
+    println!("🚀 ZaraX RPC Server starting...");
     println!("📡 JSON-RPC: http://127.0.0.1:8545 (default; RPC_BIND/RPC_PORT to override)");
     println!("🏥 Health: http://127.0.0.1:8545/health");
     println!("📊 Metrics: http://0.0.0.0:8545/metrics");

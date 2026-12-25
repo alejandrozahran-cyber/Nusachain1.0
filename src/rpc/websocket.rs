@@ -189,19 +189,13 @@ pub fn websocket_accept(key: &str) -> Option<String> {
     let mut hasher = sha1::Sha1::new();
     hasher.update(key.trim().as_bytes());
     hasher.update(WS_GUID.as_bytes());
-    Some(
-        base64::engine::general_purpose::STANDARD
-            .encode(hasher.finalize()),
-    )
+    Some(base64::engine::general_purpose::STANDARD.encode(hasher.finalize()))
 }
 
 fn header_has_token(headers: &HashMap<String, String>, name: &str, token: &str) -> bool {
     headers
         .get(name)
-        .map(|v| {
-            v.split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case(token))
-        })
+        .map(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
         .unwrap_or(false)
 }
 
@@ -209,8 +203,7 @@ fn header_has_token(headers: &HashMap<String, String>, name: &str, token: &str) 
 /// (used to distinguish a plain GET, answered 426, from a
 /// malformed upgrade attempt, answered 400).
 pub fn is_upgrade_request(headers: &HashMap<String, String>) -> bool {
-    header_has_token(headers, "upgrade", "websocket")
-        || headers.contains_key("sec-websocket-key")
+    header_has_token(headers, "upgrade", "websocket") || headers.contains_key("sec-websocket-key")
 }
 
 /// Validate a websocket opening handshake. On success returns
@@ -241,8 +234,7 @@ pub fn validate_handshake(
     let key = headers
         .get("sec-websocket-key")
         .ok_or((400, "missing Sec-WebSocket-Key header".to_string()))?;
-    websocket_accept(key)
-        .ok_or((400, "invalid Sec-WebSocket-Key".to_string()))
+    websocket_accept(key).ok_or((400, "invalid Sec-WebSocket-Key".to_string()))
 }
 
 /// Minimal percent-decoding for query values (`%XX`, `+`).
@@ -295,11 +287,7 @@ pub fn query_param<'a>(query: &'a str, name: &str) -> Option<String> {
 /// must present it via header (preferred) or `?api_key=`
 /// query (browser `WebSocket` cannot set headers). Comparison
 /// is constant-time via the server's `ct_eq`.
-pub fn ws_authorized(
-    expected: Option<&str>,
-    header_key: Option<&str>,
-    query: &str,
-) -> bool {
+pub fn ws_authorized(expected: Option<&str>, header_key: Option<&str>, query: &str) -> bool {
     let Some(expected) = expected else {
         return true;
     };
@@ -358,10 +346,7 @@ impl WsError {
 /// rules are checked from the header alone where possible, so
 /// an oversized declared payload is rejected before the body
 /// arrives or any large allocation happens.
-pub fn parse_frame(
-    buf: &[u8],
-    max_payload: usize,
-) -> Result<Option<(Frame, usize)>, WsError> {
+pub fn parse_frame(buf: &[u8], max_payload: usize) -> Result<Option<(Frame, usize)>, WsError> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -377,16 +362,12 @@ pub fn parse_frame(
         opcode,
         OP_CONTINUATION | OP_TEXT | OP_BINARY | OP_CLOSE | OP_PING | OP_PONG
     ) {
-        return Err(WsError::Protocol(format!(
-            "unknown opcode {opcode:#x}"
-        )));
+        return Err(WsError::Protocol(format!("unknown opcode {opcode:#x}")));
     }
     // RFC 6455 §5.3: a server MUST close on an unmasked
     // client frame.
     if b1 & 0x80 == 0 {
-        return Err(WsError::Protocol(
-            "unmasked client frame".to_string(),
-        ));
+        return Err(WsError::Protocol("unmasked client frame".to_string()));
     }
     let len7 = (b1 & 0x7F) as usize;
     let (payload_len, header_len) = match len7 {
@@ -396,9 +377,7 @@ pub fn parse_frame(
             }
             let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
             if len < 126 {
-                return Err(WsError::Protocol(
-                    "non-minimal length encoding".to_string(),
-                ));
+                return Err(WsError::Protocol("non-minimal length encoding".to_string()));
             }
             (len, 4)
         }
@@ -408,14 +387,10 @@ pub fn parse_frame(
             }
             let raw = u64::from_be_bytes(buf[2..10].try_into().unwrap());
             if raw & (1u64 << 63) != 0 {
-                return Err(WsError::Protocol(
-                    "payload length MSB set".to_string(),
-                ));
+                return Err(WsError::Protocol("payload length MSB set".to_string()));
             }
             if raw <= u16::MAX as u64 {
-                return Err(WsError::Protocol(
-                    "non-minimal length encoding".to_string(),
-                ));
+                return Err(WsError::Protocol("non-minimal length encoding".to_string()));
             }
             // Compare in u64 so a huge declared length is
             // rejected here, never cast/allocated first.
@@ -429,9 +404,7 @@ pub fn parse_frame(
     let is_control = opcode >= OP_CLOSE;
     if is_control {
         if !fin {
-            return Err(WsError::Protocol(
-                "fragmented control frame".to_string(),
-            ));
+            return Err(WsError::Protocol("fragmented control frame".to_string()));
         }
         if payload_len > 125 {
             return Err(WsError::Protocol(
@@ -474,13 +447,10 @@ fn validate_close_payload(payload: &[u8]) -> Result<(), WsError> {
     }
     if payload.len() >= 2 {
         let code = u16::from_be_bytes([payload[0], payload[1]]);
-        let valid = (1000..=1014).contains(&code)
-            && !matches!(code, 1004 | 1005 | 1006)
+        let valid = (1000..=1014).contains(&code) && !matches!(code, 1004 | 1005 | 1006)
             || (3000..=4999).contains(&code);
         if !valid {
-            return Err(WsError::Protocol(format!(
-                "invalid close code {code}"
-            )));
+            return Err(WsError::Protocol(format!("invalid close code {code}")));
         }
         if std::str::from_utf8(&payload[2..]).is_err() {
             return Err(WsError::InvalidUtf8);
@@ -526,8 +496,7 @@ impl MessageAssembler {
                     return Err(WsError::TooLarge);
                 }
                 if frame.fin {
-                    Self::finish(frame.opcode, frame.payload)
-                        .map(Some)
+                    Self::finish(frame.opcode, frame.payload).map(Some)
                 } else {
                     self.frag_opcode = Some(frame.opcode);
                     self.frag_data = frame.payload;
@@ -536,9 +505,7 @@ impl MessageAssembler {
             }
             OP_CONTINUATION => {
                 let opcode = self.frag_opcode.ok_or_else(|| {
-                    WsError::Protocol(
-                        "continuation without fragmented message".to_string(),
-                    )
+                    WsError::Protocol("continuation without fragmented message".to_string())
                 })?;
                 if self.frag_data.len() + frame.payload.len() > self.max_message {
                     return Err(WsError::TooLarge);
@@ -619,11 +586,8 @@ where
     }
     macro_rules! send_best_effort {
         ($bytes:expr) => {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(500),
-                writer.write_all(&$bytes),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), writer.write_all(&$bytes)).await;
         };
     }
 
@@ -802,12 +766,7 @@ mod tests {
             }
         }
         out.extend_from_slice(&mask);
-        out.extend(
-            payload
-                .iter()
-                .enumerate()
-                .map(|(i, b)| b ^ mask[i % 4]),
-        );
+        out.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
         out
     }
 
@@ -854,18 +813,10 @@ mod tests {
         // Key configured: header or query token, constant-time.
         assert!(ws_authorized(Some("s3cret"), Some("s3cret"), ""));
         assert!(ws_authorized(Some("s3cret"), None, "api_key=s3cret"));
-        assert!(ws_authorized(
-            Some("a b"),
-            None,
-            "since=5&api_key=a%20b"
-        ));
+        assert!(ws_authorized(Some("a b"), None, "since=5&api_key=a%20b"));
         assert!(!ws_authorized(Some("s3cret"), None, ""));
         assert!(!ws_authorized(Some("s3cret"), Some("wrong"), ""));
-        assert!(!ws_authorized(
-            Some("s3cret"),
-            None,
-            "api_key=s3cretx"
-        ));
+        assert!(!ws_authorized(Some("s3cret"), None, "api_key=s3cretx"));
         // Origin: absent or unconfigured allowlist passes;
         // configured allowlist rejects foreign origins.
         assert!(ws_origin_allowed(None, &["https://a.example".into()]));
@@ -898,10 +849,7 @@ mod tests {
         // RSV bit set.
         let mut rsv = client_frame(true, OP_TEXT, b"hi");
         rsv[0] |= 0x40;
-        assert!(matches!(
-            parse_frame(&rsv, max),
-            Err(WsError::Protocol(_))
-        ));
+        assert!(matches!(parse_frame(&rsv, max), Err(WsError::Protocol(_))));
         // Fragmented control frame.
         assert!(matches!(
             parse_frame(&client_frame(false, OP_PING, b"x"), max),
@@ -931,16 +879,10 @@ mod tests {
         // Length MSB set.
         let mut msb = vec![0x81, 0xFF];
         msb.extend_from_slice(&(1u64 << 63).to_be_bytes());
-        assert!(matches!(
-            parse_frame(&msb, max),
-            Err(WsError::Protocol(_))
-        ));
+        assert!(matches!(parse_frame(&msb, max), Err(WsError::Protocol(_))));
         // Invalid close code / 1-byte close payload.
         assert!(matches!(
-            parse_frame(
-                &client_frame(true, OP_CLOSE, &1005u16.to_be_bytes()),
-                max
-            ),
+            parse_frame(&client_frame(true, OP_CLOSE, &1005u16.to_be_bytes()), max),
             Err(WsError::Protocol(_))
         ));
         assert!(matches!(
@@ -1051,9 +993,7 @@ mod tests {
     }
 
     /// Read one server frame from the client side of a duplex.
-    async fn read_server_frame(
-        client: &mut tokio::io::DuplexStream,
-    ) -> (u8, Vec<u8>) {
+    async fn read_server_frame(client: &mut tokio::io::DuplexStream) -> (u8, Vec<u8>) {
         let mut head = [0u8; 2];
         client.read_exact(&mut head).await.unwrap();
         assert_eq!(head[0] & 0x80, 0x80, "server frame must be FIN");
@@ -1095,8 +1035,7 @@ mod tests {
         // Initial snapshot, not "changed" (client already at 10).
         let (op, payload) = read_server_frame(&mut client).await;
         assert_eq!(op, OP_TEXT);
-        let v: serde_json::Value =
-            serde_json::from_slice(&payload).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!(v["type"], "tip");
         assert_eq!(v["height"], "10");
         assert_eq!(v["changed"], false);
@@ -1108,8 +1047,7 @@ mod tests {
         }));
         let (op, payload) = read_server_frame(&mut client).await;
         assert_eq!(op, OP_TEXT);
-        let v: serde_json::Value =
-            serde_json::from_slice(&payload).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!(v["height"], "11");
         assert_eq!(v["hash"], "hash11");
         assert_eq!(v["changed"], true);
@@ -1136,20 +1074,13 @@ mod tests {
 
         // Clean close handshake.
         client
-            .write_all(&client_frame(
-                true,
-                OP_CLOSE,
-                &CLOSE_NORMAL.to_be_bytes(),
-            ))
+            .write_all(&client_frame(true, OP_CLOSE, &CLOSE_NORMAL.to_be_bytes()))
             .await
             .unwrap();
         loop {
             let (op, payload) = read_server_frame(&mut client).await;
             if op == OP_CLOSE {
-                assert_eq!(
-                    u16::from_be_bytes([payload[0], payload[1]]),
-                    CLOSE_NORMAL
-                );
+                assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), CLOSE_NORMAL);
                 break;
             }
         }
@@ -1162,17 +1093,13 @@ mod tests {
         let (_tip_tx, tip_rx) = watch::channel(None::<TipEvent>);
         let (_sd_tx, sd_rx) = watch::channel(false);
         let (mut client, server) = tokio::io::duplex(8192);
-        let session =
-            tokio::spawn(run_ws_session(server, tip_rx, sd_rx, test_cfg(), None));
+        let session = tokio::spawn(run_ws_session(server, tip_rx, sd_rx, test_cfg(), None));
         let mut bad = client_frame(true, OP_TEXT, b"hi");
         bad[1] &= 0x7F;
         client.write_all(&bad).await.unwrap();
         let (op, payload) = read_server_frame(&mut client).await;
         assert_eq!(op, OP_CLOSE);
-        assert_eq!(
-            u16::from_be_bytes([payload[0], payload[1]]),
-            CLOSE_PROTOCOL
-        );
+        assert_eq!(u16::from_be_bytes([payload[0], payload[1]]), CLOSE_PROTOCOL);
         assert!(matches!(
             session.await.unwrap(),
             WsSessionEnd::ProtocolError(_)
@@ -1196,8 +1123,7 @@ mod tests {
         let (_tip_tx, tip_rx) = watch::channel(None::<TipEvent>);
         let (sd_tx, sd_rx) = watch::channel(false);
         let (mut client, server) = tokio::io::duplex(8192);
-        let session =
-            tokio::spawn(run_ws_session(server, tip_rx, sd_rx, test_cfg(), None));
+        let session = tokio::spawn(run_ws_session(server, tip_rx, sd_rx, test_cfg(), None));
         sd_tx.send_replace(true);
         let (op, payload) = read_server_frame(&mut client).await;
         assert_eq!(op, OP_CLOSE);
@@ -1219,8 +1145,7 @@ mod tests {
         cfg.write_timeout = Duration::from_millis(100);
         cfg.ping_interval = Duration::from_secs(60);
         cfg.idle_timeout = Duration::from_secs(60);
-        let session =
-            tokio::spawn(run_ws_session(server, tip_rx, sd_rx, cfg, None));
+        let session = tokio::spawn(run_ws_session(server, tip_rx, sd_rx, cfg, None));
         // Each event is ~90 bytes; the 64-byte buffer fills on
         // the first, so a later write must time out. Send a
         // few heights with pauses so each is attempted.

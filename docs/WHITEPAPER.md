@@ -1,10 +1,10 @@
-> **SUPERSEDED (20 Dec 2026, re-checked 21 Dec 2026):** The claims and roadmap dates below do not reflect the current code or schedule and must not be quoted as current state (including PoVC, anti-whale caps/taxes, L1-in-Go, 1 ZRAX = 1 vote, and the 2025 dates — none of that is the current system). Current honest state: pre-mainnet, public testnet OFF, no external audit; hard cap 19,000,000 ZRAX decided 21 Dec 2026 and enforced on all native mint paths; allocation locked batch 66 (dev 2M + Founder 1M + community airdrop 2M vesting/multisig + public emission 14M) and batch 71 disabled the PoW miner fail-closed (BFT validators only, emission 5 ZRAX halving every 1,400,000 blocks @12s, exact 14M total — see TOKENOMICS.md); measured finalized throughput ~149 TPS (3-validator, concurrency 200) — 50K is an in-memory micro-benchmark, not chain TPS; Dilithium2 PQ is off by default and covers tx v2 / signed module requests only; the bridge is committee-attested and one-way (EVM→Zarax), not trustless; publication gates 1–2 are proven in-process only (incl. stake-weighted epoch execution), multi-machine unproven. See `../README.md`, `../TOKENOMICS.md`, and the project roadmap (`../ROADMAP-IMPLEMENTASI-20DES.md`). Kept for history only.
+> **SUPERSEDED (20 Dec 2026, re-checked 21 Dec 2026):** The claims and roadmap dates below do not reflect the current code or schedule and must not be quoted as current state (including PoVC, anti-whale caps/taxes, L1-in-Go, 1 ZRAX = 1 vote, and the 2025 dates — none of that is the current system). Current honest state: pre-mainnet, public testnet OFF, no external audit; hard cap 19,000,000 ZRAX decided 21 Dec 2026 and enforced on all native mint paths; allocation locked batch 66 (dev 2M + Founder 1M + community airdrop 2M vesting/multisig + public emission 14M) and batch 71 disabled the PoW miner fail-closed (BFT validators only, emission 5 ZRAX halving every 1,400,000 blocks @12s, exact 14M total — see TOKENOMICS.md); measured finalized TPS 15.73/24.84/34.48 at 200/400/600 tx per block (batch 80) — older ~149/50K figures must not be quoted; Dilithium2 PQ is off by default and covers tx v2 / signed module requests only; the bridge is committee-attested and one-way (EVM→ZaraX), not trustless; publication gates 1–2 are proven in-process only (incl. stake-weighted epoch execution), multi-machine unproven. See `../README.md`, `../TOKENOMICS.md`, and the project roadmap (`../ROADMAP.md`). Kept for history only.
 
-# Zarax Whitepaper v1.0
+# ZaraX Whitepaper v1.0
 
 ## Abstract
 
-Zarax adalah blockchain Layer-1 yang dirancang untuk mencegah monopoli ekonomi melalui mekanisme Proof-of-Value-Creation (PoVC) dan sistem anti-whale terintegrasi.
+ZaraX adalah blockchain Layer-1 yang dirancang untuk mencegah monopoli ekonomi melalui mekanisme Proof-of-Value-Creation (PoVC) dan sistem anti-whale terintegrasi.
 
 ## 1.  Masalah yang Diselesaikan
 
@@ -18,7 +18,7 @@ Zarax adalah blockchain Layer-1 yang dirancang untuk mencegah monopoli ekonomi m
 - Reward sistem menguntungkan modal besar
 - Barrier to entry tinggi
 
-## 2. Solusi: Zarax
+## 2. Solusi: ZaraX
 
 ### 2.1 Proof-of-Value-Creation (PoVC)
 

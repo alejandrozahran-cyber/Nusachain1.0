@@ -1,6 +1,6 @@
-# 💰 ZRAX CHAIN - TOKENOMICS
+# ZaraX — Tokenomics (ZRAX)
 
-> **Status note (22 Dec 2026, batch 66):** Allocation is **LOCKED by Founder Zahran**: cap **19,000,000 ZRAX** = dev fund **2,000,000** + Founder **1,000,000** + community airdrop **2,000,000** + public emission **14,000,000**, enforced in code (`MAX_SUPPLY`, gate-4 `total_minted <= MAX_SUPPLY` on every native mint path: genesis buckets, BFT validator block reward — the ONLY production emission path — and the dev-only faucet, forced off in production/mainnet/testnet). Genesis buckets sit in `system:dev-fund` / `system:founder-vesting`, counted in `total_minted` from genesis, and vest with a **6-month cliff + 24 monthly releases** (fully vested month 30); releases happen only via multisig co-signed `POST /vesting/release` module ops. **No personal address is hardcoded**: signer sets/thresholds/Founder payout address come from env (`NUSA_DEV_FUND_MULTISIG_SIGNERS`, `NUSA_DEV_FUND_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_MULTISIG_SIGNERS`, `NUSA_FOUNDER_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_ADDRESS`; 3-of-5 recommended, production threshold floor 2) and production boot **fails closed** until configured; Founder releases can only pay `NUSA_FOUNDER_ADDRESS`. Extra `GENESIS_ALLOCATIONS` are refused in production (no fourth bucket). UBI provider remains pending Founder decision (operator verification required by default, batch 23). **Batch 71 (22 Dec 2026): PoW miner DISABLED fail-closed by Founder decision — BFT validators only; `MINING_MODE`/`MINING_POOL_ENABLED` refuse startup in every environment. Emission retuned (option A): reward 5 ZRAX, halving every 1,400,000 blocks, canonical block time 12s (production floor 12s). Era 0 emits 7,000,000; the geometric schedule totals EXACTLY 14,000,000 (base-unit exact, see Block Rewards), so the cap never truncates a scheduled reward; meaningful emission is ~99.2% done after era 6 (~4.3 years @12s), with a dust tail to height 88,200,000.** **Batch 72: UBI is a dynamic equal daily split (cap 5, floor 0.01, operator-verified claimants; scheme bound into config hash). Min validator stake default 1,000 ZRAX recorded (production floor, batch 22). EVM compatibility is the direction (batch 72 stage-1 core, not yet wired; WASM keeps running).** See `README.md` for current state.
+> **Status note (22 Dec 2026, batch 66):** Allocation is **LOCKED by Founder Zahran**: cap **19,000,000 ZRAX** = dev fund **2,000,000** + Founder **1,000,000** + community airdrop **2,000,000** + public emission **14,000,000**, enforced in code (`MAX_SUPPLY`, gate-4 `total_minted <= MAX_SUPPLY` on every native mint path: genesis buckets, BFT validator block reward — the ONLY production emission path — and the dev-only faucet, forced off in production/mainnet/testnet). Genesis buckets sit in `system:dev-fund` / `system:founder-vesting` / `system:community-airdrop`, counted in `total_minted` from genesis, and vest with a **6-month cliff + 24 monthly releases** (fully vested month 30); releases happen only via multisig co-signed `POST /vesting/release` module ops. **No personal address is hardcoded**: signer sets/thresholds/Founder payout address come from env (`NUSA_DEV_FUND_MULTISIG_SIGNERS`, `NUSA_DEV_FUND_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_MULTISIG_SIGNERS`, `NUSA_FOUNDER_MULTISIG_THRESHOLD`, `NUSA_FOUNDER_ADDRESS`; 3-of-5 recommended, production threshold floor 2) and production boot **fails closed** until configured; Founder releases can only pay `NUSA_FOUNDER_ADDRESS`. Extra `GENESIS_ALLOCATIONS` are refused in production (no fourth bucket). UBI provider remains pending Founder decision (operator verification required by default, batch 23). **Batch 71 (22 Dec 2026): PoW miner DISABLED fail-closed by Founder decision — BFT validators only; `MINING_MODE`/`MINING_POOL_ENABLED` refuse startup in every environment. Emission retuned (option A): reward 5 ZRAX, halving every 1,400,000 blocks, canonical block time 12s (production floor 12s). Era 0 emits 7,000,000; the geometric schedule totals EXACTLY 14,000,000 (base-unit exact, see Block Rewards), so the cap never truncates a scheduled reward; meaningful emission is ~99.2% done after era 6 (~4.3 years @12s), with a dust tail to height 88,200,000.** **Batch 72: UBI is a dynamic equal daily split (cap 5, floor 0.01, operator-verified claimants; scheme bound into config hash). Min validator stake default 1,000 ZRAX recorded (production floor, batch 22). EVM is wired to replicated state alongside WASM (batches 73–77); KZG/BLS precompiles fail closed.** See `README.md` for current state.
 
 ## 📊 Token Supply Overview
 
@@ -29,10 +29,11 @@
 | Allocation | Amount | Percentage | Notes |
 |------------|--------|------------|-------|
 | **Producer Rewards (Direct)** | ~13,720,000 ZRAX | 72.2% | BFT proposer only (PoW miner disabled, batch 71) |
-| **UBI Pool (reward share)** | ~320,000 ZRAX | 1.7% | 2% of block rewards, accumulated over time |
+| **UBI Pool (reward share)** | ~280,000 ZRAX | 1.5% | 2% of the 14M public emission, accumulated over time |
 | **Development Fund** | 2,000,000 ZRAX | 10.5% | Genesis, multisig + vesting |
 | **Founder** | 1,000,000 ZRAX | 5.3% | Genesis, multisig + vesting |
-| **Total** | 19,000,000 ZRAX | 100% | |
+| **Community Airdrop** | 2,000,000 ZRAX | 10.5% | Genesis, multisig + vesting; eligibility undecided |
+| **Total** | 19,000,000 ZRAX | 100% | 2M + 1M + 2M + 14M |
 
 ### 🌍 Sustainable UBI System
 
@@ -95,7 +96,7 @@ income by ~49,280/day. Fee income would have to be enormous
 and sustained to close that (at a hypothetical 0.01 ZRAX
 average fee, covering a 49,280/day gap from the 30% share
 needs ~16.4M tx/day ≈ 190 TPS sustained — above the measured
-~149 finalized TPS).
+34.48 finalized TPS at 600 tx/block, batch 80).
 Governance lowering the claim amount or pausing claims is a
 policy lever, not "equilibrium": **as parameterised, 5 ZRAX/day
 UBI is a small, time-limited distribution (hundreds of people,
@@ -111,7 +112,7 @@ overdrawn).
 
 ---
 
-## 💎 Genesis Buckets: Dev Fund 2M + Founder 1M (batch 66, locked)
+## 💎 Genesis Buckets: Dev 2M + Founder 1M + Community 2M (locked)
 
 ### Accounts
 - **Dev fund:** internal account `system:dev-fund`, 2,000,000 ZRAX at
@@ -223,7 +224,10 @@ decreases). No buyback-and-burn or dApp burn program exists.
 ## 💱 Liquidity & Market Making
 
 ### Initial Liquidity (planned only — none exists)
-- **Source:** Development fund allocation (design figure, pending decision)
+- **Source:** undecided — dev/community buckets are vesting-locked
+  (6-month cliff), so a day-one pool needs a separate genesis
+  liquidity reserve (Founder decision, changes the split) or waits
+  until after the cliff. No pool is promised.
 - **Pairs:** ZRAX/USDT, ZRAX/ETH (aspirational; no pool exists on any DEX)
 - **DEX:** Uniswap, PancakeSwap (cross-chain) — not deployed, no listing
 
@@ -243,7 +247,7 @@ decreases). No buyback-and-burn or dApp burn program exists.
   usage-based fee** (explicitly rejected, Dec 2026) and no
   minimum-fee figure is promised here — check the node config
   before quoting one.
-- **Expected Revenue:** Unknown. Measured finalized throughput is ~149 TPS (3-validator native transfers, concurrency 200, Dec 2026); the ~50,000 TPS figure is an in-memory pipeline micro-benchmark, not chain throughput (see `README.md`)
+- **Expected Revenue:** Unknown. Measured finalized throughput is 15.73 / 24.84 / 34.48 TPS at 200 / 400 / 600 tx per block (3 validators, batch 80); older ~149 / ~50,000 TPS figures are different harnesses and must not be quoted (see `README.md`)
 
 ### Economic Security
 - Scarcity alone does not create value or security; both depend
@@ -254,7 +258,7 @@ decreases). No buyback-and-burn or dApp burn program exists.
 
 ## 🎯 Fair Launch Comparison
 
-| Aspect | Zarax | Bitcoin | Ethereum | Solana |
+| Aspect | ZaraX | Bitcoin | Ethereum | Solana |
 |--------|-----------|---------|----------|--------|
 | **Pre-mine** | 26.3% (dev 2M + Founder 1M + community airdrop 2M, vesting+multisig) | 0% | ~72% | ~48% |
 | **Initial Distribution** | BFT block rewards (73.7%, no PoW mining) | Mining (100%) | Presale | Presale |
@@ -262,7 +266,7 @@ decreases). No buyback-and-burn or dApp burn program exists.
 | **Halving** | Every 1.4M blocks @12s | Every 210K blocks | None | None |
 | **Fair Launch (design intent, not live)** | 73.7% public emission by design; no launch has happened | ✅ 100% mineable | ❌ Presale | ❌ Presale |
 
-**Zarax = More fair than ETH/SOL, more reasonable than BTC (0% pre-mine is hard for solo dev)**
+**ZaraX design intent = fairer than ETH/SOL, more reasonable than BTC (0% pre-mine is hard for solo dev)**
 
 ---
 
@@ -272,7 +276,9 @@ decreases). No buyback-and-burn or dApp burn program exists.
 1. **Dev Fund Transactions:** visible via `GET /supply` on a local node today; explorer visibility once a network/explorer is live
 2. **Monthly Reports:** planned, none published yet
 3. **Community Vote:** planned governance, not a current control
-4. **Multi-sig Wallet:** 3-of-5 signatures for dev fund (**planned, does not exist yet**)
+4. **Multi-sig release:** implemented (`POST /vesting/release`, threshold
+   co-signatures, 3-of-5 recommended) but signer sets are **not
+   configured yet** — production boot fails closed until they are
 
 ### Real-Time Monitoring
 ```bash
@@ -288,12 +294,12 @@ curl http://127.0.0.1:8545/circulating-supply
 
 ## 🚀 Roadmap Impact on Tokenomics
 
-No launch dates are set. As of 21 Dec 2026: pre-mainnet, public
+No launch dates are set. As of 25 Dec 2026: pre-mainnet, public
 testnet OFF, no external audit, no independent validators, no
 market or listing. Any fair launch, halving schedule, listing, burn
 mechanism, or yield program is gated on a public testnet, external
-audit, and explicit decisions (allocation/vesting, miner PoW) — see
-`ROADMAP-IMPLEMENTASI-20DES.md`. The dated quarterly plan previously
+audit, and explicit Founder decisions (see `ROADMAP.md`) — see
+`ROADMAP.md`. The dated quarterly plan previously
 shown here did not happen and has been removed.
 
 ---
@@ -307,4 +313,4 @@ channels exist.
 
 ---
 
-**Zarax tokenomics: design constants, pre-mainnet, not live.**
+**ZaraX tokenomics: design constants, pre-mainnet, not live.**

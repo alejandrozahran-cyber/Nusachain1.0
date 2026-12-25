@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
-use bech32::{ToBase32, FromBase32, Variant};
+use bech32::{FromBase32, ToBase32, Variant};
 use blake3::Hasher as Blake3Hasher;
-use ed25519_dalek::{Signature, SigningKey, VerifyingKey, SIGNATURE_LENGTH, Signer};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey, SIGNATURE_LENGTH};
 use pqcrypto_dilithium::dilithium2;
 use pqcrypto_traits::sign::{DetachedSignature as PqDetachedSignature, PublicKey as PqPublicKey};
 use rayon::prelude::*;
@@ -219,7 +219,8 @@ impl NusaTxV1 {
     }
 
     pub fn address_to_bytes(addr: &str) -> Result<[u8; ADDR_LEN], String> {
-        let (hrp, data, _variant) = bech32::decode(addr).map_err(|_| "Invalid bech32 address".to_string())?;
+        let (hrp, data, _variant) =
+            bech32::decode(addr).map_err(|_| "Invalid bech32 address".to_string())?;
         if hrp != HRP {
             return Err("Invalid address prefix".to_string());
         }
@@ -241,7 +242,9 @@ impl NusaTxV1 {
     }
 
     pub fn eth_address_to_account_bytes(addr: &str) -> Result<[u8; ADDR_LEN], String> {
-        let clean = addr.strip_prefix("0x").or_else(|| addr.strip_prefix("0X"))
+        let clean = addr
+            .strip_prefix("0x")
+            .or_else(|| addr.strip_prefix("0X"))
             .ok_or_else(|| "Invalid Ethereum address: missing 0x prefix".to_string())?;
         let bytes = hex::decode(clean).map_err(|_| "Invalid Ethereum address hex".to_string())?;
         if bytes.len() != ADDR_LEN {
@@ -253,7 +256,9 @@ impl NusaTxV1 {
     }
 
     pub fn eth_address_to_bech32(addr: &str) -> Result<String, String> {
-        Ok(Self::address_from_account_bytes(&Self::eth_address_to_account_bytes(addr)?))
+        Ok(Self::address_from_account_bytes(
+            &Self::eth_address_to_account_bytes(addr)?,
+        ))
     }
 
     pub fn bech32_to_eth_address(addr: &str) -> Result<String, String> {
@@ -310,7 +315,6 @@ impl NusaTxV1 {
         *hasher.finalize().as_bytes()
     }
 
-
     // --- Minimal RLP encoding (Ethereum tx payloads only) ---
     fn rlp_bytes(data: &[u8]) -> Vec<u8> {
         if data.len() == 1 && data[0] < 0x80 {
@@ -334,7 +338,10 @@ impl NusaTxV1 {
             return Self::rlp_bytes(&[]);
         }
         let bytes = value.to_be_bytes();
-        let first = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len() - 1);
+        let first = bytes
+            .iter()
+            .position(|b| *b != 0)
+            .unwrap_or(bytes.len() - 1);
         Self::rlp_bytes(&bytes[first..])
     }
 
@@ -388,7 +395,10 @@ impl NusaTxV1 {
             ));
         }
         if gas_limit < ETH_TRANSFER_GAS {
-            return Err(format!("Gas limit too low: {}, minimum {}", gas_limit, ETH_TRANSFER_GAS));
+            return Err(format!(
+                "Gas limit too low: {}, minimum {}",
+                gas_limit, ETH_TRANSFER_GAS
+            ));
         }
         match self.eth_tx_type {
             Some(0) | Some(1) => {
@@ -417,8 +427,7 @@ impl NusaTxV1 {
             }
             _ => {
                 return Err(
-                    "Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)"
-                        .to_string(),
+                    "Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)".to_string(),
                 )
             }
         }
@@ -468,7 +477,11 @@ impl NusaTxV1 {
         }
         total += ACCESS_LIST_ADDRESS_GAS * self.eth_access_list.len() as u128;
         total += ACCESS_LIST_STORAGE_KEY_GAS
-            * self.eth_access_list.iter().map(|(_, k)| k.len()).sum::<usize>() as u128;
+            * self
+                .eth_access_list
+                .iter()
+                .map(|(_, k)| k.len())
+                .sum::<usize>() as u128;
         total
     }
 
@@ -493,8 +506,7 @@ impl NusaTxV1 {
             .eth_access_list
             .iter()
             .map(|(addr, keys)| {
-                let key_items: Vec<Vec<u8>> =
-                    keys.iter().map(|k| Self::rlp_bytes(k)).collect();
+                let key_items: Vec<Vec<u8>> = keys.iter().map(|k| Self::rlp_bytes(k)).collect();
                 Self::rlp_list(&[Self::rlp_bytes(addr), Self::rlp_list(&key_items)])
             })
             .collect();
@@ -571,9 +583,9 @@ impl NusaTxV1 {
                 ]));
                 Ok(out)
             }
-            _ => Err(
-                "Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)".to_string(),
-            ),
+            _ => {
+                Err("Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)".to_string())
+            }
         }
     }
 
@@ -587,7 +599,9 @@ impl NusaTxV1 {
         let to_bytes = Self::address_to_bytes(&self.to)?;
         let value = self.eth_value_wei()?;
         let gas_limit = self.eth_gas_limit.ok_or("Missing eth gas limit")?;
-        let sig = self.secp256k1_signature.ok_or("Missing secp256k1 signature")?;
+        let sig = self
+            .secp256k1_signature
+            .ok_or("Missing secp256k1 signature")?;
         let r = Self::rlp_bytes(&sig[0..32]);
         let s_bytes = Self::rlp_bytes(&sig[32..64]);
         match self.eth_tx_type {
@@ -658,9 +672,9 @@ impl NusaTxV1 {
                 ]));
                 Ok(out)
             }
-            _ => Err(
-                "Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)".to_string(),
-            ),
+            _ => {
+                Err("Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)".to_string())
+            }
         }
     }
 
@@ -760,7 +774,12 @@ impl NusaTxV1 {
             return Err("Raw tx too short".to_string());
         }
 
-        fn read_bytes<'a>(buf: &'a [u8], offset: usize, len: usize, label: &str) -> Result<&'a [u8], String> {
+        fn read_bytes<'a>(
+            buf: &'a [u8],
+            offset: usize,
+            len: usize,
+            label: &str,
+        ) -> Result<&'a [u8], String> {
             match buf.get(offset..offset + len) {
                 Some(slice) => Ok(slice),
                 None => Err(format!("Raw tx missing {label}")),
@@ -866,7 +885,9 @@ impl NusaTxV1 {
         let from = match version {
             VERSION_ED25519 => Self::address_from_pubkey(&pubkey),
             VERSION_PQ => {
-                let pq_key = pq_pubkey.as_ref().ok_or_else(|| "Missing PQ pubkey".to_string())?;
+                let pq_key = pq_pubkey
+                    .as_ref()
+                    .ok_or_else(|| "Missing PQ pubkey".to_string())?;
                 Self::address_from_hybrid_pubkeys(&pubkey, pq_key)
             }
             _ => return Err(format!("Unsupported version: {}", version)),
@@ -910,7 +931,12 @@ impl NusaTxV1 {
     /// max_priority(16) max_fee(16) memo_len(2) memo sig65(65).
     /// Zero in a fee slot means None for that tx type.
     fn decode_raw_v3(raw: &[u8]) -> Result<Self, String> {
-        fn take<'a>(raw: &'a [u8], cursor: &mut usize, len: usize, label: &str) -> Result<&'a [u8], String> {
+        fn take<'a>(
+            raw: &'a [u8],
+            cursor: &mut usize,
+            len: usize,
+            label: &str,
+        ) -> Result<&'a [u8], String> {
             let slice = raw
                 .get(*cursor..*cursor + len)
                 .ok_or_else(|| format!("Raw v3 tx missing {label}"))?;
@@ -919,7 +945,9 @@ impl NusaTxV1 {
         }
         fn take_u128(raw: &[u8], cursor: &mut usize, label: &str) -> Result<u128, String> {
             Ok(u128::from_be_bytes(
-                take(raw, cursor, 16, label)?.try_into().map_err(|_| "bad u128".to_string())?,
+                take(raw, cursor, 16, label)?
+                    .try_into()
+                    .map_err(|_| "bad u128".to_string())?,
             ))
         }
         let mut cursor = 0usize;
@@ -928,10 +956,14 @@ impl NusaTxV1 {
             return Err(format!("Unsupported version: {}", version));
         }
         let chain_id = u32::from_be_bytes(
-            take(raw, &mut cursor, 4, "chain_id")?.try_into().map_err(|_| "bad chain_id".to_string())?,
+            take(raw, &mut cursor, 4, "chain_id")?
+                .try_into()
+                .map_err(|_| "bad chain_id".to_string())?,
         );
         let sequence = u64::from_be_bytes(
-            take(raw, &mut cursor, 8, "sequence")?.try_into().map_err(|_| "bad sequence".to_string())?,
+            take(raw, &mut cursor, 8, "sequence")?
+                .try_into()
+                .map_err(|_| "bad sequence".to_string())?,
         );
         let fee = take_u128(raw, &mut cursor, "fee")?;
         let amount = take_u128(raw, &mut cursor, "amount")?;
@@ -945,7 +977,9 @@ impl NusaTxV1 {
         let max_priority = take_u128(raw, &mut cursor, "max_priority")?;
         let max_fee = take_u128(raw, &mut cursor, "max_fee")?;
         let memo_len = u16::from_be_bytes(
-            take(raw, &mut cursor, 2, "memo_len")?.try_into().map_err(|_| "bad memo_len".to_string())?,
+            take(raw, &mut cursor, 2, "memo_len")?
+                .try_into()
+                .map_err(|_| "bad memo_len".to_string())?,
         ) as usize;
         let memo = take(raw, &mut cursor, memo_len, "memo")?.to_vec();
         let mut sig = [0u8; 65];
@@ -1015,8 +1049,7 @@ impl NusaTxV1 {
             2 => (None, Some(max_priority), Some(max_fee)),
             _ => {
                 return Err(
-                    "Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)"
-                        .to_string(),
+                    "Unsupported Ethereum tx type (only legacy, EIP-2930 and EIP-1559)".to_string(),
                 )
             }
         };
@@ -1072,9 +1105,7 @@ impl NusaTxV1 {
                 out.extend_from_slice(&(self.eth_data.len() as u32).to_be_bytes());
                 out.extend_from_slice(&self.eth_data);
                 if !self.eth_access_list.is_empty() {
-                    out.extend_from_slice(
-                        &(self.eth_access_list.len() as u16).to_be_bytes(),
-                    );
+                    out.extend_from_slice(&(self.eth_access_list.len() as u16).to_be_bytes());
                     for (addr, keys) in &self.eth_access_list {
                         out.extend_from_slice(addr);
                         out.extend_from_slice(&(keys.len() as u16).to_be_bytes());
@@ -1088,7 +1119,11 @@ impl NusaTxV1 {
         }
         let mut out = self.encode_unsigned();
         if self.version == VERSION_PQ {
-            let pq_sig = self.pq_signature.as_ref().map(|v| v.as_slice()).unwrap_or(&[]);
+            let pq_sig = self
+                .pq_signature
+                .as_ref()
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
             let pq_len: u16 = pq_sig.len().min(u16::MAX as usize) as u16;
             out.extend_from_slice(&pq_len.to_be_bytes());
             out.extend_from_slice(&pq_sig[..pq_len as usize]);
@@ -1101,15 +1136,17 @@ impl NusaTxV1 {
         match self.version {
             VERSION_ED25519 => Ok(Self::address_from_pubkey(&self.pubkey)),
             VERSION_PQ => {
-                let pq_key = self.pq_pubkey.as_ref().ok_or_else(|| "Missing PQ pubkey".to_string())?;
+                let pq_key = self
+                    .pq_pubkey
+                    .as_ref()
+                    .ok_or_else(|| "Missing PQ pubkey".to_string())?;
                 Ok(Self::address_from_hybrid_pubkeys(&self.pubkey, pq_key))
             }
             VERSION_SECP256K1 => {
                 let sig = self
                     .secp256k1_signature
                     .ok_or_else(|| "Missing secp256k1 signature".to_string())?;
-                let recovered =
-                    Self::recover_secp256k1_account(&self.eth_signing_hash()?, &sig)?;
+                let recovered = Self::recover_secp256k1_account(&self.eth_signing_hash()?, &sig)?;
                 Ok(Self::address_from_account_bytes(&recovered))
             }
             _ => Err("Unsupported tx version".to_string()),
@@ -1117,8 +1154,14 @@ impl NusaTxV1 {
     }
 
     fn verify_pq_signature(&self, msg: &[u8; 32]) -> Result<(), String> {
-        let pq_pubkey = self.pq_pubkey.as_ref().ok_or_else(|| "Missing PQ public key".to_string())?;
-        let pq_signature = self.pq_signature.as_ref().ok_or_else(|| "Missing PQ signature".to_string())?;
+        let pq_pubkey = self
+            .pq_pubkey
+            .as_ref()
+            .ok_or_else(|| "Missing PQ public key".to_string())?;
+        let pq_signature = self
+            .pq_signature
+            .as_ref()
+            .ok_or_else(|| "Missing PQ signature".to_string())?;
         let pk = dilithium2::PublicKey::from_bytes(pq_pubkey)
             .map_err(|_| "Invalid PQ public key".to_string())?;
         let sig = dilithium2::DetachedSignature::from_bytes(pq_signature)
@@ -1222,7 +1265,8 @@ pub fn sign_nusa_tx_pq(
 }
 
 pub fn resolve_require_pq(raw: Option<&str>) -> bool {
-    raw.map(|v| v.trim().eq_ignore_ascii_case("true")).unwrap_or(false)
+    raw.map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
 }
 pub fn require_pq() -> bool {
     resolve_require_pq(std::env::var("NUSA_REQUIRE_PQ").ok().as_deref())
@@ -1239,10 +1283,8 @@ mod wallet_v3_tests {
         let mut tx = NusaTxV1 {
             version: VERSION_SECP256K1,
             from: String::new(),
-            to: NusaTxV1::eth_address_to_bech32(
-                "0x3535353535353535353535353535353535353535",
-            )
-            .unwrap(),
+            to: NusaTxV1::eth_address_to_bech32("0x3535353535353535353535353535353535353535")
+                .unwrap(),
             amount: 500_000_000_000,
             fee: WALLET_FIXED_FEE_NATIVE,
             sequence,
@@ -1254,7 +1296,11 @@ mod wallet_v3_tests {
             pq_signature: None,
             eth_tx_type: Some(tx_type),
             eth_gas_limit: Some(ETH_TRANSFER_GAS),
-            eth_gas_price: if tx_type == 0 { Some(WALLET_GAS_PRICE_WEI) } else { None },
+            eth_gas_price: if tx_type == 0 {
+                Some(WALLET_GAS_PRICE_WEI)
+            } else {
+                None
+            },
             eth_max_priority_fee_per_gas: if tx_type == 2 {
                 Some(WALLET_GAS_PRICE_WEI)
             } else {
@@ -1272,9 +1318,7 @@ mod wallet_v3_tests {
             hash: String::new(),
         };
         let signing_hash = tx.eth_signing_hash().unwrap();
-        let (sig, recovery_id) = signing_key
-            .sign_prehash_recoverable(&signing_hash)
-            .unwrap();
+        let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
         let mut signature = [0u8; 65];
         signature[..64].copy_from_slice(&sig.to_bytes());
         signature[64] = recovery_id.to_byte();
@@ -1413,7 +1457,10 @@ mod parent_hybrid_tests {
         let mut trailing_pq = raw_pq.clone();
         trailing_pq.extend_from_slice(&[0x01, 0x02]);
         let err_pq = NusaTxV1::decode_raw(&trailing_pq).unwrap_err();
-        assert!(err_pq.contains("trailing bytes"), "unexpected error: {err_pq}");
+        assert!(
+            err_pq.contains("trailing bytes"),
+            "unexpected error: {err_pq}"
+        );
     }
 
     #[test]
@@ -1429,13 +1476,26 @@ mod parent_hybrid_tests {
         let addr21 = NusaTxV1::address_from_hybrid_pubkeys(&ed2_bytes, pq_pk1.as_bytes());
         let addr12 = NusaTxV1::address_from_hybrid_pubkeys(&ed1_bytes, pq_pk2.as_bytes());
 
-        assert_ne!(addr11, addr21, "swapping Ed25519 key must change hybrid address");
+        assert_ne!(
+            addr11, addr21,
+            "swapping Ed25519 key must change hybrid address"
+        );
         assert_ne!(addr11, addr12, "swapping PQ key must change hybrid address");
         assert_ne!(addr11, NusaTxV1::address_from_pubkey(&ed1_bytes));
         assert_ne!(addr11, NusaTxV1::address_from_pq_pubkey(pq_pk1.as_bytes()));
 
         let to = NusaTxV1::address_from_pubkey(&ed2_bytes);
-        let tx = sign_nusa_tx_pq(&ed1, &pq_pk1, &pq_sk1, to, 42, 1, 0, Vec::new(), NUSA_CHAIN_ID);
+        let tx = sign_nusa_tx_pq(
+            &ed1,
+            &pq_pk1,
+            &pq_sk1,
+            to,
+            42,
+            1,
+            0,
+            Vec::new(),
+            NUSA_CHAIN_ID,
+        );
         assert_eq!(tx.from, addr11);
         assert!(tx.verify_signature().is_ok());
 
@@ -1459,7 +1519,17 @@ mod parent_hybrid_tests {
         let recipient = SigningKey::from_bytes(&[6u8; 32]);
         let (pq_pk, pq_sk) = dilithium2::keypair();
         let to = NusaTxV1::address_from_pubkey(&recipient.verifying_key().to_bytes());
-        let mut tx = sign_nusa_tx_pq(&sender, &pq_pk, &pq_sk, to, 99, 1, 3, b"pq-v2".to_vec(), NUSA_CHAIN_ID);
+        let mut tx = sign_nusa_tx_pq(
+            &sender,
+            &pq_pk,
+            &pq_sk,
+            to,
+            99,
+            1,
+            3,
+            b"pq-v2".to_vec(),
+            NUSA_CHAIN_ID,
+        );
         let unsigned = tx.encode_unsigned();
 
         let raw_hash = NusaTxV1::hash_unsigned(&unsigned);
@@ -1486,10 +1556,28 @@ mod parent_hybrid_tests {
 
         let mut raw_batch = Vec::new();
         for seq in 0..8u64 {
-            let tx = sign_nusa_tx(&ed1, to.clone(), 10 + seq as u128, 1, seq, Vec::new(), NUSA_CHAIN_ID);
+            let tx = sign_nusa_tx(
+                &ed1,
+                to.clone(),
+                10 + seq as u128,
+                1,
+                seq,
+                Vec::new(),
+                NUSA_CHAIN_ID,
+            );
             raw_batch.push(format!("0x{}", hex::encode(tx.encode_signed())));
         }
-        let pq_tx = sign_nusa_tx_pq(&ed1, &pq_pk, &pq_sk, to, 100, 1, 8, b"pq".to_vec(), NUSA_CHAIN_ID);
+        let pq_tx = sign_nusa_tx_pq(
+            &ed1,
+            &pq_pk,
+            &pq_sk,
+            to,
+            100,
+            1,
+            8,
+            b"pq".to_vec(),
+            NUSA_CHAIN_ID,
+        );
         raw_batch.push(format!("0x{}", hex::encode(pq_tx.encode_signed())));
 
         let decoded = NusaTxV1::decode_and_verify_batch(&raw_batch).unwrap();

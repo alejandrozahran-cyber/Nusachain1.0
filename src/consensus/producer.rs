@@ -1,12 +1,12 @@
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use crate::core::module_log::{BatchConfig, ModuleDispatch, ModuleMempool, ModuleRestoreHook};
+use crate::core::{Block, Mempool, NusaTxReceipt, NusaTxV1, TransactionExecutor, WorldState};
 use reqwest::Client;
 use serde::Serialize;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::time::Duration;
-use crate::core::module_log::{BatchConfig, ModuleDispatch, ModuleMempool, ModuleRestoreHook};
-use crate::core::{Block, Mempool, TransactionExecutor, WorldState, NusaTxReceipt, NusaTxV1};
 
 pub struct BlockProducer {
     mempool: Arc<Mempool>,
@@ -48,7 +48,13 @@ impl BlockProducer {
         // GO_EVENT_URL=off (or "none"/empty) disables the Go event push,
         // e.g. when running the Rust node standalone.
         let go_event_url = match std::env::var("GO_EVENT_URL") {
-            Ok(v) if v.trim().is_empty() || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") => None,
+            Ok(v)
+                if v.trim().is_empty()
+                    || v.eq_ignore_ascii_case("off")
+                    || v.eq_ignore_ascii_case("none") =>
+            {
+                None
+            }
             Ok(v) => Some(v),
             Err(_) => Some("http://127.0.0.1:8081".to_string()),
         };
@@ -141,7 +147,8 @@ impl BlockProducer {
                 tokio::time::sleep(Duration::from_millis(2)).await;
                 continue;
             }
-            let full = module_pending >= self.batch.max_module_ops || tx_pending >= self.batch.max_txs;
+            let full =
+                module_pending >= self.batch.max_module_ops || tx_pending >= self.batch.max_txs;
             let since = *batch_since.get_or_insert_with(std::time::Instant::now);
             if full || since.elapsed() >= self.batch.window {
                 batch_since = None;
@@ -154,11 +161,7 @@ impl BlockProducer {
 
     /// Phase 4: inject the RPC server's shared module mempool and
     /// handler dispatch.
-    pub fn set_module_runtime(
-        &self,
-        mempool: Arc<ModuleMempool>,
-        dispatch: ModuleDispatch,
-    ) {
+    pub fn set_module_runtime(&self, mempool: Arc<ModuleMempool>, dispatch: ModuleDispatch) {
         // Phase 5: persist pending ops/receipts; recover pending
         // ops from before a restart into the shared mempool.
         mempool.attach_state(self.executor.state().clone());
@@ -208,7 +211,10 @@ impl BlockProducer {
             return false;
         };
         let Some(block_number_u64) = crate::core::state::height_u64(block_number) else {
-            eprintln!("⛔ Block height {} exceeds u64; refusing to produce", block_number);
+            eprintln!(
+                "⛔ Block height {} exceeds u64; refusing to produce",
+                block_number
+            );
             return false;
         };
         let parent_hash = tip.hash.clone();
@@ -233,7 +239,11 @@ impl BlockProducer {
             return false;
         }
 
-        println!("🔄 Block #{}: Processing {} transactions...", block_number, transactions.len());
+        println!(
+            "🔄 Block #{}: Processing {} transactions...",
+            block_number,
+            transactions.len()
+        );
         let start_time = std::time::Instant::now();
         let state = self.executor.state().clone();
         let hook = self.module_restore_hook.lock().unwrap().clone();
@@ -274,8 +284,7 @@ impl BlockProducer {
             &ops_for_rollback,
             crate::core::module_log::TxKind::Apply,
             || async move {
-                let mut block =
-                    Block::new(block_number, parent_hash, validator_address.clone());
+                let mut block = Block::new(block_number, parent_hash, validator_address.clone());
                 // Deterministic order: unbonding releases, native
                 // txs, module ops (execute_block_effects). Block
                 // hash commits successful txs + all module op ids,
@@ -304,7 +313,11 @@ impl BlockProducer {
                     } else {
                         failed_count += 1;
                         if let Some(err) = &receipt.error {
-                            println!("    ❌ Transaction {} failed: {}", &tx.hash[..16.min(tx.hash.len())], err);
+                            println!(
+                                "    ❌ Transaction {} failed: {}",
+                                &tx.hash[..16.min(tx.hash.len())],
+                                err
+                            );
                         }
                     }
                 }
@@ -347,9 +360,10 @@ impl BlockProducer {
                     last_commit_signers: Vec::new(),
                     last_commit_votes: Vec::new(),
                 };
-                let payload_json =
-                    serde_json::to_value(&payload).map_err(|e| e.to_string())?;
-                apply_state.save_block_payload(block.number, &payload_json).await?;
+                let payload_json = serde_json::to_value(&payload).map_err(|e| e.to_string())?;
+                apply_state
+                    .save_block_payload(block.number, &payload_json)
+                    .await?;
                 apply_state
                     .persist_receipts(&module_ops, &outcome.module_receipts)
                     .await?;
@@ -361,11 +375,8 @@ impl BlockProducer {
                         (block_number + 1) / epoch_blocks.max(1) as u128,
                     )
                     .unwrap_or(u64::MAX);
-                    let (set, weights, suspended) = Self::derive_epoch_snapshot(
-                        &apply_state,
-                        min_validator_stake,
-                    )
-                    .await?;
+                    let (set, weights, suspended) =
+                        Self::derive_epoch_snapshot(&apply_state, min_validator_stake).await?;
                     apply_state
                         .save_validator_epoch(
                             next_epoch,
@@ -396,17 +407,24 @@ impl BlockProducer {
             },
         )
         .await;
-        let (block, transactions, receipts, module_ops, module_receipts, successful_count, failed_count) =
-            match applied {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!(
-                        "⚠️ Block #{} apply failed and rolled back: {}",
-                        block_number, e
-                    );
-                    return false;
-                }
-            };
+        let (
+            block,
+            transactions,
+            receipts,
+            module_ops,
+            module_receipts,
+            successful_count,
+            failed_count,
+        ) = match applied {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "⚠️ Block #{} apply failed and rolled back: {}",
+                    block_number, e
+                );
+                return false;
+            }
+        };
         // Success (transaction committed): drain mempools, record
         // receipts in memory (already persisted inside the block
         // transaction; record_finalized re-persists idempotently
@@ -428,7 +446,14 @@ impl BlockProducer {
             block.hash,
             block.parent_hash
         );
-        self.emit_go_events(&block, &transactions, &receipts, successful_count, failed_count).await;
+        self.emit_go_events(
+            &block,
+            &transactions,
+            &receipts,
+            successful_count,
+            failed_count,
+        )
+        .await;
         true
     }
 
@@ -468,7 +493,8 @@ impl BlockProducer {
         };
 
         let block_event_id = format!("block:{}:{}", block.number, block.hash);
-        self.post_event("/v1/events/block_produced", &block_event, &block_event_id).await;
+        self.post_event("/v1/events/block_produced", &block_event, &block_event_id)
+            .await;
 
         for (tx, receipt) in transactions.iter().zip(receipts.iter()) {
             let status = if receipt.status { "success" } else { "failed" };
@@ -484,7 +510,8 @@ impl BlockProducer {
                 ts: receipt.ts,
             };
             let tx_event_id = format!("tx:{}", tx.hash);
-            self.post_event("/v1/events/tx_applied", &tx_event, &tx_event_id).await;
+            self.post_event("/v1/events/tx_applied", &tx_event, &tx_event_id)
+                .await;
         }
     }
 
@@ -515,7 +542,11 @@ impl BlockProducer {
             match resp {
                 Ok(r) if r.status().is_success() => break,
                 Ok(r) => {
-                    eprintln!("⚠️ Go event push failed (status {}), attempt {}", r.status(), attempt);
+                    eprintln!(
+                        "⚠️ Go event push failed (status {}), attempt {}",
+                        r.status(),
+                        attempt
+                    );
                 }
                 Err(err) => {
                     eprintln!("⚠️ Go event push error (attempt {}): {}", attempt, err);

@@ -71,22 +71,20 @@ use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::consensus::bft::{
     check_equivocation, has_round_skip_quorum, proposer_for_weighted,
-    sign_proposal_with_commit_and_weights, weights_hash, sign_vote_with_state_hash, verify_polka_votes,
-    vote_tally, vote_tally_certified, weights_from_stakes, BftLockState, EvidenceMessage,
-    Proposal, ValidatorWeights, Vote, VotePhase, VoteRecordOutcome, VoteTracker,
+    sign_proposal_with_commit_and_weights, sign_vote_with_state_hash, verify_polka_votes,
+    vote_tally, vote_tally_certified, weights_from_stakes, weights_hash, BftLockState,
+    EvidenceMessage, Proposal, ValidatorWeights, Vote, VotePhase, VoteRecordOutcome, VoteTracker,
 };
 #[cfg(test)]
 use crate::consensus::bft::{sign_proposal_v3, sign_vote};
 use crate::core::auth;
 use crate::core::module_log::{
     crash_point, execute_block_effects_with_context_and_hook, execution_guard, fail_point,
-    is_validator_path, post_state_hash_matches,
-    speculative_execute_with_context, verify_module_ops_parallel, with_block_tx, AdmitOutcome,
-    ModuleDispatch, ModuleMempool, ModuleOp, ModuleRestoreHook, TxKind,
+    is_validator_path, post_state_hash_matches, speculative_execute_with_context,
+    verify_module_ops_parallel, with_block_tx, AdmitOutcome, ModuleDispatch, ModuleMempool,
+    ModuleOp, ModuleRestoreHook, TxKind,
 };
-use crate::core::state::{
-    genesis_block_hash, ExportedStateSnapshot, ValidatorStake,
-};
+use crate::core::state::{genesis_block_hash, ExportedStateSnapshot, ValidatorStake};
 use crate::core::{Block, Mempool, NusaTxV1, TransactionExecutor, WorldState};
 
 pub const MAX_P2P_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -466,17 +464,13 @@ impl ConsensusConfig {
             .ok()
             .and_then(|v| v.trim().parse::<SocketAddr>().ok())
             .or(listen);
-        let max_active_validators = resolve_max_active_validators(
-            std::env::var("MAX_ACTIVE_VALIDATORS").ok().as_deref(),
-        );
+        let max_active_validators =
+            resolve_max_active_validators(std::env::var("MAX_ACTIVE_VALIDATORS").ok().as_deref());
         let my_address = signing_key
             .as_ref()
             .map(|k| NusaTxV1::address_from_pubkey(&k.verifying_key().to_bytes()));
-        let node_id = std::env::var("NODE_ID").unwrap_or_else(|_| {
-            my_address
-                .clone()
-                .unwrap_or_else(|| "node".to_string())
-        });
+        let node_id = std::env::var("NODE_ID")
+            .unwrap_or_else(|_| my_address.clone().unwrap_or_else(|| "node".to_string()));
         let round_timeout = Duration::from_millis(resolve_round_timeout_ms(
             std::env::var("CONSENSUS_ROUND_TIMEOUT_MS").ok().as_deref(),
         ));
@@ -567,21 +561,18 @@ impl ConsensusConfig {
             governance_production,
         )
         .unwrap_or(-1);
-        let governance_min_voter_balance =
-            crate::rpc::governance::resolve_min_voter_balance(
-                get("GOVERNANCE_MIN_VOTER_BALANCE").as_deref(),
-                governance_production,
-            )
-            .unwrap_or(u128::MAX);
-        let governance_zero_period_allowed =
-            crate::rpc::governance::resolve_zero_period_allowed(
-                get("GOVERNANCE_ALLOW_ZERO_PERIOD").as_deref(),
-                governance_production,
-            );
+        let governance_min_voter_balance = crate::rpc::governance::resolve_min_voter_balance(
+            get("GOVERNANCE_MIN_VOTER_BALANCE").as_deref(),
+            governance_production,
+        )
+        .unwrap_or(u128::MAX);
+        let governance_zero_period_allowed = crate::rpc::governance::resolve_zero_period_allowed(
+            get("GOVERNANCE_ALLOW_ZERO_PERIOD").as_deref(),
+            governance_production,
+        );
         // Canonical executor mode, mirroring ExecutorMode::parse
         // + as_str (aliases hash identically; unknown = sequential).
-        let executor_raw = get("NUSA_EXECUTOR_MODE")
-            .map(|v| v.trim().to_ascii_lowercase());
+        let executor_raw = get("NUSA_EXECUTOR_MODE").map(|v| v.trim().to_ascii_lowercase());
         let executor_mode = match executor_raw.as_deref() {
             Some("block-stm" | "block_stm" | "blockstm") => "block-stm",
             Some("block-stm-optimized" | "block_stm_optimized") => "block-stm-optimized",
@@ -603,11 +594,10 @@ impl ConsensusConfig {
                     v.eq_ignore_ascii_case("true") || v == "1"
                 })
                 .unwrap_or(false);
-        let ubi_require_operator_verify =
-            crate::core::state::resolve_ubi_require_operator_verify(
-                get("UBI_REQUIRE_OPERATOR_VERIFY").as_deref(),
-                production,
-            );
+        let ubi_require_operator_verify = crate::core::state::resolve_ubi_require_operator_verify(
+            get("UBI_REQUIRE_OPERATOR_VERIFY").as_deref(),
+            production,
+        );
         // Batch 25: oracle quorum + effective oracle set + staleness
         // + deviation bound. The effective set already encodes the
         // production fail-closed rule (empty ORACLE_ADDRESSES in
@@ -632,7 +622,10 @@ impl ConsensusConfig {
             get("ORACLE_MAX_DEVIATION_PCT").as_deref(),
         );
         let mut material = String::from("nusa-consensus-config:v1\n");
-        material.push_str(&format!("chain_id={}\n", crate::core::nusa_tx::active_chain_id()));
+        material.push_str(&format!(
+            "chain_id={}\n",
+            crate::core::nusa_tx::active_chain_id()
+        ));
         material.push_str(&format!("genesis_hash={}\n", genesis_block_hash()));
         // Batch 34: committed state-hash scheme. A pre-34 node
         // (full-scan hash) computes a different config_hash and
@@ -644,9 +637,18 @@ impl ConsensusConfig {
         ));
         material.push_str(&format!("validators={}\n", self.validators.join(",")));
         material.push_str(&format!("epoch_blocks={}\n", self.epoch_blocks));
-        material.push_str(&format!("min_validator_stake={}\n", self.min_validator_stake));
-        material.push_str(&format!("max_active_validators={}\n", self.max_active_validators));
-        material.push_str(&format!("min_block_time_secs={}\n", self.min_block_time_secs));
+        material.push_str(&format!(
+            "min_validator_stake={}\n",
+            self.min_validator_stake
+        ));
+        material.push_str(&format!(
+            "max_active_validators={}\n",
+            self.max_active_validators
+        ));
+        material.push_str(&format!(
+            "min_block_time_secs={}\n",
+            self.min_block_time_secs
+        ));
         material.push_str(&format!("auth_window_secs={}\n", self.auth_window_secs));
         material.push_str(&format!("max_txs_per_block={}\n", max_txs_per_block()));
         material.push_str(&format!("max_ops_per_block={}\n", max_ops_per_block()));
@@ -668,10 +670,7 @@ impl ConsensusConfig {
         // Batch 72: dynamic UBI scheme bound into the hash; a
         // pre-72 node (fixed 5 ZRAX claim) is rejected at
         // handshake instead of paying a different amount.
-        material.push_str(&format!(
-            "ubi_scheme={}\n",
-            crate::core::state::UBI_SCHEME
-        ));
+        material.push_str(&format!("ubi_scheme={}\n", crate::core::state::UBI_SCHEME));
         material.push_str(&format!(
             "oracle_min_submitters={}\n",
             oracle_min_submitters
@@ -689,32 +688,114 @@ impl ConsensusConfig {
         // env-only (staking/liveness/bridge/governance/oracle/
         // operator/PQ/privacy) via the exact capped resolvers
         // consumers use; divergence fails handshake, not state.
-        let mut operator_addresses =
-            auth::parse_address_list(get("OPERATOR_ADDRESSES").as_deref());
+        let mut operator_addresses = auth::parse_address_list(get("OPERATOR_ADDRESSES").as_deref());
         operator_addresses.sort();
-        material.push_str(&format!("operator_addresses={}\n", operator_addresses.join(",")));
-        material.push_str(&format!("require_pq={}\n", crate::core::nusa_tx::resolve_require_pq(get("NUSA_REQUIRE_PQ").as_deref())));
-        material.push_str(&format!("experimental_zk={}\n", crate::rpc::privacy::resolve_experimental_zk(get("NUSA_ENABLE_EXPERIMENTAL_ZK").as_deref())));
-        material.push_str(&format!("shielded_denomination={}\n", crate::rpc::privacy::resolve_denomination(get("SHIELDED_DENOMINATION_BASE_UNITS").as_deref())));
-        material.push_str(&format!("unjail_cooldown_blocks={}\n", crate::core::module_log::resolve_unjail_cooldown_blocks(get("UNJAIL_COOLDOWN_BLOCKS").as_deref(), production)));
-        material.push_str(&format!("unbonding_blocks={}\n", crate::core::module_log::resolve_unbonding_blocks(get("UNBONDING_BLOCKS").as_deref(), self.epoch_blocks)));
-        material.push_str(&format!("slash_percent={}\n", crate::core::module_log::resolve_slash_percent(get("SLASH_PERCENT").as_deref())));
-        material.push_str(&format!("unsuspend_cooldown_blocks={}\n", crate::core::module_log::resolve_unsuspend_cooldown_blocks(get("UNSUSPEND_COOLDOWN_BLOCKS").as_deref(), production)));
-        material.push_str(&format!("liveness_window_blocks={}\n", crate::core::state::resolve_liveness_window_blocks(get("LIVENESS_WINDOW_BLOCKS").as_deref())));
-        material.push_str(&format!("liveness_max_missed_pct={}\n", crate::core::state::resolve_liveness_max_missed_pct(get("LIVENESS_MAX_MISSED_PCT").as_deref())));
-        material.push_str(&format!("bridge_threshold={}\n", auth::resolve_bridge_threshold(get("BRIDGE_THRESHOLD").as_deref(), production)));
-        material.push_str(&format!("bridge_max_daily_outflow={}\n", crate::rpc::bridge::resolve_max_daily_bridge_outflow(get("MAX_DAILY_BRIDGE_OUTFLOW").as_deref())));
-        material.push_str(&format!("governance_min_proposer_balance={}\n", crate::rpc::governance::resolve_min_proposer_balance(get("GOVERNANCE_MIN_PROPOSER_BALANCE").as_deref(), production)));
-        material.push_str(&format!("oracle_deviation_min_observations={}\n", crate::rpc::oracle::resolve_deviation_min_observations(get("ORACLE_DEVIATION_MIN_OBSERVATIONS").as_deref())));
-        material.push_str(&format!("oracle_crash_band_pct_bits={:016x}\n", crate::rpc::oracle::resolve_crash_band_pct(get("ORACLE_CRASH_BAND_PCT").as_deref(), oracle_max_deviation_pct).to_bits()));
+        material.push_str(&format!(
+            "operator_addresses={}\n",
+            operator_addresses.join(",")
+        ));
+        material.push_str(&format!(
+            "require_pq={}\n",
+            crate::core::nusa_tx::resolve_require_pq(get("NUSA_REQUIRE_PQ").as_deref())
+        ));
+        material.push_str(&format!(
+            "experimental_zk={}\n",
+            crate::rpc::privacy::resolve_experimental_zk(
+                get("NUSA_ENABLE_EXPERIMENTAL_ZK").as_deref()
+            )
+        ));
+        material.push_str(&format!(
+            "shielded_denomination={}\n",
+            crate::rpc::privacy::resolve_denomination(
+                get("SHIELDED_DENOMINATION_BASE_UNITS").as_deref()
+            )
+        ));
+        material.push_str(&format!(
+            "unjail_cooldown_blocks={}\n",
+            crate::core::module_log::resolve_unjail_cooldown_blocks(
+                get("UNJAIL_COOLDOWN_BLOCKS").as_deref(),
+                production
+            )
+        ));
+        material.push_str(&format!(
+            "unbonding_blocks={}\n",
+            crate::core::module_log::resolve_unbonding_blocks(
+                get("UNBONDING_BLOCKS").as_deref(),
+                self.epoch_blocks
+            )
+        ));
+        material.push_str(&format!(
+            "slash_percent={}\n",
+            crate::core::module_log::resolve_slash_percent(get("SLASH_PERCENT").as_deref())
+        ));
+        material.push_str(&format!(
+            "unsuspend_cooldown_blocks={}\n",
+            crate::core::module_log::resolve_unsuspend_cooldown_blocks(
+                get("UNSUSPEND_COOLDOWN_BLOCKS").as_deref(),
+                production
+            )
+        ));
+        material.push_str(&format!(
+            "liveness_window_blocks={}\n",
+            crate::core::state::resolve_liveness_window_blocks(
+                get("LIVENESS_WINDOW_BLOCKS").as_deref()
+            )
+        ));
+        material.push_str(&format!(
+            "liveness_max_missed_pct={}\n",
+            crate::core::state::resolve_liveness_max_missed_pct(
+                get("LIVENESS_MAX_MISSED_PCT").as_deref()
+            )
+        ));
+        material.push_str(&format!(
+            "bridge_threshold={}\n",
+            auth::resolve_bridge_threshold(get("BRIDGE_THRESHOLD").as_deref(), production)
+        ));
+        material.push_str(&format!(
+            "bridge_max_daily_outflow={}\n",
+            crate::rpc::bridge::resolve_max_daily_bridge_outflow(
+                get("MAX_DAILY_BRIDGE_OUTFLOW").as_deref()
+            )
+        ));
+        material.push_str(&format!(
+            "governance_min_proposer_balance={}\n",
+            crate::rpc::governance::resolve_min_proposer_balance(
+                get("GOVERNANCE_MIN_PROPOSER_BALANCE").as_deref(),
+                production
+            )
+        ));
+        material.push_str(&format!(
+            "oracle_deviation_min_observations={}\n",
+            crate::rpc::oracle::resolve_deviation_min_observations(
+                get("ORACLE_DEVIATION_MIN_OBSERVATIONS").as_deref()
+            )
+        ));
+        material.push_str(&format!(
+            "oracle_crash_band_pct_bits={:016x}\n",
+            crate::rpc::oracle::resolve_crash_band_pct(
+                get("ORACLE_CRASH_BAND_PCT").as_deref(),
+                oracle_max_deviation_pct
+            )
+            .to_bits()
+        ));
         // Batch 63: rollup history retention prunes replicated
         // module state (state-hash input), so the resolved values
         // are bound here via the exact resolvers the rollup
         // service uses; a validator pruning differently fails the
         // handshake instead of diverging state. Defaults (off)
         // normalize identically whether unset, invalid or "0".
-        material.push_str(&format!("rollup_history_retention_secs={}\n", crate::rpc::rollups::resolve_rollup_history_retention_secs(get("ROLLUP_HISTORY_RETENTION_SECS").as_deref())));
-        material.push_str(&format!("rollup_history_max_retained_batches={}\n", crate::rpc::rollups::resolve_rollup_history_max_retained_batches(get("ROLLUP_HISTORY_MAX_RETAINED_BATCHES").as_deref())));
+        material.push_str(&format!(
+            "rollup_history_retention_secs={}\n",
+            crate::rpc::rollups::resolve_rollup_history_retention_secs(
+                get("ROLLUP_HISTORY_RETENTION_SECS").as_deref()
+            )
+        ));
+        material.push_str(&format!(
+            "rollup_history_max_retained_batches={}\n",
+            crate::rpc::rollups::resolve_rollup_history_max_retained_batches(
+                get("ROLLUP_HISTORY_MAX_RETAINED_BATCHES").as_deref()
+            )
+        ));
         // Batch 66: locked genesis allocation + vesting schedule
         // + multisig configuration are consensus identity: a
         // peer with different buckets, cliff/releases, signer
@@ -757,10 +838,7 @@ impl ConsensusConfig {
         // SSTORE refunds, KZG/BLS fail-closed). A pre-74 peer
         // is rejected at handshake instead of diverging
         // receipts/state on EVM transactions.
-        material.push_str(&format!(
-            "evm_scheme={}\n",
-            crate::core::state::EVM_SCHEME
-        ));
+        material.push_str(&format!("evm_scheme={}\n", crate::core::state::EVM_SCHEME));
         // Batch 76: module-state storage format + delegation
         // scheme are consensus identity. A pre-76 peer (no
         // EIP-2930 access lists, no delegation reward split)
@@ -930,7 +1008,10 @@ impl SnapshotAssembler {
             return Err(format!("invalid snapshot total_chunks {}", total_chunks));
         }
         if chunk_index >= total_chunks {
-            return Err(format!("snapshot chunk_index {} >= {}", chunk_index, total_chunks));
+            return Err(format!(
+                "snapshot chunk_index {} >= {}",
+                chunk_index, total_chunks
+            ));
         }
         if data.len() > SNAPSHOT_CHUNK_BYTES {
             return Err(format!("snapshot chunk {} exceeds limit", data.len()));
@@ -977,7 +1058,8 @@ pub(crate) fn split_snapshot_chunks(
 ) -> Result<Vec<(u32, u32, String, String)>, String> {
     let bytes = serde_json::to_vec(snap).map_err(|e| format!("serialize snapshot: {}", e))?;
     let total_hash = format!("0x{}", blake3::hash(&bytes).to_hex());
-    let total_chunks = ((bytes.len().max(1) + SNAPSHOT_CHUNK_BYTES - 1) / SNAPSHOT_CHUNK_BYTES) as u32;
+    let total_chunks =
+        ((bytes.len().max(1) + SNAPSHOT_CHUNK_BYTES - 1) / SNAPSHOT_CHUNK_BYTES) as u32;
     if (total_chunks as usize) > MAX_SNAPSHOT_CHUNKS {
         return Err(format!(
             "snapshot too large ({} chunks > max {})",
@@ -1076,11 +1158,7 @@ impl P2pNode {
 
     /// Phase 4: inject the RPC server's shared module mempool and
     /// handler dispatch. Called before `start()`.
-    pub fn set_module_runtime(
-        &self,
-        mempool: Arc<ModuleMempool>,
-        dispatch: ModuleDispatch,
-    ) {
+    pub fn set_module_runtime(&self, mempool: Arc<ModuleMempool>, dispatch: ModuleDispatch) {
         // Phase 5: persist pending ops/receipts and recover pending
         // ops from before a restart (re-gossiped by the status loop).
         mempool.attach_state(self.state.clone());
@@ -1438,25 +1516,18 @@ impl P2pNode {
                 } else {
                     Some(record.weights)
                 };
-                let suspended: HashSet<String> =
-                    record.suspended.into_iter().collect();
+                let suspended: HashSet<String> = record.suspended.into_iter().collect();
                 (record.validators, weights, suspended)
             }
             _ => match self.derive_validator_set_and_weights().await {
-                Ok((set, weights, suspended)) => {
-                    (set, Some(weights), suspended)
-                }
+                Ok((set, weights, suspended)) => (set, Some(weights), suspended),
                 Err(e) => {
                     eprintln!(
                         "⛔ active_set_and_weights h{}: stakes read \
                          failed ({}); static set fallback",
                         height, e
                     );
-                    (
-                        self.config.validators.clone(),
-                        None,
-                        HashSet::new(),
-                    )
+                    (self.config.validators.clone(), None, HashSet::new())
                 }
             },
         }
@@ -1526,8 +1597,7 @@ impl P2pNode {
         if height <= 1 {
             return Err("last_commit_signers must be empty at height <= 1".to_string());
         }
-        let vote_signers: HashSet<&str> =
-            votes.iter().map(|v| v.validator.as_str()).collect();
+        let vote_signers: HashSet<&str> = votes.iter().map(|v| v.validator.as_str()).collect();
         let claimed: HashSet<&str> = signers.iter().map(|s| s.as_str()).collect();
         if vote_signers.len() != votes.len() || vote_signers != claimed {
             return Err(format!(
@@ -1597,8 +1667,7 @@ impl P2pNode {
             .and_then(|t| crate::core::state::height_u64(t.height))
             .map(|h| h.saturating_add(1))
             .unwrap_or(if tip.is_some() { u64::MAX } else { 1 });
-        let (active, weights, suspended) =
-            self.active_set_and_weights(next_height).await;
+        let (active, weights, suspended) = self.active_set_and_weights(next_height).await;
         // Phase 6: expose the epoch weight snapshot + quorum math
         // for the next height. Empty-vote tally reports total /
         // threshold / weighted-mode exactly as vote counting sees it.
@@ -1617,11 +1686,10 @@ impl P2pNode {
             .map(|w| w.iter().collect())
             .unwrap_or_default();
         weight_entries.sort_by(|a, b| a.0.cmp(b.0));
-        let validator_weights: serde_json::Map<String, serde_json::Value> =
-            weight_entries
-                .into_iter()
-                .map(|(addr, w)| (addr.clone(), serde_json::json!(w.to_string())))
-                .collect();
+        let validator_weights: serde_json::Map<String, serde_json::Value> = weight_entries
+            .into_iter()
+            .map(|(addr, w)| (addr.clone(), serde_json::json!(w.to_string())))
+            .collect();
         let mut suspended_sorted: Vec<String> = suspended.into_iter().collect();
         suspended_sorted.sort();
         let cs = self.consensus.lock().await;
@@ -1746,7 +1814,11 @@ impl P2pNode {
                                     }
                                     let is_private = node.is_private_peer_ip(ip);
                                     if !is_private {
-                                        let permit = match node.peer_semaphore.clone().try_acquire_owned() {
+                                        let permit = match node
+                                            .peer_semaphore
+                                            .clone()
+                                            .try_acquire_owned()
+                                        {
                                             Ok(p) => p,
                                             Err(_) => {
                                                 eprintln!(
@@ -1848,7 +1920,10 @@ impl P2pNode {
                             })
                             .await;
                         } else {
-                            eprintln!("⛔ tip height {} exceeds u64; status gossip skipped", tip.height);
+                            eprintln!(
+                                "⛔ tip height {} exceeds u64; status gossip skipped",
+                                tip.height
+                            );
                         }
                     }
                     // Phase 5: re-gossip pending module ops so ops
@@ -1898,10 +1973,16 @@ impl P2pNode {
         P2pMessage::Hello {
             node_id: self.config.node_id.clone(),
             genesis_hash: genesis_block_hash(),
-            height: tip.as_ref().map(|t| crate::core::state::height_u64(t.height).unwrap_or(u64::MAX)).unwrap_or(0),
+            height: tip
+                .as_ref()
+                .map(|t| crate::core::state::height_u64(t.height).unwrap_or(u64::MAX))
+                .unwrap_or(0),
             tip_hash: tip.map(|t| t.hash).unwrap_or_default(),
             validator: self.config.my_address(),
-            pubkey: format!("0x{}", hex::encode(self.identity_key.verifying_key().to_bytes())),
+            pubkey: format!(
+                "0x{}",
+                hex::encode(self.identity_key.verifying_key().to_bytes())
+            ),
             challenge: local_challenge,
             listen_addr,
             config_hash: self.config.config_hash(),
@@ -1936,8 +2017,10 @@ impl P2pNode {
             }
         }
 
-        let my_pubkey_hex =
-            format!("0x{}", hex::encode(self.identity_key.verifying_key().to_bytes()));
+        let my_pubkey_hex = format!(
+            "0x{}",
+            hex::encode(self.identity_key.verifying_key().to_bytes())
+        );
         let mut reader = BufReader::new(read_half);
         let handshake_result: Result<(String, u64, String, Option<String>, Option<String>), String> =
             tokio::time::timeout(P2P_HANDSHAKE_TIMEOUT, async {
@@ -2070,7 +2153,8 @@ impl P2pNode {
                 Ok(res) => res,
                 Err(e) => {
                     eprintln!("⛔ P2P rejecting unauthenticated peer {}: {}", remote, e);
-                    self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY).await;
+                    self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY)
+                        .await;
                     writer.abort();
                     return;
                 }
@@ -2102,15 +2186,17 @@ impl P2pNode {
         }
 
         loop {
-            let line = match read_bounded_line(&mut reader, MAX_P2P_FRAME_BYTES, P2P_READ_TIMEOUT).await {
-                Ok(Some(line)) => line,
-                Ok(None) => break,
-                Err(e) => {
-                    eprintln!("⚠️ P2P closing connection {}: {}", remote, e);
-                    self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY).await;
-                    break;
-                }
-            };
+            let line =
+                match read_bounded_line(&mut reader, MAX_P2P_FRAME_BYTES, P2P_READ_TIMEOUT).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!("⚠️ P2P closing connection {}: {}", remote, e);
+                        self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY)
+                            .await;
+                        break;
+                    }
+                };
             if line.trim().is_empty() {
                 continue;
             }
@@ -2118,7 +2204,10 @@ impl P2pNode {
                 Ok(m) => m,
                 Err(e) => {
                     eprintln!("⚠️ P2P bad message from {}: {}", remote, e);
-                    if self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY).await {
+                    if self
+                        .penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY)
+                        .await
+                    {
                         eprintln!("⛔ P2P banning misbehaving peer {}", remote);
                         break;
                     }
@@ -2198,8 +2287,7 @@ impl P2pNode {
                         );
                     }
                     if !blocks.is_empty() {
-                        self.send_to(conn_id, &P2pMessage::Blocks { blocks })
-                            .await;
+                        self.send_to(conn_id, &P2pMessage::Blocks { blocks }).await;
                     }
                 }
                 P2pMessage::Blocks { blocks } => {
@@ -2210,7 +2298,8 @@ impl P2pNode {
                             blocks.len(),
                             MAX_SYNC_BLOCKS_PER_MSG
                         );
-                        self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY).await;
+                        self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY)
+                            .await;
                         break;
                     }
                     for payload in blocks {
@@ -2253,7 +2342,8 @@ impl P2pNode {
                     let data = match hex::decode(data_hex.trim_start_matches("0x")) {
                         Ok(d) => d,
                         Err(_) => {
-                            self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY).await;
+                            self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY)
+                                .await;
                             break;
                         }
                     };
@@ -2272,7 +2362,8 @@ impl P2pNode {
                             Ok(opt) => opt,
                             Err(e) => {
                                 eprintln!("⛔ Invalid SnapshotChunk from {}: {}", remote, e);
-                                self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY).await;
+                                self.penalize_peer(remote.ip(), PEER_INVALID_FRAME_PENALTY)
+                                    .await;
                                 break;
                             }
                         }
@@ -2300,7 +2391,9 @@ impl P2pNode {
     async fn maybe_request_sync(&self, conn: u64, peer_height: u64) {
         if let Some(tip) = self.state.latest_block().await {
             if peer_height as u128 > tip.height {
-                if (peer_height as u128).saturating_sub(tip.height) >= FAST_SYNC_LAG_THRESHOLD as u128 {
+                if (peer_height as u128).saturating_sub(tip.height)
+                    >= FAST_SYNC_LAG_THRESHOLD as u128
+                {
                     self.send_to(
                         conn,
                         &P2pMessage::GetSnapshot {
@@ -2309,8 +2402,10 @@ impl P2pNode {
                     )
                     .await;
                 }
-                if let Some(from_height) =
-                    tip.height.checked_add(1).and_then(crate::core::state::height_u64)
+                if let Some(from_height) = tip
+                    .height
+                    .checked_add(1)
+                    .and_then(crate::core::state::height_u64)
                 {
                     self.send_to(conn, &P2pMessage::GetBlocks { from_height })
                         .await;
@@ -2389,11 +2484,17 @@ impl P2pNode {
         self.consensus_notify.notify_waiters();
         let (active, weights, suspended) = self.active_set_and_weights(proposal.height).await;
         if let Err(e) = proposal.verify_proposal_weighted(&active, weights.as_ref(), &suspended) {
-            eprintln!("⚠️ Rejecting proposal h{} r{}: {}", proposal.height, proposal.round, e);
+            eprintln!(
+                "⚠️ Rejecting proposal h{} r{}: {}",
+                proposal.height, proposal.round, e
+            );
             return;
         }
         if let Err(e) = validate_block_limits(&proposal.txs, &proposal.module_ops) {
-            eprintln!("⚠️ Rejecting proposal h{} r{}: {}", proposal.height, proposal.round, e);
+            eprintln!(
+                "⚠️ Rejecting proposal h{} r{}: {}",
+                proposal.height, proposal.round, e
+            );
             return;
         }
         let tip = match self.state.latest_block().await {
@@ -2414,7 +2515,10 @@ impl P2pNode {
         // proposals each pay full validation serially behind
         // the execution guard and the current round's
         // proposal never gets processed in time (livelock).
-        if self.proposal_round_is_stale(proposal.height, proposal.round).await {
+        if self
+            .proposal_round_is_stale(proposal.height, proposal.round)
+            .await
+        {
             return;
         }
         if proposal.prev_hash != tip.hash {
@@ -2433,7 +2537,8 @@ impl P2pNode {
             eprintln!("⚠️ Rejecting proposal h{}: {}", proposal.height, e);
             return;
         }
-        if proposal.module_state_hash_prev.is_empty() || proposal.module_state_hash_post.is_empty() {
+        if proposal.module_state_hash_prev.is_empty() || proposal.module_state_hash_post.is_empty()
+        {
             eprintln!(
                 "⚠️ Rejecting proposal h{} r{}: empty module state hash commitment",
                 proposal.height, proposal.round
@@ -2487,9 +2592,7 @@ impl P2pNode {
         {
             for op in &proposal.module_ops {
                 let age = proposal.timestamp - op.timestamp;
-                if age < -self.config.auth_window_secs
-                    || age > self.config.auth_window_secs + 900
-                {
+                if age < -self.config.auth_window_secs || age > self.config.auth_window_secs + 900 {
                     eprintln!(
                         "⚠️ Rejecting proposal h{}: module op {} timestamp {} too far from proposal timestamp {}",
                         proposal.height,
@@ -2517,14 +2620,14 @@ impl P2pNode {
         }
         drop(_prev_guard);
         // Validate txs + module_ops in parallel and recompute block hash once.
-        let verified_txs = match Self::validate_block_signatures(&proposal.txs, &proposal.module_ops)
-        {
-            Ok(txs) => txs,
-            Err(e) => {
-                eprintln!("⚠️ Rejecting proposal h{}: {}", proposal.height, e);
-                return;
-            }
-        };
+        let verified_txs =
+            match Self::validate_block_signatures(&proposal.txs, &proposal.module_ops) {
+                Ok(txs) => txs,
+                Err(e) => {
+                    eprintln!("⚠️ Rejecting proposal h{}: {}", proposal.height, e);
+                    return;
+                }
+            };
         let recomputed_hash = Self::recompute_block_hash_from_txs(&proposal, &verified_txs);
         if recomputed_hash != proposal.block_hash {
             eprintln!(
@@ -2559,22 +2662,23 @@ impl P2pNode {
             );
             return;
         }
-        let (active_prev, prev_signers_set): (Vec<String>, HashSet<String>) =
-            if proposal.height > 1 && !proposal.last_commit_signers.is_empty() {
-                let (act, _, _) = self.active_set_and_weights(proposal.height - 1).await;
-                for s in &proposal.last_commit_signers {
-                    if !act.contains(s) {
-                        eprintln!(
+        let (active_prev, prev_signers_set): (Vec<String>, HashSet<String>) = if proposal.height > 1
+            && !proposal.last_commit_signers.is_empty()
+        {
+            let (act, _, _) = self.active_set_and_weights(proposal.height - 1).await;
+            for s in &proposal.last_commit_signers {
+                if !act.contains(s) {
+                    eprintln!(
                             "⚠️ Rejecting proposal h{} r{}: last_commit_signer {} not in h{} active set",
                             proposal.height, proposal.round, s, proposal.height - 1
                         );
-                        return;
-                    }
+                    return;
                 }
-                (act, proposal.last_commit_signers.iter().cloned().collect())
-            } else {
-                (Vec::new(), HashSet::new())
-            };
+            }
+            (act, proposal.last_commit_signers.iter().cloned().collect())
+        } else {
+            (Vec::new(), HashSet::new())
+        };
         let liveness_ctx: Option<(&[String], &HashSet<String>)> =
             if !active_prev.is_empty() && !prev_signers_set.is_empty() {
                 Some((&active_prev, &prev_signers_set))
@@ -2692,22 +2796,19 @@ impl P2pNode {
                 // C1-4: Prevent single-Byzantine future-round jump attack.
                 let within_lookahead =
                     proposal.round <= cs.round.saturating_add(MAX_ROUND_SKIP_LOOKAHEAD);
-                let has_skip_votes = cs
-                    .future_votes
-                    .get(&proposal.round)
-                    .is_some_and(|votes| {
-                        has_round_skip_quorum(
-                            votes,
-                            &active,
-                            weights.as_ref(),
-                            &suspended,
-                            proposal.height,
-                            proposal.round,
-                        )
-                    });
-                let has_polka_advance = proposal.valid_round.is_some_and(|vr| {
-                    vr >= cs.round && proposal.round == vr.saturating_add(1)
+                let has_skip_votes = cs.future_votes.get(&proposal.round).is_some_and(|votes| {
+                    has_round_skip_quorum(
+                        votes,
+                        &active,
+                        weights.as_ref(),
+                        &suspended,
+                        proposal.height,
+                        proposal.round,
+                    )
                 });
+                let has_polka_advance = proposal
+                    .valid_round
+                    .is_some_and(|vr| vr >= cs.round && proposal.round == vr.saturating_add(1));
                 if !within_lookahead || (!has_skip_votes && !has_polka_advance) {
                     eprintln!(
                         "⚠️ Rejecting uncertified future proposal h{} r{} (local r={})",
@@ -2862,10 +2963,9 @@ impl P2pNode {
                             VotePhase::Prevote => &mut cs.prevotes,
                             VotePhase::Precommit => &mut cs.precommits,
                         };
-                        if !list
-                            .iter()
-                            .any(|v| v.validator == vote.validator && v.block_hash == vote.block_hash)
-                        {
+                        if !list.iter().any(|v| {
+                            v.validator == vote.validator && v.block_hash == vote.block_hash
+                        }) {
                             list.push(vote);
                         }
                     } else if vote.height == cs.height
@@ -3037,21 +3137,22 @@ impl P2pNode {
             .checked_add(1)
             .and_then(crate::core::state::height_u64)
         else {
-            eprintln!("⛔ tip height {} exceeds u64; consensus tick skipped", tip.height);
+            eprintln!(
+                "⛔ tip height {} exceeds u64; consensus tick skipped",
+                tip.height
+            );
             return;
         };
         // Phase 5/6: proposer from the epoch active set; quorum by
         // epoch-snapshotted stake weights (equal-weight fallback in
         // epoch 0 / equal stakes, see bft::vote_tally).
-        let (active, weights, suspended) =
-            self.active_set_and_weights(next_height).await;
+        let (active, weights, suspended) = self.active_set_and_weights(next_height).await;
         let i_am_active = self
             .config
             .my_address()
             .map(|a| active.contains(&a))
             .unwrap_or(false);
-        let mempool_size = self.mempool.size().await
-            + self.module_mempool().size().await;
+        let mempool_size = self.mempool.size().await + self.module_mempool().size().await;
 
         // Phase 1: state transitions under lock; collect actions.
         enum Action {
@@ -3112,7 +3213,13 @@ impl P2pNode {
                                 "⏱️ Consensus view change: height {} -> round {} (proposer {:?})",
                                 next_height,
                                 cs.round,
-                                proposer_for_weighted(&active, weights.as_ref(), &suspended, next_height, cs.round)
+                                proposer_for_weighted(
+                                    &active,
+                                    weights.as_ref(),
+                                    &suspended,
+                                    next_height,
+                                    cs.round
+                                )
                             );
                         }
                     }
@@ -3122,7 +3229,8 @@ impl P2pNode {
             }
 
             let my_addr = self.config.my_address();
-            let proposer = proposer_for_weighted(&active, weights.as_ref(), &suspended, next_height, cs.round);
+            let proposer =
+                proposer_for_weighted(&active, weights.as_ref(), &suspended, next_height, cs.round);
             // Batch 22: minimum block time — do not propose a
             // fresh block until wall-clock reaches
             // tip_ts + min_block_time_secs. A locked valid
@@ -3130,7 +3238,9 @@ impl P2pNode {
             // which already satisfied the bound against the parent.
             let min_block_time_reached = cs.valid_proposal.is_some()
                 || chrono::Utc::now().timestamp()
-                    >= tip.ts.saturating_add(self.config.min_block_time_secs.max(0));
+                    >= tip
+                        .ts
+                        .saturating_add(self.config.min_block_time_secs.max(0));
             if cs.proposal.is_none()
                 && (mempool_size > 0 || cs.valid_proposal.is_some())
                 && min_block_time_reached
@@ -3257,7 +3367,10 @@ impl P2pNode {
             }
             Action::Prevote(proposal, wal) => {
                 if let Err(e) = self.persist_wal(&wal).await {
-                    eprintln!("⛔ Refusing to sign/broadcast prevote h{} r{}: WAL persist failed: {}", proposal.height, proposal.round, e);
+                    eprintln!(
+                        "⛔ Refusing to sign/broadcast prevote h{} r{}: WAL persist failed: {}",
+                        proposal.height, proposal.round, e
+                    );
                     return;
                 }
                 if let Some(key) = &self.config.signing_key {
@@ -3275,7 +3388,10 @@ impl P2pNode {
             }
             Action::Precommit(proposal, wal) => {
                 if let Err(e) = self.persist_wal(&wal).await {
-                    eprintln!("⛔ Refusing to sign/broadcast precommit h{} r{}: WAL persist failed: {}", proposal.height, proposal.round, e);
+                    eprintln!(
+                        "⛔ Refusing to sign/broadcast precommit h{} r{}: WAL persist failed: {}",
+                        proposal.height, proposal.round, e
+                    );
                     return;
                 }
                 if let Some(key) = &self.config.signing_key {
@@ -3327,9 +3443,7 @@ impl P2pNode {
                             .await
                             .ok()
                             .flatten()
-                            .and_then(|v| {
-                                serde_json::from_value::<BlockPayload>(v).ok()
-                            })
+                            .and_then(|v| serde_json::from_value::<BlockPayload>(v).ok())
                             .unwrap_or(payload);
                         self.broadcast(&P2pMessage::Blocks {
                             blocks: vec![stored],
@@ -3344,7 +3458,10 @@ impl P2pNode {
                                 })
                                 .await;
                             } else {
-                                eprintln!("⛔ tip height {} exceeds u64; status gossip skipped", tip.height);
+                                eprintln!(
+                                    "⛔ tip height {} exceeds u64; status gossip skipped",
+                                    tip.height
+                                );
                             }
                         }
                     }
@@ -3367,7 +3484,10 @@ impl P2pNode {
                             cs.to_wal()
                         };
                         if let Err(we) = self.persist_wal(&wal).await {
-                            eprintln!("⚠️ Consensus WAL persist after finalize error failed: {}", we);
+                            eprintln!(
+                                "⚠️ Consensus WAL persist after finalize error failed: {}",
+                                we
+                            );
                         }
                     }
                 }
@@ -3381,11 +3501,7 @@ impl P2pNode {
     }
 
     async fn propose_block(&self, height: u64, prev_hash: &str) -> Result<(), String> {
-        let key = self
-            .config
-            .signing_key
-            .as_ref()
-            .ok_or("no validator key")?;
+        let key = self.config.signing_key.as_ref().ok_or("no validator key")?;
         let my_addr = self.config.my_address().ok_or("no validator address")?;
         let (round, valid_proposal, polka_votes, valid_round, wal) = {
             let cs = self.consensus.lock().await;
@@ -3401,8 +3517,15 @@ impl P2pNode {
         // C1-1: Re-propose locked/valid proposal across rounds preserving original
         // block payload, hash, transactions, module ops, and original block_proposer.
         let proposal = if let (Some(vp), Some(vr)) = (valid_proposal, valid_round) {
-            if vp.height == height && vp.prev_hash == prev_hash && vr < round && !polka_votes.is_empty() {
-                let orig_proposer = vp.block_proposer.clone().unwrap_or_else(|| vp.proposer.clone());
+            if vp.height == height
+                && vp.prev_hash == prev_hash
+                && vr < round
+                && !polka_votes.is_empty()
+            {
+                let orig_proposer = vp
+                    .block_proposer
+                    .clone()
+                    .unwrap_or_else(|| vp.proposer.clone());
                 let mut reproposed = sign_proposal_with_commit_and_weights(
                     key,
                     crate::core::nusa_tx::active_chain_id(),
@@ -3486,13 +3609,9 @@ impl P2pNode {
             .cloned()
             .collect();
         if !expired.is_empty() {
-            eprintln!(
-                "🧩 Pruning {} expired pending module op(s)",
-                expired.len()
-            );
+            eprintln!("🧩 Pruning {} expired pending module op(s)", expired.len());
             self.module_mempool().remove_pending(&expired).await;
-            let expired_ids: HashSet<String> =
-                expired.iter().map(|op| op.id()).collect();
+            let expired_ids: HashSet<String> = expired.iter().map(|op| op.id()).collect();
             module_ops.retain(|op| !expired_ids.contains(&op.id()));
         }
         // Trim txs/ops to stay safely within max_block_bytes.
@@ -3587,8 +3706,7 @@ impl P2pNode {
                 "🧪 NUSA_TAMPER_POST_STATE_HASH: proposing wrong post-state hash at h{}",
                 height
             );
-            "0x000000000000000000000000000000000000000000000000000000000000dead"
-                .to_string()
+            "0x000000000000000000000000000000000000000000000000000000000000dead".to_string()
         } else {
             module_state_hash_post
         };
@@ -3683,8 +3801,7 @@ impl P2pNode {
             }
             // Phase 6: weighted tally against the epoch snapshot
             // for this height (equal-weight fallback epoch 0).
-            let (active, weights, suspended) =
-                self.active_set_and_weights(payload.height).await;
+            let (active, weights, suspended) = self.active_set_and_weights(payload.height).await;
             // Batch 20: state-bound tally, matching the snapshot
             // certification path — precommits for this block hash
             // but a different post-state hash must not finalize it.
@@ -3783,8 +3900,7 @@ impl P2pNode {
                 .any(|op| !is_validator_path(&op.path))
         {
             return Err(
-                "module dispatch not wired; cannot apply block with module ops"
-                    .to_string(),
+                "module dispatch not wired; cannot apply block with module ops".to_string(),
             );
         }
         let hook = self.restore_hook();
@@ -3831,9 +3947,7 @@ impl P2pNode {
                 {
                     return Err(format!(
                         "post-state hash mismatch at h{}: committed {} != executed {}",
-                        payload.height,
-                        payload.module_state_hash_post,
-                        outcome.post_state_hash
+                        payload.height, payload.module_state_hash_post, outcome.post_state_hash
                     ));
                 }
                 if !payload.module_state_hash.is_empty()
@@ -3859,8 +3973,7 @@ impl P2pNode {
                 self.state
                     .insert_transactions(payload.height as u128, &txs, &outcome.tx_receipts)
                     .await?;
-                let payload_json =
-                    serde_json::to_value(&payload).map_err(|e| e.to_string())?;
+                let payload_json = serde_json::to_value(&payload).map_err(|e| e.to_string())?;
                 self.state
                     .save_block_payload(payload.height as u128, &payload_json)
                     .await?;
@@ -3872,16 +3985,13 @@ impl P2pNode {
                 // Epoch boundary: record the next epoch's Top-N validator
                 // set + stake weights + excluded (suspended/jailed) set.
                 if (payload.height + 1) % self.config.epoch_blocks.max(1) == 0 {
-                    let next_epoch =
-                        (payload.height + 1) / self.config.epoch_blocks.max(1);
+                    let next_epoch = (payload.height + 1) / self.config.epoch_blocks.max(1);
                     // Batch 38: epoch snapshot derivation
                     // failure aborts the apply (rollback +
                     // retry) instead of persisting a set
                     // derived from an empty stake list.
-                    let (set, weights, suspended) =
-                        self.derive_validator_set_and_weights().await?;
-                    let suspended_vec: Vec<String> =
-                        suspended.into_iter().collect();
+                    let (set, weights, suspended) = self.derive_validator_set_and_weights().await?;
+                    let suspended_vec: Vec<String> = suspended.into_iter().collect();
                     self.state
                         .save_validator_epoch(
                             next_epoch,
@@ -4113,10 +4223,7 @@ pub fn select_top_n_validators(
     (set, weights, excluded)
 }
 
-pub(crate) fn validate_block_limits(
-    txs: &[String],
-    module_ops: &[ModuleOp],
-) -> Result<(), String> {
+pub(crate) fn validate_block_limits(txs: &[String], module_ops: &[ModuleOp]) -> Result<(), String> {
     let max_txs = max_txs_per_block();
     let max_ops = max_ops_per_block();
     let max_bytes = max_block_bytes();
@@ -4156,7 +4263,10 @@ pub(crate) fn validate_proposal_timestamp(
     min_block_time_secs: i64,
 ) -> Result<(), String> {
     if proposal_ts <= 0 {
-        return Err(format!("proposal timestamp {} must be positive", proposal_ts));
+        return Err(format!(
+            "proposal timestamp {} must be positive",
+            proposal_ts
+        ));
     }
     if proposal_ts <= tip_ts {
         return Err(format!(
@@ -4187,8 +4297,8 @@ pub(crate) fn validate_proposal_timestamp(
 #[cfg(test)]
 mod phase6_weights_tests {
     use super::*;
-    use crate::core::Mempool;
     use crate::core::nusa_tx::{sign_nusa_tx, NUSA_CHAIN_ID};
+    use crate::core::Mempool;
     use ed25519_dalek::SigningKey;
 
     fn node(state: Arc<WorldState>) -> P2pNode {
@@ -4271,13 +4381,7 @@ mod phase6_weights_tests {
             ("nusa1c".to_string(), 20u128),
         ]);
         state
-            .save_validator_epoch(
-                1,
-                &set,
-                &weights_map,
-                &["nusa1z".to_string()],
-                100,
-            )
+            .save_validator_epoch(1, &set, &weights_map, &["nusa1z".to_string()], 100)
             .await
             .unwrap();
         let (set1, weights1, suspended1) = node.active_set_and_weights(150).await;
@@ -4425,7 +4529,10 @@ mod wave2_p0_regression_tests {
         {
             let mut cs = node_r1.consensus.lock().await;
             assert_eq!(cs.lock_state.valid_round, Some(0));
-            assert_eq!(cs.valid_proposal.as_ref().map(|p| &p.block_hash), Some(&p_r0.block_hash));
+            assert_eq!(
+                cs.valid_proposal.as_ref().map(|p| &p.block_hash),
+                Some(&p_r0.block_hash)
+            );
             assert_eq!(cs.polka_votes.len(), 3);
             // Force a round timeout into round 1 (now vals[2] / node_r1 is proposer).
             cs.round_started = Some(Instant::now() - Duration::from_secs(120));
@@ -4442,12 +4549,18 @@ mod wave2_p0_regression_tests {
         };
         assert_eq!(reproposed.round, 1);
         assert_eq!(reproposed.proposer, val_addr(3));
-        assert_eq!(reproposed.block_proposer.as_deref(), Some(val_addr(2).as_str()));
+        assert_eq!(
+            reproposed.block_proposer.as_deref(),
+            Some(val_addr(2).as_str())
+        );
         assert_eq!(reproposed.block_hash, p_r0.block_hash);
         assert_eq!(reproposed.valid_round, Some(0));
         assert_eq!(reproposed.polka_votes.len(), 3);
         assert_eq!(reproposed.verify_proposal(&vals), Ok(()));
-        assert_eq!(P2pNode::recompute_block_hash(&reproposed).unwrap(), p_r0.block_hash);
+        assert_eq!(
+            P2pNode::recompute_block_hash(&reproposed).unwrap(),
+            p_r0.block_hash
+        );
 
         // Validator locked at round 0 on a conflicting hash MUST NOT unlock on valid_round = 0,
         // while an unlocked validator (at round 0) accepts the certified round-1 re-proposal
@@ -4475,9 +4588,30 @@ mod wave2_p0_regression_tests {
 
         // And a polka obtained at round 1 (> locked_round 0) unlocks `conflicting_lock` at round 2.
         let r1_polka = vec![
-            sign_vote_with_state_hash(&val_key(1), VotePhase::Prevote, 1, 1, &reproposed.block_hash, &reproposed.module_state_hash_post),
-            sign_vote_with_state_hash(&val_key(2), VotePhase::Prevote, 1, 1, &reproposed.block_hash, &reproposed.module_state_hash_post),
-            sign_vote_with_state_hash(&val_key(3), VotePhase::Prevote, 1, 1, &reproposed.block_hash, &reproposed.module_state_hash_post),
+            sign_vote_with_state_hash(
+                &val_key(1),
+                VotePhase::Prevote,
+                1,
+                1,
+                &reproposed.block_hash,
+                &reproposed.module_state_hash_post,
+            ),
+            sign_vote_with_state_hash(
+                &val_key(2),
+                VotePhase::Prevote,
+                1,
+                1,
+                &reproposed.block_hash,
+                &reproposed.module_state_hash_post,
+            ),
+            sign_vote_with_state_hash(
+                &val_key(3),
+                VotePhase::Prevote,
+                1,
+                1,
+                &reproposed.block_hash,
+                &reproposed.module_state_hash_post,
+            ),
         ];
         assert!(conflicting_lock.try_unlock(
             &r1_polka,
@@ -4510,7 +4644,10 @@ mod wave2_p0_regression_tests {
             let cs = node_restarted.consensus.lock().await;
             assert_eq!(cs.height, 1);
             assert_eq!(cs.round, 0);
-            assert_eq!(cs.sent_prevote_for.as_deref(), Some(prop.block_hash.as_str()));
+            assert_eq!(
+                cs.sent_prevote_for.as_deref(),
+                Some(prop.block_hash.as_str())
+            );
         }
 
         // Simulate finalize failure in consensus_tick (e.g. missing quorum precommits
@@ -4524,8 +4661,22 @@ mod wave2_p0_regression_tests {
             // Batch 20: precommits must be state-bound to reach the
             // finalize attempt whose failure advances the round.
             let bad_precommits = vec![
-                sign_vote_with_state_hash(&val_key(1), VotePhase::Precommit, 1, 0, &prop.block_hash, &prop.module_state_hash_post),
-                sign_vote_with_state_hash(&val_key(2), VotePhase::Precommit, 1, 0, &prop.block_hash, &prop.module_state_hash_post),
+                sign_vote_with_state_hash(
+                    &val_key(1),
+                    VotePhase::Precommit,
+                    1,
+                    0,
+                    &prop.block_hash,
+                    &prop.module_state_hash_post,
+                ),
+                sign_vote_with_state_hash(
+                    &val_key(2),
+                    VotePhase::Precommit,
+                    1,
+                    0,
+                    &prop.block_hash,
+                    &prop.module_state_hash_post,
+                ),
             ];
             cs.precommits = bad_precommits;
             // Make proposal.prev_hash bad so apply_block_payload returns Err.
@@ -4536,7 +4687,10 @@ mod wave2_p0_regression_tests {
         node_restarted.consensus_tick().await;
         {
             let cs = node_restarted.consensus.lock().await;
-            assert_eq!(cs.round, 1, "finalize failure must advance round rather than resetting same-round votes");
+            assert_eq!(
+                cs.round, 1,
+                "finalize failure must advance round rather than resetting same-round votes"
+            );
             assert!(cs.sent_prevote_for.is_none());
             assert!(cs.sent_precommit_for.is_none());
         }
@@ -4623,7 +4777,9 @@ mod wave2_p0_regression_tests {
 
         let oversized = format!("{}\n", "x".repeat(200));
         let mut bad_reader = BufReader::new(oversized.as_bytes());
-        let err = read_bounded_line(&mut bad_reader, 64, Duration::from_secs(1)).await.unwrap_err();
+        let err = read_bounded_line(&mut bad_reader, 64, Duration::from_secs(1))
+            .await
+            .unwrap_err();
         assert!(err.contains("exceeds"), "unexpected error: {err}");
 
         // Timeout check on stalled reader (duplex pipe with no data sent).
@@ -4632,7 +4788,10 @@ mod wave2_p0_regression_tests {
         let timeout_err = read_bounded_line(&mut stalled, 64, Duration::from_millis(30))
             .await
             .unwrap_err();
-        assert!(timeout_err.contains("timed out"), "unexpected error: {timeout_err}");
+        assert!(
+            timeout_err.contains("timed out"),
+            "unexpected error: {timeout_err}"
+        );
 
         // Peer challenge authentication.
         let key = val_key(5);
@@ -4642,8 +4801,15 @@ mod wave2_p0_regression_tests {
         let payload = p2p_auth_payload("0xgen", challenge, &pubkey_hex, "node-5");
         let sig_hex = format!("0x{}", hex::encode(key.sign(&payload).to_bytes()));
         assert_eq!(
-            verify_peer_auth("0xgen", challenge, &pubkey_hex, "node-5", Some(&addr), &sig_hex)
-                .unwrap(),
+            verify_peer_auth(
+                "0xgen",
+                challenge,
+                &pubkey_hex,
+                "node-5",
+                Some(&addr),
+                &sig_hex
+            )
+            .unwrap(),
             addr
         );
         // Spoofed validator address rejected.
@@ -4710,7 +4876,6 @@ mod wave2_p0_regression_tests {
         assert_eq!(node.module_mempool().size().await, 0);
     }
 
-
     // ---- Batch 22 adversarial tests ----
 
     fn stake_row(validator: &str, stake: u128) -> ValidatorStake {
@@ -4731,29 +4896,56 @@ mod wave2_p0_regression_tests {
     fn batch22_min_block_time_bounds_emission() {
         // Default 12s, production floor 12s (batch 71), dev override allowed.
         assert_eq!(resolve_capped_usize(None, MAX_P2P_PEERS), MAX_P2P_PEERS);
-        assert_eq!(resolve_capped_usize(Some("999999"), MAX_P2P_PEERS), MAX_P2P_PEERS);
+        assert_eq!(
+            resolve_capped_usize(Some("999999"), MAX_P2P_PEERS),
+            MAX_P2P_PEERS
+        );
         assert_eq!(resolve_capped_usize(Some("7"), MAX_P2P_PEERS), 7);
-        assert_eq!(resolve_capped_usize(Some("0"), MAX_P2P_PEERS), MAX_P2P_PEERS);
+        assert_eq!(
+            resolve_capped_usize(Some("0"), MAX_P2P_PEERS),
+            MAX_P2P_PEERS
+        );
         assert_eq!(resolve_capped_usize(Some("junk"), 4), 4);
         // Batch 43 clamps.
-        assert_eq!(resolve_max_active_validators(None), DEFAULT_MAX_ACTIVE_VALIDATORS);
-        assert_eq!(resolve_max_active_validators(Some("999999")), MAX_ACTIVE_VALIDATORS_CAP);
-        assert_eq!(resolve_max_active_validators(Some("0")), DEFAULT_MAX_ACTIVE_VALIDATORS);
+        assert_eq!(
+            resolve_max_active_validators(None),
+            DEFAULT_MAX_ACTIVE_VALIDATORS
+        );
+        assert_eq!(
+            resolve_max_active_validators(Some("999999")),
+            MAX_ACTIVE_VALIDATORS_CAP
+        );
+        assert_eq!(
+            resolve_max_active_validators(Some("0")),
+            DEFAULT_MAX_ACTIVE_VALIDATORS
+        );
         assert_eq!(resolve_round_timeout_ms(None), 3_000);
         assert_eq!(resolve_round_timeout_ms(Some("0")), 3_000);
         assert_eq!(resolve_round_timeout_ms(Some("1")), MIN_ROUND_TIMEOUT_MS);
-        assert_eq!(resolve_round_timeout_ms(Some("999999999")), MAX_ROUND_TIMEOUT_MS);
+        assert_eq!(
+            resolve_round_timeout_ms(Some("999999999")),
+            MAX_ROUND_TIMEOUT_MS
+        );
         assert_eq!(auth::resolve_auth_window_secs(None), 300);
         assert_eq!(auth::resolve_auth_window_secs(Some("-5")), 300);
         assert_eq!(auth::resolve_auth_window_secs(Some("999999999")), 3_600);
         assert_eq!(auth::resolve_auth_window_secs(Some("5")), 30);
-        assert_eq!(crate::core::module_log::resolve_epoch_blocks(Some("999999999")), 1_000_000);
+        assert_eq!(
+            crate::core::module_log::resolve_epoch_blocks(Some("999999999")),
+            1_000_000
+        );
         assert_eq!(resolve_min_block_time_secs(Some("999999"), false), 3_600);
         assert_eq!(crate::core::state::height_u64(0), Some(0));
-        assert_eq!(crate::core::state::height_u64(u64::MAX as u128), Some(u64::MAX));
+        assert_eq!(
+            crate::core::state::height_u64(u64::MAX as u128),
+            Some(u64::MAX)
+        );
         assert_eq!(crate::core::state::height_u64(u64::MAX as u128 + 1), None);
         // Batch 44: PG i64 binds checked, sequence exhaustion fail-closed.
-        assert_eq!(crate::core::state::pg_i64("h", i64::MAX as u64), Ok(i64::MAX));
+        assert_eq!(
+            crate::core::state::pg_i64("h", i64::MAX as u64),
+            Ok(i64::MAX)
+        );
         assert!(crate::core::state::pg_i64("h", i64::MAX as u64 + 1).is_err());
         assert!(crate::core::state::pg_next_sequence_i64(u64::MAX).is_err());
         assert!(crate::core::state::pg_next_sequence_i64(i64::MAX as u64).is_err());
@@ -4779,7 +4971,10 @@ mod wave2_p0_regression_tests {
 
     #[test]
     fn batch22_min_validator_stake_default_and_production_floor() {
-        assert_eq!(resolve_min_validator_stake(None, false), 1_000_000_000_000_000);
+        assert_eq!(
+            resolve_min_validator_stake(None, false),
+            1_000_000_000_000_000
+        );
         // 1 ZRAX in production is clamped up to 1000 ZRAX.
         assert_eq!(
             resolve_min_validator_stake(Some("1000000000000"), true),
@@ -4951,13 +5146,18 @@ mod wave2_p0_regression_tests {
         assert_eq!(h, base.config_hash_with(&env));
         // Batch 48: every newly bound env changes the hash.
         for (k, v) in [
-            ("OPERATOR_ADDRESSES", "nusa1op"), ("NUSA_REQUIRE_PQ", "true"),
+            ("OPERATOR_ADDRESSES", "nusa1op"),
+            ("NUSA_REQUIRE_PQ", "true"),
             ("NUSA_ENABLE_EXPERIMENTAL_ZK", "true"),
             ("SHIELDED_DENOMINATION_BASE_UNITS", "2000000000000"),
-            ("UNJAIL_COOLDOWN_BLOCKS", "60"), ("UNBONDING_BLOCKS", "300"),
-            ("SLASH_PERCENT", "60"), ("UNSUSPEND_COOLDOWN_BLOCKS", "2000"),
-            ("LIVENESS_WINDOW_BLOCKS", "200"), ("LIVENESS_MAX_MISSED_PCT", "40"),
-            ("BRIDGE_THRESHOLD", "3"), ("MAX_DAILY_BRIDGE_OUTFLOW", "2000000"),
+            ("UNJAIL_COOLDOWN_BLOCKS", "60"),
+            ("UNBONDING_BLOCKS", "300"),
+            ("SLASH_PERCENT", "60"),
+            ("UNSUSPEND_COOLDOWN_BLOCKS", "2000"),
+            ("LIVENESS_WINDOW_BLOCKS", "200"),
+            ("LIVENESS_MAX_MISSED_PCT", "40"),
+            ("BRIDGE_THRESHOLD", "3"),
+            ("MAX_DAILY_BRIDGE_OUTFLOW", "2000000"),
             ("GOVERNANCE_MIN_PROPOSER_BALANCE", "2000000000000"),
             ("ORACLE_DEVIATION_MIN_OBSERVATIONS", "3"),
             ("ORACLE_CRASH_BAND_PCT", "2"),
@@ -4967,7 +5167,11 @@ mod wave2_p0_regression_tests {
             ("ROLLUP_HISTORY_MAX_RETAINED_BATCHES", "1000"),
         ] {
             let env = |key: &str| -> Option<String> {
-                if key == k { Some(v.to_string()) } else { None }
+                if key == k {
+                    Some(v.to_string())
+                } else {
+                    None
+                }
             };
             assert_ne!(h, base.config_hash_with(&env), "{}", k);
         }
@@ -4981,7 +5185,8 @@ mod wave2_p0_regression_tests {
         assert!(validate_proposal_timestamp(100, 100, now, 1).is_err());
         assert!(validate_proposal_timestamp(99, 100, now, 1).is_err());
         assert!(
-            validate_proposal_timestamp(now + MAX_PROPOSAL_TIME_DRIFT_SECS + 10, 0, now, 1).is_err()
+            validate_proposal_timestamp(now + MAX_PROPOSAL_TIME_DRIFT_SECS + 10, 0, now, 1)
+                .is_err()
         );
         assert!(validate_proposal_timestamp(now, 100, now, 1).is_ok());
 
@@ -5022,7 +5227,9 @@ mod wave2_p0_regression_tests {
         let sender = val_key(77);
         let sender_addr = val_addr(77);
         let recipient_addr = val_addr(78);
-        state.create_account(sender_addr.clone(), 1_000_000_000).await;
+        state
+            .create_account(sender_addr.clone(), 1_000_000_000)
+            .await;
         state.create_account(recipient_addr.clone(), 0).await;
 
         let raw_txs: Vec<String> = (0..N as u64)
@@ -5082,7 +5289,9 @@ mod wave2_p0_regression_tests {
         let src_state = Arc::new(WorldState::new_in_memory());
         let src_node = mk_node(src_state.clone(), vals.clone(), Some(val_key(1)), "node-1");
 
-        src_state.create_account("nusa1user".to_string(), 75_000).await;
+        src_state
+            .create_account("nusa1user".to_string(), 75_000)
+            .await;
         src_state
             .save_module_state("dex", &serde_json::json!({"tvl": "75000"}))
             .await
@@ -5256,7 +5465,7 @@ mod wave2_p0_regression_tests {
             auth_window_secs: 300,
             epoch_blocks: 100,
             min_validator_stake: 1_000,
-                min_block_time_secs: 1,
+            min_block_time_secs: 1,
             tamper_post_state_hash: false,
             max_peers: MAX_P2P_PEERS,
             max_peers_per_ip: MAX_P2P_PEERS_PER_IP,
@@ -5272,7 +5481,10 @@ mod wave2_p0_regression_tests {
         assert!(!list.iter().any(|a| a.contains("10.0.0.5")));
 
         // Immediate repeat GetPeers inside cooldown is denied and penalized.
-        assert!(node.handle_get_peers(1, peer_ip, now + Duration::from_secs(1)).await.is_none());
+        assert!(node
+            .handle_get_peers(1, peer_ip, now + Duration::from_secs(1))
+            .await
+            .is_none());
         // After cooldown passes, GetPeers succeeds again.
         assert!(node
             .handle_get_peers(1, peer_ip, now + Duration::from_secs(PEX_COOLDOWN_SECS + 1))
@@ -5280,16 +5492,19 @@ mod wave2_p0_regression_tests {
             .is_some());
 
         // Oversized Peers response (>32) rejected and penalized.
-        let too_many: Vec<String> = (1..=33)
-            .map(|i| format!("203.0.114.{}:30303", i))
-            .collect();
+        let too_many: Vec<String> = (1..=33).map(|i| format!("203.0.114.{}:30303", i)).collect();
         assert!(node.handle_peers_response(peer_ip, too_many).await.is_err());
 
         // Peer scoring bans after repeated invalid frames, while private peer is protected.
         let priv_ip: IpAddr = "10.0.0.5".parse().unwrap();
         for _ in 0..4 {
-            assert!(!node.penalize_peer(priv_ip, PEER_INVALID_FRAME_PENALTY).await);
-            node.penalize_peer(peer_ip, PEER_INVALID_FRAME_PENALTY).await;
+            assert!(
+                !node
+                    .penalize_peer(priv_ip, PEER_INVALID_FRAME_PENALTY)
+                    .await
+            );
+            node.penalize_peer(peer_ip, PEER_INVALID_FRAME_PENALTY)
+                .await;
         }
         assert!(!node.accept_inbound_ip(peer_ip).await);
         assert!(node.accept_inbound_ip(priv_ip).await);
@@ -5297,7 +5512,11 @@ mod wave2_p0_regression_tests {
         // private_peers_only rejects public IPs immediately.
         cfg.private_peers_only = true;
         let priv_only_node = P2pNode::new(cfg, state, Arc::new(Mempool::new(100)));
-        assert!(!priv_only_node.accept_inbound_ip("192.0.2.99".parse().unwrap()).await);
+        assert!(
+            !priv_only_node
+                .accept_inbound_ip("192.0.2.99".parse().unwrap())
+                .await
+        );
         assert!(priv_only_node.accept_inbound_ip(priv_ip).await);
     }
 
@@ -5452,12 +5671,41 @@ mod wave2_p0_regression_tests {
         // Unbound legacy precommits (without state_hash) must be rejected.
         let mut unbound_snap = snap.clone();
         unbound_snap.precommits = vec![
-            serde_json::to_value(sign_vote(&val_key(1), VotePhase::Precommit, 2, 0, &snap.block_hash)).unwrap(),
-            serde_json::to_value(sign_vote(&val_key(2), VotePhase::Precommit, 2, 0, &snap.block_hash)).unwrap(),
-            serde_json::to_value(sign_vote(&val_key(3), VotePhase::Precommit, 2, 0, &snap.block_hash)).unwrap(),
+            serde_json::to_value(sign_vote(
+                &val_key(1),
+                VotePhase::Precommit,
+                2,
+                0,
+                &snap.block_hash,
+            ))
+            .unwrap(),
+            serde_json::to_value(sign_vote(
+                &val_key(2),
+                VotePhase::Precommit,
+                2,
+                0,
+                &snap.block_hash,
+            ))
+            .unwrap(),
+            serde_json::to_value(sign_vote(
+                &val_key(3),
+                VotePhase::Precommit,
+                2,
+                0,
+                &snap.block_hash,
+            ))
+            .unwrap(),
         ];
-        let fresh = mk_node(Arc::new(WorldState::new_in_memory()), vals.clone(), None, "fresh");
-        assert!(fresh.import_certified_snapshot(&unbound_snap).await.is_err());
+        let fresh = mk_node(
+            Arc::new(WorldState::new_in_memory()),
+            vals.clone(),
+            None,
+            "fresh",
+        );
+        assert!(fresh
+            .import_certified_snapshot(&unbound_snap)
+            .await
+            .is_err());
 
         // Valid import succeeds on fresh node.
         fresh.import_certified_snapshot(&snap).await.unwrap();

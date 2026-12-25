@@ -7,7 +7,9 @@ use std::sync::Mutex;
 
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
-use wasmtime::{Config, Engine, Func, Instance, Module, Store, StoreLimits, StoreLimitsBuilder, Val};
+use wasmtime::{
+    Config, Engine, Func, Instance, Module, Store, StoreLimits, StoreLimitsBuilder, Val,
+};
 
 /// Default per-transaction execution fuel budget to prevent infinite loops.
 pub const DEFAULT_FUEL_LIMIT: u64 = 1_000_000;
@@ -290,7 +292,8 @@ fn extract_storage_writes(output: &str) -> BTreeMap<String, String> {
     }
 
     if trimmed.starts_with('{') {
-        if let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(trimmed)
+        if let Ok(serde_json::Value::Object(root)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
         {
             if let Some(serde_json::Value::Object(kv)) = root.get("kv") {
                 for (key, value) in kv {
@@ -386,7 +389,10 @@ mod tests {
     fn test_infinite_loop_traps_out_of_fuel() {
         let vm = NusaVM::new();
         let err = vm.execute_with_fuel(WASM_INFINITE_LOOP, 100).unwrap_err();
-        assert!(err.contains("wasm execution failed"), "unexpected error: {err}");
+        assert!(
+            err.contains("wasm execution failed"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -403,10 +409,15 @@ mod tests {
 
         let mut modified = state.clone();
         modified.balances.insert("alice".to_string(), 501);
-        assert_ne!(root_a, compute_state_root("genesis_root", &modified, &outputs));
+        assert_ne!(
+            root_a,
+            compute_state_root("genesis_root", &modified, &outputs)
+        );
 
         let mut modified_storage = state.clone();
-        modified_storage.storage.insert("counter".to_string(), "2".to_string());
+        modified_storage
+            .storage
+            .insert("counter".to_string(), "2".to_string());
         assert_ne!(
             root_a,
             compute_state_root("genesis_root", &modified_storage, &outputs)
@@ -472,22 +483,32 @@ mod tests {
         let bounded = NusaVM::with_fuel_limit_and_cache(DEFAULT_FUEL_LIMIT, 2);
         let mk_const = |val: u8| -> Vec<u8> {
             vec![
-                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-                0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
-                0x03, 0x02, 0x01, 0x00,
-                0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00,
+                0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01,
+                0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00,
                 0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, val, 0x0b,
             ]
         };
         let m1 = mk_const(10);
         let m2 = mk_const(20);
         let m3 = mk_const(30);
-        assert_eq!(bounded.execute_with_fuel(&m1, 10_000).unwrap().output, "ok:10");
-        assert_eq!(bounded.execute_with_fuel(&m2, 10_000).unwrap().output, "ok:20");
+        assert_eq!(
+            bounded.execute_with_fuel(&m1, 10_000).unwrap().output,
+            "ok:10"
+        );
+        assert_eq!(
+            bounded.execute_with_fuel(&m2, 10_000).unwrap().output,
+            "ok:20"
+        );
         // Touch m1 so m2 is LRU.
-        assert_eq!(bounded.execute_with_fuel(&m1, 10_000).unwrap().output, "ok:10");
+        assert_eq!(
+            bounded.execute_with_fuel(&m1, 10_000).unwrap().output,
+            "ok:10"
+        );
         // Inserting m3 evicts m2; capacity remains 2.
-        assert_eq!(bounded.execute_with_fuel(&m3, 10_000).unwrap().output, "ok:30");
+        assert_eq!(
+            bounded.execute_with_fuel(&m3, 10_000).unwrap().output,
+            "ok:30"
+        );
         let (b_hits, b_misses, b_len) = bounded.cache_stats();
         assert_eq!(b_len, 2);
         assert_eq!(b_misses, 3);

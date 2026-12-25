@@ -354,11 +354,7 @@ async fn build_proposal(
 
 /// Batch 20: prev-block precommits backing `prev_signers`, from
 /// the proposer's stored prev payload (production derivation).
-async fn carried_prev_votes(
-    proposer: &Replica,
-    height: u64,
-    prev_signers: &[String],
-) -> Vec<Vote> {
+async fn carried_prev_votes(proposer: &Replica, height: u64, prev_signers: &[String]) -> Vec<Vote> {
     proposer
         .node
         .prev_commit_votes(height)
@@ -1692,8 +1688,8 @@ fn weight_of_static(
 /// Static index of the weighted proposer for `height`.
 async fn weighted_proposer_idx(replicas: &[Replica], validators: &[String], height: u64) -> usize {
     let (active, weights, suspended) = agreed_epoch(replicas, height).await;
-    let proposer = proposer_for_weighted(&active, weights.as_ref(), &suspended, height, 0)
-        .expect("proposer");
+    let proposer =
+        proposer_for_weighted(&active, weights.as_ref(), &suspended, height, 0).expect("proposer");
     // Every replica independently derives the same proposer.
     for replica in replicas {
         let (a, w, s) = replica.node.active_set_and_weights(height).await;
@@ -1821,7 +1817,11 @@ async fn run_weighted_height(
 ) -> (Proposal, BlockPayload, Vec<String>, Vec<String>) {
     let (active, weights, suspended) = agreed_epoch(replicas, height).await;
     let proposer_idx = weighted_proposer_idx(replicas, validators, height).await;
-    assert!(voters.contains(&proposer_idx), "proposer must vote h{}", height);
+    assert!(
+        voters.contains(&proposer_idx),
+        "proposer must vote h{}",
+        height
+    );
     let proposal = build_proposal_weighted(
         replicas,
         validators,
@@ -1868,7 +1868,11 @@ async fn run_weighted_height(
             .unwrap()
             .post_state_hash
         };
-        assert_eq!(post, proposal.module_state_hash_post, "voter {} h{}", vi, height);
+        assert_eq!(
+            post, proposal.module_state_hash_post,
+            "voter {} h{}",
+            vi, height
+        );
         prevotes.push(sign_vote_with_state_hash(
             &replica.signing_key,
             VotePhase::Prevote,
@@ -1911,7 +1915,11 @@ async fn run_weighted_height(
             &proposal.block_hash,
             Some(&proposal.module_state_hash_post),
         );
-        assert_eq!(tally.weighted, expect_weighted, "{:?} mode h{}", phase, height);
+        assert_eq!(
+            tally.weighted, expect_weighted,
+            "{:?} mode h{}",
+            phase, height
+        );
         assert_eq!(tally.count, voters.len(), "{:?} count h{}", phase, height);
         if expect_weighted {
             assert_eq!(
@@ -2076,7 +2084,10 @@ async fn gate_weighted_epoch_execution_end_to_end() {
     if !voters3.contains(&proposer3) {
         voters3.push(proposer3);
     }
-    assert!(voters3.len() < QUORUM, "count minority must finalize by weight");
+    assert!(
+        voters3.len() < QUORUM,
+        "count minority must finalize by weight"
+    );
     let (_p, _payload, signers3, active3) = run_weighted_height(
         &mut replicas,
         &validators,
@@ -2365,7 +2376,12 @@ async fn gate_weighted_epoch_execution_end_to_end() {
         &proposal_a.block_hash,
         &proposal_a.module_state_hash_post,
     );
-    split_a.extend(pre_a.iter().filter(|v| byz.iter().any(|&i| validators[i] == v.validator)).cloned());
+    split_a.extend(
+        pre_a
+            .iter()
+            .filter(|v| byz.iter().any(|&i| validators[i] == v.validator))
+            .cloned(),
+    );
     let mut split_b = votes_for(
         &[1, 2, 8, 9],
         VotePhase::Precommit,
@@ -2375,8 +2391,28 @@ async fn gate_weighted_epoch_execution_end_to_end() {
         &proposal_b.module_state_hash_post,
     );
     split_b.extend(pre_b.iter().cloned());
-    let ta = vote_tally_certified(&split_a, &active5, weights5.as_ref(), &suspended5, VotePhase::Precommit, 5, 0, &proposal_a.block_hash, Some(&proposal_a.module_state_hash_post));
-    let tb = vote_tally_certified(&split_b, &active5, weights5.as_ref(), &suspended5, VotePhase::Precommit, 5, 0, &proposal_b.block_hash, Some(&proposal_b.module_state_hash_post));
+    let ta = vote_tally_certified(
+        &split_a,
+        &active5,
+        weights5.as_ref(),
+        &suspended5,
+        VotePhase::Precommit,
+        5,
+        0,
+        &proposal_a.block_hash,
+        Some(&proposal_a.module_state_hash_post),
+    );
+    let tb = vote_tally_certified(
+        &split_b,
+        &active5,
+        weights5.as_ref(),
+        &suspended5,
+        VotePhase::Precommit,
+        5,
+        0,
+        &proposal_b.block_hash,
+        Some(&proposal_b.module_state_hash_post),
+    );
     assert!(!ta.quorum_reached && !tb.quorum_reached);
     assert_eq!(ta.weight, 60 * STAKE_UNIT);
     assert_eq!(tb.weight, 60 * STAKE_UNIT);
@@ -2522,9 +2558,7 @@ fn signed_op(seed: u8, path: &str, body: String, nonce: u64, ts: i64) -> ModuleO
 
 /// Loopback-equivalent dispatch: same handler calls and same
 /// 200-with-{"error": ...} shape as the warp governance routes.
-fn governance_dispatch(
-    state: Arc<WorldState>,
-) -> crate::core::module_log::ModuleDispatch {
+fn governance_dispatch(state: Arc<WorldState>) -> crate::core::module_log::ModuleDispatch {
     use crate::rpc::governance::{CreateProposalRequest, GovernanceRpc, VoteRequest};
     Arc::new(move |op: ModuleOp, _ts: i64| {
         let gov = GovernanceRpc::new(state.clone());
@@ -2559,10 +2593,7 @@ fn governance_dispatch(
                             .trim_start_matches("/governance/execute/")
                             .parse()
                             .map_err(|_| "bad proposal id".to_string())?;
-                        let executor = body["executor"]
-                            .as_str()
-                            .unwrap_or("unknown")
-                            .to_string();
+                        let executor = body["executor"].as_str().unwrap_or("unknown").to_string();
                         gov.execute_proposal(id, executor).await
                     }
                     other => Err(format!("unknown governance path {}", other)),
@@ -2666,7 +2697,9 @@ async fn governance_op_sequence_deterministic_across_replicas() {
     for _ in 0..2 {
         let state = Arc::new(WorldState::new_in_memory());
         for seed in USER_SEEDS {
-            state.create_account(addr(seed), 1_000_000_000_000_000).await;
+            state
+                .create_account(addr(seed), 1_000_000_000_000_000)
+                .await;
         }
         let dispatch = governance_dispatch(state.clone());
         let mut hashes = vec![state.module_state_hash().await.unwrap()];
@@ -2675,10 +2708,9 @@ async fn governance_op_sequence_deterministic_across_replicas() {
         // compared mid-sequence too, not only at the end.
         for (batch, chunk) in ops.chunks(4).enumerate() {
             let _guard = execution_guard().await;
-            let batch_receipts =
-                execute_module_ops(&state, &dispatch, chunk, batch as u64 + 1, ts)
-                    .await
-                    .unwrap();
+            let batch_receipts = execute_module_ops(&state, &dispatch, chunk, batch as u64 + 1, ts)
+                .await
+                .unwrap();
             for receipt in &batch_receipts {
                 receipts.push(serde_json::to_string(receipt).unwrap());
             }
@@ -2694,7 +2726,9 @@ async fn governance_op_sequence_deterministic_across_replicas() {
             Some(1_000_000_000_000_000 - amount)
         );
         assert_eq!(
-            state.get_balance(crate::rpc::governance::GOVERNANCE_TREASURY).await,
+            state
+                .get_balance(crate::rpc::governance::GOVERNANCE_TREASURY)
+                .await,
             Some(0)
         );
         // Proposal records identical shape/status.
@@ -2739,8 +2773,14 @@ async fn governance_op_sequence_deterministic_across_replicas() {
         replica_hashes.push(hashes);
         replica_receipts.push(receipts);
     }
-    assert_eq!(replica_receipts[0], replica_receipts[1], "receipt divergence");
-    assert_eq!(replica_hashes[0], replica_hashes[1], "state hash divergence");
+    assert_eq!(
+        replica_receipts[0], replica_receipts[1],
+        "receipt divergence"
+    );
+    assert_eq!(
+        replica_hashes[0], replica_hashes[1],
+        "state hash divergence"
+    );
     // Hash actually moved at each batch (governance bound into it).
     assert_ne!(replica_hashes[0][0], replica_hashes[0][1]);
     assert_ne!(replica_hashes[0][1], replica_hashes[0][2]);

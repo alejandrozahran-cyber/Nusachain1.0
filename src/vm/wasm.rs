@@ -184,9 +184,8 @@ pub fn validate_contract_imports(module: &Module) -> Result<(), String> {
                 import.module()
             ));
         }
-        let (params, results) = contract_import_signature(import.name()).ok_or_else(|| {
-            format!("unsupported contract host import nusa.{}", import.name())
-        })?;
+        let (params, results) = contract_import_signature(import.name())
+            .ok_or_else(|| format!("unsupported contract host import nusa.{}", import.name()))?;
         match import.ty() {
             ExternType::Func(ft)
                 if ft.params().collect::<Vec<_>>() == params
@@ -210,10 +209,15 @@ fn storage_pairs_json(map: &ContractStorage) -> serde_json::Value {
 }
 
 fn parse_storage_pairs(v: &serde_json::Value) -> Result<ContractStorage, String> {
-    let pairs = v.as_array().ok_or("contract storage must be an array of [key_hex, value_hex]")?;
+    let pairs = v
+        .as_array()
+        .ok_or("contract storage must be an array of [key_hex, value_hex]")?;
     let mut map = ContractStorage::new();
     for pair in pairs {
-        let pair = pair.as_array().filter(|a| a.len() == 2).ok_or("contract storage entry must be [key_hex, value_hex]")?;
+        let pair = pair
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or("contract storage entry must be [key_hex, value_hex]")?;
         let key = hex::decode(pair[0].as_str().ok_or("storage key must be hex")?)
             .map_err(|e| format!("invalid storage key hex: {e}"))?;
         let value = hex::decode(pair[1].as_str().ok_or("storage value must be hex")?)
@@ -229,7 +233,9 @@ fn parse_storage_pairs(v: &serde_json::Value) -> Result<ContractStorage, String>
 fn parse_storage_snapshot(
     v: &serde_json::Value,
 ) -> Result<HashMap<String, ContractStorage>, String> {
-    let obj = v.as_object().ok_or("wasm storage snapshot must be an object")?;
+    let obj = v
+        .as_object()
+        .ok_or("wasm storage snapshot must be an object")?;
     if obj.get("v").and_then(|x| x.as_u64()) != Some(1) {
         return Err("unsupported wasm storage snapshot version".to_string());
     }
@@ -275,7 +281,11 @@ impl WasmVM {
             instances: HashMap::new(),
             commitments: HashMap::new(),
             storage: HashMap::new(),
-            gas_limit: if gas_limit == 0 { DEFAULT_WASM_FUEL } else { gas_limit },
+            gas_limit: if gas_limit == 0 {
+                DEFAULT_WASM_FUEL
+            } else {
+                gas_limit
+            },
         }
     }
 
@@ -342,10 +352,7 @@ impl WasmVM {
     /// existing *different* contract under the derived id
     /// (crafted legacy snapshot / hash collision) is rejected,
     /// never overwritten.
-    pub fn deploy_contract_checked(
-        &mut self,
-        code: Vec<u8>,
-    ) -> Result<(String, bool), String> {
+    pub fn deploy_contract_checked(&mut self, code: Vec<u8>) -> Result<(String, bool), String> {
         let contract_id = Self::contract_id_for_code(&code);
         if let Some(existing) = self.instances.get(&contract_id) {
             if *existing == code {
@@ -360,10 +367,14 @@ impl WasmVM {
         self.storage.remove(&contract_id);
         let commitment = bytecode_hash_commitment(&code);
         self.instances.insert(contract_id.clone(), code);
-        self.commitments.insert(contract_id.clone(), commitment.clone());
+        self.commitments
+            .insert(contract_id.clone(), commitment.clone());
         let hex_commit = hex::encode(&commitment);
         let commit_preview = format!("blake3_{}...", &hex_commit[..hex_commit.len().min(12)]);
-        println!("📦 WASM contract deployed: {} ({})", contract_id, commit_preview);
+        println!(
+            "📦 WASM contract deployed: {} ({})",
+            contract_id, commit_preview
+        );
         Ok((contract_id, false))
     }
 
@@ -482,7 +493,9 @@ impl WasmVM {
     /// deploy route applies (size + magic); entrypoint/import
     /// problems still surface at execute time, as at deploy.
     pub fn restore_registry(&mut self, v: &serde_json::Value) -> Result<(), String> {
-        let obj = v.as_object().ok_or("wasm registry snapshot must be an object")?;
+        let obj = v
+            .as_object()
+            .ok_or("wasm registry snapshot must be an object")?;
         if obj.get("v").and_then(|x| x.as_u64()) != Some(1) {
             return Err("unsupported wasm registry snapshot version".to_string());
         }
@@ -497,7 +510,9 @@ impl WasmVM {
         let mut commitments = HashMap::with_capacity(entries.len());
         let mut storage = HashMap::new();
         for entry in entries {
-            let entry = entry.as_object().ok_or("wasm registry entry must be an object")?;
+            let entry = entry
+                .as_object()
+                .ok_or("wasm registry entry must be an object")?;
             let id = entry
                 .get("contract_id")
                 .and_then(|x| x.as_str())
@@ -505,7 +520,10 @@ impl WasmVM {
                 .ok_or("wasm registry entry missing 'contract_id'")?
                 .to_string();
             let code = hex::decode(
-                entry.get("code_hex").and_then(|x| x.as_str()).ok_or("wasm registry entry missing 'code_hex'")?,
+                entry
+                    .get("code_hex")
+                    .and_then(|x| x.as_str())
+                    .ok_or("wasm registry entry missing 'code_hex'")?,
             )
             .map_err(|e| format!("contract {id} has invalid code_hex: {e}"))?;
             if code.len() < 4 || code.len() > MAX_WASM_BYTECODE_BYTES || &code[0..4] != b"\x00asm" {
@@ -529,7 +547,8 @@ impl WasmVM {
                 ));
             }
             let commitment = match entry.get("commitment_hex").and_then(|x| x.as_str()) {
-                Some(h) => hex::decode(h).map_err(|e| format!("contract {id} invalid commitment_hex: {e}"))?,
+                Some(h) => hex::decode(h)
+                    .map_err(|e| format!("contract {id} invalid commitment_hex: {e}"))?,
                 None => Vec::new(),
             };
             let map = match entry.get("storage") {
@@ -537,7 +556,9 @@ impl WasmVM {
                 None => ContractStorage::new(),
             };
             if instances.insert(id.clone(), code).is_some() {
-                return Err(format!("duplicate contract id in wasm registry snapshot: {id}"));
+                return Err(format!(
+                    "duplicate contract id in wasm registry snapshot: {id}"
+                ));
             }
             commitments.insert(id.clone(), commitment);
             if !map.is_empty() {
@@ -619,7 +640,14 @@ impl WasmVM {
         storage: ContractStorage,
     ) -> Result<(Vec<u8>, ContractStorage), String> {
         Self::execute_code_with_storage_caller(
-            engine, contract_id, code, method, params, fuel_limit, storage, None,
+            engine,
+            contract_id,
+            code,
+            method,
+            params,
+            fuel_limit,
+            storage,
+            None,
         )
     }
 
@@ -663,10 +691,13 @@ impl WasmVM {
                 MAX_WASM_BYTECODE_BYTES
             ));
         }
-        println!("⚡ Executing WASM: {}::{} (fuel={})", contract_id, method, fuel_limit);
+        println!(
+            "⚡ Executing WASM: {}::{} (fuel={})",
+            contract_id, method, fuel_limit
+        );
 
-        let module = Module::from_binary(engine, code)
-            .map_err(|err| format!("wasm module error: {err}"))?;
+        let module =
+            Module::from_binary(engine, code).map_err(|err| format!("wasm module error: {err}"))?;
         validate_contract_imports(&module)?;
         let limits = StoreLimitsBuilder::new()
             .memory_size(MAX_WASM_MEMORY_BYTES)
@@ -678,7 +709,13 @@ impl WasmVM {
         let total = storage_total(&storage);
         let mut store = Store::new(
             engine,
-            WasmStoreState { limits, input: params, caller: caller_bytes, storage, storage_total: total },
+            WasmStoreState {
+                limits,
+                input: params,
+                caller: caller_bytes,
+                storage,
+                storage_total: total,
+            },
         );
         store.limiter(|state| &mut state.limits);
         store
@@ -704,14 +741,16 @@ impl WasmVM {
                         return -1;
                     }
                     let data = caller.data().input.clone();
-                    let Some(memory) =
-                        caller.get_export("memory").and_then(|e| e.into_memory())
+                    let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory())
                     else {
                         return -1;
                     };
                     let mem = memory.data_mut(&mut caller);
                     let ptr = ptr as usize;
-                    if ptr.checked_add(data.len()).map_or(true, |end| end > mem.len()) {
+                    if ptr
+                        .checked_add(data.len())
+                        .map_or(true, |end| end > mem.len())
+                    {
                         return -1;
                     }
                     mem[ptr..ptr + data.len()].copy_from_slice(&data);
@@ -737,14 +776,16 @@ impl WasmVM {
                         return -1;
                     }
                     let data = caller.data().caller.clone();
-                    let Some(memory) =
-                        caller.get_export("memory").and_then(|e| e.into_memory())
+                    let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory())
                     else {
                         return -1;
                     };
                     let mem = memory.data_mut(&mut caller);
                     let ptr = ptr as usize;
-                    if ptr.checked_add(data.len()).map_or(true, |end| end > mem.len()) {
+                    if ptr
+                        .checked_add(data.len())
+                        .map_or(true, |end| end > mem.len())
+                    {
                         return -1;
                     }
                     mem[ptr..ptr + data.len()].copy_from_slice(&data);
@@ -787,8 +828,7 @@ impl WasmVM {
                     let Some(value) = caller.data().storage.get(&key).cloned() else {
                         return -1;
                     };
-                    let Some(memory) =
-                        caller.get_export("memory").and_then(|e| e.into_memory())
+                    let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory())
                     else {
                         return -1;
                     };
@@ -818,9 +858,12 @@ impl WasmVM {
                     let Some(key) = read_storage_key(&mut caller, key_ptr, key_len) else {
                         return -1;
                     };
-                    let Some(value) =
-                        read_contract_memory(&mut caller, val_ptr, val_len, MAX_STORAGE_VALUE_BYTES)
-                    else {
+                    let Some(value) = read_contract_memory(
+                        &mut caller,
+                        val_ptr,
+                        val_len,
+                        MAX_STORAGE_VALUE_BYTES,
+                    ) else {
                         return -1;
                     };
                     let state = caller.data_mut();
@@ -881,7 +924,12 @@ impl WasmVM {
     }
 
     /// Execute and commit storage writes on success only.
-    pub fn execute(&mut self, contract_id: &str, method: &str, params: Vec<u8>) -> Result<Vec<u8>, String> {
+    pub fn execute(
+        &mut self,
+        contract_id: &str,
+        method: &str,
+        params: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
         self.execute_with_caller(contract_id, method, params, None)
     }
 
@@ -915,7 +963,12 @@ impl WasmVM {
 
     /// Execute against committed storage but discard writes
     /// (read-only call).
-    pub fn execute_readonly(&self, contract_id: &str, method: &str, params: Vec<u8>) -> Result<Vec<u8>, String> {
+    pub fn execute_readonly(
+        &self,
+        contract_id: &str,
+        method: &str,
+        params: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
         let code = self
             .instances
             .get(contract_id)
@@ -938,7 +991,9 @@ impl WasmVM {
     }
 
     pub fn get_contract_commitment(&self, contract_id: &str) -> Option<&[u8]> {
-        self.commitments.get(contract_id).map(|bytes| bytes.as_slice())
+        self.commitments
+            .get(contract_id)
+            .map(|bytes| bytes.as_slice())
     }
 }
 
@@ -1071,9 +1126,8 @@ fn load_flash_loan_module(engine: &Engine, code: &[u8]) -> Result<Module, String
                 import.module()
             ));
         }
-        let (params, results) = flash_import_signature(import.name()).ok_or_else(|| {
-            format!("unsupported flash-loan host import nusa.{}", import.name())
-        })?;
+        let (params, results) = flash_import_signature(import.name())
+            .ok_or_else(|| format!("unsupported flash-loan host import nusa.{}", import.name()))?;
         match import.ty() {
             ExternType::Func(ft)
                 if ft.params().collect::<Vec<_>>() == params
@@ -1090,8 +1144,8 @@ fn load_flash_loan_module(engine: &Engine, code: &[u8]) -> Result<Module, String
 
     match module.get_export(FLASH_LOAN_WASM_ENTRYPOINT) {
         Some(ExternType::Func(ft))
-            if ft.params().len() == 0
-                && ft.results().collect::<Vec<_>>() == vec![ValType::I32] => {}
+            if ft.params().len() == 0 && ft.results().collect::<Vec<_>>() == vec![ValType::I32] => {
+        }
         Some(_) => {
             return Err(format!(
                 "flash-loan entrypoint {} must be () -> i32",
@@ -1105,12 +1159,7 @@ fn load_flash_loan_module(engine: &Engine, code: &[u8]) -> Result<Module, String
             ))
         }
     }
-    if needs_memory
-        && !matches!(
-            module.get_export("memory"),
-            Some(ExternType::Memory(_))
-        )
-    {
+    if needs_memory && !matches!(module.get_export("memory"), Some(ExternType::Memory(_))) {
         return Err(
             "flash-loan contract imports transfer/callback_data but exports no \"memory\""
                 .to_string(),
@@ -1181,9 +1230,7 @@ pub fn execute_flash_loan_callback(
         .func_wrap(
             "nusa",
             "fee_amount",
-            |caller: Caller<'_, FlashStoreState>| -> i64 {
-                cap_i64(caller.data().host.fee_amount)
-            },
+            |caller: Caller<'_, FlashStoreState>| -> i64 { cap_i64(caller.data().host.fee_amount) },
         )
         .map_err(define)?;
     linker
@@ -1218,9 +1265,7 @@ pub fn execute_flash_loan_callback(
                     return -1;
                 }
                 let data = caller.data().host.callback_data.clone();
-                let Some(memory) =
-                    caller.get_export("memory").and_then(|e| e.into_memory())
-                else {
+                let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                     return -1;
                 };
                 let mem = memory.data_mut(&mut caller);
@@ -1240,18 +1285,11 @@ pub fn execute_flash_loan_callback(
         .func_wrap(
             "nusa",
             "transfer",
-            |mut caller: Caller<'_, FlashStoreState>,
-             ptr: i32,
-             len: i32,
-             amount: i64|
-             -> i32 {
-                if amount <= 0 || ptr < 0 || len <= 0 || len as usize > MAX_FLASH_RECIPIENT_BYTES
-                {
+            |mut caller: Caller<'_, FlashStoreState>, ptr: i32, len: i32, amount: i64| -> i32 {
+                if amount <= 0 || ptr < 0 || len <= 0 || len as usize > MAX_FLASH_RECIPIENT_BYTES {
                     return FLASH_TRANSFER_INVALID;
                 }
-                let Some(memory) =
-                    caller.get_export("memory").and_then(|e| e.into_memory())
-                else {
+                let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                     return FLASH_TRANSFER_INVALID;
                 };
                 let recipient_bytes = {
@@ -1283,9 +1321,7 @@ pub fn execute_flash_loan_callback(
         .func_wrap(
             "nusa",
             "flash_loan",
-            |_caller: Caller<'_, FlashStoreState>, _amount: i64| -> i32 {
-                FLASH_LOAN_REENTRANT
-            },
+            |_caller: Caller<'_, FlashStoreState>, _amount: i64| -> i32 { FLASH_LOAN_REENTRANT },
         )
         .map_err(define)?;
 
@@ -1343,7 +1379,10 @@ fn execute_entry(
             let ptr = *ptr as usize;
             let len = *len as usize;
             if len > MAX_WASM_OUTPUT_BYTES {
-                return Err(format!("Result output exceeds max {} bytes", MAX_WASM_OUTPUT_BYTES));
+                return Err(format!(
+                    "Result output exceeds max {} bytes",
+                    MAX_WASM_OUTPUT_BYTES
+                ));
             }
             if ptr.checked_add(len).map_or(true, |end| end > data.len()) {
                 return Err("Result pointer out of bounds".to_string());
@@ -1363,8 +1402,6 @@ fn execute_entry(
 pub fn bytecode_hash_commitment(code: &[u8]) -> Vec<u8> {
     blake3::derive_key("nusa wasm bytecode hash commitment v2 2026", code).to_vec()
 }
-
-
 
 /// Hand-assembled storage-contract modules for tests across the
 /// crate. Imports (function indices): 0 input_len, 1 input_read,
@@ -1425,14 +1462,13 @@ pub(crate) mod test_support {
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
         // Types: 0:()->i32 1:(i32)->i32 2:(i32,i32)->i32
         //        3:(i32,i32,i32)->i32 4:(i32,i32,i32,i32)->i32
-        wasm.extend(section(1, &[
-            5,
-            0x60, 0, 1, 0x7f,
-            0x60, 1, 0x7f, 1, 0x7f,
-            0x60, 2, 0x7f, 0x7f, 1, 0x7f,
-            0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
-            0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
-        ]));
+        wasm.extend(section(
+            1,
+            &[
+                5, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 3,
+                0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+            ],
+        ));
         let imports: [(&str, u8); 8] = [
             ("input_len", 0),
             ("input_read", 1),
@@ -1487,7 +1523,9 @@ pub(crate) mod test_support {
     /// storage_set("counter", "abc") -> status
     pub fn set_body() -> Vec<u8> {
         let mut b = Vec::new();
-        for v in [0, 7, 100, 3] { b.extend(i32c(v)); }
+        for v in [0, 7, 100, 3] {
+            b.extend(i32c(v));
+        }
         b.extend(call(4));
         b
     }
@@ -1496,7 +1534,9 @@ pub(crate) mod test_support {
     /// (0 when absent: get writes nothing).
     pub fn get_byte_body() -> Vec<u8> {
         let mut b = Vec::new();
-        for v in [0, 7, 200] { b.extend(i32c(v)); }
+        for v in [0, 7, 200] {
+            b.extend(i32c(v));
+        }
         b.extend(call(3));
         b.push(0x1a); // drop
         b.extend(i32c(200));
@@ -1507,7 +1547,9 @@ pub(crate) mod test_support {
     /// storage_len("counter") -> len or -1
     pub fn len_body() -> Vec<u8> {
         let mut b = Vec::new();
-        for v in [0, 7] { b.extend(i32c(v)); }
+        for v in [0, 7] {
+            b.extend(i32c(v));
+        }
         b.extend(call(2));
         b
     }
@@ -1515,7 +1557,9 @@ pub(crate) mod test_support {
     /// storage_delete("counter") -> 1/0/-1
     pub fn delete_body() -> Vec<u8> {
         let mut b = Vec::new();
-        for v in [0, 7] { b.extend(i32c(v)); }
+        for v in [0, 7] {
+            b.extend(i32c(v));
+        }
         b.extend(call(5));
         b
     }
@@ -1564,7 +1608,9 @@ pub(crate) mod test_support {
         b.extend(i32c(0));
         b.extend(call(1));
         b.push(0x1a);
-        for v in [0, 1, 100, 0] { b.extend(i32c(v)); }
+        for v in [0, 1, 100, 0] {
+            b.extend(i32c(v));
+        }
         b.extend(call(4));
         b
     }
@@ -1574,13 +1620,16 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
 
-
     use super::test_support::*;
 
     fn run_i32(vm: &mut WasmVM, cid: &str, params: Vec<u8>) -> i32 {
         let out = vm.execute(cid, "run", params).unwrap();
-        String::from_utf8(out).unwrap()
-            .strip_prefix("ok:").unwrap().parse().unwrap()
+        String::from_utf8(out)
+            .unwrap()
+            .strip_prefix("ok:")
+            .unwrap()
+            .parse()
+            .unwrap()
     }
 
     #[test]
@@ -1595,7 +1644,9 @@ mod tests {
         assert_eq!(run_i32(&mut vm, &set, vec![]), 0, "set ok");
         assert_eq!(run_i32(&mut vm, &get, vec![]), 0, "no cross-contract leak");
         assert_eq!(
-            vm.get_contract_storage(&set).unwrap().get(b"counter".as_slice()),
+            vm.get_contract_storage(&set)
+                .unwrap()
+                .get(b"counter".as_slice()),
             Some(&b"abc".to_vec())
         );
         assert!(vm.get_contract_storage(&get).unwrap().is_empty());
@@ -1665,9 +1716,16 @@ mod tests {
     #[test]
     fn storage_caps_enforced() {
         // Oversized value / key / empty key -> -1, nothing stored.
-        for args in [[0, 7, 100, 4097], [0, 257, 100, 3], [0, 0, 100, 3], [0, 7, 100, -1]] {
+        for args in [
+            [0, 7, 100, 4097],
+            [0, 257, 100, 3],
+            [0, 0, 100, 3],
+            [0, 7, 100, -1],
+        ] {
             let mut body = Vec::new();
-            for v in args { body.extend(i32c(v)); }
+            for v in args {
+                body.extend(i32c(v));
+            }
             body.extend([0x10, 4]);
             let mut vm = WasmVM::new(1_000_000);
             let cid = vm.deploy_contract(storage_module(&body));
@@ -1695,7 +1753,11 @@ mod tests {
         }
         // 257th distinct key needs a 2-byte key: use big-input
         // module shape via load_contract swap.
-        vm.load_contract(cid.clone(), storage_module(&set_big_from_input_body()), vec![]);
+        vm.load_contract(
+            cid.clone(),
+            storage_module(&set_big_from_input_body()),
+            vec![],
+        );
         assert_eq!(run_i32(&mut vm, &cid, vec![7u8; 256]), -1, "entry cap");
     }
 
@@ -1733,9 +1795,15 @@ mod tests {
         vm3.restore_registry(&reg).unwrap();
         assert_eq!(vm3.get_contract_count(), 1);
         assert_eq!(vm3.storage_snapshot(), snap);
-        assert!(vm3.restore_registry(&serde_json::json!({"v":1,"contracts":[
-            {"contract_id":"wasm_0","code_hex":"00","storage":[]}]})).is_err());
-        assert_eq!(vm3.get_contract_count(), 1, "failed restore changes nothing");
+        assert!(vm3
+            .restore_registry(&serde_json::json!({"v":1,"contracts":[
+            {"contract_id":"wasm_0","code_hex":"00","storage":[]}]}))
+            .is_err());
+        assert_eq!(
+            vm3.get_contract_count(),
+            1,
+            "failed restore changes nothing"
+        );
     }
 
     #[test]
@@ -1803,7 +1871,8 @@ mod tests {
             let mut c = Config::new();
             c.consume_fuel(true);
             c
-        }).unwrap();
+        })
+        .unwrap();
         let module = Module::from_binary(&engine, &wasm).unwrap();
         assert!(validate_contract_imports(&module).is_ok());
         wasm.clear();
@@ -1858,19 +1927,29 @@ mod tests {
         let mut vm = WasmVM::new(1_000);
         // Infinite loop module: (module (func (export "run") (loop br 0)))
         let inf_loop_wasm = vec![
-            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-            0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
-            0x03, 0x02, 0x01, 0x00,
-            0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00,
-            0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00, 0x0a,
+            0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
         ];
         let cid = vm.deploy_contract(inf_loop_wasm);
         let err = vm.execute(&cid, "run", vec![]).unwrap_err();
-        assert!(err.contains("wasm call error"), "expected fuel trap, got: {}", err);
+        assert!(
+            err.contains("wasm call error"),
+            "expected fuel trap, got: {}",
+            err
+        );
 
         // Oversized bytecode rejected cleanly.
         let oversized = vec![0x00u8; MAX_WASM_BYTECODE_BYTES + 1];
-        let size_err = WasmVM::execute_code_with_fuel(&vm.engine, "oversized", &oversized, "run", vec![], 1_000).unwrap_err();
+        let size_err = WasmVM::execute_code_with_fuel(
+            &vm.engine,
+            "oversized",
+            &oversized,
+            "run",
+            vec![],
+            1_000,
+        )
+        .unwrap_err();
         assert!(size_err.contains("exceeds maximum size"));
     }
 }

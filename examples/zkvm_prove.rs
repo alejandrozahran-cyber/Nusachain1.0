@@ -22,7 +22,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let parse = |i: usize, default: u64| -> u64 {
         args.get(i)
-            .map(|s| s.parse::<u64>().expect("arguments must be u64 field elements"))
+            .map(|s| {
+                s.parse::<u64>()
+                    .expect("arguments must be u64 field elements")
+            })
             .unwrap_or(default)
     };
     let private_input = parse(0, 42);
@@ -49,8 +52,8 @@ fn main() {
     .collect();
     let program: Vec<Instruction> = zkvm_real::parse_program(&spec).expect("guest program");
 
-    let outcome = zkvm_real::prove(&program, private_input, false, inputs)
-        .expect("STARK proving failed");
+    let outcome =
+        zkvm_real::prove(&program, private_input, false, inputs).expect("STARK proving failed");
     let verify_ms = zkvm_real::verify_proof(
         &program,
         Some(&outcome.program_id),

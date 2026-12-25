@@ -59,7 +59,11 @@ pub struct Version {
 
 impl Version {
     pub fn new(major: u64, minor: u64, patch: u64) -> Self {
-        Version { major, minor, patch }
+        Version {
+            major,
+            minor,
+            patch,
+        }
     }
 
     pub fn parse(s: &str) -> Result<Self, UpgradeError> {
@@ -68,9 +72,7 @@ impl Version {
             parts
                 .next()
                 .and_then(|p| p.parse::<u64>().ok())
-                .ok_or_else(|| {
-                    UpgradeError::InvalidVersion(format!("{s:?}: bad {what} component"))
-                })
+                .ok_or_else(|| UpgradeError::InvalidVersion(format!("{s:?}: bad {what} component")))
         };
         let version = Version {
             major: next("major")?,
@@ -96,16 +98,25 @@ impl fmt::Display for Version {
 pub enum UpgradeError {
     InvalidVersion(String),
     /// Proposed version is not strictly greater than current.
-    NotMonotonic { current: Version, proposed: Version },
+    NotMonotonic {
+        current: Version,
+        proposed: Version,
+    },
     /// Proposed schema version is not strictly greater than current.
-    SchemaNotMonotonic { current: u64, proposed: u64 },
+    SchemaNotMonotonic {
+        current: u64,
+        proposed: u64,
+    },
     /// Signature does not verify under the configured admin key.
     Unauthorized,
     AlreadyPending,
     NoPendingUpgrade,
     /// State presented at execution is not the state the signed
     /// proposal was made against.
-    StateChecksumMismatch { expected: [u8; 32], actual: [u8; 32] },
+    StateChecksumMismatch {
+        expected: [u8; 32],
+        actual: [u8; 32],
+    },
     /// Migration closure failed; old version/schema/checksum kept.
     MigrationFailed(String),
     /// Production mode without `NUSA_UPGRADE_ADMIN_PUBKEY`:
@@ -118,9 +129,15 @@ pub enum UpgradeError {
     InvalidConfig(String),
     /// Persisted state was written by a newer binary; starting this
     /// binary against it would be a downgrade.
-    PersistedVersionNewer { persisted: Version, binary: Version },
+    PersistedVersionNewer {
+        persisted: Version,
+        binary: Version,
+    },
     /// Persisted state schema is newer than this binary implements.
-    PersistedSchemaNewer { persisted: u64, binary: u64 },
+    PersistedSchemaNewer {
+        persisted: u64,
+        binary: u64,
+    },
     /// Reading/writing the persisted upgrade-state file failed.
     Persistence(String),
 }
@@ -322,8 +339,8 @@ impl UpgradeManager {
         payload: &[u8],
         admin_signature: &[u8; 64],
     ) -> Result<(), UpgradeError> {
-        let verifying_key = VerifyingKey::from_bytes(&self.admin_pubkey)
-            .map_err(|_| UpgradeError::Unauthorized)?;
+        let verifying_key =
+            VerifyingKey::from_bytes(&self.admin_pubkey).map_err(|_| UpgradeError::Unauthorized)?;
         verifying_key
             .verify_strict(payload, &Signature::from_bytes(admin_signature))
             .map_err(|_| UpgradeError::Unauthorized)
@@ -456,9 +473,7 @@ impl UpgradeConfig {
 
     /// Explicit-params core of [`Self::from_env`] so tests never
     /// mutate process environment.
-    pub fn from_lookup(
-        get: impl Fn(&str) -> Option<String>,
-    ) -> Result<Self, UpgradeError> {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, UpgradeError> {
         let production = get("NUSA_NETWORK")
             .map(|v| v.trim().eq_ignore_ascii_case("mainnet"))
             .unwrap_or(false)
@@ -473,18 +488,14 @@ impl UpgradeConfig {
                 .unwrap_or(false);
 
         let admin_pubkey = match get("NUSA_UPGRADE_ADMIN_PUBKEY") {
-            Some(raw) if !raw.trim().is_empty() => {
-                Some(parse_admin_pubkey(raw.trim())?)
-            }
+            Some(raw) if !raw.trim().is_empty() => Some(parse_admin_pubkey(raw.trim())?),
             _ if production => return Err(UpgradeError::MissingAdminPubkey),
             _ => None,
         };
 
         let node_version = match get("NUSA_NODE_VERSION") {
             Some(raw) if !raw.trim().is_empty() => Version::parse(raw.trim())
-                .map_err(|e| {
-                    UpgradeError::InvalidConfig(format!("NUSA_NODE_VERSION: {e}"))
-                })?,
+                .map_err(|e| UpgradeError::InvalidConfig(format!("NUSA_NODE_VERSION: {e}")))?,
             _ => Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| {
                 UpgradeError::InvalidConfig(format!(
                     "Cargo package version {:?} is not major.minor.patch: {e}",
@@ -536,9 +547,8 @@ fn parse_admin_pubkey(raw: &str) -> Result<[u8; 32], UpgradeError> {
         .strip_prefix("0x")
         .or_else(|| raw.strip_prefix("0X"))
         .unwrap_or(raw);
-    let bytes = hex::decode(hex_part).map_err(|e| {
-        UpgradeError::InvalidAdminPubkey(format!("not valid hex: {e}"))
-    })?;
+    let bytes = hex::decode(hex_part)
+        .map_err(|e| UpgradeError::InvalidAdminPubkey(format!("not valid hex: {e}")))?;
     let key: [u8; 32] = bytes.try_into().map_err(|b: Vec<u8>| {
         UpgradeError::InvalidAdminPubkey(format!(
             "expected 32 bytes (64 hex chars), got {} bytes",
@@ -546,9 +556,7 @@ fn parse_admin_pubkey(raw: &str) -> Result<[u8; 32], UpgradeError> {
         ))
     })?;
     VerifyingKey::from_bytes(&key).map_err(|_| {
-        UpgradeError::InvalidAdminPubkey(
-            "not a valid Ed25519 public key point".to_string(),
-        )
+        UpgradeError::InvalidAdminPubkey("not a valid Ed25519 public key point".to_string())
     })?;
     Ok(key)
 }
@@ -573,9 +581,8 @@ impl PersistedUpgradeState {
     }
 
     fn from_json(raw: &str) -> Result<Self, UpgradeError> {
-        let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
-            UpgradeError::Persistence(format!("corrupt upgrade state JSON: {e}"))
-        })?;
+        let value: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|e| UpgradeError::Persistence(format!("corrupt upgrade state JSON: {e}")))?;
         let version_raw = value
             .get("version")
             .and_then(|v| v.as_str())
@@ -584,16 +591,14 @@ impl PersistedUpgradeState {
                     "upgrade state JSON missing string field \"version\"".to_string(),
                 )
             })?;
-        let version = Version::parse(version_raw).map_err(|e| {
-            UpgradeError::Persistence(format!("upgrade state version: {e}"))
-        })?;
+        let version = Version::parse(version_raw)
+            .map_err(|e| UpgradeError::Persistence(format!("upgrade state version: {e}")))?;
         let schema_version = value
             .get("schema_version")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| {
                 UpgradeError::Persistence(
-                    "upgrade state JSON missing integer field \"schema_version\""
-                        .to_string(),
+                    "upgrade state JSON missing integer field \"schema_version\"".to_string(),
                 )
             })?;
         let checksum_raw = value
@@ -601,8 +606,7 @@ impl PersistedUpgradeState {
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
                 UpgradeError::Persistence(
-                    "upgrade state JSON missing string field \"state_checksum\""
-                        .to_string(),
+                    "upgrade state JSON missing string field \"state_checksum\"".to_string(),
                 )
             })?;
         let checksum_bytes = hex::decode(checksum_raw).map_err(|e| {
@@ -610,13 +614,12 @@ impl PersistedUpgradeState {
                 "upgrade state state_checksum is not valid hex: {e}"
             ))
         })?;
-        let state_checksum: [u8; 32] =
-            checksum_bytes.try_into().map_err(|b: Vec<u8>| {
-                UpgradeError::Persistence(format!(
-                    "upgrade state state_checksum must be 32 bytes, got {}",
-                    b.len()
-                ))
-            })?;
+        let state_checksum: [u8; 32] = checksum_bytes.try_into().map_err(|b: Vec<u8>| {
+            UpgradeError::Persistence(format!(
+                "upgrade state state_checksum must be 32 bytes, got {}",
+                b.len()
+            ))
+        })?;
         Ok(PersistedUpgradeState {
             version,
             schema_version,
@@ -651,10 +654,7 @@ pub fn save_persisted_upgrade_state(
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| {
-                UpgradeError::Persistence(format!(
-                    "cannot create {}: {e}",
-                    parent.display()
-                ))
+                UpgradeError::Persistence(format!("cannot create {}: {e}", parent.display()))
             })?;
         }
     }
@@ -730,7 +730,11 @@ impl UpgradeStartup {
                 manager.current_version(),
                 manager.schema_version(),
                 state_file.display(),
-                if *fresh { ", initial state recorded" } else { "" }
+                if *fresh {
+                    ", initial state recorded"
+                } else {
+                    ""
+                }
             ),
             UpgradeStartup::AwaitingProposal {
                 manager,
@@ -831,9 +835,7 @@ pub fn startup_guard(
 /// the persisted state file, recording the initial state on a fresh
 /// enabled node so downgrade protection applies from first boot.
 /// Dev-disabled mode touches no files (behavior unchanged).
-pub fn run_startup_guard(
-    config: &UpgradeConfig,
-) -> Result<UpgradeStartup, UpgradeError> {
+pub fn run_startup_guard(config: &UpgradeConfig) -> Result<UpgradeStartup, UpgradeError> {
     if !config.enabled() {
         // Still route through the core so production-without-key
         // (e.g. a hand-built config) fails closed here too.
@@ -942,7 +944,10 @@ mod tests {
         assert_eq!(receipt.from_schema_version, 3);
         assert_eq!(receipt.to_schema_version, 4);
         assert_eq!(receipt.migrated_state, b"schema3-state+schema4");
-        assert_eq!(receipt.post_state_checksum, state_checksum(&receipt.migrated_state));
+        assert_eq!(
+            receipt.post_state_checksum,
+            state_checksum(&receipt.migrated_state)
+        );
         assert_eq!(mgr.current_version(), Version::new(1, 3, 0));
         assert_eq!(mgr.schema_version(), 4);
         assert_eq!(mgr.state_checksum(), receipt.post_state_checksum);
@@ -982,7 +987,11 @@ mod tests {
     #[test]
     fn downgrade_and_equal_version_are_rejected_even_when_signed() {
         let mut mgr = manager(b"state");
-        for target in [Version::new(1, 2, 0), Version::new(1, 1, 9), Version::new(0, 9, 9)] {
+        for target in [
+            Version::new(1, 2, 0),
+            Version::new(1, 1, 9),
+            Version::new(0, 9, 9),
+        ] {
             let sig = sign(&admin(), &mgr, target, 4);
             assert_eq!(
                 mgr.propose_upgrade(target, 4, &sig),
@@ -996,7 +1005,10 @@ mod tests {
         let sig = sign(&admin(), &mgr, Version::new(1, 3, 0), 3);
         assert_eq!(
             mgr.propose_upgrade(Version::new(1, 3, 0), 3, &sig),
-            Err(UpgradeError::SchemaNotMonotonic { current: 3, proposed: 3 })
+            Err(UpgradeError::SchemaNotMonotonic {
+                current: 3,
+                proposed: 3
+            })
         );
     }
 
@@ -1011,7 +1023,10 @@ mod tests {
         let err = mgr
             .execute_upgrade(state, |_| Err("corrupt row 17".to_string()))
             .unwrap_err();
-        assert_eq!(err, UpgradeError::MigrationFailed("corrupt row 17".to_string()));
+        assert_eq!(
+            err,
+            UpgradeError::MigrationFailed("corrupt row 17".to_string())
+        );
         assert_eq!(mgr.current_version(), Version::new(1, 2, 0));
         assert_eq!(mgr.schema_version(), 3);
         assert_eq!(mgr.state_checksum(), before_checksum);
@@ -1145,21 +1160,15 @@ mod tests {
             ])
             .unwrap();
             assert!(cfg.production && cfg.enabled());
-            assert_eq!(
-                cfg.admin_pubkey,
-                Some(admin().verifying_key().to_bytes())
-            );
+            assert_eq!(cfg.admin_pubkey, Some(admin().verifying_key().to_bytes()));
         }
     }
 
     #[test]
     fn dev_without_pubkey_is_explicitly_disabled_and_touches_no_file() {
         let state_file = temp_state_file("dev-disabled");
-        let cfg = config_from(&[(
-            "NUSA_UPGRADE_STATE_FILE",
-            state_file.to_str().unwrap(),
-        )])
-        .unwrap();
+        let cfg =
+            config_from(&[("NUSA_UPGRADE_STATE_FILE", state_file.to_str().unwrap())]).unwrap();
         assert!(!cfg.production && !cfg.enabled());
         // Defaults: Cargo package version, schema 1.
         assert_eq!(
@@ -1265,11 +1274,7 @@ mod tests {
             state_checksum: [5u8; 32],
         };
         match startup_guard(&cfg, Some(&equal)).unwrap() {
-            UpgradeStartup::Ready {
-                manager,
-                fresh,
-                ..
-            } => {
+            UpgradeStartup::Ready { manager, fresh, .. } => {
                 assert!(!fresh);
                 assert_eq!(manager.current_version(), Version::new(1, 2, 0));
                 assert_eq!(manager.schema_version(), 3);
@@ -1321,10 +1326,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(value["version"], "1.2.0");
         assert_eq!(value["schema_version"], 3);
-        assert_eq!(
-            value["state_checksum"],
-            hex::encode(state.state_checksum)
-        );
+        assert_eq!(value["state_checksum"], hex::encode(state.state_checksum));
 
         // Corrupt present file is an error, never silently ignored.
         std::fs::write(&state_file, "{not json").unwrap();
@@ -1403,9 +1405,7 @@ mod tests {
             Ok([old, b"+schema4".as_slice()].concat())
         })
         .unwrap();
-        let persisted = load_persisted_upgrade_state(&state_file)
-            .unwrap()
-            .unwrap();
+        let persisted = load_persisted_upgrade_state(&state_file).unwrap().unwrap();
         assert_eq!(persisted.version, Version::new(1, 3, 0));
         assert_eq!(persisted.schema_version, 4);
         assert_eq!(persisted.state_checksum, receipt.post_state_checksum);

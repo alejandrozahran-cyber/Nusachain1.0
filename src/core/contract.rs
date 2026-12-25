@@ -473,21 +473,24 @@ impl ContractEngine {
             if let Some(storage_v) = entry.get("storage") {
                 if version == Some(2) {
                     let pairs = storage_v.as_array().ok_or_else(|| {
-                        format!("contract {address} 'storage' must be an array of [key_hex, value_hex]")
+                        format!(
+                            "contract {address} 'storage' must be an array of [key_hex, value_hex]"
+                        )
                     })?;
                     for pair in pairs {
-                        let pair = pair
-                            .as_array()
-                            .filter(|a| a.len() == 2)
-                            .ok_or_else(|| format!("contract {address} storage entry must be [key_hex, value_hex]"))?;
-                        let key = hex::decode(
-                            pair[0].as_str().ok_or_else(|| format!("contract {address} storage key must be hex"))?,
-                        )
+                        let pair = pair.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                            format!("contract {address} storage entry must be [key_hex, value_hex]")
+                        })?;
+                        let key = hex::decode(pair[0].as_str().ok_or_else(|| {
+                            format!("contract {address} storage key must be hex")
+                        })?)
                         .map_err(|e| format!("contract {address} storage key invalid hex: {e}"))?;
-                        let value = hex::decode(
-                            pair[1].as_str().ok_or_else(|| format!("contract {address} storage value must be hex"))?,
-                        )
-                        .map_err(|e| format!("contract {address} storage value invalid hex: {e}"))?;
+                        let value = hex::decode(pair[1].as_str().ok_or_else(|| {
+                            format!("contract {address} storage value must be hex")
+                        })?)
+                        .map_err(|e| {
+                            format!("contract {address} storage value invalid hex: {e}")
+                        })?;
                         if storage.insert(key, value).is_some() {
                             return Err(format!("contract {address} storage has a duplicate key"));
                         }
@@ -496,9 +499,9 @@ impl ContractEngine {
                     // v1: object with plain-string keys. Nothing
                     // ever wrote storage before batch 16, so this
                     // is empty in practice; keys become raw bytes.
-                    let storage_obj = storage_v.as_object().ok_or_else(|| {
-                        format!("contract {address} 'storage' must be an object")
-                    })?;
+                    let storage_obj = storage_v
+                        .as_object()
+                        .ok_or_else(|| format!("contract {address} 'storage' must be an object"))?;
                     for (key, value) in storage_obj {
                         let value_hex = value.as_str().ok_or_else(|| {
                             format!("contract {address} storage {key:?} must be hex")
@@ -510,8 +513,7 @@ impl ContractEngine {
                         storage.insert(key.clone().into_bytes(), bytes);
                     }
                 }
-                validate_storage(&storage)
-                    .map_err(|e| format!("contract {address}: {e}"))?;
+                validate_storage(&storage).map_err(|e| format!("contract {address}: {e}"))?;
             }
             if contracts
                 .insert(
@@ -740,7 +742,14 @@ impl ContractEngine {
                 }
             }
             let (bytes, updated) = self
-                .execute(address, code, &abi_method.name.clone(), params, storage, caller.clone())
+                .execute(
+                    address,
+                    code,
+                    &abi_method.name.clone(),
+                    params,
+                    storage,
+                    caller.clone(),
+                )
                 .await?;
             self.commit_storage(address, updated).await?;
             return Ok(bytes);
@@ -765,7 +774,9 @@ impl ContractEngine {
             }
         }
 
-        let (bytes, updated) = self.execute(address, code, method, params, storage, caller).await?;
+        let (bytes, updated) = self
+            .execute(address, code, method, params, storage, caller)
+            .await?;
         self.commit_storage(address, updated).await?;
         Ok(bytes)
     }
@@ -783,7 +794,8 @@ impl ContractEngine {
         method: &str,
         args: Vec<AbiValue>,
     ) -> Result<Option<AbiValue>, ContractError> {
-        self.call_typed_with_caller(address, method, args, None).await
+        self.call_typed_with_caller(address, method, args, None)
+            .await
     }
 
     /// [`Self::call_typed`] with a verified caller identity.
@@ -801,7 +813,9 @@ impl ContractEngine {
             .ok_or_else(|| ContractError::Abi(AbiError::UnknownMethod(method.to_string())))?
             .clone();
         let calldata = encode_call(&abi_method, &args)?;
-        let (raw, updated) = self.execute(address, code, method, calldata, storage, caller).await?;
+        let (raw, updated) = self
+            .execute(address, code, method, calldata, storage, caller)
+            .await?;
         // Decode first: a return blob that does not match the
         // declared type fails the call, so its writes roll back
         // with it instead of committing under an error.
@@ -855,7 +869,9 @@ impl ContractEngine {
                 other => ContractError::Abi(other),
             })?);
         }
-        let result = self.call_typed_with_caller(address, method, typed, caller).await?;
+        let result = self
+            .call_typed_with_caller(address, method, typed, caller)
+            .await?;
         Ok(result
             .map(|v| v.to_json())
             .unwrap_or(serde_json::Value::Null))

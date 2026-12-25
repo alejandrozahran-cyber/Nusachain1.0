@@ -549,28 +549,59 @@ impl GameFiService {
         // derived from one id settle a different entity), and
         // counters never go below the restored population.
         for (k, g) in &snap.games {
-            if k != &g.game_id { return Err(format!("gamefi snapshot: game key {k} != id {}", g.game_id)); }
+            if k != &g.game_id {
+                return Err(format!("gamefi snapshot: game key {k} != id {}", g.game_id));
+            }
         }
         for (k, n) in &snap.nfts {
-            if k != &n.token_id { return Err(format!("gamefi snapshot: nft key {k} != id {}", n.token_id)); }
+            if k != &n.token_id {
+                return Err(format!("gamefi snapshot: nft key {k} != id {}", n.token_id));
+            }
         }
         for (k, t) in &snap.tournaments {
-            if k != &t.tournament_id { return Err(format!("gamefi snapshot: tournament key {k} != id {}", t.tournament_id)); }
+            if k != &t.tournament_id {
+                return Err(format!(
+                    "gamefi snapshot: tournament key {k} != id {}",
+                    t.tournament_id
+                ));
+            }
         }
         for (k, g) in &snap.guilds {
-            if k != &g.guild_id { return Err(format!("gamefi snapshot: guild key {k} != id {}", g.guild_id)); }
+            if k != &g.guild_id {
+                return Err(format!(
+                    "gamefi snapshot: guild key {k} != id {}",
+                    g.guild_id
+                ));
+            }
         }
         for (k, p) in &snap.staking_pools {
-            if k != &p.pool_id { return Err(format!("gamefi snapshot: pool key {k} != id {}", p.pool_id)); }
+            if k != &p.pool_id {
+                return Err(format!("gamefi snapshot: pool key {k} != id {}", p.pool_id));
+            }
         }
         for (k, b) in &snap.lootboxes {
-            if k != &b.box_id { return Err(format!("gamefi snapshot: lootbox key {k} != id {}", b.box_id)); }
+            if k != &b.box_id {
+                return Err(format!(
+                    "gamefi snapshot: lootbox key {k} != id {}",
+                    b.box_id
+                ));
+            }
         }
         for (k, l) in &snap.marketplace {
-            if k != &l.listing_id { return Err(format!("gamefi snapshot: listing key {k} != id {}", l.listing_id)); }
+            if k != &l.listing_id {
+                return Err(format!(
+                    "gamefi snapshot: listing key {k} != id {}",
+                    l.listing_id
+                ));
+            }
         }
         for (k, pl) in &snap.players {
-            if k != &pl.address { return Err(format!("gamefi snapshot: player key {k} != address {}", pl.address)); }
+            if k != &pl.address {
+                return Err(format!(
+                    "gamefi snapshot: player key {k} != address {}",
+                    pl.address
+                ));
+            }
         }
         // Batch 67 restore invariants + escrow-vs-ledger coverage.
         // Obligations are derived from the value paths:
@@ -597,22 +628,40 @@ impl GameFiService {
         //   derivable for them (documented remainder).
         for (k, pl) in &snap.pending_lootboxes {
             if k != &pl.purchase_id {
-                return Err(format!("gamefi snapshot: pending lootbox key {k} != id {}", pl.purchase_id));
+                return Err(format!(
+                    "gamefi snapshot: pending lootbox key {k} != id {}",
+                    pl.purchase_id
+                ));
             }
             if !snap.lootboxes.contains_key(&pl.box_id) {
-                return Err(format!("gamefi snapshot: pending lootbox {} references unknown box {}", pl.purchase_id, pl.box_id));
+                return Err(format!(
+                    "gamefi snapshot: pending lootbox {} references unknown box {}",
+                    pl.purchase_id, pl.box_id
+                ));
             }
             if pl.player_address.is_empty() || is_system_address(&pl.player_address) {
-                return Err(format!("gamefi snapshot: pending lootbox {} has invalid player", pl.purchase_id));
+                return Err(format!(
+                    "gamefi snapshot: pending lootbox {} has invalid player",
+                    pl.purchase_id
+                ));
             }
             if pl.commitment.len() != 64 || hex::decode(&pl.commitment).is_err() {
-                return Err(format!("gamefi snapshot: pending lootbox {} commitment is not hex sha256", pl.purchase_id));
+                return Err(format!(
+                    "gamefi snapshot: pending lootbox {} commitment is not hex sha256",
+                    pl.purchase_id
+                ));
             }
             if pl.reveal_height != pl.purchase_height.saturating_add(2) {
-                return Err(format!("gamefi snapshot: pending lootbox {} reveal_height != purchase_height + 2", pl.purchase_id));
+                return Err(format!(
+                    "gamefi snapshot: pending lootbox {} reveal_height != purchase_height + 2",
+                    pl.purchase_id
+                ));
             }
             if !pl.claimed && pl.prize_paid != 0 {
-                return Err(format!("gamefi snapshot: unclaimed lootbox {} has prize_paid", pl.purchase_id));
+                return Err(format!(
+                    "gamefi snapshot: unclaimed lootbox {} has prize_paid",
+                    pl.purchase_id
+                ));
             }
         }
         for (k, a) in &snap.achievements {
@@ -624,14 +673,21 @@ impl GameFiService {
         }
         for pool in snap.staking_pools.values() {
             if pool.apy > MAX_GAMEFI_APY {
-                return Err(format!("gamefi snapshot: pool {} apy {} exceeds max {}", pool.pool_id, pool.apy, MAX_GAMEFI_APY));
+                return Err(format!(
+                    "gamefi snapshot: pool {} apy {} exceeds max {}",
+                    pool.pool_id, pool.apy, MAX_GAMEFI_APY
+                ));
             }
             let mut sum: u128 = 0;
             for (addr, staker) in &pool.stakers {
                 if addr.is_empty() || is_system_address(addr) {
-                    return Err(format!("gamefi snapshot: pool {} has invalid staker {}", pool.pool_id, addr));
+                    return Err(format!(
+                        "gamefi snapshot: pool {} has invalid staker {}",
+                        pool.pool_id, addr
+                    ));
                 }
-                sum = sum.checked_add(staker.amount)
+                sum = sum
+                    .checked_add(staker.amount)
                     .ok_or("gamefi snapshot: staker amounts overflow")?;
             }
             if sum != pool.total_staked {
@@ -656,21 +712,37 @@ impl GameFiService {
             entrants.sort_unstable();
             entrants.dedup();
             if entrants.len() != t.registered_players.len() {
-                return Err(format!("gamefi snapshot: tournament {} has duplicate entrants", t.tournament_id));
+                return Err(format!(
+                    "gamefi snapshot: tournament {} has duplicate entrants",
+                    t.tournament_id
+                ));
             }
             if t.registered_players.len() > t.max_players as usize {
-                return Err(format!("gamefi snapshot: tournament {} entrants exceed max_players", t.tournament_id));
+                return Err(format!(
+                    "gamefi snapshot: tournament {} entrants exceed max_players",
+                    t.tournament_id
+                ));
             }
-            if t.registered_players.iter().any(|p| p.is_empty() || is_system_address(p)) {
-                return Err(format!("gamefi snapshot: tournament {} has invalid entrant", t.tournament_id));
+            if t.registered_players
+                .iter()
+                .any(|p| p.is_empty() || is_system_address(p))
+            {
+                return Err(format!(
+                    "gamefi snapshot: tournament {} has invalid entrant",
+                    t.tournament_id
+                ));
             }
             match t.status {
                 TournamentStatus::Open | TournamentStatus::InProgress => {
                     if !t.winners.is_empty() {
-                        return Err(format!("gamefi snapshot: active tournament {} already has winners", t.tournament_id));
+                        return Err(format!(
+                            "gamefi snapshot: active tournament {} already has winners",
+                            t.tournament_id
+                        ));
                     }
                     if t.entry_fee > 0 && !t.registered_players.is_empty() {
-                        let obligation = t.entry_fee
+                        let obligation = t
+                            .entry_fee
                             .checked_mul(t.registered_players.len() as u128)
                             .ok_or("gamefi snapshot: tournament obligation overflow")?;
                         let escrow = tournament_escrow(&t.tournament_id);
@@ -684,17 +756,24 @@ impl GameFiService {
                     }
                 }
                 TournamentStatus::Completed => {
-                    let mut players: Vec<&str> = t.winners.iter().map(|w| w.player.as_str()).collect();
+                    let mut players: Vec<&str> =
+                        t.winners.iter().map(|w| w.player.as_str()).collect();
                     players.sort_unstable();
                     players.dedup();
                     if players.len() != t.winners.len() {
-                        return Err(format!("gamefi snapshot: tournament {} duplicate winners", t.tournament_id));
+                        return Err(format!(
+                            "gamefi snapshot: tournament {} duplicate winners",
+                            t.tournament_id
+                        ));
                     }
                     let mut ranks: Vec<u32> = t.winners.iter().map(|w| w.rank).collect();
                     ranks.sort_unstable();
                     let expected: Vec<u32> = (1..=t.winners.len() as u32).collect();
                     if ranks != expected {
-                        return Err(format!("gamefi snapshot: tournament {} winner ranks not 1..=n", t.tournament_id));
+                        return Err(format!(
+                            "gamefi snapshot: tournament {} winner ranks not 1..=n",
+                            t.tournament_id
+                        ));
                     }
                     let mut total_prize: u128 = 0;
                     for w in &t.winners {
@@ -704,7 +783,8 @@ impl GameFiService {
                                 t.tournament_id, w.player
                             ));
                         }
-                        total_prize = total_prize.checked_add(w.prize)
+                        total_prize = total_prize
+                            .checked_add(w.prize)
                             .ok_or("gamefi snapshot: prize overflow")?;
                     }
                     if total_prize > t.prize_pool {
@@ -722,7 +802,8 @@ impl GameFiService {
             for pl in snap.pending_lootboxes.values() {
                 if !pl.claimed && pl.price_paid > 0 {
                     let entry = unclaimed_by_box.entry(pl.box_id.as_str()).or_insert(0);
-                    *entry = entry.checked_add(pl.price_paid)
+                    *entry = entry
+                        .checked_add(pl.price_paid)
                         .ok_or("gamefi snapshot: lootbox obligation overflow")?;
                 }
             }
@@ -739,7 +820,10 @@ impl GameFiService {
         }
         for listing in snap.marketplace.values() {
             let nft = snap.nfts.get(&listing.nft_id).ok_or_else(|| {
-                format!("gamefi snapshot: listing {} references unknown nft {}", listing.listing_id, listing.nft_id)
+                format!(
+                    "gamefi snapshot: listing {} references unknown nft {}",
+                    listing.listing_id, listing.nft_id
+                )
             })?;
             if !listing.sold && nft.owner != listing.seller {
                 return Err(format!(
@@ -945,9 +1029,7 @@ impl GameFiService {
         // Mutate bookkeeping only after payment succeeded.
         // Lock order: players -> games.
         let mut players = self.players.lock().unwrap();
-        let player = players
-            .get_mut(&player_address)
-            .ok_or("Player not found")?;
+        let player = players.get_mut(&player_address).ok_or("Player not found")?;
 
         player.total_earned = player.total_earned.saturating_add(amount);
         player.experience = player.experience.saturating_add(experience);
@@ -1264,7 +1346,10 @@ impl GameFiService {
             .ok_or("Tournament not found")?;
         tournament.registered_players.push(player_address.clone());
 
-        println!("🎮 Player {} joined tournament {}", player_address, tournament_id);
+        println!(
+            "🎮 Player {} joined tournament {}",
+            player_address, tournament_id
+        );
 
         Ok("Joined tournament".to_string())
     }
@@ -1337,9 +1422,7 @@ impl GameFiService {
                 TournamentStatus::Completed => {
                     return Err("Tournament already completed".to_string())
                 }
-                TournamentStatus::Cancelled => {
-                    return Err("Tournament is cancelled".to_string())
-                }
+                TournamentStatus::Cancelled => return Err("Tournament is cancelled".to_string()),
                 TournamentStatus::Open | TournamentStatus::InProgress => {}
             }
             for winner in &winners {
@@ -1622,10 +1705,7 @@ impl GameFiService {
         {
             let pools = self.staking_pools.lock().unwrap();
             let pool = pools.get(&pool_id).ok_or("Pool not found")?;
-            let staker = pool
-                .stakers
-                .get(&player_address)
-                .ok_or("Not staking")?;
+            let staker = pool.stakers.get(&player_address).ok_or("Not staking")?;
             if staker.amount < amount {
                 return Err(format!(
                     "Insufficient staked balance: has {}, requested {}",
@@ -1696,12 +1776,10 @@ impl GameFiService {
         let (rewards, current_time) = {
             let pools = self.staking_pools.lock().unwrap();
             let pool = pools.get(&pool_id).ok_or("Pool not found")?;
-            let staker = pool
-                .stakers
-                .get(&player_address)
-                .ok_or("Not staking")?;
+            let staker = pool.stakers.get(&player_address).ok_or("Not staking")?;
             let current_time = Self::current_timestamp();
-            let newly = Self::accrued_since(staker.amount, pool.apy, staker.staked_at, current_time);
+            let newly =
+                Self::accrued_since(staker.amount, pool.apy, staker.staked_at, current_time);
             let total_due = staker.pending_rewards.saturating_add(newly);
             (total_due, current_time)
         };
@@ -1964,16 +2042,11 @@ impl GameFiService {
 
         let seed_material = format!(
             "nusa-lootbox:v1:{}:{}:{}:{}",
-            pending.purchase_id,
-            pending.commitment,
-            reveal.hash,
-            secret
+            pending.purchase_id, pending.commitment, reveal.hash, secret
         );
         let (game_id, weights) = {
             let lootboxes = self.lootboxes.lock().unwrap();
-            let lootbox = lootboxes
-                .get(&pending.box_id)
-                .ok_or("Lootbox not found")?;
+            let lootbox = lootboxes.get(&pending.box_id).ok_or("Lootbox not found")?;
             (lootbox.game_id.clone(), lootbox.rarity_weights.clone())
         };
 
@@ -2130,9 +2203,7 @@ impl GameFiService {
         // marketplace -> nfts.
         let (nft_id, seller, price) = {
             let marketplace = self.marketplace.lock().unwrap();
-            let listing = marketplace
-                .get(&listing_id)
-                .ok_or("Listing not found")?;
+            let listing = marketplace.get(&listing_id).ok_or("Listing not found")?;
             if listing.sold {
                 return Err("Already sold".to_string());
             }
@@ -2156,9 +2227,7 @@ impl GameFiService {
 
         // Real balance effect: buyer -> seller.
         if price > 0 {
-            self.state
-                .transfer_balance(&buyer, &seller, price)
-                .await?;
+            self.state.transfer_balance(&buyer, &seller, price).await?;
         }
 
         // Mutate only after payment succeeded. The value lock serializes
@@ -2205,17 +2274,28 @@ impl GameFiService {
     pub fn get_stats(&self) -> HashMap<String, u64> {
         let mut stats = HashMap::new();
         stats.insert("total_games".to_string(), *self.total_games.lock().unwrap());
-        stats.insert("total_players".to_string(), *self.total_players.lock().unwrap());
-        stats.insert("total_nfts".to_string(), self.nfts.lock().unwrap().len() as u64);
-        stats.insert("total_tournaments".to_string(), self.tournaments.lock().unwrap().len() as u64);
-        stats.insert("total_guilds".to_string(), self.guilds.lock().unwrap().len() as u64);
+        stats.insert(
+            "total_players".to_string(),
+            *self.total_players.lock().unwrap(),
+        );
+        stats.insert(
+            "total_nfts".to_string(),
+            self.nfts.lock().unwrap().len() as u64,
+        );
+        stats.insert(
+            "total_tournaments".to_string(),
+            self.tournaments.lock().unwrap().len() as u64,
+        );
+        stats.insert(
+            "total_guilds".to_string(),
+            self.guilds.lock().unwrap().len() as u64,
+        );
         stats
     }
 
     fn current_timestamp() -> u128 {
         crate::core::module_log::deterministic_now_secs() as u128
     }
-
 }
 
 // ========================================
@@ -2655,7 +2735,13 @@ async fn handle_launch_game(
     req: LaunchGameRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.launch_game(req.name, req.developer, req.token_symbol, req.description, req.genre) {
+    match service.launch_game(
+        req.name,
+        req.developer,
+        req.token_symbol,
+        req.description,
+        req.genre,
+    ) {
         Ok(game_id) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(game_id),
@@ -2736,7 +2822,16 @@ async fn handle_reward_player(
     req: RewardPlayerRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.reward_player(req.player_address, req.game_id, req.amount, req.experience, req.operator.as_deref()).await {
+    match service
+        .reward_player(
+            req.player_address,
+            req.game_id,
+            req.amount,
+            req.experience,
+            req.operator.as_deref(),
+        )
+        .await
+    {
         Ok(msg) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(msg),
@@ -2754,7 +2849,10 @@ async fn handle_fund_rewards(
     req: FundRewardsRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.fund_rewards(req.funder, req.amount, req.operator.as_deref()).await {
+    match service
+        .fund_rewards(req.funder, req.amount, req.operator.as_deref())
+        .await
+    {
         Ok(msg) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(msg),
@@ -2825,7 +2923,10 @@ async fn handle_upgrade_nft(
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
     let caller = req.caller.or(req.owner);
-    match service.upgrade_nft(req.nft_id, req.experience, caller.as_deref()).await {
+    match service
+        .upgrade_nft(req.nft_id, req.experience, caller.as_deref())
+        .await
+    {
         Ok(msg) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(msg),
@@ -2917,7 +3018,10 @@ async fn handle_complete_tournament(
     req: CompleteTournamentRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.complete_tournament(req.tournament_id, req.winners, req.operator.as_deref()).await {
+    match service
+        .complete_tournament(req.tournament_id, req.winners, req.operator.as_deref())
+        .await
+    {
         Ok(msg) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(msg),
@@ -3044,7 +3148,10 @@ async fn handle_stake(
     req: StakeRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.stake(req.pool_id, req.player_address, req.amount).await {
+    match service
+        .stake(req.pool_id, req.player_address, req.amount)
+        .await
+    {
         Ok(msg) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(msg),
@@ -3062,7 +3169,10 @@ async fn handle_unstake(
     req: StakeRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.unstake(req.pool_id, req.player_address, req.amount).await {
+    match service
+        .unstake(req.pool_id, req.player_address, req.amount)
+        .await
+    {
         Ok(msg) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(msg),
@@ -3139,7 +3249,10 @@ async fn handle_open_lootbox(
     req: OpenLootboxRequest,
     service: Arc<GameFiService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.open_lootbox(req.box_id, req.player_address, req.commitment).await {
+    match service
+        .open_lootbox(req.box_id, req.player_address, req.commitment)
+        .await
+    {
         Ok(pending) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(serde_json::json!({
@@ -3278,7 +3391,10 @@ mod tests {
             .await
             .is_err());
         assert_eq!(state.get_balance("alice").await, Some(20_000));
-        assert_eq!(state.get_balance(&staking_principal_escrow(&pool_id)).await, None);
+        assert_eq!(
+            state.get_balance(&staking_principal_escrow(&pool_id)).await,
+            None
+        );
 
         svc.stake(pool_id.clone(), "alice".to_string(), 10_000)
             .await
@@ -3309,7 +3425,10 @@ mod tests {
             .unwrap();
         assert_eq!(paid, 5_000);
         assert_eq!(state.get_balance("alice").await, Some(15_000));
-        assert_eq!(state.get_balance(&staking_reward_escrow(&pool_id)).await, Some(0));
+        assert_eq!(
+            state.get_balance(&staking_reward_escrow(&pool_id)).await,
+            Some(0)
+        );
         assert_eq!(
             state.get_balance(&staking_principal_escrow(&pool_id)).await,
             Some(10_000)
@@ -3343,7 +3462,10 @@ mod tests {
             .unwrap();
 
         // Insufficient funds: listing stays unsold, owner unchanged.
-        assert!(svc.buy_nft(listing_id.clone(), "broke".to_string()).await.is_err());
+        assert!(svc
+            .buy_nft(listing_id.clone(), "broke".to_string())
+            .await
+            .is_err());
         assert_eq!(svc.get_nft(nft_id.clone()).unwrap().owner, "seller");
         assert_eq!(svc.get_marketplace_listings().len(), 1);
         assert_eq!(state.get_balance("broke").await, Some(10));
@@ -3358,13 +3480,9 @@ mod tests {
     fn operator_addr() -> String {
         // Same operator set the bridge tests install (env is global).
         let key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
-        let addr = crate::core::NusaTxV1::address_from_pubkey(
-            &key.verifying_key().to_bytes(),
-        );
+        let addr = crate::core::NusaTxV1::address_from_pubkey(&key.verifying_key().to_bytes());
         let key12 = ed25519_dalek::SigningKey::from_bytes(&[12u8; 32]);
-        let addr12 = crate::core::NusaTxV1::address_from_pubkey(
-            &key12.verifying_key().to_bytes(),
-        );
+        let addr12 = crate::core::NusaTxV1::address_from_pubkey(&key12.verifying_key().to_bytes());
         std::env::set_var("OPERATOR_ADDRESSES", format!("{},{}", addr, addr12));
         addr
     }
@@ -3380,12 +3498,24 @@ mod tests {
 
         // Non-operator reward attempt is rejected outright.
         assert!(svc
-            .reward_player("alice".to_string(), game_id.clone(), 500, 100, Some("alice"))
+            .reward_player(
+                "alice".to_string(),
+                game_id.clone(),
+                500,
+                100,
+                Some("alice")
+            )
             .await
             .is_err());
         // Unfunded escrow: reward fails, no XP or earnings granted.
         assert!(svc
-            .reward_player("alice".to_string(), game_id.clone(), 500, 100, Some(&operator))
+            .reward_player(
+                "alice".to_string(),
+                game_id.clone(),
+                500,
+                100,
+                Some(&operator)
+            )
             .await
             .is_err());
         let player = svc.get_player("alice".to_string()).unwrap();
@@ -3403,7 +3533,10 @@ mod tests {
             .unwrap();
         assert_eq!(state.get_balance("alice").await, Some(500));
         assert_eq!(state.get_balance(REWARDS_ESCROW).await, Some(1_500));
-        assert_eq!(svc.get_player("alice".to_string()).unwrap().total_earned, 500);
+        assert_eq!(
+            svc.get_player("alice".to_string()).unwrap().total_earned,
+            500
+        );
     }
 
     #[tokio::test]
@@ -3421,8 +3554,12 @@ mod tests {
             .create_tournament(game_id, "cup".to_string(), 10_000, 200, 8, Some("dev"))
             .unwrap();
 
-        svc.join_tournament(tid.clone(), "alice".to_string()).await.unwrap();
-        svc.join_tournament(tid.clone(), "bob".to_string()).await.unwrap();
+        svc.join_tournament(tid.clone(), "alice".to_string())
+            .await
+            .unwrap();
+        svc.join_tournament(tid.clone(), "bob".to_string())
+            .await
+            .unwrap();
         assert_eq!(state.get_balance("alice").await, Some(800));
         assert_eq!(state.get_balance(&tournament_escrow(&tid)).await, Some(400));
 
@@ -3433,8 +3570,16 @@ mod tests {
             .complete_tournament(
                 tid.clone(),
                 vec![
-                    TournamentWinner { player: "alice".to_string(), rank: 1, prize: 300 },
-                    TournamentWinner { player: "bob".to_string(), rank: 2, prize: 300 },
+                    TournamentWinner {
+                        player: "alice".to_string(),
+                        rank: 1,
+                        prize: 300
+                    },
+                    TournamentWinner {
+                        player: "bob".to_string(),
+                        rank: 2,
+                        prize: 300
+                    },
                 ],
                 Some(&operator),
             )
@@ -3443,7 +3588,11 @@ mod tests {
         assert!(svc
             .complete_tournament(
                 tid.clone(),
-                vec![TournamentWinner { player: "mallory".to_string(), rank: 1, prize: 400 }],
+                vec![TournamentWinner {
+                    player: "mallory".to_string(),
+                    rank: 1,
+                    prize: 400
+                }],
                 Some(&operator),
             )
             .await
@@ -3453,8 +3602,16 @@ mod tests {
         svc.complete_tournament(
             tid.clone(),
             vec![
-                TournamentWinner { player: "alice".to_string(), rank: 1, prize: 300 },
-                TournamentWinner { player: "bob".to_string(), rank: 2, prize: 100 },
+                TournamentWinner {
+                    player: "alice".to_string(),
+                    rank: 1,
+                    prize: 300,
+                },
+                TournamentWinner {
+                    player: "bob".to_string(),
+                    rank: 2,
+                    prize: 100,
+                },
             ],
             Some(&operator),
         )
@@ -3468,7 +3625,11 @@ mod tests {
         assert!(svc
             .complete_tournament(
                 tid,
-                vec![TournamentWinner { player: "alice".to_string(), rank: 1, prize: 1 }],
+                vec![TournamentWinner {
+                    player: "alice".to_string(),
+                    rank: 1,
+                    prize: 1
+                }],
                 Some(&operator),
             )
             .await
@@ -3485,7 +3646,9 @@ mod tests {
         let pool_id = svc
             .create_staking_pool(game_id.clone(), "TOK".to_string(), 50, Some("dev"))
             .unwrap();
-        svc.stake(pool_id.clone(), "alice".to_string(), 400).await.unwrap();
+        svc.stake(pool_id.clone(), "alice".to_string(), 400)
+            .await
+            .unwrap();
 
         let snap = svc.snapshot();
         assert_eq!(snap["v"], 1);
@@ -3497,7 +3660,9 @@ mod tests {
         // ledger, so the receiving ledger must hold the staked
         // principal (restoring into an unfunded ledger is the
         // phantom-stake scenario now rejected).
-        other_state.set_balance(&staking_principal_escrow(&pool_id), 400).await;
+        other_state
+            .set_balance(&staking_principal_escrow(&pool_id), 400)
+            .await;
         let (restored, _other_game) = service_with_game(other_state);
         restored
             .register_player("mallory".to_string(), "mallory".to_string())
@@ -3577,7 +3742,11 @@ mod tests {
         assert_eq!(rewards.len(), 3);
         // Double claim rejected.
         assert!(svc
-            .claim_lootbox(pending.purchase_id, "alice".to_string(), Some(secret.to_string()))
+            .claim_lootbox(
+                pending.purchase_id,
+                "alice".to_string(),
+                Some(secret.to_string())
+            )
             .await
             .is_err());
     }
@@ -3605,7 +3774,11 @@ mod tests {
         assert_eq!(state.get_balance("alice").await, Some(1_000));
         // Insufficient balance: rejected, nothing recorded/charged.
         assert!(svc
-            .open_lootbox(box_id.clone(), "broke".to_string(), Some(commitment.clone()))
+            .open_lootbox(
+                box_id.clone(),
+                "broke".to_string(),
+                Some(commitment.clone())
+            )
             .await
             .is_err());
         assert_eq!(state.get_balance("broke").await, Some(50));
@@ -3674,7 +3847,12 @@ mod tests {
             .create_staking_pool(game_id.clone(), "TOK".into(), 100, Some("attacker"))
             .is_err());
         assert!(svc
-            .create_staking_pool(game_id.clone(), "TOK".into(), MAX_GAMEFI_APY + 1, Some("dev"))
+            .create_staking_pool(
+                game_id.clone(),
+                "TOK".into(),
+                MAX_GAMEFI_APY + 1,
+                Some("dev")
+            )
             .is_err());
         assert!(svc
             .create_tournament(game_id.clone(), "cup".into(), 100, 10, 4, Some("attacker"))
@@ -3685,9 +3863,7 @@ mod tests {
 
         // NFT upgrade checks ownership and charges the owner.
         state.set_balance("dev", mint_cost(&Rarity::Epic)).await;
-        state
-            .set_balance("alice", 20_000 + upgrade_cost(500))
-            .await;
+        state.set_balance("alice", 20_000 + upgrade_cost(500)).await;
         let nft_id = svc
             .mint_game_nft(
                 game_id.clone(),
@@ -3719,7 +3895,9 @@ mod tests {
         let pool_id = svc
             .create_staking_pool(game_id, "TOK".into(), 100, Some("dev"))
             .unwrap();
-        svc.stake(pool_id.clone(), "alice".into(), 10_000).await.unwrap();
+        svc.stake(pool_id.clone(), "alice".into(), 10_000)
+            .await
+            .unwrap();
         svc.fund_staking_rewards(pool_id.clone(), operator.clone(), 10_000, Some(&operator))
             .await
             .unwrap();
@@ -3732,16 +3910,29 @@ mod tests {
         svc.restore(snap).await.unwrap();
 
         // Top-up stake settles elapsed yield into pending_rewards before resetting staked_at.
-        svc.stake(pool_id.clone(), "alice".into(), 2_000).await.unwrap();
+        svc.stake(pool_id.clone(), "alice".into(), 2_000)
+            .await
+            .unwrap();
         // Unstake 12_000 returns full principal from principal escrow without failing on reward escrow.
-        svc.unstake(pool_id.clone(), "alice".into(), 12_000).await.unwrap();
-        assert_eq!(state.get_balance(&staking_principal_escrow(&pool_id)).await, Some(0));
+        svc.unstake(pool_id.clone(), "alice".into(), 12_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.get_balance(&staking_principal_escrow(&pool_id)).await,
+            Some(0)
+        );
         assert_eq!(state.get_balance("alice").await, Some(20_000));
 
         // Claiming afterward STILL pays the settled 10_000 pending rewards from reward escrow!
-        let claimed = svc.claim_staking_rewards(pool_id.clone(), "alice".into()).await.unwrap();
+        let claimed = svc
+            .claim_staking_rewards(pool_id.clone(), "alice".into())
+            .await
+            .unwrap();
         assert_eq!(claimed, 10_000);
-        assert_eq!(state.get_balance(&staking_reward_escrow(&pool_id)).await, Some(0));
+        assert_eq!(
+            state.get_balance(&staking_reward_escrow(&pool_id)).await,
+            Some(0)
+        );
         assert_eq!(state.get_balance("alice").await, Some(30_000));
     }
 
@@ -3754,7 +3945,9 @@ mod tests {
         let (svc, game_id) = service_with_game(state.clone());
         svc.register_player("alice".into(), "alice".into()).unwrap();
         // Random caller, even funded, cannot mint Mythic.
-        state.set_balance("mallory", mint_cost(&Rarity::Mythic)).await;
+        state
+            .set_balance("mallory", mint_cost(&Rarity::Mythic))
+            .await;
         assert!(svc
             .mint_game_nft(
                 game_id.clone(),
@@ -3780,7 +3973,9 @@ mod tests {
             .is_err());
         assert!(svc.list_player_nfts("alice".into()).is_empty());
         // Nonexistent game rejected even for operator.
-        state.set_balance(&operator, mint_cost(&Rarity::Mythic)).await;
+        state
+            .set_balance(&operator, mint_cost(&Rarity::Mythic))
+            .await;
         assert!(svc
             .mint_game_nft(
                 "game_404".into(),
@@ -3815,7 +4010,10 @@ mod tests {
         assert_eq!(state.get_balance("alice").await, None);
         // Upgrade without funds fails and grants no XP.
         let nft_id = svc.list_player_nfts("alice".into())[0].token_id.clone();
-        assert!(svc.upgrade_nft(nft_id.clone(), 500, Some("alice")).await.is_err());
+        assert!(svc
+            .upgrade_nft(nft_id.clone(), 500, Some("alice"))
+            .await
+            .is_err());
         assert_eq!(svc.get_nft(nft_id).unwrap().experience, 0);
 
         // Tournament: operator/developer cannot be winners even if
@@ -3825,12 +4023,20 @@ mod tests {
         let tid = svc
             .create_tournament(game_id, "cup".into(), 500, 100, 8, Some("dev"))
             .unwrap();
-        svc.join_tournament(tid.clone(), "alice".into()).await.unwrap();
-        svc.join_tournament(tid.clone(), operator.clone()).await.unwrap();
+        svc.join_tournament(tid.clone(), "alice".into())
+            .await
+            .unwrap();
+        svc.join_tournament(tid.clone(), operator.clone())
+            .await
+            .unwrap();
         assert!(svc
             .complete_tournament(
                 tid.clone(),
-                vec![TournamentWinner { player: operator.clone(), rank: 1, prize: 200 }],
+                vec![TournamentWinner {
+                    player: operator.clone(),
+                    rank: 1,
+                    prize: 200
+                }],
                 Some(&operator),
             )
             .await
@@ -3838,14 +4044,22 @@ mod tests {
         assert!(svc
             .complete_tournament(
                 tid.clone(),
-                vec![TournamentWinner { player: "alice".into(), rank: 1, prize: 501 }],
+                vec![TournamentWinner {
+                    player: "alice".into(),
+                    rank: 1,
+                    prize: 501
+                }],
                 Some(&operator),
             )
             .await
             .is_err());
         svc.complete_tournament(
             tid,
-            vec![TournamentWinner { player: "alice".into(), rank: 1, prize: 200 }],
+            vec![TournamentWinner {
+                player: "alice".into(),
+                rank: 1,
+                prize: 200,
+            }],
             Some(&operator),
         )
         .await
@@ -3857,8 +4071,24 @@ mod tests {
     async fn batch56_id_never_overwrites_after_gapped_restore() {
         let state = Arc::new(WorldState::new_in_memory());
         let svc = GameFiService::new(state.clone());
-        let g1 = svc.launch_game("A".into(), "dev".into(), "AAA".into(), "d".into(), "rpg".into()).unwrap();
-        let g2 = svc.launch_game("B".into(), "dev".into(), "BBB".into(), "d".into(), "rpg".into()).unwrap();
+        let g1 = svc
+            .launch_game(
+                "A".into(),
+                "dev".into(),
+                "AAA".into(),
+                "d".into(),
+                "rpg".into(),
+            )
+            .unwrap();
+        let g2 = svc
+            .launch_game(
+                "B".into(),
+                "dev".into(),
+                "BBB".into(),
+                "d".into(),
+                "rpg".into(),
+            )
+            .unwrap();
         assert_eq!((g1.as_str(), g2.as_str()), ("game_1", "game_2"));
         // Gapped snapshot: only game_2 survives, counter reset.
         let mut snap = svc.snapshot();
@@ -3866,13 +4096,24 @@ mod tests {
         snap["total_games"] = serde_json::Value::from(0);
         let svc2 = GameFiService::new(state.clone());
         svc2.restore(snap).await.unwrap();
-        let g3 = svc2.launch_game("C".into(), "dev".into(), "CCC".into(), "d".into(), "rpg".into()).unwrap();
+        let g3 = svc2
+            .launch_game(
+                "C".into(),
+                "dev".into(),
+                "CCC".into(),
+                "d".into(),
+                "rpg".into(),
+            )
+            .unwrap();
         assert_ne!(g3, "game_2", "must not overwrite restored game_2");
         assert_eq!(svc2.get_game("game_2".into()).unwrap().name, "B");
         // Key/id mismatch rejected, live state unchanged.
         let mut bad = svc2.snapshot();
         let game = bad["games"]["game_2"].clone();
-        bad["games"].as_object_mut().unwrap().insert("game_99".into(), game);
+        bad["games"]
+            .as_object_mut()
+            .unwrap()
+            .insert("game_99".into(), game);
         assert!(svc2.restore(bad).await.is_err());
         assert_eq!(svc2.get_game("game_2".into()).unwrap().name, "B");
         assert!(svc2.get_game("game_99".into()).is_err());
@@ -3884,14 +4125,28 @@ mod tests {
         state.set_balance("alice", 10_000).await;
         state.set_balance("bob", 10_000).await;
         let (svc, game_id) = service_with_game(state.clone());
-        let pool_id = svc.create_staking_pool(game_id.clone(), "TOK".into(), 50, Some("dev")).unwrap();
-        svc.stake(pool_id.clone(), "alice".into(), 400).await.unwrap();
-        let tid = svc.create_tournament(game_id.clone(), "cup".into(), 10_000, 200, 8, Some("dev")).unwrap();
-        svc.join_tournament(tid.clone(), "alice".into()).await.unwrap();
-        svc.join_tournament(tid.clone(), "bob".into()).await.unwrap();
-        let box_id = svc.create_lootbox(game_id.clone(), "box".into(), 100, Some("dev")).unwrap();
+        let pool_id = svc
+            .create_staking_pool(game_id.clone(), "TOK".into(), 50, Some("dev"))
+            .unwrap();
+        svc.stake(pool_id.clone(), "alice".into(), 400)
+            .await
+            .unwrap();
+        let tid = svc
+            .create_tournament(game_id.clone(), "cup".into(), 10_000, 200, 8, Some("dev"))
+            .unwrap();
+        svc.join_tournament(tid.clone(), "alice".into())
+            .await
+            .unwrap();
+        svc.join_tournament(tid.clone(), "bob".into())
+            .await
+            .unwrap();
+        let box_id = svc
+            .create_lootbox(game_id.clone(), "box".into(), 100, Some("dev"))
+            .unwrap();
         let commitment = hex::encode(Sha256::digest(b"batch67-secret"));
-        svc.open_lootbox(box_id.clone(), "alice".into(), Some(commitment)).await.unwrap();
+        svc.open_lootbox(box_id.clone(), "alice".into(), Some(commitment))
+            .await
+            .unwrap();
         let snap = svc.snapshot();
 
         // Valid snapshot restores against the same ledger.
@@ -3911,16 +4166,26 @@ mod tests {
         // Phantom entrant: third entrant without escrowed fee.
         let mut bad = snap.clone();
         bad["tournaments"][&tid]["registered_players"]
-            .as_array_mut().unwrap().push(serde_json::json!("mallory"));
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("mallory"));
         assert!(svc2.restore(bad).await.is_err());
         // Duplicate entrant.
         let mut bad = snap.clone();
         bad["tournaments"][&tid]["registered_players"]
-            .as_array_mut().unwrap().push(serde_json::json!("alice"));
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("alice"));
         assert!(svc2.restore(bad).await.is_err());
         // Phantom lootbox purchase price beyond pool.
         let mut bad = snap.clone();
-        let pid = bad["pending_lootboxes"].as_object().unwrap().keys().next().unwrap().clone();
+        let pid = bad["pending_lootboxes"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
         bad["pending_lootboxes"][&pid]["price_paid"] = serde_json::json!(101);
         assert!(svc2.restore(bad).await.is_err());
         // Reveal height tamper.
@@ -3930,7 +4195,12 @@ mod tests {
         // Live state untouched by every rejected restore, and the
         // valid snapshot still restores + unstake pays principal.
         svc2.restore(snap).await.unwrap();
-        svc2.unstake(pool_id.clone(), "alice".into(), 400).await.unwrap();
-        assert_eq!(state.get_balance(&staking_principal_escrow(&pool_id)).await, Some(0));
+        svc2.unstake(pool_id.clone(), "alice".into(), 400)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.get_balance(&staking_principal_escrow(&pool_id)).await,
+            Some(0)
+        );
     }
 }

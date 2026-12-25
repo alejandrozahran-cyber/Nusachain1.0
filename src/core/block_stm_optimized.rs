@@ -1,11 +1,11 @@
 // Optimized BlockSTM with Parallel State Prefetching
 // 2-3x faster than original implementation
 
+use crate::core::block_stm::{BlockSTM, CachedAccount, ExecCandidate, VersionedStateCache};
 use crate::core::{NusaTxReceipt, NusaTxV1, WorldState};
-use crate::core::block_stm::{BlockSTM, ExecCandidate, VersionedStateCache, CachedAccount};
 use chrono::Utc;
-use rayon::prelude::*;
 use futures::future::join_all;
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -139,20 +139,26 @@ impl BlockSTMOptimized {
     /// 🚀 OPTIMIZED: Parallel state prefetching using join_all
     async fn prefetch_state_parallel(&self, transactions: &[NusaTxV1]) -> VersionedStateCache {
         let addrs: Vec<String> = HashSet::<String>::from_iter(
-            transactions.iter()
-                .flat_map(|tx| vec![tx.from.clone(), tx.to.clone()])
-        ).into_iter().collect();
+            transactions
+                .iter()
+                .flat_map(|tx| vec![tx.from.clone(), tx.to.clone()]),
+        )
+        .into_iter()
+        .collect();
 
         // Parallel fetch all account states
-        let futures: Vec<_> = addrs.iter().map(|addr| {
-            let addr_clone = addr.clone();
-            let state = Arc::clone(&self.state);
-            async move {
-                let balance = state.get_balance(&addr_clone).await;
-                let sequence = state.get_sequence(&addr_clone).await;
-                (addr_clone, balance, sequence)
-            }
-        }).collect();
+        let futures: Vec<_> = addrs
+            .iter()
+            .map(|addr| {
+                let addr_clone = addr.clone();
+                let state = Arc::clone(&self.state);
+                async move {
+                    let balance = state.get_balance(&addr_clone).await;
+                    let sequence = state.get_sequence(&addr_clone).await;
+                    (addr_clone, balance, sequence)
+                }
+            })
+            .collect();
 
         let results = join_all(futures).await;
 

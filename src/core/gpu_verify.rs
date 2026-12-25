@@ -102,20 +102,33 @@ mod tests {
         let messages: Vec<&[u8]> = vec![message.as_ref(); 10];
         let signatures: Vec<&[u8]> = vec![&signature[..]; 10];
         let public_keys: Vec<&[u8]> = vec![&pubkey[..]; 10];
-        assert!(verifier.batch_verify(&messages, &signatures, &public_keys).iter().all(|&r| r));
+        assert!(verifier
+            .batch_verify(&messages, &signatures, &public_keys)
+            .iter()
+            .all(|&r| r));
         assert!(verifier.batch_verify_early_abort(&messages, &signatures, &public_keys));
 
         // Tampered message fails; malformed lengths fail, no panic.
         assert!(!verifier.batch_verify(&[b"other".as_ref()], &[&signature[..]], &[&pubkey[..]])[0]);
-        assert!(!verifier.batch_verify(&[message.as_ref()], &[&signature[..10]], &[&pubkey[..]])[0]);
-        assert!(!verifier.batch_verify_early_abort(&[message.as_ref()], &[&signature[..]], &[&pubkey[..10]]));
+        assert!(
+            !verifier.batch_verify(&[message.as_ref()], &[&signature[..10]], &[&pubkey[..]])[0]
+        );
+        assert!(!verifier.batch_verify_early_abort(
+            &[message.as_ref()],
+            &[&signature[..]],
+            &[&pubkey[..10]]
+        ));
     }
 
     #[test]
     fn verify_transactions_matches_sequential() {
         let verifier = ParallelSignatureVerifier::new();
         let key = SigningKey::from_bytes(&[9u8; 32]);
-        let bob = NusaTxV1::address_from_pubkey(&SigningKey::from_bytes(&[10u8; 32]).verifying_key().to_bytes());
+        let bob = NusaTxV1::address_from_pubkey(
+            &SigningKey::from_bytes(&[10u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
         let mut txs: Vec<NusaTxV1> = (0..20u64)
             .map(|i| sign_nusa_tx(&key, bob.clone(), 10, 1, i, vec![], 1_313_376_900))
             .collect();

@@ -1,9 +1,9 @@
 #![allow(dead_code)]
 
+use super::nusa_tx::NusaTxV1;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use super::nusa_tx::NusaTxV1;
 
 pub struct Mempool {
     pending: Arc<RwLock<VecDeque<NusaTxV1>>>,
@@ -39,7 +39,7 @@ impl Mempool {
 
         by_hash.insert(tx.hash.clone(), tx.clone());
         pending.push_back(tx);
-        
+
         Ok(())
     }
 
@@ -48,7 +48,7 @@ impl Mempool {
         let mut by_hash = self.by_hash.write().await;
         let mut result = Vec::new();
 
-        for _ in 0..count. min(pending.len()) {
+        for _ in 0..count.min(pending.len()) {
             if let Some(tx) = pending.pop_front() {
                 by_hash.remove(&tx.hash);
                 result.push(tx);
@@ -71,7 +71,9 @@ impl Mempool {
         let mut pending = self.pending.write().await;
         pending.retain(|tx| !set.contains(&tx.hash));
         let mut by_hash = self.by_hash.write().await;
-        for h in hashes { by_hash.remove(h); }
+        for h in hashes {
+            by_hash.remove(h);
+        }
     }
 
     pub async fn size(&self) -> usize {
@@ -79,8 +81,8 @@ impl Mempool {
     }
 
     pub async fn remove_transaction(&self, hash: &str) {
-        let mut by_hash = self.by_hash.write(). await;
-        by_hash. remove(hash);
+        let mut by_hash = self.by_hash.write().await;
+        by_hash.remove(hash);
     }
 }
 

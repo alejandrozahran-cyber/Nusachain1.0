@@ -186,7 +186,10 @@ impl ModuleOp {
             || self.pubkey.contains('\0')
             || self.signature.contains('\0')
             || self.pq_pubkey.as_deref().is_some_and(|s| s.contains('\0'))
-            || self.pq_signature.as_deref().is_some_and(|s| s.contains('\0'))
+            || self
+                .pq_signature
+                .as_deref()
+                .is_some_and(|s| s.contains('\0'))
             || contains_nul_or_json_nul(&self.body)
     }
 
@@ -267,7 +270,10 @@ impl ModuleOp {
             return Err("module op contains NUL (\\u0000) character".to_string());
         }
         if !is_replicated_path(&self.path) {
-            return Err(format!("path {} is not a replicated module path", self.path));
+            return Err(format!(
+                "path {} is not a replicated module path",
+                self.path
+            ));
         }
         let (now, window_secs) = match window {
             Some((now, w)) => (now, w),
@@ -412,7 +418,8 @@ pub type ModuleDispatch = Arc<
     dyn Fn(
             ModuleOp,
             i64,
-        ) -> Pin<Box<dyn Future<Output = Result<(u16, serde_json::Value), String>> + Send>>
+        )
+            -> Pin<Box<dyn Future<Output = Result<(u16, serde_json::Value), String>> + Send>>
         + Send
         + Sync,
 >;
@@ -506,11 +513,7 @@ impl ModuleMempool {
         )
     }
 
-    pub fn with_limits(
-        max_pending: usize,
-        max_per_signer: usize,
-        max_receipts: usize,
-    ) -> Self {
+    pub fn with_limits(max_pending: usize, max_per_signer: usize, max_receipts: usize) -> Self {
         let cap = NonZeroUsize::new(max_receipts.max(1)).unwrap();
         Self {
             inner: Mutex::new(ModuleMempoolInner {
@@ -636,9 +639,7 @@ impl ModuleMempool {
             return AdmitOutcome::Rejected(reason);
         }
         inner.pending_ids.insert(id);
-        inner
-            .pending_nonces
-            .insert((op.signer.clone(), op.nonce));
+        inner.pending_nonces.insert((op.signer.clone(), op.nonce));
         *inner
             .pending_per_signer
             .entry(op.signer.clone())
@@ -698,9 +699,7 @@ impl ModuleMempool {
                 continue;
             }
             inner.pending_ids.insert(op.id());
-            inner
-                .pending_nonces
-                .insert((op.signer.clone(), op.nonce));
+            inner.pending_nonces.insert((op.signer.clone(), op.nonce));
             *inner
                 .pending_per_signer
                 .entry(op.signer.clone())
@@ -732,9 +731,7 @@ impl ModuleMempool {
             inner.pending.retain(|op| !ids.contains(&op.id()));
             for op in ops {
                 if inner.pending_ids.remove(&op.id()) {
-                    inner
-                        .pending_nonces
-                        .remove(&(op.signer.clone(), op.nonce));
+                    inner.pending_nonces.remove(&(op.signer.clone(), op.nonce));
                     if let Some(cnt) = inner.pending_per_signer.get_mut(&op.signer) {
                         *cnt = cnt.saturating_sub(1);
                         if *cnt == 0 {
@@ -773,17 +770,13 @@ impl ModuleMempool {
         }
         let mut inner = self.inner.lock().await;
         for receipt in receipts {
-            inner
-                .receipts
-                .put(receipt.op_id.clone(), receipt.clone());
+            inner.receipts.put(receipt.op_id.clone(), receipt.clone());
         }
         let done: HashSet<String> = ops.iter().map(|op| op.id()).collect();
         inner.pending.retain(|op| !done.contains(&op.id()));
         for op in ops {
             if inner.pending_ids.remove(&op.id()) {
-                inner
-                    .pending_nonces
-                    .remove(&(op.signer.clone(), op.nonce));
+                inner.pending_nonces.remove(&(op.signer.clone(), op.nonce));
                 if let Some(cnt) = inner.pending_per_signer.get_mut(&op.signer) {
                     *cnt = cnt.saturating_sub(1);
                     if *cnt == 0 {
@@ -815,11 +808,7 @@ impl ModuleMempool {
     }
 
     /// Wait until `op_id` finalizes on this node or `timeout` passes.
-    pub async fn wait_receipt(
-        &self,
-        op_id: &str,
-        timeout: Duration,
-    ) -> Option<ModuleReceipt> {
+    pub async fn wait_receipt(&self, op_id: &str, timeout: Duration) -> Option<ModuleReceipt> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if let Some(receipt) = self.receipt(op_id).await {
@@ -948,10 +937,7 @@ pub async fn execute_module_ops_with_hook(
         match result {
             Ok((status, response)) => {
                 let success = status < 400
-                    && response
-                        .get("error")
-                        .map(|e| e.is_null())
-                        .unwrap_or(true)
+                    && response.get("error").map(|e| e.is_null()).unwrap_or(true)
                     && response.get("success").and_then(|v| v.as_bool()) != Some(false);
                 if success {
                     state.release_op_savepoint(savepoint).await.map_err(|e| {
@@ -961,12 +947,14 @@ pub async fn execute_module_ops_with_hook(
                         )
                     })?;
                 } else {
-                    rollback_failed_op(state, savepoint, hook, op).await.map_err(|e| {
-                        format!(
-                            "module op rollback failed for op {} at h{}#{}: {}",
-                            op_id, height, index, e
-                        )
-                    })?;
+                    rollback_failed_op(state, savepoint, hook, op)
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "module op rollback failed for op {} at h{}#{}: {}",
+                                op_id, height, index, e
+                            )
+                        })?;
                 }
                 receipts.push(ModuleReceipt {
                     op_id,
@@ -1025,13 +1013,21 @@ async fn rollback_failed_op(
 
 /// Default unjail cooldown blocks for auto-jailed validators (`UNJAIL_COOLDOWN_BLOCKS`).
 pub fn resolve_unjail_cooldown_blocks(raw: Option<&str>, production: bool) -> u64 {
-    let v = raw.and_then(|v| v.trim().parse::<u64>().ok())
+    let v = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|v| v.min(1_000_000))
         .unwrap_or(crate::core::state::DEFAULT_UNJAIL_COOLDOWN_BLOCKS);
-    if production { v.max(crate::core::state::DEFAULT_UNJAIL_COOLDOWN_BLOCKS) } else { v }
+    if production {
+        v.max(crate::core::state::DEFAULT_UNJAIL_COOLDOWN_BLOCKS)
+    } else {
+        v
+    }
 }
 pub fn unjail_cooldown_blocks() -> u64 {
-    resolve_unjail_cooldown_blocks(std::env::var("UNJAIL_COOLDOWN_BLOCKS").ok().as_deref(), crate::core::auth::production_env())
+    resolve_unjail_cooldown_blocks(
+        std::env::var("UNJAIL_COOLDOWN_BLOCKS").ok().as_deref(),
+        crate::core::auth::production_env(),
+    )
 }
 
 pub fn is_validator_path(path: &str) -> bool {
@@ -1075,11 +1071,16 @@ pub fn resolve_unbonding_blocks(raw: Option<&str>, epoch_blocks: u64) -> u64 {
         .clamp(min_safe, min_safe.max(1_000_000))
 }
 pub fn unbonding_blocks() -> u64 {
-    resolve_unbonding_blocks(std::env::var("UNBONDING_BLOCKS").ok().as_deref(), epoch_blocks())
+    resolve_unbonding_blocks(
+        std::env::var("UNBONDING_BLOCKS").ok().as_deref(),
+        epoch_blocks(),
+    )
 }
 
 pub fn resolve_slash_percent(raw: Option<&str>) -> u64 {
-    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(50).min(100)
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(50)
+        .min(100)
 }
 pub fn slash_percent() -> u64 {
     resolve_slash_percent(std::env::var("SLASH_PERCENT").ok().as_deref())
@@ -1089,12 +1090,21 @@ pub fn slash_percent() -> u64 {
 /// operator may unsuspend it. Env `UNSUSPEND_COOLDOWN_BLOCKS`,
 /// default 1000. Must be identical on all validators.
 pub fn resolve_unsuspend_cooldown_blocks(raw: Option<&str>, production: bool) -> u64 {
-    let v = raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|v| v.min(1_000_000)).unwrap_or(1000);
-    if production { v.max(1000) } else { v }
+    let v = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.min(1_000_000))
+        .unwrap_or(1000);
+    if production {
+        v.max(1000)
+    } else {
+        v
+    }
 }
 pub fn unsuspend_cooldown_blocks() -> u64 {
-    resolve_unsuspend_cooldown_blocks(std::env::var("UNSUSPEND_COOLDOWN_BLOCKS").ok().as_deref(), crate::core::auth::production_env())
+    resolve_unsuspend_cooldown_blocks(
+        std::env::var("UNSUSPEND_COOLDOWN_BLOCKS").ok().as_deref(),
+        crate::core::auth::production_env(),
+    )
 }
 
 /// Minimum locked stake to (re)join the active set / unsuspend.
@@ -1312,8 +1322,7 @@ impl EvidenceMessage {
                 last_commit_signers,
                 ..
             } => {
-                let op_ids: Vec<String> =
-                    module_ops.iter().map(|op| op.id()).collect();
+                let op_ids: Vec<String> = module_ops.iter().map(|op| op.id()).collect();
                 let payload = if !last_commit_signers.is_empty() {
                     let vr_str = valid_round
                         .map(|r| r.to_string())
@@ -1414,9 +1423,7 @@ impl EvidenceMessage {
 /// proposer,pubkey,signature,txs,module_ops,...}`), or wrapped
 /// (`{"kind":"vote","vote":{...}}` / `{"kind":"proposal",
 /// "proposal":{...}}`).
-pub fn parse_evidence_message(
-    value: &serde_json::Value,
-) -> Result<EvidenceMessage, String> {
+pub fn parse_evidence_message(value: &serde_json::Value) -> Result<EvidenceMessage, String> {
     let inner = value
         .get("vote")
         .or_else(|| value.get("proposal"))
@@ -1563,7 +1570,6 @@ pub fn check_equivocation(
     Ok(format!("0x{:x}", h.finalize()))
 }
 
-
 /// Mirror of `rpc::oracle::normalize_asset` (core cannot import
 /// rpc): trim, upper-case, `0xTOKEN_DEMO` -> `DEMO`.
 fn normalize_oracle_asset(asset: &str) -> String {
@@ -1695,11 +1701,9 @@ async fn verify_oracle_slash_evidence(
     let body = match envelope.get("body") {
         Some(serde_json::Value::String(s)) => s.clone(),
         _ => {
-            return Err(
-                "oracle evidence envelope.body must be the exact original \
+            return Err("oracle evidence envelope.body must be the exact original \
                  POST /oracle/price JSON string (the signature covers its hash)"
-                    .to_string(),
-            )
+                .to_string())
         }
     };
     let nonce = envelope
@@ -1717,7 +1721,10 @@ async fn verify_oracle_slash_evidence(
         .unwrap_or_else(crate::core::nusa_tx::active_chain_id);
     let mut headers: HashMap<String, String> = HashMap::from([
         (auth::HEADER_SIGNER.to_string(), signer),
-        (auth::HEADER_PUBKEY.to_string(), get_str(envelope, "pubkey")?),
+        (
+            auth::HEADER_PUBKEY.to_string(),
+            get_str(envelope, "pubkey")?,
+        ),
         (auth::HEADER_NONCE.to_string(), nonce.to_string()),
         (
             auth::HEADER_TIMESTAMP.to_string(),
@@ -1793,12 +1800,10 @@ async fn verify_oracle_slash_evidence(
             ))
         }
         None => {
-            return Err(
-                "oracle evidence body has no timestamp; submissions judged \
+            return Err("oracle evidence body has no timestamp; submissions judged \
                  against the block clock are not slashable (timestamp not \
                  bound by the envelope signature)"
-                    .to_string(),
-            )
+                .to_string())
         }
     }
 
@@ -1850,16 +1855,13 @@ async fn verify_oracle_slash_evidence(
     // reassemble (legacy blob still loads).
     let snapshot = crate::core::module_rows::load_module_snapshot(state, "oracle")
         .await?
-        .ok_or_else(|| {
-            "oracle evidence not found: no oracle module snapshot".to_string()
-        })?;
+        .ok_or_else(|| "oracle evidence not found: no oracle module snapshot".to_string())?;
     let recorded = ["slash_evidence", "deviations"]
         .iter()
         .filter_map(|key| snapshot.get(key).and_then(|v| v.as_array()))
         .flatten()
         .find(|entry| {
-            entry.get("evidence_id").and_then(|v| v.as_str())
-                == Some(evidence_id.as_str())
+            entry.get("evidence_id").and_then(|v| v.as_str()) == Some(evidence_id.as_str())
         })
         .ok_or_else(|| {
             format!(
@@ -1867,8 +1869,7 @@ async fn verify_oracle_slash_evidence(
                 evidence_id
             )
         })?;
-    let recorded_matches = recorded.get("oracle").and_then(|v| v.as_str())
-        == Some(oracle.as_str())
+    let recorded_matches = recorded.get("oracle").and_then(|v| v.as_str()) == Some(oracle.as_str())
         && recorded
             .get("asset")
             .and_then(|v| v.as_str())
@@ -1885,12 +1886,9 @@ async fn verify_oracle_slash_evidence(
             .map(|n| n.to_bits())
             == Some(median.to_bits())
         && recorded.get("timestamp").and_then(|v| v.as_i64()) == Some(timestamp)
-        && recorded.get("observations").and_then(|v| v.as_u64())
-            == Some(observations as u64);
+        && recorded.get("observations").and_then(|v| v.as_u64()) == Some(observations as u64);
     if !recorded_matches {
-        return Err(
-            "oracle evidence does not match the recorded snapshot entry".to_string(),
-        );
+        return Err("oracle evidence does not match the recorded snapshot entry".to_string());
     }
     Ok((evidence_id, asset, recomputed))
 }
@@ -1953,14 +1951,11 @@ pub async fn execute_vesting_op(
         Some(a) if a > 0 => a,
         _ => return err("amount must be a positive integer (base units)".to_string()),
     };
-    let signatures: Vec<auth::ClaimSignature> = match body
-        .get("signatures")
-        .cloned()
-        .map(serde_json::from_value)
-    {
-        Some(Ok(v)) => v,
-        _ => return err("missing/invalid signatures array".to_string()),
-    };
+    let signatures: Vec<auth::ClaimSignature> =
+        match body.get("signatures").cloned().map(serde_json::from_value) {
+            Some(Ok(v)) => v,
+            _ => return err("missing/invalid signatures array".to_string()),
+        };
     let cfg = match auth::vesting_multisig_config(&bucket) {
         Ok(c) => c,
         Err(e) => return err(e),
@@ -2054,7 +2049,10 @@ pub async fn execute_validator_op(
                 _ => return err("amount must be a positive integer (base units)".to_string()),
             };
             if path == "validator/stake" {
-                match state.validator_stake_apply(&validator, amount, height).await {
+                match state
+                    .validator_stake_apply(&validator, amount, height)
+                    .await
+                {
                     Ok(total) => (
                         200,
                         serde_json::json!({
@@ -2181,11 +2179,10 @@ pub async fn execute_validator_op(
                 Ok(m) => m,
                 Err(e) => return err(e),
             };
-            let evidence_hash =
-                match check_equivocation(&validator, &msg_a, &msg_b) {
-                    Ok(h) => h,
-                    Err(e) => return err(format!("invalid equivocation evidence: {}", e)),
-                };
+            let evidence_hash = match check_equivocation(&validator, &msg_a, &msg_b) {
+                Ok(h) => h,
+                Err(e) => return err(format!("invalid equivocation evidence: {}", e)),
+            };
             let stake_before = state
                 .validator_stake_record(&validator)
                 .await
@@ -2244,9 +2241,7 @@ pub async fn execute_validator_op(
             let (evidence_id, asset, deviation) =
                 match verify_oracle_slash_evidence(state, &validator, evidence).await {
                     Ok(v) => v,
-                    Err(e) => {
-                        return err(format!("invalid oracle slash evidence: {}", e))
-                    }
+                    Err(e) => return err(format!("invalid oracle slash evidence: {}", e)),
                 };
             let stake_before = state
                 .validator_stake_record(&validator)
@@ -2310,12 +2305,7 @@ pub async fn execute_validator_op(
             }
             let cooldown = unsuspend_cooldown_blocks();
             match state
-                .validator_unsuspend_apply(
-                    &validator,
-                    height,
-                    cooldown,
-                    min_validator_stake(),
-                )
+                .validator_unsuspend_apply(&validator, height, cooldown, min_validator_stake())
                 .await
             {
                 Ok((stake, suspended_at)) => (
@@ -2346,12 +2336,7 @@ pub async fn execute_validator_op(
             }
             let cooldown = unjail_cooldown_blocks();
             match state
-                .validator_unjail_apply(
-                    &validator,
-                    height,
-                    cooldown,
-                    min_validator_stake(),
-                )
+                .validator_unjail_apply(&validator, height, cooldown, min_validator_stake())
                 .await
             {
                 Ok((stake, jailed_at)) => (
@@ -2541,9 +2526,7 @@ pub async fn crash_point(point: &str) {
     let kind = current_execution_kind();
     let (crash_env, pause_env) = match kind {
         Some(TxKind::Apply) => ("NUSA_CRASH_APPLY_AT", "NUSA_PAUSE_APPLY_AT"),
-        Some(TxKind::Speculative) => {
-            ("NUSA_CRASH_SPECULATIVE_AT", "NUSA_PAUSE_SPECULATIVE_AT")
-        }
+        Some(TxKind::Speculative) => ("NUSA_CRASH_SPECULATIVE_AT", "NUSA_PAUSE_SPECULATIVE_AT"),
         None => return,
     };
     if hook_point_matches(std::env::var(pause_env).ok().as_deref(), point) {
@@ -2676,9 +2659,7 @@ pub async fn execute_block_effects_with_context_and_hook(
                 // execute_module_ops a dispatch that errors if used.
                 if ops.iter().all(|op| is_core_path(&op.path)) {
                     let unreachable: ModuleDispatch = Arc::new(|op, _ts| {
-                        Box::pin(async move {
-                            Err(format!("no dispatch wired for {}", op.path))
-                        })
+                        Box::pin(async move { Err(format!("no dispatch wired for {}", op.path)) })
                     });
                     execute_module_ops_with_hook(
                         state,
@@ -2845,10 +2826,9 @@ where
             match (rollback, hook_res) {
                 (Ok(()), Ok(())) => Ok(value),
                 (Err(rb_err), Ok(())) => Err(format!("speculative rollback failed: {}", rb_err)),
-                (Ok(()), Err(hk_err)) => Err(format!(
-                    "speculative in-memory reload failed: {}",
-                    hk_err
-                )),
+                (Ok(()), Err(hk_err)) => {
+                    Err(format!("speculative in-memory reload failed: {}", hk_err))
+                }
                 (Err(rb_err), Err(hk_err)) => Err(format!(
                     "speculative rollback failed: {} (additionally in-memory reload failed: {})",
                     rb_err, hk_err
@@ -3220,8 +3200,7 @@ mod tests {
         let b = signed_op("/token/create", "{}", 1, 100);
         assert_eq!(a.id(), b.id());
         // Encode/decode round trip preserves id.
-        let decoded: ModuleOp =
-            serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        let decoded: ModuleOp = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
         assert_eq!(decoded, a);
         assert_eq!(decoded.id(), a.id());
         // Any field change changes the id.
@@ -3249,9 +3228,7 @@ mod tests {
     #[test]
     fn verify_actor_binding() {
         let key = SigningKey::from_bytes(&[7u8; 32]);
-        let me = crate::core::NusaTxV1::address_from_pubkey(
-            &key.verifying_key().to_bytes(),
-        );
+        let me = crate::core::NusaTxV1::address_from_pubkey(&key.verifying_key().to_bytes());
         let body = format!("{{\"from\":\"{}\",\"to\":\"nusa1x\",\"amount\":1}}", me);
         assert!(signed_op("/token/transfer", &body, 1, 100)
             .verify(None)
@@ -3314,7 +3291,6 @@ mod tests {
         assert_ne!(canonical_json(&a), canonical_json(&c));
     }
 
-
     #[tokio::test]
     async fn mempool_dedupe_and_receipt_wait() {
         let pool = ModuleMempool::new();
@@ -3365,13 +3341,23 @@ mod tests {
         });
         let op = signed_op("/token/create", "{}", 9, 100);
         // Same op twice in one block: handler runs once.
-        let receipts =
-            execute_module_ops(&state, &dispatch, &[op.clone(), op.clone()], 1, chrono::Utc::now().timestamp()).await.unwrap();
+        let receipts = execute_module_ops(
+            &state,
+            &dispatch,
+            &[op.clone(), op.clone()],
+            1,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
         assert!(receipts[0].success);
         assert!(!receipts[1].success);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // And again in a later block (replay after finalization).
-        let receipts = execute_module_ops(&state, &dispatch, &[op], 2, chrono::Utc::now().timestamp()).await.unwrap();
+        let receipts =
+            execute_module_ops(&state, &dispatch, &[op], 2, chrono::Utc::now().timestamp())
+                .await
+                .unwrap();
         assert!(!receipts[0].success);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -3390,8 +3376,15 @@ mod tests {
         });
         let bad = signed_op("/token/create", "{\"bad\":1}", 1, 100);
         let good = signed_op("/token/create", "{}", 2, 100);
-        let receipts =
-            execute_module_ops(&state, &dispatch, &[bad, good], 1, chrono::Utc::now().timestamp()).await.unwrap();
+        let receipts = execute_module_ops(
+            &state,
+            &dispatch,
+            &[bad, good],
+            1,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
         assert!(!receipts[0].success);
         assert!(receipts[1].success);
     }
@@ -3449,15 +3442,15 @@ mod tests {
                     state.transfer_balance("alice", "bob", 300).await.unwrap();
                     state.transfer_balance("alice", "carol", 200).await.unwrap();
                     state
-                        .save_module_state(
-                            "token",
-                            &json!({"registry": ["nullifier-1"]}),
-                        )
+                        .save_module_state("token", &json!({"registry": ["nullifier-1"]}))
                         .await
                         .unwrap();
                     registry.lock().unwrap().push("nullifier-1".to_string());
                     if op.body.contains("fail") {
-                        Ok((200, json!({"success": false, "error": "boom after transfers"})))
+                        Ok((
+                            200,
+                            json!({"success": false, "error": "boom after transfers"}),
+                        ))
                     } else {
                         Ok((200, json!({"success": true})))
                     }
@@ -3482,7 +3475,10 @@ mod tests {
         assert_eq!(state.get_balance("bob").await, Some(0));
         assert_eq!(state.get_balance("carol").await, Some(0));
         assert_eq!(state.load_module_state("token").await.unwrap(), None);
-        assert!(registry.lock().unwrap().is_empty(), "in-memory registry restored");
+        assert!(
+            registry.lock().unwrap().is_empty(),
+            "in-memory registry restored"
+        );
         // Nonce stays consumed (savepoint opened after claim).
         assert!(state.auth_nonce_claimed(&failing.signer, 1).await.unwrap());
 
@@ -3505,16 +3501,10 @@ mod tests {
         // Fresh-nonce retry executes from rolled-back state and
         // pays exactly once.
         let retry = signed_op("/token/create", "{}", 2, 100);
-        let receipts = execute_module_ops_with_hook(
-            &state,
-            &dispatch,
-            Some(&hook),
-            &[retry],
-            3,
-            100,
-        )
-        .await
-        .unwrap();
+        let receipts =
+            execute_module_ops_with_hook(&state, &dispatch, Some(&hook), &[retry], 3, 100)
+                .await
+                .unwrap();
         assert!(receipts[0].success, "{:?}", receipts[0].response);
         assert_eq!(state.get_balance("alice").await, Some(500));
         assert_eq!(state.get_balance("bob").await, Some(300));
@@ -3530,9 +3520,7 @@ mod tests {
     async fn speculative_execute_rolls_back_and_hash_mismatch_detected() {
         let state = WorldState::new_in_memory();
         let key = SigningKey::from_bytes(&[7u8; 32]);
-        let me = crate::core::NusaTxV1::address_from_pubkey(
-            &key.verifying_key().to_bytes(),
-        );
+        let me = crate::core::NusaTxV1::address_from_pubkey(&key.verifying_key().to_bytes());
         state.create_account(me.clone(), 10_000).await;
         let body = format!("{{\"validator\":\"{}\",\"amount\":4000}}", me);
         let op = signed_op("/validator/stake", &body, 1, 100);
@@ -3683,10 +3671,17 @@ mod tests {
         });
         let op = signed_op("/token/create", "{}", 21, 100);
         let _guard = execution_guard().await;
-        let outcome =
-            speculative_execute(&state, Some(&dispatch), Some(&hook), &[], &[op.clone()], 1, 100)
-                .await
-                .unwrap();
+        let outcome = speculative_execute(
+            &state,
+            Some(&dispatch),
+            Some(&hook),
+            &[],
+            &[op.clone()],
+            1,
+            100,
+        )
+        .await
+        .unwrap();
         assert!(outcome.module_receipts[0].success);
         assert_ne!(outcome.post_state_hash, hash_before);
         // No writes leaked: balance, snapshot, nonce, hash restored,
@@ -3829,9 +3824,8 @@ mod tests {
         let state = WorldState::new_in_memory();
         // Accused validator key seed 1; reporter is seed 7 signer.
         let val_key = SigningKey::from_bytes(&[1u8; 32]);
-        let validator = crate::core::NusaTxV1::address_from_pubkey(
-            &val_key.verifying_key().to_bytes(),
-        );
+        let validator =
+            crate::core::NusaTxV1::address_from_pubkey(&val_key.verifying_key().to_bytes());
         state.create_account(validator.clone(), 10_000).await;
         let dispatch: ModuleDispatch = Arc::new(|_op, _ts| {
             Box::pin(async { Err("dispatch must not be used for validator ops".to_string()) })
@@ -3861,15 +3855,17 @@ mod tests {
             pq_pubkey: None,
             pq_signature: None,
         };
-        let receipts =
-            execute_module_ops(&state, &dispatch, &[stake_op], 1, 100).await.unwrap();
+        let receipts = execute_module_ops(&state, &dispatch, &[stake_op], 1, 100)
+            .await
+            .unwrap();
         assert!(receipts[0].success, "{:?}", receipts[0].response);
         assert_eq!(state.get_balance(&validator).await, Some(6_000));
         // Stake by a different signer for the validator: rejected.
         let body = format!("{{\"validator\":\"{}\",\"amount\":100}}", validator);
         let forged = signed_op("/validator/stake", &body, 2, 100);
-        let receipts =
-            execute_module_ops(&state, &dispatch, &[forged], 2, 100).await.unwrap();
+        let receipts = execute_module_ops(&state, &dispatch, &[forged], 2, 100)
+            .await
+            .unwrap();
         assert!(!receipts[0].success);
         // Slash with valid equivocation evidence (two prevotes).
         let a = vote_json(&val_key, 5, 0, "hashA");
@@ -3880,21 +3876,32 @@ mod tests {
         })
         .to_string();
         let slash_op = signed_op("/validator/slash", &slash_body, 3, 100);
-        let receipts =
-            execute_module_ops(&state, &dispatch, &[slash_op], 6, 100).await.unwrap();
+        let receipts = execute_module_ops(&state, &dispatch, &[slash_op], 6, 100)
+            .await
+            .unwrap();
         assert!(receipts[0].success, "{:?}", receipts[0].response);
         // Default SLASH_PERCENT=50 of 4000.
         assert_eq!(receipts[0].response["slashed"], "2000");
-        let stake = state.get_validator_stake(&validator).await.unwrap().unwrap();
+        let stake = state
+            .get_validator_stake(&validator)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stake.stake, 2_000);
         assert_eq!(stake.status, "suspended");
         // Same evidence again (fresh nonce): rejected, no double slash.
         let slash_op2 = signed_op("/validator/slash", &slash_body, 4, 100);
-        let receipts =
-            execute_module_ops(&state, &dispatch, &[slash_op2], 7, 100).await.unwrap();
+        let receipts = execute_module_ops(&state, &dispatch, &[slash_op2], 7, 100)
+            .await
+            .unwrap();
         assert!(!receipts[0].success);
         assert_eq!(
-            state.get_validator_stake(&validator).await.unwrap().unwrap().stake,
+            state
+                .get_validator_stake(&validator)
+                .await
+                .unwrap()
+                .unwrap()
+                .stake,
             2_000
         );
         // Invalid evidence (identical hashes) rejected.
@@ -3904,8 +3911,9 @@ mod tests {
         })
         .to_string();
         let bad_op = signed_op("/validator/slash", &bad_body, 5, 100);
-        let receipts =
-            execute_module_ops(&state, &dispatch, &[bad_op], 8, 100).await.unwrap();
+        let receipts = execute_module_ops(&state, &dispatch, &[bad_op], 8, 100)
+            .await
+            .unwrap();
         assert!(!receipts[0].success);
     }
 
@@ -3916,10 +3924,7 @@ mod tests {
         let operator_key = SigningKey::from_bytes(&[11u8; 32]);
         let operator = addr_of(&operator_key);
         let operator12 = addr_of(&SigningKey::from_bytes(&[12u8; 32]));
-        std::env::set_var(
-            "OPERATOR_ADDRESSES",
-            format!("{},{}", operator, operator12),
-        );
+        std::env::set_var("OPERATOR_ADDRESSES", format!("{},{}", operator, operator12));
         std::env::set_var("UNSUSPEND_COOLDOWN_BLOCKS", "10");
         std::env::set_var("MIN_VALIDATOR_STAKE", "1000");
         let state = WorldState::new_in_memory();
@@ -3929,8 +3934,7 @@ mod tests {
         let dispatch: ModuleDispatch = Arc::new(|_op, _ts| {
             Box::pin(async { Err("dispatch must not be used for validator ops".to_string()) })
         });
-        let stake_body =
-            format!("{{\"validator\":\"{}\",\"amount\":4000}}", validator);
+        let stake_body = format!("{{\"validator\":\"{}\",\"amount\":4000}}", validator);
         let op = signed_op_with_key(&val_key, "/validator/stake", &stake_body, 1, 100);
         let receipts = execute_module_ops(&state, &dispatch, &[op], 1, 100)
             .await
@@ -3959,22 +3963,24 @@ mod tests {
             "operator": operator,
         })
         .to_string();
-        let op =
-            signed_op_with_key(&operator_key, "/validator/unsuspend", &body, 3, 100);
+        let op = signed_op_with_key(&operator_key, "/validator/unsuspend", &body, 3, 100);
         let receipts = execute_module_ops(&state, &dispatch, &[op], 29, 100)
             .await
             .unwrap();
         assert!(!receipts[0].success, "{:?}", receipts[0].response);
         // Operator at/after cooldown, stake 2000 >= min 1000: ok.
-        let op =
-            signed_op_with_key(&operator_key, "/validator/unsuspend", &body, 4, 100);
+        let op = signed_op_with_key(&operator_key, "/validator/unsuspend", &body, 4, 100);
         let receipts = execute_module_ops(&state, &dispatch, &[op], 30, 100)
             .await
             .unwrap();
         assert!(receipts[0].success, "{:?}", receipts[0].response);
         assert_eq!(receipts[0].response["status"], "active");
         assert_eq!(receipts[0].response["effective"], "next_epoch");
-        let stake = state.get_validator_stake(&validator).await.unwrap().unwrap();
+        let stake = state
+            .get_validator_stake(&validator)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stake.status, "active");
         assert_eq!(stake.suspended_at_height, None);
     }
@@ -4056,10 +4062,7 @@ mod tests {
         assert!(!receipts[0].success, "{:?}", receipts[0].response);
         // Record evidence in replicated oracle snapshot, then slash.
         let mut recorded = evidence.clone();
-        recorded
-            .as_object_mut()
-            .unwrap()
-            .remove("envelope");
+        recorded.as_object_mut().unwrap().remove("envelope");
         state
             .save_module_state(
                 "oracle",
@@ -4078,7 +4081,11 @@ mod tests {
         assert!(receipts[0].success, "{:?}", receipts[0].response);
         assert_eq!(receipts[0].response["slashed"], "2000");
         assert_eq!(receipts[0].response["evidence_id"], evidence_id);
-        let stake = state.get_validator_stake(&validator).await.unwrap().unwrap();
+        let stake = state
+            .get_validator_stake(&validator)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stake.status, "suspended");
         assert_eq!(stake.suspended_at_height, Some(11));
         // Replay same evidence: deduped.
@@ -4089,13 +4096,11 @@ mod tests {
         assert!(!receipts[0].success, "{:?}", receipts[0].response);
         // Tampered envelope body (price changed): signature fails.
         let mut tampered = evidence.clone();
-        tampered["envelope"]["body"] = serde_json::json!(
-            serde_json::json!({
-                "oracle": validator, "asset": "ZRAX",
-                "price_usd": 2.05, "timestamp": 1000,
-            })
-            .to_string()
-        );
+        tampered["envelope"]["body"] = serde_json::json!(serde_json::json!({
+            "oracle": validator, "asset": "ZRAX",
+            "price_usd": 2.05, "timestamp": 1000,
+        })
+        .to_string());
         let tampered_body = serde_json::json!({
             "validator": validator,
             "reporter": reporter,
@@ -4158,13 +4163,19 @@ mod tests {
         // Raw NUL byte in body -> rejected by verify() and admit().
         let op_raw = signed_op("/token/create", "{\"name\":\"bad\0\"}", 101, now);
         assert!(op_raw.verify(Some((now, 300))).is_err());
-        assert!(matches!(mempool.admit(op_raw).await, AdmitOutcome::Rejected(_)));
+        assert!(matches!(
+            mempool.admit(op_raw).await,
+            AdmitOutcome::Rejected(_)
+        ));
         assert_eq!(mempool.size().await, 0);
 
         // JSON \u0000 escape in body -> rejected by verify() and admit().
         let op_json_nul = signed_op("/token/create", "{\"name\":\"bad\\u0000\"}", 102, now);
         assert!(op_json_nul.verify(Some((now, 300))).is_err());
-        assert!(matches!(mempool.admit(op_json_nul).await, AdmitOutcome::Rejected(_)));
+        assert!(matches!(
+            mempool.admit(op_json_nul).await,
+            AdmitOutcome::Rejected(_)
+        ));
         assert!(state.load_pending_ops().await.unwrap().is_empty());
 
         // Literal backslash-u-0000 text (not a NUL codepoint) -> allowed.
@@ -4239,8 +4250,14 @@ mod tests {
         // over canonical entries; entry insertion order (HashMap
         // iteration differs per node) must not move the root.
         let entries_a: Vec<(String, Vec<u8>)> = vec![
-            ("module/system:ubi".into(), canonical_json(&json!({"v": 1})).into_bytes()),
-            ("module/0xabc".into(), canonical_json(&json!({"v": 2})).into_bytes()),
+            (
+                "module/system:ubi".into(),
+                canonical_json(&json!({"v": 1})).into_bytes(),
+            ),
+            (
+                "module/0xabc".into(),
+                canonical_json(&json!({"v": 2})).into_bytes(),
+            ),
             ("account/system:dev-fund".into(), b"10|0|1".to_vec()),
             ("account/0x123".into(), b"30|0|3".to_vec()),
         ];
@@ -4266,7 +4283,10 @@ mod tests {
         let big_body = format!("{{\"pad\":\"{}\"}}", "a".repeat(MAX_MODULE_OP_BODY_BYTES));
         let big_op = signed_op("/token/create", &big_body, 1, 100);
         assert!(big_op.verify(None).is_err());
-        assert!(matches!(pool.admit(big_op).await, AdmitOutcome::Rejected(_)));
+        assert!(matches!(
+            pool.admit(big_op).await,
+            AdmitOutcome::Rejected(_)
+        ));
 
         // Per-signer limit (2) enforced cleanly.
         let op1 = signed_op("/token/create", "{}", 10, 100);
@@ -4274,12 +4294,16 @@ mod tests {
         let op3 = signed_op("/token/create", "{}", 12, 100);
         assert!(matches!(pool.admit(op1.clone()).await, AdmitOutcome::New));
         assert!(matches!(pool.admit(op2.clone()).await, AdmitOutcome::New));
-        assert!(matches!(pool.admit(op3.clone()).await, AdmitOutcome::Rejected(_)));
+        assert!(matches!(
+            pool.admit(op3.clone()).await,
+            AdmitOutcome::Rejected(_)
+        ));
 
         // Different signer hits global max_pending (3), then 4th rejected.
         let k2 = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         let mk_k2_op = |nonce: u64| {
-            let hdrs = crate::core::auth::sign_request(&k2, "POST", "/token/create", b"{}", nonce, 100);
+            let hdrs =
+                crate::core::auth::sign_request(&k2, "POST", "/token/create", b"{}", nonce, 100);
             let h: HashMap<String, String> = hdrs.into_iter().collect();
             ModuleOp {
                 path: "/token/create".to_string(),
@@ -4297,8 +4321,14 @@ mod tests {
         };
         let signer2 = mk_k2_op(1);
         let signer2_b = mk_k2_op(2);
-        assert!(matches!(pool.admit(signer2.clone()).await, AdmitOutcome::New));
-        assert!(matches!(pool.admit(signer2_b).await, AdmitOutcome::Rejected(_)));
+        assert!(matches!(
+            pool.admit(signer2.clone()).await,
+            AdmitOutcome::New
+        ));
+        assert!(matches!(
+            pool.admit(signer2_b).await,
+            AdmitOutcome::Rejected(_)
+        ));
 
         // Finalizing frees pending slots and evicts oldest receipt beyond capacity (2).
         let mk_receipt = |op: &ModuleOp, idx: usize| ModuleReceipt {
@@ -4336,7 +4366,10 @@ mod tests {
     #[test]
     fn batch48_staking_param_resolvers_capped() {
         assert_eq!(resolve_unjail_cooldown_blocks(Some("0"), true), 50);
-        assert_eq!(resolve_unjail_cooldown_blocks(Some("999999999"), false), 1_000_000);
+        assert_eq!(
+            resolve_unjail_cooldown_blocks(Some("999999999"), false),
+            1_000_000
+        );
         assert_eq!(resolve_unbonding_blocks(Some("1"), 100), 200);
         assert_eq!(resolve_unbonding_blocks(Some("999999999"), 100), 1_000_000);
         assert_eq!(resolve_slash_percent(Some("999")), 100);
@@ -4363,7 +4396,10 @@ mod tests {
         assert!(results[1].is_ok());
         assert!(results[2].is_err());
 
-        assert_eq!(affected_modules_for_ops(&[op1, op2]), vec!["dex", "oracle", "token"]);
+        assert_eq!(
+            affected_modules_for_ops(&[op1, op2]),
+            vec!["dex", "oracle", "token"]
+        );
     }
 
     #[tokio::test]
@@ -4391,7 +4427,14 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert!(state.get_validator_stake(&validator).await.unwrap().unwrap().jailed);
+        assert!(
+            state
+                .get_validator_stake(&validator)
+                .await
+                .unwrap()
+                .unwrap()
+                .jailed
+        );
 
         let body = format!("{{\"validator\":\"{}\"}}", validator);
         // Wrong signer rejected (403).
@@ -4415,7 +4458,14 @@ mod tests {
             .unwrap();
         assert!(receipts[0].success, "{:?}", receipts[0].response);
         assert_eq!(receipts[0].response["jailed"], false);
-        assert!(!state.get_validator_stake(&validator).await.unwrap().unwrap().jailed);
+        assert!(
+            !state
+                .get_validator_stake(&validator)
+                .await
+                .unwrap()
+                .unwrap()
+                .jailed
+        );
     }
 
     #[test]

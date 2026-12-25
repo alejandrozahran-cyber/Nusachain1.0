@@ -57,7 +57,11 @@ fn keygen(scheme: &str, pub_path: &str, sec_path: &str) -> Result<(), String> {
     sk.truncate(sk_len as usize);
     std::fs::write(pub_path, &pk).map_err(|e| format!("write {pub_path}: {e}"))?;
     write_secret(sec_path, &sk).map_err(|e| format!("write {sec_path}: {e}"))?;
-    println!("{scheme} keypair: pubkey {} B -> {pub_path}, secret {} B -> {sec_path} (0600)", pk.len(), sk.len());
+    println!(
+        "{scheme} keypair: pubkey {} B -> {pub_path}, secret {} B -> {sec_path} (0600)",
+        pk.len(),
+        sk.len()
+    );
     Ok(())
 }
 
@@ -133,9 +137,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let usage = "usage: nusa-pq-tool keygen|sign|verify <scheme> <files...>";
     let result: Result<bool, String> = match args.get(1).map(String::as_str) {
-        Some("keygen") if args.len() == 5 => {
-            keygen(&args[2], &args[3], &args[4]).map(|()| true)
-        }
+        Some("keygen") if args.len() == 5 => keygen(&args[2], &args[3], &args[4]).map(|()| true),
         Some("sign") if args.len() == 6 => {
             sign(&args[2], &args[3], &args[4], &args[5]).map(|()| true)
         }

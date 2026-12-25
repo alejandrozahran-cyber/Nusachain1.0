@@ -1,11 +1,11 @@
 #![allow(dead_code)]
 
-use sqlx::postgres::{PgArguments, PgPoolOptions, PgQueryResult, PgRow};
-use sqlx::{PgConnection, PgPool, Postgres, Row};
 use bigdecimal::BigDecimal;
 use num_traits::ToPrimitive;
 use sha2::{Digest, Sha256};
+use sqlx::postgres::{PgArguments, PgPoolOptions, PgQueryResult, PgRow};
 use sqlx::FromRow;
+use sqlx::{PgConnection, PgPool, Postgres, Row};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -18,7 +18,8 @@ pub const DEFAULT_UNJAIL_COOLDOWN_BLOCKS: u64 = 50;
 
 pub fn resolve_liveness_window_blocks(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&v| v > 0).map(|v| v.min(1_000_000))
+        .filter(|&v| v > 0)
+        .map(|v| v.min(1_000_000))
         .unwrap_or(DEFAULT_LIVENESS_WINDOW_BLOCKS)
 }
 pub fn liveness_window_blocks() -> u64 {
@@ -26,14 +27,16 @@ pub fn liveness_window_blocks() -> u64 {
 }
 pub fn resolve_liveness_max_missed_pct(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|v| v.clamp(1, 99)).unwrap_or(DEFAULT_LIVENESS_MAX_MISSED_PCT)
+        .map(|v| v.clamp(1, 99))
+        .unwrap_or(DEFAULT_LIVENESS_MAX_MISSED_PCT)
 }
 pub fn liveness_max_missed_pct() -> u64 {
     resolve_liveness_max_missed_pct(std::env::var("LIVENESS_MAX_MISSED_PCT").ok().as_deref())
 }
 pub fn resolve_receipt_retention_blocks(raw: Option<&str>) -> i64 {
     raw.and_then(|v| v.trim().parse::<i64>().ok())
-        .map(|v| v.clamp(0, 1_000_000)).unwrap_or(0)
+        .map(|v| v.clamp(0, 1_000_000))
+        .unwrap_or(0)
 }
 
 /// prev_hash of the genesis block (height 0).
@@ -119,7 +122,8 @@ pub const BLOCK_TIME_SECS: i64 = 12;
 /// `config_hash`: a pre-batch-71 node (50 ZRAX / 190k era /
 /// PoW miner mint path) computes a different hash and is
 /// rejected at handshake, fail-closed.
-pub const EMISSION_SCHEME: &str = "bft-only-v2:reward-5-halving-1400000-blocktime-12s-community-2m-public-14m";
+pub const EMISSION_SCHEME: &str =
+    "bft-only-v2:reward-5-halving-1400000-blocktime-12s-community-2m-public-14m";
 /// PoW mining mint path: permanently disabled by Founder
 /// decision (batch 71). Kept as a named constant so the
 /// config hash, supply summary and docs all state it
@@ -155,8 +159,7 @@ pub const CONTRACT_DEPLOY_UBI_PCT: u128 = 1;
 /// (World ID/Gitcoin) is still a Founder decision.
 pub const UBI_CLAIM_AMOUNT: u128 = 5 * NUSA_UNIT;
 pub const UBI_MIN_CLAIM_AMOUNT: u128 = NUSA_UNIT / 100;
-pub const UBI_SCHEME: &str =
-    "dynamic-daily-equal-split-v1:cap-5-min-0.01-operator-verify";
+pub const UBI_SCHEME: &str = "dynamic-daily-equal-split-v1:cap-5-min-0.01-operator-verify";
 pub const UBI_COOLDOWN_SECS: i64 = 86_400;
 
 /// Equal-split daily UBI amount for a pool balance and a
@@ -229,8 +232,7 @@ pub const EVM_SCHEME: &str =
 pub const MODULE_STATE_FORMAT: &str =
     "module-state-v4:evm-per-account-rows-receipt-per-tx-rows-non-evm-per-entity-rows-legacy-migrates-on-first-save";
 /// Batch 76: stake delegation scheme, bound into `config_hash`.
-pub const DELEGATION_SCHEME: &str =
-    "delegation-v1:pro-rata-reward-slash-unbonding-no-commission";
+pub const DELEGATION_SCHEME: &str = "delegation-v1:pro-rata-reward-slash-unbonding-no-commission";
 /// Replicated delegation records (batch 76). Batch 81: this
 /// key is the legacy blob key; records now persist as
 /// per-delegation rows under `module-row-v4:` (see
@@ -514,9 +516,9 @@ impl TokenomicsState {
     pub fn from_json(v: &serde_json::Value) -> Result<Self, String> {
         let parse_u128 = |key: &str, default_val: u128| -> Result<u128, String> {
             match v.get(key) {
-                Some(serde_json::Value::String(s)) => {
-                    s.parse::<u128>().map_err(|_| format!("invalid tokenomics field {}", key))
-                }
+                Some(serde_json::Value::String(s)) => s
+                    .parse::<u128>()
+                    .map_err(|_| format!("invalid tokenomics field {}", key)),
                 Some(serde_json::Value::Number(n)) => n
                     .as_u64()
                     .map(|x| x as u128)
@@ -527,16 +529,14 @@ impl TokenomicsState {
         };
         let mut genesis_allocations = BTreeMap::new();
         if let Some(obj) = v.get("genesis_allocations") {
-            let obj = obj.as_object().ok_or_else(|| {
-                "invalid tokenomics field genesis_allocations".to_string()
-            })?;
+            let obj = obj
+                .as_object()
+                .ok_or_else(|| "invalid tokenomics field genesis_allocations".to_string())?;
             for (addr, amt) in obj {
                 let amt = amt
                     .as_str()
                     .and_then(|s| s.parse::<u128>().ok())
-                    .ok_or_else(|| {
-                        format!("invalid genesis allocation amount for {}", addr)
-                    })?;
+                    .ok_or_else(|| format!("invalid genesis allocation amount for {}", addr))?;
                 genesis_allocations.insert(addr.clone(), amt);
             }
         }
@@ -546,15 +546,15 @@ impl TokenomicsState {
         // keeps the legacy default.
         let genesis_timestamp = match v.get("genesis_timestamp") {
             None => 0,
-            Some(x) => x.as_i64().ok_or_else(|| {
-                "invalid tokenomics field genesis_timestamp".to_string()
-            })?,
+            Some(x) => x
+                .as_i64()
+                .ok_or_else(|| "invalid tokenomics field genesis_timestamp".to_string())?,
         };
         let last_reward_height = match v.get("last_reward_height") {
             None => 0,
-            Some(x) => x.as_u64().ok_or_else(|| {
-                "invalid tokenomics field last_reward_height".to_string()
-            })?,
+            Some(x) => x
+                .as_u64()
+                .ok_or_else(|| "invalid tokenomics field last_reward_height".to_string())?,
         };
         let vesting_release_ids = match v.get("vesting_release_ids") {
             None => std::collections::BTreeSet::new(),
@@ -716,10 +716,7 @@ impl UbiState {
         // proof reusable (Sybil), a wiped verified registry
         // diverged from peer nodes. Absent fields keep
         // legacy defaults; present fields must parse.
-        fn opt_i64(
-            rec: &serde_json::Value,
-            key: &str,
-        ) -> Result<Option<i64>, String> {
+        fn opt_i64(rec: &serde_json::Value, key: &str) -> Result<Option<i64>, String> {
             match rec.get(key) {
                 None | Some(serde_json::Value::Null) => Ok(None),
                 Some(x) => x
@@ -728,10 +725,7 @@ impl UbiState {
                     .ok_or_else(|| format!("invalid ubi field {}", key)),
             }
         }
-        fn opt_u64(
-            rec: &serde_json::Value,
-            key: &str,
-        ) -> Result<Option<u64>, String> {
+        fn opt_u64(rec: &serde_json::Value, key: &str) -> Result<Option<u64>, String> {
             match rec.get(key) {
                 None | Some(serde_json::Value::Null) => Ok(None),
                 Some(x) => x
@@ -742,26 +736,22 @@ impl UbiState {
         }
         let mut verified_identities = BTreeMap::new();
         if let Some(obj) = v.get("verified_identities") {
-            let obj = obj.as_object().ok_or_else(|| {
-                "invalid ubi field verified_identities".to_string()
-            })?;
+            let obj = obj
+                .as_object()
+                .ok_or_else(|| "invalid ubi field verified_identities".to_string())?;
             for (addr, rec_val) in obj {
                 let provider = match rec_val.get("provider") {
                     None => "registry".to_string(),
                     Some(x) => x
                         .as_str()
-                        .ok_or_else(|| {
-                            format!("invalid ubi provider for {}", addr)
-                        })?
+                        .ok_or_else(|| format!("invalid ubi provider for {}", addr))?
                         .to_string(),
                 };
                 let proof_id = match rec_val.get("proof_id") {
                     None => String::new(),
                     Some(x) => x
                         .as_str()
-                        .ok_or_else(|| {
-                            format!("invalid ubi proof_id for {}", addr)
-                        })?
+                        .ok_or_else(|| format!("invalid ubi proof_id for {}", addr))?
                         .to_string(),
                 };
                 let total_claimed = match rec_val.get("total_claimed") {
@@ -769,9 +759,7 @@ impl UbiState {
                     Some(x) => x
                         .as_str()
                         .and_then(|t| t.parse::<u128>().ok())
-                        .ok_or_else(|| {
-                            format!("invalid ubi total_claimed for {}", addr)
-                        })?,
+                        .ok_or_else(|| format!("invalid ubi total_claimed for {}", addr))?,
                 };
                 verified_identities.insert(
                     addr.clone(),
@@ -793,9 +781,9 @@ impl UbiState {
                 .as_object()
                 .ok_or_else(|| "invalid ubi field used_proof_ids".to_string())?;
             for (k, val) in obj {
-                let s = val.as_str().ok_or_else(|| {
-                    format!("invalid ubi used_proof_ids entry {}", k)
-                })?;
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| format!("invalid ubi used_proof_ids entry {}", k))?;
                 used_proof_ids.insert(k.clone(), s.to_string());
             }
         }
@@ -835,8 +823,14 @@ impl UbiState {
             if addr.trim().is_empty() || addr.starts_with("system:") {
                 return Err(format!("invalid ubi identity address {}", addr));
             }
-            if !matches!(rec.provider.as_str(), "worldid" | "gitcoin_passport" | "registry") {
-                return Err(format!("invalid ubi provider {} for {}", rec.provider, addr));
+            if !matches!(
+                rec.provider.as_str(),
+                "worldid" | "gitcoin_passport" | "registry"
+            ) {
+                return Err(format!(
+                    "invalid ubi provider {} for {}",
+                    rec.provider, addr
+                ));
             }
             if rec.proof_id.is_empty() || rec.proof_id.len() > 128 {
                 return Err(format!("invalid ubi proof_id for {}", addr));
@@ -1110,8 +1104,7 @@ mod tracked {
         pub(super) fn clean(map: HashMap<K, V>) -> Self {
             let len = map.len();
             let n = shard_count_for(len);
-            let mut shards: Vec<HashMap<K, V>> =
-                (0..n).map(|_| HashMap::new()).collect();
+            let mut shards: Vec<HashMap<K, V>> = (0..n).map(|_| HashMap::new()).collect();
             for (k, v) in map {
                 let s = shard_of(&k, n);
                 shards[s].insert(k, v);
@@ -1183,8 +1176,7 @@ mod tracked {
             if want <= self.shards.len() {
                 return;
             }
-            let mut next: Vec<HashMap<K, V>> =
-                (0..want).map(|_| HashMap::new()).collect();
+            let mut next: Vec<HashMap<K, V>> = (0..want).map(|_| HashMap::new()).collect();
             for shard in &self.shards {
                 for (k, v) in shard.iter() {
                     let s = shard_of(k, want);
@@ -1271,8 +1263,7 @@ mod tracked {
             }
         }
         pub(super) fn replace_all(&mut self, map: HashMap<K, V>) {
-            let keys: Vec<K> =
-                self.keys().chain(map.keys()).cloned().collect();
+            let keys: Vec<K> = self.keys().chain(map.keys()).cloned().collect();
             for k in &keys {
                 self.mark(k);
             }
@@ -1314,8 +1305,8 @@ mod tracked {
         }
     }
 
-    impl<K: serde::Serialize + Eq + Hash + Clone, V: serde::Serialize + Clone>
-        serde::Serialize for TrackedMap<K, V>
+    impl<K: serde::Serialize + Eq + Hash + Clone, V: serde::Serialize + Clone> serde::Serialize
+        for TrackedMap<K, V>
     {
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
             use serde::ser::SerializeMap;
@@ -1326,8 +1317,11 @@ mod tracked {
             m.end()
         }
     }
-    impl<'de, K: serde::Deserialize<'de> + Eq + Hash + Clone, V: serde::Deserialize<'de> + Clone>
-        serde::Deserialize<'de> for TrackedMap<K, V>
+    impl<
+            'de,
+            K: serde::Deserialize<'de> + Eq + Hash + Clone,
+            V: serde::Deserialize<'de> + Clone,
+        > serde::Deserialize<'de> for TrackedMap<K, V>
     {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
             let mut out = Self::clean(HashMap::deserialize(d)?);
@@ -1364,8 +1358,7 @@ mod tracked {
         pub(super) fn clean(set: HashSet<T>) -> Self {
             let len = set.len();
             let n = shard_count_for(len);
-            let mut shards: Vec<HashSet<T>> =
-                (0..n).map(|_| HashSet::new()).collect();
+            let mut shards: Vec<HashSet<T>> = (0..n).map(|_| HashSet::new()).collect();
             for v in set {
                 let s = shard_of(&v, n);
                 shards[s].insert(v);
@@ -1415,8 +1408,7 @@ mod tracked {
             if want <= self.shards.len() {
                 return;
             }
-            let mut next: Vec<HashSet<T>> =
-                (0..want).map(|_| HashSet::new()).collect();
+            let mut next: Vec<HashSet<T>> = (0..want).map(|_| HashSet::new()).collect();
             for shard in &self.shards {
                 for v in shard.iter() {
                     let s = shard_of(v, want);
@@ -1436,8 +1428,7 @@ mod tracked {
             inserted
         }
         pub(super) fn replace_all(&mut self, set: HashSet<T>) {
-            let vals: Vec<T> =
-                self.iter().chain(set.iter()).cloned().collect();
+            let vals: Vec<T> = self.iter().chain(set.iter()).cloned().collect();
             for v in &vals {
                 self.mark(v);
             }
@@ -1465,9 +1456,7 @@ mod tracked {
         }
     }
 
-    impl<T: serde::Serialize + Eq + Hash + Clone> serde::Serialize
-        for TrackedSet<T>
-    {
+    impl<T: serde::Serialize + Eq + Hash + Clone> serde::Serialize for TrackedSet<T> {
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
             use serde::ser::SerializeSeq;
             let mut seq = s.serialize_seq(Some(self.len))?;
@@ -1477,8 +1466,8 @@ mod tracked {
             seq.end()
         }
     }
-    impl<'de, T: serde::Deserialize<'de> + Eq + Hash + Clone>
-        serde::Deserialize<'de> for TrackedSet<T>
+    impl<'de, T: serde::Deserialize<'de> + Eq + Hash + Clone> serde::Deserialize<'de>
+        for TrackedSet<T>
     {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
             let mut out = Self::clean(HashSet::deserialize(d)?);
@@ -1624,8 +1613,7 @@ mod tracked {
             if let Some(first) = first {
                 self.mark(first);
                 self.mark_shrunk();
-                let kept: Vec<T> =
-                    self.iter().filter(|v| f(v)).cloned().collect();
+                let kept: Vec<T> = self.iter().filter(|v| f(v)).cloned().collect();
                 let fresh = Self::clean(kept);
                 self.chunks = fresh.chunks;
                 self.len = fresh.len;
@@ -1689,9 +1677,7 @@ mod tracked {
             seq.end()
         }
     }
-    impl<'de, T: serde::Deserialize<'de> + Clone> serde::Deserialize<'de>
-        for TrackedVec<T>
-    {
+    impl<'de, T: serde::Deserialize<'de> + Clone> serde::Deserialize<'de> for TrackedVec<T> {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
             let mut out = Self::clean(Vec::deserialize(d)?);
             out.full = true;
@@ -1711,7 +1697,11 @@ mod tracked {
 
     impl<T> TrackedCell<T> {
         pub(super) fn clean(value: T) -> Self {
-            Self { value, dirty: false, full: false }
+            Self {
+                value,
+                dirty: false,
+                full: false,
+            }
         }
         pub(super) fn set(&mut self, value: T) {
             self.value = value;
@@ -1747,11 +1737,13 @@ mod tracked {
             self.value.serialize(s)
         }
     }
-    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de>
-        for TrackedCell<T>
-    {
+    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for TrackedCell<T> {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            Ok(Self { value: T::deserialize(d)?, dirty: false, full: true })
+            Ok(Self {
+                value: T::deserialize(d)?,
+                dirty: false,
+                full: true,
+            })
         }
     }
 }
@@ -2154,14 +2146,11 @@ impl KvBackend {
         ]
         .iter()
         .any(|(col, len, dirty_from)| {
-            dirty_from.is_none()
-                && *len != last.get(*col).map(|m| m.len()).unwrap_or(0)
+            dirty_from.is_none() && *len != last.get(*col).map(|m| m.len()).unwrap_or(0)
         });
         let full = db.needs_full_persist() || !legacy.is_empty() || vec_untracked;
         if vec_untracked && !db.needs_full_persist() {
-            eprintln!(
-                "⚠️ kv persist: vec length/dirty mismatch, falling back to full scan"
-            );
+            eprintln!("⚠️ kv persist: vec length/dirty mismatch, falling back to full scan");
         }
         // (collection, escaped record key, Some(blob) | None=delete)
         let mut changes: Vec<(String, String, Option<Vec<u8>>)> = Vec::new();
@@ -2172,9 +2161,9 @@ impl KvBackend {
             let mut present: HashMap<String, HashSet<String>> = HashMap::new();
             for (full_key, blob) in records {
                 let rest = full_key.strip_prefix("rec/").unwrap_or(&full_key);
-                let (col, reckey) = rest.split_once('/').ok_or_else(|| {
-                    format!("kv: malformed encoded key {}", full_key)
-                })?;
+                let (col, reckey) = rest
+                    .split_once('/')
+                    .ok_or_else(|| format!("kv: malformed encoded key {}", full_key))?;
                 present
                     .entry(col.to_string())
                     .or_default()
@@ -2203,19 +2192,13 @@ impl KvBackend {
                 Some(blob) => {
                     let hash = *blake3::hash(&blob).as_bytes();
                     if stored != Some(&hash) {
-                        batch.push((
-                            format!("rec/{}/{}", col, reckey).into_bytes(),
-                            Some(blob),
-                        ));
+                        batch.push((format!("rec/{}/{}", col, reckey).into_bytes(), Some(blob)));
                         applied.push((col, reckey, Some(hash)));
                     }
                 }
                 None => {
                     if stored.is_some() {
-                        batch.push((
-                            format!("rec/{}/{}", col, reckey).into_bytes(),
-                            None,
-                        ));
+                        batch.push((format!("rec/{}/{}", col, reckey).into_bytes(), None));
                         applied.push((col, reckey, None));
                     }
                 }
@@ -2343,24 +2326,30 @@ fn kv_encode_dirty(
             }
             let persisted = last.get(col).map(|m| m.len()).unwrap_or(0);
             for i in v.len()..persisted {
-                out.push((
-                    col.to_string(),
-                    kv_escape_key(&format!("{:020}", i)),
-                    None,
-                ));
+                out.push((col.to_string(), kv_escape_key(&format!("{:020}", i)), None));
             }
         }
         Ok(())
     }
-    map(out, encodes, "accounts", &db.accounts, |k| k.clone(), |_, v| {
-        kv_blob(KV_RECORD_VERSION, "accounts", v)
-    })?;
+    map(
+        out,
+        encodes,
+        "accounts",
+        &db.accounts,
+        |k| k.clone(),
+        |_, v| kv_blob(KV_RECORD_VERSION, "accounts", v),
+    )?;
     vec(out, encodes, last, "blocks", &db.blocks, |v| {
         kv_blob(KV_RECORD_VERSION, "blocks", v)
     })?;
-    map(out, encodes, "transactions", &db.transactions, |k| k.clone(), |_, v| {
-        kv_blob(KV_RECORD_VERSION, "transactions", v)
-    })?;
+    map(
+        out,
+        encodes,
+        "transactions",
+        &db.transactions,
+        |k| k.clone(),
+        |_, v| kv_blob(KV_RECORD_VERSION, "transactions", v),
+    )?;
     map(
         out,
         encodes,
@@ -2377,9 +2366,13 @@ fn kv_encode_dirty(
         |k| k.clone(),
         |_, v| kv_blob(KV_RECORD_VERSION, "module_state", &v.to_string()),
     )?;
-    set(out, encodes, "auth_nonces", &db.auth_nonces, |(addr, nonce)| {
-        format!("{}/{}", kv_escape_key(addr), nonce)
-    })?;
+    set(
+        out,
+        encodes,
+        "auth_nonces",
+        &db.auth_nonces,
+        |(addr, nonce)| format!("{}/{}", kv_escape_key(addr), nonce),
+    )?;
     map(
         out,
         encodes,
@@ -2395,8 +2388,8 @@ fn kv_encode_dirty(
         &db.pending_ops,
         |k| k.clone(),
         |_, v| {
-            let json = serde_json::to_string(v)
-                .map_err(|e| format!("kv encode pending_ops: {}", e))?;
+            let json =
+                serde_json::to_string(v).map_err(|e| format!("kv encode pending_ops: {}", e))?;
             kv_blob(KV_RECORD_VERSION, "pending_ops", &json)
         },
     )?;
@@ -2423,9 +2416,13 @@ fn kv_encode_dirty(
     vec(out, encodes, last, "unbonding", &db.unbonding, |v| {
         kv_blob(KV_RECORD_VERSION, "unbonding", v)
     })?;
-    set(out, encodes, "slashed_evidence", &db.slashed_evidence, |k| {
-        k.clone()
-    })?;
+    set(
+        out,
+        encodes,
+        "slashed_evidence",
+        &db.slashed_evidence,
+        |k| k.clone(),
+    )?;
     map(
         out,
         encodes,
@@ -2458,9 +2455,7 @@ fn kv_encode_dirty(
         &db.governance_votes,
         |v| kv_blob(KV_RECORD_VERSION, "governance_votes", v),
     )?;
-    if db.next_governance_proposal_id.is_dirty()
-        || db.next_governance_vote_id.is_dirty()
-    {
+    if db.next_governance_proposal_id.is_dirty() || db.next_governance_vote_id.is_dirty() {
         *encodes += 1;
         out.push((
             "governance_counters".to_string(),
@@ -2555,45 +2550,84 @@ fn kv_encode_records(db: &MemoryDb) -> Result<BTreeMap<String, Vec<u8>>, String>
         out.insert(full, kv_blob(KV_RECORD_VERSION, col, value)?);
         Ok(())
     }
-    for (k, v) in &db.accounts { put(&mut out, "accounts", k, v)?; }
-    for (i, v) in db.blocks.iter().enumerate() { put(&mut out, "blocks", &format!("{:020}", i), v)?; }
-    for (k, v) in &db.transactions { put(&mut out, "transactions", k, v)?; }
-    for (k, v) in &db.wasm_contracts { put(&mut out, "wasm_contracts", k, v)?; }
-    for (k, v) in &db.module_state { put(&mut out, "module_state", k, &v.to_string())?; }
-    for (addr, nonce) in &db.auth_nonces {
-        put(&mut out, "auth_nonces", &format!("{}/{}", kv_escape_key(addr), nonce), &())?;
+    for (k, v) in &db.accounts {
+        put(&mut out, "accounts", k, v)?;
     }
-    for (h, v) in &db.block_data { put(&mut out, "block_data", &format!("{:020}", h), &v.to_string())?; }
+    for (i, v) in db.blocks.iter().enumerate() {
+        put(&mut out, "blocks", &format!("{:020}", i), v)?;
+    }
+    for (k, v) in &db.transactions {
+        put(&mut out, "transactions", k, v)?;
+    }
+    for (k, v) in &db.wasm_contracts {
+        put(&mut out, "wasm_contracts", k, v)?;
+    }
+    for (k, v) in &db.module_state {
+        put(&mut out, "module_state", k, &v.to_string())?;
+    }
+    for (addr, nonce) in &db.auth_nonces {
+        put(
+            &mut out,
+            "auth_nonces",
+            &format!("{}/{}", kv_escape_key(addr), nonce),
+            &(),
+        )?;
+    }
+    for (h, v) in &db.block_data {
+        put(
+            &mut out,
+            "block_data",
+            &format!("{:020}", h),
+            &v.to_string(),
+        )?;
+    }
     for (k, v) in &db.pending_ops {
         // JSON string, like module_receipts: ModuleOp has
         // skip_serializing_if Option fields, which bincode
         // writes by omission and then cannot read back (EOF) —
         // a persisted pending op used to brick KV reopen.
-        let json = serde_json::to_string(v)
-            .map_err(|e| format!("kv encode pending_ops: {}", e))?;
+        let json = serde_json::to_string(v).map_err(|e| format!("kv encode pending_ops: {}", e))?;
         put(&mut out, "pending_ops", k, &json)?;
     }
     for (k, v) in &db.module_receipts {
-        let json = serde_json::to_string(v)
-            .map_err(|e| format!("kv encode module_receipts: {}", e))?;
+        let json =
+            serde_json::to_string(v).map_err(|e| format!("kv encode module_receipts: {}", e))?;
         put(&mut out, "module_receipts", k, &json)?;
     }
-    for (k, v) in &db.validator_stakes { put(&mut out, "validator_stakes", k, v)?; }
-    for (i, v) in db.unbonding.iter().enumerate() { put(&mut out, "unbonding", &format!("{:020}", i), v)?; }
-    for k in &db.slashed_evidence { put(&mut out, "slashed_evidence", k, &())?; }
-    for (epoch, v) in &db.validator_epochs { put(&mut out, "validator_epochs", &format!("{:020}", epoch), v)?; }
-    for (k, v) in &db.consensus_wal { put(&mut out, "consensus_wal", k, &v.to_string())?; }
-    for (i, v) in db.governance_proposals.iter().enumerate() { put(&mut out, "governance_proposals", &format!("{:020}", i), v)?; }
-    for (i, v) in db.governance_votes.iter().enumerate() { put(&mut out, "governance_votes", &format!("{:020}", i), v)?; }
-    put(&mut out, "governance_counters", "counters",
-        &(*db.next_governance_proposal_id, *db.next_governance_vote_id))?;
+    for (k, v) in &db.validator_stakes {
+        put(&mut out, "validator_stakes", k, v)?;
+    }
+    for (i, v) in db.unbonding.iter().enumerate() {
+        put(&mut out, "unbonding", &format!("{:020}", i), v)?;
+    }
+    for k in &db.slashed_evidence {
+        put(&mut out, "slashed_evidence", k, &())?;
+    }
+    for (epoch, v) in &db.validator_epochs {
+        put(&mut out, "validator_epochs", &format!("{:020}", epoch), v)?;
+    }
+    for (k, v) in &db.consensus_wal {
+        put(&mut out, "consensus_wal", k, &v.to_string())?;
+    }
+    for (i, v) in db.governance_proposals.iter().enumerate() {
+        put(&mut out, "governance_proposals", &format!("{:020}", i), v)?;
+    }
+    for (i, v) in db.governance_votes.iter().enumerate() {
+        put(&mut out, "governance_votes", &format!("{:020}", i), v)?;
+    }
+    put(
+        &mut out,
+        "governance_counters",
+        "counters",
+        &(*db.next_governance_proposal_id, *db.next_governance_vote_id),
+    )?;
     Ok(out)
 }
 
-fn json_string_map(
-    map: &HashMap<String, serde_json::Value>,
-) -> HashMap<String, String> {
-    map.iter().map(|(k, v)| (k.clone(), v.to_string())).collect()
+fn json_string_map(map: &HashMap<String, serde_json::Value>) -> HashMap<String, String> {
+    map.iter()
+        .map(|(k, v)| (k.clone(), v.to_string()))
+        .collect()
 }
 
 fn parse_json_string_map(
@@ -2663,10 +2697,24 @@ fn kv_load_records(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<MemoryDb, String> {
             .ok_or_else(|| format!("kv: malformed record key {}", full))?;
         let key = kv_unescape_key(raw_key)?;
         match col {
-            "accounts" => { db.accounts.insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
-            "blocks" => { blocks.insert(idx(&key, col)?, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
-            "transactions" => { db.transactions.insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
-            "wasm_contracts" => { db.wasm_contracts.insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "accounts" => {
+                db.accounts
+                    .insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?);
+            }
+            "blocks" => {
+                blocks.insert(
+                    idx(&key, col)?,
+                    kv_decode_blob(col, blob, KV_RECORD_VERSION)?,
+                );
+            }
+            "transactions" => {
+                db.transactions
+                    .insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?);
+            }
+            "wasm_contracts" => {
+                db.wasm_contracts
+                    .insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?);
+            }
             "module_state" => {
                 let json: String = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
                 let v = serde_json::from_str(&json)
@@ -2688,7 +2736,8 @@ fn kv_load_records(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<MemoryDb, String> {
                 db.auth_nonces.insert((addr, nonce));
             }
             "block_data" => {
-                let h: u128 = key.parse()
+                let h: u128 = key
+                    .parse()
                     .map_err(|_| format!("kv: block_data key {} is not a height", key))?;
                 let json: String = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
                 let v = serde_json::from_str(&json)
@@ -2700,15 +2749,16 @@ fn kv_load_records(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<MemoryDb, String> {
                 // Fall back to the pre-35 bincode ModuleOp blob,
                 // which only ever decoded when both pq fields
                 // were present; anything else fails closed.
-                let op = match kv_decode_blob::<String>(col, blob, KV_RECORD_VERSION)
-                    .and_then(|json| {
+                let op =
+                    match kv_decode_blob::<String>(col, blob, KV_RECORD_VERSION).and_then(|json| {
                         serde_json::from_str(&json)
                             .map_err(|e| format!("kv decode pending_ops[{}]: {}", key, e))
                     }) {
-                    Ok(op) => op,
-                    Err(json_err) => kv_decode_blob(col, blob, KV_RECORD_VERSION)
-                        .map_err(|_| json_err)?,
-                };
+                        Ok(op) => op,
+                        Err(json_err) => {
+                            kv_decode_blob(col, blob, KV_RECORD_VERSION).map_err(|_| json_err)?
+                        }
+                    };
                 db.pending_ops.insert(key, op);
             }
             "module_receipts" => {
@@ -2717,16 +2767,26 @@ fn kv_load_records(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<MemoryDb, String> {
                     .map_err(|e| format!("kv decode module_receipts[{}]: {}", key, e))?;
                 db.module_receipts.insert(key, r);
             }
-            "validator_stakes" => { db.validator_stakes.insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
-            "unbonding" => { unbonding.insert(idx(&key, col)?, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "validator_stakes" => {
+                db.validator_stakes
+                    .insert(key, kv_decode_blob(col, blob, KV_RECORD_VERSION)?);
+            }
+            "unbonding" => {
+                unbonding.insert(
+                    idx(&key, col)?,
+                    kv_decode_blob(col, blob, KV_RECORD_VERSION)?,
+                );
+            }
             "slashed_evidence" => {
                 let _: () = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
                 db.slashed_evidence.insert(key);
             }
             "validator_epochs" => {
-                let epoch: u64 = key.parse()
+                let epoch: u64 = key
+                    .parse()
                     .map_err(|_| format!("kv: validator_epochs key {} is not an epoch", key))?;
-                db.validator_epochs.insert(epoch, kv_decode_blob(col, blob, KV_RECORD_VERSION)?);
+                db.validator_epochs
+                    .insert(epoch, kv_decode_blob(col, blob, KV_RECORD_VERSION)?);
             }
             "consensus_wal" => {
                 let json: String = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
@@ -2734,8 +2794,18 @@ fn kv_load_records(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<MemoryDb, String> {
                     .map_err(|e| format!("kv decode consensus_wal[{}]: {}", key, e))?;
                 db.consensus_wal.insert(key, v);
             }
-            "governance_proposals" => { proposals.insert(idx(&key, col)?, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
-            "governance_votes" => { votes.insert(idx(&key, col)?, kv_decode_blob(col, blob, KV_RECORD_VERSION)?); }
+            "governance_proposals" => {
+                proposals.insert(
+                    idx(&key, col)?,
+                    kv_decode_blob(col, blob, KV_RECORD_VERSION)?,
+                );
+            }
+            "governance_votes" => {
+                votes.insert(
+                    idx(&key, col)?,
+                    kv_decode_blob(col, blob, KV_RECORD_VERSION)?,
+                );
+            }
             "governance_counters" => {
                 let (p, v): (i64, i64) = kv_decode_blob(col, blob, KV_RECORD_VERSION)?;
                 db.next_governance_proposal_id.set(p);
@@ -2765,7 +2835,8 @@ fn kv_load_records(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<MemoryDb, String> {
     db.unbonding.replace_all(assemble(unbonding, "unbonding")?);
     db.governance_proposals
         .replace_all(assemble(proposals, "governance_proposals")?);
-    db.governance_votes.replace_all(assemble(votes, "governance_votes")?);
+    db.governance_votes
+        .replace_all(assemble(votes, "governance_votes")?);
     // Batch 35: loaded state equals disk by construction, so
     // the dirty marks from insert/replace_all above are cleared;
     // the first persist after open encodes nothing unchanged.
@@ -2787,8 +2858,7 @@ fn kv_load_memory_db(
     let col_rows = store.scan_prefix(b"col/")?;
     if !rec_rows.is_empty() && !col_rows.is_empty() {
         return Err(
-            "kv: both rec/ (v2) and col/ (v1) state present; refusing ambiguous state"
-                .to_string(),
+            "kv: both rec/ (v2) and col/ (v1) state present; refusing ambiguous state".to_string(),
         );
     }
     if !rec_rows.is_empty() {
@@ -2837,24 +2907,24 @@ fn kv_load_memory_db(
         auth_nonces: TrackedSet::clean(get(&blobs, "auth_nonces")?),
         block_data: TrackedMap::clean(
             get::<HashMap<u128, String>>(&blobs, "block_data")?
-            .into_iter()
-            .map(|(h, v)| {
-                serde_json::from_str(&v)
-                    .map(|parsed| (h, parsed))
-                    .map_err(|e| format!("kv decode block_data[{}]: {}", h, e))
-            })
-            .collect::<Result<_, _>>()?,
+                .into_iter()
+                .map(|(h, v)| {
+                    serde_json::from_str(&v)
+                        .map(|parsed| (h, parsed))
+                        .map_err(|e| format!("kv decode block_data[{}]: {}", h, e))
+                })
+                .collect::<Result<_, _>>()?,
         ),
         pending_ops: TrackedMap::clean(get(&blobs, "pending_ops")?),
         module_receipts: TrackedMap::clean(
             get::<HashMap<String, String>>(&blobs, "module_receipts")?
-            .into_iter()
-            .map(|(id, json)| {
-                serde_json::from_str(&json)
-                    .map(|receipt| (id.clone(), receipt))
-                    .map_err(|e| format!("kv decode module_receipts[{}]: {}", id, e))
-            })
-            .collect::<Result<_, _>>()?,
+                .into_iter()
+                .map(|(id, json)| {
+                    serde_json::from_str(&json)
+                        .map(|receipt| (id.clone(), receipt))
+                        .map_err(|e| format!("kv decode module_receipts[{}]: {}", id, e))
+                })
+                .collect::<Result<_, _>>()?,
         ),
         validator_stakes: TrackedMap::clean(get(&blobs, "validator_stakes")?),
         unbonding: TrackedVec::clean(get(&blobs, "unbonding")?),
@@ -3136,17 +3206,9 @@ fn merkle_proposal_entry(p: &serde_json::Value) -> (String, Vec<u8>) {
     )
 }
 
-fn merkle_vote_entry(
-    proposal_id: i64,
-    voter: &str,
-    vote_for: bool,
-) -> (String, Vec<u8>) {
+fn merkle_vote_entry(proposal_id: i64, voter: &str, vote_for: bool) -> (String, Vec<u8>) {
     (
-        format!(
-            "governance/vote/{}/{}",
-            proposal_id,
-            kv_escape_key(voter)
-        ),
+        format!("governance/vote/{}/{}", proposal_id, kv_escape_key(voter)),
         vote_for.to_string().into_bytes(),
     )
 }
@@ -3269,12 +3331,10 @@ fn parse_pg_dirty_key(key: &str) -> Option<PgDirtyKey> {
         return Some(PgDirtyKey::Validators);
     }
     if let Some(addr) = key.strip_prefix("account/") {
-        return (!addr.is_empty())
-            .then(|| PgDirtyKey::Account(addr.to_string()));
+        return (!addr.is_empty()).then(|| PgDirtyKey::Account(addr.to_string()));
     }
     if let Some(module) = key.strip_prefix("module/") {
-        return (!module.is_empty())
-            .then(|| PgDirtyKey::Module(module.to_string()));
+        return (!module.is_empty()).then(|| PgDirtyKey::Module(module.to_string()));
     }
     if let Some(id) = key.strip_prefix("proposal/") {
         return id.parse::<i64>().ok().map(PgDirtyKey::Proposal);
@@ -3437,7 +3497,6 @@ const PG_MERKLE_DIRTY_DDL: &[&str] = &[
      AFTER TRUNCATE ON slashed_evidence \
      FOR EACH STATEMENT EXECUTE FUNCTION merkle_dirty_truncate()",
 ];
-
 
 pub struct AmbientTxGuard {
     state: WorldState,
@@ -3666,7 +3725,10 @@ impl WorldState {
         // snapshot must not survive to be restored later or
         // mirrored into. Cleared before the KV persist, as
         // before (a failed commit already dropped it).
-        if matches!(ambient, Some(AmbientTx::Memory) | Some(AmbientTx::Kv { .. })) {
+        if matches!(
+            ambient,
+            Some(AmbientTx::Memory) | Some(AmbientTx::Kv { .. })
+        ) {
             self.tx_ctx
                 .ambient_snapshot
                 .lock()
@@ -3746,9 +3808,7 @@ impl WorldState {
                         }
                         Ok(())
                     }
-                    None => Err(
-                        "ambient snapshot missing on rollback (already taken)".to_string(),
-                    ),
+                    None => Err("ambient snapshot missing on rollback (already taken)".to_string()),
                 }
             }
             None => Err("rollback with no ambient transaction active".to_string()),
@@ -3775,7 +3835,8 @@ impl WorldState {
         &self,
         body: impl for<'c> FnOnce(
             &'c mut PgConnection,
-        ) -> Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'c>>,
+        )
+            -> Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'c>>,
     ) -> Result<T, String> {
         let pool = self
             .pg()
@@ -4165,7 +4226,8 @@ impl<'q> ExecOn<'q> for sqlx::query::Query<'q, Postgres, PgArguments> {
                 return self.execute(&mut **tx).await;
             }
         }
-        self.execute(state.pg().expect("exec_on on memory backend")).await
+        self.execute(state.pg().expect("exec_on on memory backend"))
+            .await
     }
 }
 
@@ -4249,9 +4311,9 @@ impl<'q> FetchAllOn<'q, PgRow> for sqlx::query::Query<'q, Postgres, PgArguments>
 /// transaction / op savepoint rolls back and the block
 /// retries instead of committing a divergent state.
 fn pg_u128_str(field: &str, v: &str) -> Result<u128, String> {
-    v.trim().parse::<u128>().map_err(|_| {
-        format!("corrupt postgres numeric {}: {:?}", field, v)
-    })
+    v.trim()
+        .parse::<u128>()
+        .map_err(|_| format!("corrupt postgres numeric {}: {:?}", field, v))
 }
 fn pg_u128_dec(field: &str, v: &BigDecimal) -> Result<u128, String> {
     if !v.is_integer() {
@@ -4261,13 +4323,14 @@ fn pg_u128_dec(field: &str, v: &BigDecimal) -> Result<u128, String> {
         ));
     }
     v.to_u128().ok_or_else(|| {
-        format!("corrupt postgres numeric {}: {} out of u128 range", field, v)
+        format!(
+            "corrupt postgres numeric {}: {} out of u128 range",
+            field, v
+        )
     })
 }
 fn pg_u64_nonneg(field: &str, v: i64) -> Result<u64, String> {
-    u64::try_from(v).map_err(|_| {
-        format!("corrupt postgres height/counter {}: {}", field, v)
-    })
+    u64::try_from(v).map_err(|_| format!("corrupt postgres height/counter {}: {}", field, v))
 }
 fn pg_opt_u64_nonneg(field: &str, v: Option<i64>) -> Result<Option<u64>, String> {
     v.map(|h| pg_u64_nonneg(field, h)).transpose()
@@ -4278,8 +4341,7 @@ fn pg_opt_u64_nonneg(field: &str, v: Option<i64>) -> Result<Option<u64>, String>
 /// a peer/RPC-supplied huge height would query/insert the
 /// wrong row instead of erroring.
 fn pg_height_i64(field: &str, height: u128) -> Result<i64, String> {
-    i64::try_from(height)
-        .map_err(|_| format!("{} height {} out of i64 range", field, height))
+    i64::try_from(height).map_err(|_| format!("{} height {} out of i64 range", field, height))
 }
 
 /// Batch 44: same checked conversion for u64 counters/heights
@@ -4320,16 +4382,23 @@ fn read_fail_closed<T>(what: &str, r: Result<Option<T>, String>) -> Option<T> {
     match r {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("⛔ {} read failed closed (corrupt state or DB error): {}", what, e);
+            eprintln!(
+                "⛔ {} read failed closed (corrupt state or DB error): {}",
+                what, e
+            );
             None
         }
     }
 }
 
-async fn transfer_balance_pg(conn: &mut PgConnection, from: String, to: String, amount: u128) -> Result<(), String> {
-
+async fn transfer_balance_pg(
+    conn: &mut PgConnection,
+    from: String,
+    to: String,
+    amount: u128,
+) -> Result<(), String> {
     let from_row: Option<AccountRow> = sqlx::query_as::<_, AccountRow>(
-        r#"SELECT balance, nonce, sequence FROM accounts WHERE address=$1 FOR UPDATE"#
+        r#"SELECT balance, nonce, sequence FROM accounts WHERE address=$1 FOR UPDATE"#,
     )
     .bind(&from)
     .fetch_optional(&mut *conn)
@@ -4345,7 +4414,10 @@ async fn transfer_balance_pg(conn: &mut PgConnection, from: String, to: String, 
     };
 
     if from_balance < amount {
-        return Err(format!("Insufficient balance: has {}, needs {}", from_balance, amount));
+        return Err(format!(
+            "Insufficient balance: has {}, needs {}",
+            from_balance, amount
+        ));
     }
 
     let new_from = BigDecimal::from(from_balance - amount);
@@ -4358,22 +4430,36 @@ async fn transfer_balance_pg(conn: &mut PgConnection, from: String, to: String, 
                INSERT INTO accounts (address, balance)
                VALUES ($3, $4)
                ON CONFLICT (address) DO UPDATE
-               SET balance = accounts.balance + EXCLUDED.balance"#
+               SET balance = accounts.balance + EXCLUDED.balance"#,
         )
-        .bind(new_from).bind(&from).bind(&to).bind(BigDecimal::from(amount))
-        .execute(&mut *conn).await.map_err(|e| e.to_string())?;
+        .bind(new_from)
+        .bind(&from)
+        .bind(&to)
+        .bind(BigDecimal::from(amount))
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
         return Ok(());
     }
     sqlx::query(r#"UPDATE accounts SET balance=$1, nonce = nonce + 1 WHERE address=$2"#)
-        .bind(BigDecimal::from(from_balance)).bind(&from)
-        .execute(&mut *conn).await.map_err(|e| e.to_string())?;
+        .bind(BigDecimal::from(from_balance))
+        .bind(&from)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-async fn apply_transaction_with_fee_pg(conn: &mut PgConnection, from: String, to: String, nonce: u128, value: u128, fee: u128) -> Result<(), String> {
-
+async fn apply_transaction_with_fee_pg(
+    conn: &mut PgConnection,
+    from: String,
+    to: String,
+    nonce: u128,
+    value: u128,
+    fee: u128,
+) -> Result<(), String> {
     let sender: Option<AccountRow> = sqlx::query_as::<_, AccountRow>(
-        r#"SELECT balance, nonce, sequence FROM accounts WHERE address = $1 FOR UPDATE"#
+        r#"SELECT balance, nonce, sequence FROM accounts WHERE address = $1 FOR UPDATE"#,
     )
     .bind(&from)
     .fetch_optional(&mut *conn)
@@ -4385,7 +4471,10 @@ async fn apply_transaction_with_fee_pg(conn: &mut PgConnection, from: String, to
     let sender_nonce = pg_u128_dec("accounts.nonce", &sender.nonce)?;
 
     if sender_nonce != nonce {
-        return Err(format!("Invalid nonce: expected {}, got {}", sender_nonce, nonce));
+        return Err(format!(
+            "Invalid nonce: expected {}, got {}",
+            sender_nonce, nonce
+        ));
     }
 
     let total_cost = value
@@ -4409,25 +4498,38 @@ async fn apply_transaction_with_fee_pg(conn: &mut PgConnection, from: String, to
                INSERT INTO accounts (address, balance, nonce, sequence)
                VALUES ($4, $5, 0, 0)
                ON CONFLICT (address) DO UPDATE
-               SET balance = accounts.balance + EXCLUDED.balance"#
+               SET balance = accounts.balance + EXCLUDED.balance"#,
         )
         .bind(BigDecimal::from(remaining))
         .bind(BigDecimal::from(sender_nonce + 1))
-        .bind(&from).bind(&to).bind(BigDecimal::from(value))
-        .execute(&mut *conn).await.map_err(|e| e.to_string())?;
+        .bind(&from)
+        .bind(&to)
+        .bind(BigDecimal::from(value))
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
         return Ok(());
     }
     sqlx::query(r#"UPDATE accounts SET balance = $1, nonce = $2 WHERE address = $3"#)
         .bind(BigDecimal::from(sender_balance - fee))
-        .bind(BigDecimal::from(sender_nonce + 1)).bind(&from)
-        .execute(&mut *conn).await.map_err(|e| e.to_string())?;
+        .bind(BigDecimal::from(sender_nonce + 1))
+        .bind(&from)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-async fn apply_nusa_tx_pg(conn: &mut PgConnection, from: String, to: String, sequence: u64, amount: u128, fee: u128) -> Result<(), String> {
-
+async fn apply_nusa_tx_pg(
+    conn: &mut PgConnection,
+    from: String,
+    to: String,
+    sequence: u64,
+    amount: u128,
+    fee: u128,
+) -> Result<(), String> {
     let sender: Option<AccountRow> = sqlx::query_as::<_, AccountRow>(
-        r#"SELECT balance, nonce, sequence FROM accounts WHERE address = $1 FOR UPDATE"#
+        r#"SELECT balance, nonce, sequence FROM accounts WHERE address = $1 FOR UPDATE"#,
     )
     .bind(&from)
     .fetch_optional(&mut *conn)
@@ -4439,7 +4541,10 @@ async fn apply_nusa_tx_pg(conn: &mut PgConnection, from: String, to: String, seq
     let sender_seq = pg_u64_nonneg("accounts.sequence", sender.sequence)?;
 
     if sender_seq != sequence {
-        return Err(format!("Invalid sequence: expected {}, got {}", sender_seq, sequence));
+        return Err(format!(
+            "Invalid sequence: expected {}, got {}",
+            sender_seq, sequence
+        ));
     }
 
     let total_cost = amount
@@ -4475,7 +4580,7 @@ async fn apply_nusa_tx_pg(conn: &mut PgConnection, from: String, to: String, seq
         SELECT $4, $5, 0, 0 FROM debit
         ON CONFLICT (address) DO UPDATE
         SET balance = accounts.balance + EXCLUDED.balance
-        "#
+        "#,
     )
     .bind(BigDecimal::from(remaining))
     .bind(pg_next_sequence_i64(sender_seq)?)
@@ -4489,7 +4594,12 @@ async fn apply_nusa_tx_pg(conn: &mut PgConnection, from: String, to: String, seq
     Ok(())
 }
 
-async fn persist_receipts_pg(conn: &mut PgConnection, ops: Vec<crate::core::module_log::ModuleOp>, receipts: Vec<crate::core::module_log::ModuleReceipt>, retention: i64) -> Result<(), String> {
+async fn persist_receipts_pg(
+    conn: &mut PgConnection,
+    ops: Vec<crate::core::module_log::ModuleOp>,
+    receipts: Vec<crate::core::module_log::ModuleReceipt>,
+    retention: i64,
+) -> Result<(), String> {
     if !receipts.is_empty() {
         let mut op_meta: HashMap<String, (&str, &str)> = HashMap::with_capacity(ops.len());
         for op in &ops {
@@ -4507,9 +4617,18 @@ async fn persist_receipts_pg(conn: &mut PgConnection, ops: Vec<crate::core::modu
             let (signer, path) = op_meta.get(&receipt.op_id).copied().unwrap_or(("", ""));
             op_ids.push(receipt.op_id.clone());
             heights.push(pg_i64("module_receipts.height", receipt.height)?);
-            idxs.push(i64::try_from(receipt.index).map_err(|_| format!("module_receipts.idx {} out of i64 range", receipt.index))?);
+            idxs.push(
+                i64::try_from(receipt.index).map_err(|_| {
+                    format!("module_receipts.idx {} out of i64 range", receipt.index)
+                })?,
+            );
             successes.push(receipt.success);
-            http_statuses.push(i32::try_from(receipt.http_status).map_err(|_| format!("module_receipts.http_status {} out of i32 range", receipt.http_status))?);
+            http_statuses.push(i32::try_from(receipt.http_status).map_err(|_| {
+                format!(
+                    "module_receipts.http_status {} out of i32 range",
+                    receipt.http_status
+                )
+            })?);
             responses.push(receipt.response.to_string());
             signers.push(signer.to_string());
             paths.push(path.to_string());
@@ -4558,14 +4677,18 @@ async fn persist_receipts_pg(conn: &mut PgConnection, ops: Vec<crate::core::modu
     Ok(())
 }
 
-async fn validator_stake_pg(conn: &mut PgConnection, validator: String, amount: u128, height: u64) -> Result<u128, String> {
-    let balance: Option<String> = sqlx::query_scalar(
-        "SELECT balance::text FROM accounts WHERE address = $1 FOR UPDATE",
-    )
-    .bind(&validator)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| e.to_string())?;
+async fn validator_stake_pg(
+    conn: &mut PgConnection,
+    validator: String,
+    amount: u128,
+    height: u64,
+) -> Result<u128, String> {
+    let balance: Option<String> =
+        sqlx::query_scalar("SELECT balance::text FROM accounts WHERE address = $1 FOR UPDATE")
+            .bind(&validator)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| e.to_string())?;
     let balance: u128 = match balance {
         Some(b) => pg_u128_str("accounts.balance", &b)?,
         None => 0,
@@ -4599,7 +4722,13 @@ async fn validator_stake_pg(conn: &mut PgConnection, validator: String, amount: 
     pg_u128_str("validator_stakes.stake", &total)
 }
 
-async fn validator_unstake_pg(conn: &mut PgConnection, validator: String, amount: u128, height: u64, release_height: u64) -> Result<(u128, u64), String> {
+async fn validator_unstake_pg(
+    conn: &mut PgConnection,
+    validator: String,
+    amount: u128,
+    height: u64,
+    release_height: u64,
+) -> Result<(u128, u64), String> {
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT stake::text, status FROM validator_stakes WHERE validator = $1 FOR UPDATE",
     )
@@ -4650,7 +4779,13 @@ async fn validator_unstake_pg(conn: &mut PgConnection, validator: String, amount
     Ok((stake - amount, release_height))
 }
 
-async fn validator_slash_pg(conn: &mut PgConnection, validator: String, percent: u64, height: u64, evidence_hash: String) -> Result<(u128, u128), String> {
+async fn validator_slash_pg(
+    conn: &mut PgConnection,
+    validator: String,
+    percent: u64,
+    height: u64,
+    evidence_hash: String,
+) -> Result<(u128, u128), String> {
     let inserted = sqlx::query(
         "INSERT INTO slashed_evidence (evidence_hash, validator, height) \
          VALUES ($1,$2,$3) ON CONFLICT (evidence_hash) DO NOTHING",
@@ -4952,10 +5087,8 @@ async fn record_block_liveness_pg(
         if status != "active" || jailed {
             continue;
         }
-        let mut signed =
-            pg_u64_nonneg("validator_stakes.signed_blocks_window", signed_raw)?;
-        let mut missed =
-            pg_u64_nonneg("validator_stakes.missed_blocks_window", missed_raw)?;
+        let mut signed = pg_u64_nonneg("validator_stakes.signed_blocks_window", signed_raw)?;
+        let mut missed = pg_u64_nonneg("validator_stakes.missed_blocks_window", missed_raw)?;
         if signers.contains(&validator) {
             signed = signed.saturating_add(1);
         } else {
@@ -4963,8 +5096,7 @@ async fn record_block_liveness_pg(
         }
         let total = signed.saturating_add(missed);
         if total >= window {
-            let should_jail =
-                (missed as u128) * 100 > (total as u128) * (max_missed_pct as u128);
+            let should_jail = (missed as u128) * 100 > (total as u128) * (max_missed_pct as u128);
             if should_jail {
                 newly_jailed.push(validator.clone());
                 sqlx::query(
@@ -5003,7 +5135,10 @@ async fn record_block_liveness_pg(
     Ok(newly_jailed)
 }
 
-async fn process_unbonding_pg(conn: &mut PgConnection, height: u64) -> Result<Vec<(String, u128)>, String> {
+async fn process_unbonding_pg(
+    conn: &mut PgConnection,
+    height: u64,
+) -> Result<Vec<(String, u128)>, String> {
     let rows: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT id, validator, amount::text FROM validator_unbonding \
          WHERE release_height <= $1 ORDER BY id ASC FOR UPDATE",
@@ -5073,11 +5208,8 @@ fn pg_block_info(row: BlockRow) -> Result<BlockInfo, String> {
         hash: row.hash,
         prev_hash: row.prev_hash,
         ts: row.ts,
-        tx_count: i32::try_from(pg_u64_nonneg(
-            "blocks.tx_count",
-            row.tx_count as i64,
-        )?)
-        .map_err(|_| format!("corrupt blocks.tx_count: {}", row.tx_count))?,
+        tx_count: i32::try_from(pg_u64_nonneg("blocks.tx_count", row.tx_count as i64)?)
+            .map_err(|_| format!("corrupt blocks.tx_count: {}", row.tx_count))?,
     })
 }
 
@@ -5208,10 +5340,7 @@ impl WorldState {
             StorageSelection::Postgres => Self::new_postgres().await,
             StorageSelection::EmbeddedKv => {
                 let path = default_kv_path();
-                println!(
-                    "🗄️  Storage: embedded KV (redb) at {}",
-                    path.display()
-                );
+                println!("🗄️  Storage: embedded KV (redb) at {}", path.display());
                 Self::new_kv(&path)
                     .await
                     .unwrap_or_else(|e| panic!("gagal membuka embedded KV: {}", e))
@@ -5295,7 +5424,7 @@ impl WorldState {
               nonce NUMERIC(78,0) NOT NULL DEFAULT 0,
               sequence BIGINT NOT NULL DEFAULT 0
             );
-            "#
+            "#,
         )
         .execute(&db)
         .await
@@ -5305,10 +5434,12 @@ impl WorldState {
             .execute(&db)
             .await
             .expect("Gagal menambah kolom nonce");
-        sqlx::query(r#"ALTER TABLE accounts ADD COLUMN IF NOT EXISTS sequence BIGINT NOT NULL DEFAULT 0"#)
-            .execute(&db)
-            .await
-            .expect("Gagal menambah kolom sequence");
+        sqlx::query(
+            r#"ALTER TABLE accounts ADD COLUMN IF NOT EXISTS sequence BIGINT NOT NULL DEFAULT 0"#,
+        )
+        .execute(&db)
+        .await
+        .expect("Gagal menambah kolom sequence");
 
         sqlx::query(
             r#"
@@ -5319,7 +5450,7 @@ impl WorldState {
               ts BIGINT NOT NULL,
               tx_count INT NOT NULL
             );
-            "#
+            "#,
         )
         .execute(&db)
         .await
@@ -5338,7 +5469,7 @@ impl WorldState {
               status TEXT NOT NULL,
               ts BIGINT NOT NULL
             );
-            "#
+            "#,
         )
         .execute(&db)
         .await
@@ -5352,7 +5483,7 @@ impl WorldState {
               commitment BYTEA NOT NULL,
               created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
-            "#
+            "#,
         )
         .execute(&db)
         .await
@@ -5607,10 +5738,14 @@ impl WorldState {
         &self,
         states: &[(String, serde_json::Value)],
     ) -> Result<(), String> {
-        if states.is_empty() { return Ok(()); }
+        if states.is_empty() {
+            return Ok(());
+        }
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
-            for (m, v) in states { db.module_state.insert(m.clone(), v.clone()); }
+            for (m, v) in states {
+                db.module_state.insert(m.clone(), v.clone());
+            }
             return Ok(());
         }
         let modules: Vec<String> = states.iter().map(|(m, _)| m.clone()).collect();
@@ -5737,7 +5872,14 @@ impl WorldState {
             if db.accounts.contains_key(address) {
                 return Ok(false);
             }
-            db.accounts.insert(address.to_string(), MemAccount { balance, nonce: 0, sequence: 0 });
+            db.accounts.insert(
+                address.to_string(),
+                MemAccount {
+                    balance,
+                    nonce: 0,
+                    sequence: 0,
+                },
+            );
             drop(db);
             self.invalidate_account_cache();
             return Ok(true);
@@ -5768,22 +5910,35 @@ impl WorldState {
     /// paths (execution/local-mutation guard or ambient block tx,
     /// as the faucet and miner already do): the load-check-save is
     /// not atomic across concurrent callers.
-    pub async fn mint_with_cap(&self, address: &str, amount: u128, source: &str) -> Result<(), String> {
+    pub async fn mint_with_cap(
+        &self,
+        address: &str,
+        amount: u128,
+        source: &str,
+    ) -> Result<(), String> {
         if amount == 0 {
             return Ok(());
         }
         let mut tok = self.load_tokenomics_state().await?;
-        let new_minted = tok.total_minted.checked_add(amount).filter(|v| *v <= MAX_SUPPLY)
-            .ok_or_else(|| format!(
+        let new_minted = tok
+            .total_minted
+            .checked_add(amount)
+            .filter(|v| *v <= MAX_SUPPLY)
+            .ok_or_else(|| {
+                format!(
                 "supply cap exceeded: {} mint of {} would bring total_minted {} over MAX_SUPPLY {}",
                 source, amount, tok.total_minted, MAX_SUPPLY
-            ))?;
+            )
+            })?;
         let prev = tok.clone();
         tok.total_minted = new_minted;
         self.save_tokenomics_state(&tok).await?;
         if let Err(e) = self.add_balance(address, amount).await {
             let _ = self.save_tokenomics_state(&prev).await;
-            return Err(format!("{} mint credit failed (reservation rolled back): {}", source, e));
+            return Err(format!(
+                "{} mint credit failed (reservation rolled back): {}",
+                source, e
+            ));
         }
         Ok(())
     }
@@ -5796,7 +5951,11 @@ impl WorldState {
     /// "already-counted" (restart no-op). Over-cap allocations and
     /// spec changes for an already-counted address fail closed with
     /// nothing credited or counted. Startup-only; caller serializes.
-    pub async fn apply_genesis_allocation(&self, address: &str, amount: u128) -> Result<&'static str, String> {
+    pub async fn apply_genesis_allocation(
+        &self,
+        address: &str,
+        amount: u128,
+    ) -> Result<&'static str, String> {
         if address.starts_with("system:") {
             return Err(format!(
                 "genesis allocation to system account {} rejected (system accounts are funded by tokenomics, not genesis spec)",
@@ -5840,15 +5999,17 @@ impl WorldState {
     pub async fn total_account_balances(&self) -> Result<u128, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
-            return db.accounts.values().try_fold(0u128, |acc, a| acc.checked_add(a.balance))
+            return db
+                .accounts
+                .values()
+                .try_fold(0u128, |acc, a| acc.checked_add(a.balance))
                 .ok_or_else(|| "account balances overflow u128".to_string());
         }
-        let row: Option<(String,)> = sqlx::query_as(
-            "SELECT COALESCE(SUM(balance), 0)::text FROM accounts",
-        )
-        .fetch_optional_on(self)
-        .await
-        .map_err(|e| format!("total_account_balances: {}", e))?;
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT COALESCE(SUM(balance), 0)::text FROM accounts")
+                .fetch_optional_on(self)
+                .await
+                .map_err(|e| format!("total_account_balances: {}", e))?;
         row.and_then(|r| r.0.parse::<u128>().ok())
             .ok_or_else(|| "total_account_balances: unparseable sum".to_string())
     }
@@ -5882,8 +6043,7 @@ impl WorldState {
         tok.total_minted = tok.total_minted.saturating_add(block_reward);
         tok.total_block_rewards = tok.total_block_rewards.saturating_add(block_reward);
 
-        let (validator_fees, ubi_fees, burned_fees) =
-            split_tx_fee(total_tx_fees, tok.total_minted);
+        let (validator_fees, ubi_fees, burned_fees) = split_tx_fee(total_tx_fees, tok.total_minted);
         tok.total_burned = tok.total_burned.saturating_add(burned_fees);
         tok.total_ubi_funded = tok
             .total_ubi_funded
@@ -6022,8 +6182,7 @@ impl WorldState {
             {
                 Ok(_) => {
                     if let Ok(mut tok) = self.load_tokenomics_state().await {
-                        tok.total_ubi_funded =
-                            tok.total_ubi_funded.saturating_sub(ubi_cut);
+                        tok.total_ubi_funded = tok.total_ubi_funded.saturating_sub(ubi_cut);
                         if let Err(e) = self.save_tokenomics_state(&tok).await {
                             first_err.get_or_insert(e);
                         }
@@ -6087,13 +6246,8 @@ impl WorldState {
             _ => tok.community_released,
         };
         let balance = self.try_get_balance(account).await?.unwrap_or(0);
-        let (releasable, _locked, vested) = allocation_vesting(
-            allocation,
-            tok.genesis_timestamp,
-            now_ts,
-            balance,
-            released,
-        );
+        let (releasable, _locked, vested) =
+            allocation_vesting(allocation, tok.genesis_timestamp, now_ts, balance, released);
         if amount > releasable {
             return Err(format!(
                 "vesting release {} exceeds releasable {} for bucket {} (vested {}, already released {}, cliff {}mo + {} monthly)",
@@ -6115,7 +6269,10 @@ impl WorldState {
         self.save_tokenomics_state(&tok).await?;
         if let Err(e) = self.transfer_balance(account, recipient, amount).await {
             let _ = self.save_tokenomics_state(&prev).await;
-            return Err(format!("vesting release transfer failed (reservation rolled back): {}", e));
+            return Err(format!(
+                "vesting release transfer failed (reservation rolled back): {}",
+                e
+            ));
         }
         Ok(serde_json::json!({
             "bucket": bucket,
@@ -6146,7 +6303,10 @@ impl WorldState {
             .try_get_balance(FOUNDER_VESTING_ACCOUNT)
             .await?
             .unwrap_or(0);
-        let community_bal = self.try_get_balance(COMMUNITY_AIRDROP_ACCOUNT).await?.unwrap_or(0);
+        let community_bal = self
+            .try_get_balance(COMMUNITY_AIRDROP_ACCOUNT)
+            .await?
+            .unwrap_or(0);
         let ubi_pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
         let (dev_unlocked, dev_locked, dev_vested) = allocation_vesting(
             DEV_FUND_GENESIS_ALLOCATION,
@@ -6163,7 +6323,11 @@ impl WorldState {
             tok.founder_released,
         );
         let (community_unlocked, community_locked, community_vested) = allocation_vesting(
-            COMMUNITY_AIRDROP_ALLOCATION, genesis_ts, now_ts, community_bal, tok.community_released,
+            COMMUNITY_AIRDROP_ALLOCATION,
+            genesis_ts,
+            now_ts,
+            community_bal,
+            tok.community_released,
         );
         let total_supply = tok.total_minted.saturating_sub(tok.total_burned);
         let circulating_supply = total_supply
@@ -6290,7 +6454,8 @@ impl WorldState {
                 ));
             }
         }
-        ubi.used_proof_ids.insert(proof_key.clone(), addr.to_string());
+        ubi.used_proof_ids
+            .insert(proof_key.clone(), addr.to_string());
         let entry = ubi
             .verified_identities
             .entry(addr.to_string())
@@ -6470,7 +6635,11 @@ impl WorldState {
         let tok = self.load_tokenomics_state().await?;
         let pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
         let est_daily = ubi_daily_amount(pool_bal, ubi.verified_identities.len());
-        let can_fund_claims = if est_daily == 0 { 0 } else { pool_bal / est_daily };
+        let can_fund_claims = if est_daily == 0 {
+            0
+        } else {
+            pool_bal / est_daily
+        };
         Ok(serde_json::json!({
             "pool_account": UBI_POOL_ACCOUNT,
             "pool_balance": pool_bal.to_string(),
@@ -6496,12 +6665,23 @@ impl WorldState {
         }))
     }
 
-    pub async fn ubi_account_status(&self, address: &str, now_ts: i64) -> Result<serde_json::Value, String> {
+    pub async fn ubi_account_status(
+        &self,
+        address: &str,
+        now_ts: i64,
+    ) -> Result<serde_json::Value, String> {
         let ubi = self.load_ubi_state().await?;
         let pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
         if let Some(rec) = ubi.verified_identities.get(address) {
-            let next_ts = rec.last_claim_ts.map(|t| t + UBI_COOLDOWN_SECS).unwrap_or(0);
-            let cooldown_remaining = if next_ts > now_ts { next_ts - now_ts } else { 0 };
+            let next_ts = rec
+                .last_claim_ts
+                .map(|t| t + UBI_COOLDOWN_SECS)
+                .unwrap_or(0);
+            let cooldown_remaining = if next_ts > now_ts {
+                next_ts - now_ts
+            } else {
+                0
+            };
             Ok(serde_json::json!({
                 "address": address,
                 "verified": true,
@@ -6537,11 +6717,7 @@ impl WorldState {
     /// request may proceed) and `false` if it was already used (replay —
     /// reject the request). Callers must claim only after the signature
     /// has verified, so attackers cannot burn someone else's nonces.
-    pub async fn claim_auth_nonce(
-        &self,
-        address: &str,
-        nonce: u64,
-    ) -> Result<bool, String> {
+    pub async fn claim_auth_nonce(&self, address: &str, nonce: u64) -> Result<bool, String> {
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             return Ok(db.auth_nonces.insert((address.to_string(), nonce)));
@@ -6567,23 +6743,18 @@ impl WorldState {
     /// the finalized log). Admission uses this to reject replays
     /// without claiming: the claim itself happens deterministically
     /// at execution time on every node.
-    pub async fn auth_nonce_claimed(
-        &self,
-        address: &str,
-        nonce: u64,
-    ) -> Result<bool, String> {
+    pub async fn auth_nonce_claimed(&self, address: &str, nonce: u64) -> Result<bool, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
             return Ok(db.auth_nonces.contains(&(address.to_string(), nonce)));
         }
-        let row: Option<(i32,)> = sqlx::query_as(
-            "SELECT 1 FROM auth_nonces WHERE address = $1 AND nonce = $2",
-        )
-        .bind(address)
-        .bind(nonce as i64)
-        .fetch_optional_on(self)
-        .await
-        .map_err(|e| format!("auth_nonce_claimed: {}", e))?;
+        let row: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM auth_nonces WHERE address = $1 AND nonce = $2")
+                .bind(address)
+                .bind(nonce as i64)
+                .fetch_optional_on(self)
+                .await
+                .map_err(|e| format!("auth_nonce_claimed: {}", e))?;
         Ok(row.is_some())
     }
 
@@ -6655,30 +6826,25 @@ impl WorldState {
         entries: &[(String, Vec<u8>)],
     ) -> (String, Arc<super::merkle::IncrementalTree>) {
         let base = {
-            let cache = self
-                .merkle_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let cache = self.merkle_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.pg_tree.clone()
         };
-        let (tree, delta) = match base
-            .and_then(|base| base.diff_updates(entries).map(|u| (base, u)))
-        {
-            Some((base, updates)) => {
-                // Copy-on-write: the proof cache may share
-                // this Arc under its old root; make_mut
-                // clones only then, so the cached tree keeps
-                // serving its own root.
-                let mut arc = base;
-                let stats =
-                    Arc::make_mut(&mut arc).apply_updates(updates);
-                (arc, MerkleRootDelta::Incremental(stats))
-            }
-            None => (
-                Arc::new(super::merkle::IncrementalTree::build(entries)),
-                MerkleRootDelta::FullBuild,
-            ),
-        };
+        let (tree, delta) =
+            match base.and_then(|base| base.diff_updates(entries).map(|u| (base, u))) {
+                Some((base, updates)) => {
+                    // Copy-on-write: the proof cache may share
+                    // this Arc under its old root; make_mut
+                    // clones only then, so the cached tree keeps
+                    // serving its own root.
+                    let mut arc = base;
+                    let stats = Arc::make_mut(&mut arc).apply_updates(updates);
+                    (arc, MerkleRootDelta::Incremental(stats))
+                }
+                None => (
+                    Arc::new(super::merkle::IncrementalTree::build(entries)),
+                    MerkleRootDelta::FullBuild,
+                ),
+            };
         let root = format!("0x{}", tree.root_hex());
         // Batch 80: inside an ambient transaction this tree
         // may describe uncommitted (speculative / partial /
@@ -6698,17 +6864,13 @@ impl WorldState {
         // untouched and consistent under commit, rollback
         // and ambiguous commit error alike.
         if !self.ambient_tx_active() {
-            let mut cache = self
-                .merkle_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.merkle_cache.lock().unwrap_or_else(|e| e.into_inner());
             match delta {
                 MerkleRootDelta::FullBuild => cache.full_builds += 1,
                 MerkleRootDelta::Incremental(stats) => {
                     cache.incremental_updates += 1;
                     cache.leaves_changed += stats.leaves_changed as u64;
-                    cache.nodes_recomputed +=
-                        stats.nodes_recomputed as u64;
+                    cache.nodes_recomputed += stats.nodes_recomputed as u64;
                 }
             }
             // Only a values-retaining tree can be the next
@@ -6722,9 +6884,7 @@ impl WorldState {
     /// Batch 60: the `validators` leaf JSON from Postgres,
     /// shared verbatim by the full scan and the dirty
     /// re-derivation so both build identical leaf bytes.
-    async fn pg_validators_hash_json(
-        &self,
-    ) -> Result<serde_json::Value, String> {
+    async fn pg_validators_hash_json(&self) -> Result<serde_json::Value, String> {
         let mut stakes = self.list_validator_stakes().await?;
         stakes.sort_by(|a, b| a.validator.as_bytes().cmp(b.validator.as_bytes()));
         let mut unbonding = self.list_unbonding().await?;
@@ -6757,18 +6917,16 @@ impl WorldState {
     async fn pg_merkle_dirty_snapshot(
         &self,
     ) -> Result<(Option<String>, Vec<(String, i64)>), String> {
-        let owner: Option<(String,)> = sqlx::query_as(
-            "SELECT owner FROM merkle_dirty_meta WHERE id = 1",
-        )
-        .fetch_optional_on(self)
-        .await
-        .map_err(|e| format!("merkle dirty owner: {}", e))?;
-        let dirty: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT dirty_key, revision FROM merkle_dirty",
-        )
-        .fetch_all_on(self)
-        .await
-        .map_err(|e| format!("merkle dirty read: {}", e))?;
+        let owner: Option<(String,)> =
+            sqlx::query_as("SELECT owner FROM merkle_dirty_meta WHERE id = 1")
+                .fetch_optional_on(self)
+                .await
+                .map_err(|e| format!("merkle dirty owner: {}", e))?;
+        let dirty: Vec<(String, i64)> =
+            sqlx::query_as("SELECT dirty_key, revision FROM merkle_dirty")
+                .fetch_all_on(self)
+                .await
+                .map_err(|e| format!("merkle dirty read: {}", e))?;
         Ok((owner.map(|o| o.0), dirty))
     }
 
@@ -6778,17 +6936,12 @@ impl WorldState {
     /// and is re-derived by the next root — the mechanism
     /// that makes dirty consumption race-safe without
     /// locking writers out.
-    async fn pg_merkle_dirty_consume(
-        &self,
-        captured: &[(String, i64)],
-    ) -> Result<(), String> {
+    async fn pg_merkle_dirty_consume(&self, captured: &[(String, i64)]) -> Result<(), String> {
         if captured.is_empty() {
             return Ok(());
         }
-        let keys: Vec<String> =
-            captured.iter().map(|(k, _)| k.clone()).collect();
-        let revisions: Vec<i64> =
-            captured.iter().map(|(_, r)| *r).collect();
+        let keys: Vec<String> = captured.iter().map(|(k, _)| k.clone()).collect();
+        let revisions: Vec<i64> = captured.iter().map(|(_, r)| *r).collect();
         sqlx::query(
             "DELETE FROM merkle_dirty WHERE (dirty_key, revision) IN \
              (SELECT * FROM unnest($1::text[], $2::bigint[]))",
@@ -6812,10 +6965,8 @@ impl WorldState {
         &self,
         keys: &[PgDirtyKey],
     ) -> Result<Vec<(String, Option<Vec<u8>>)>, String> {
-        let mut updates: std::collections::BTreeMap<
-            String,
-            Option<Vec<u8>>,
-        > = std::collections::BTreeMap::new();
+        let mut updates: std::collections::BTreeMap<String, Option<Vec<u8>>> =
+            std::collections::BTreeMap::new();
         let mut accounts: Vec<String> = Vec::new();
         let mut modules: Vec<String> = Vec::new();
         let mut proposals: Vec<i64> = Vec::new();
@@ -6825,73 +6976,58 @@ impl WorldState {
             match key {
                 PgDirtyKey::Account(addr) => accounts.push(addr.clone()),
                 PgDirtyKey::Module(module) => {
-                    if !LOCAL_ONLY_MODULE_STATE_KEYS
-                        .contains(&module.as_str())
-                    {
+                    if !LOCAL_ONLY_MODULE_STATE_KEYS.contains(&module.as_str()) {
                         modules.push(module.clone());
                     }
                 }
                 PgDirtyKey::Proposal(id) => proposals.push(*id),
-                PgDirtyKey::Vote(id, voter) => {
-                    votes.push((*id, voter.clone()))
-                }
+                PgDirtyKey::Vote(id, voter) => votes.push((*id, voter.clone())),
                 PgDirtyKey::Validators => validators = true,
                 // Caller routes the sentinel to a full scan;
                 // reaching here would be a logic bug, and a
                 // wrong incremental root is worse than an
                 // error.
                 PgDirtyKey::FullRebuild => {
-                    return Err(
-                        "merkle dirty: full-rebuild sentinel in \
+                    return Err("merkle dirty: full-rebuild sentinel in \
                          incremental path"
-                            .to_string(),
-                    )
+                        .to_string())
                 }
             }
         }
         if !accounts.is_empty() {
-            let rows: Vec<(String, String, String, i64)> =
-                sqlx::query_as(
-                    "SELECT address, balance::text, nonce::text, sequence \
+            let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+                "SELECT address, balance::text, nonce::text, sequence \
                      FROM accounts WHERE address = ANY($1)",
-                )
-                .bind(&accounts)
-                .fetch_all_on(self)
-                .await
-                .map_err(|e| format!("merkle dirty accounts: {}", e))?;
-            let found: std::collections::HashMap<
-                &str,
-                &(String, String, String, i64),
-            > = rows.iter().map(|r| (r.0.as_str(), r)).collect();
+            )
+            .bind(&accounts)
+            .fetch_all_on(self)
+            .await
+            .map_err(|e| format!("merkle dirty accounts: {}", e))?;
+            let found: std::collections::HashMap<&str, &(String, String, String, i64)> =
+                rows.iter().map(|r| (r.0.as_str(), r)).collect();
             for addr in &accounts {
                 match found.get(addr.as_str()) {
                     Some((_, balance, nonce, sequence)) => {
-                        let (k, v) = merkle_account_entry(
-                            addr, balance, nonce, *sequence,
-                        );
+                        let (k, v) = merkle_account_entry(addr, balance, nonce, *sequence);
                         updates.insert(k, Some(v));
                     }
                     None => {
-                        updates
-                            .insert(format!("account/{}", addr), None);
+                        updates.insert(format!("account/{}", addr), None);
                     }
                 }
             }
         }
         if !modules.is_empty() {
-            let rows: Vec<(String, serde_json::Value)> =
-                sqlx::query_as(
-                    "SELECT module, state FROM module_state \
+            let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+                "SELECT module, state FROM module_state \
                      WHERE module = ANY($1)",
-                )
-                .bind(&modules)
-                .fetch_all_on(self)
-                .await
-                .map_err(|e| format!("merkle dirty modules: {}", e))?;
-            let found: std::collections::HashMap<
-                &str,
-                &serde_json::Value,
-            > = rows.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            )
+            .bind(&modules)
+            .fetch_all_on(self)
+            .await
+            .map_err(|e| format!("merkle dirty modules: {}", e))?;
+            let found: std::collections::HashMap<&str, &serde_json::Value> =
+                rows.iter().map(|(k, v)| (k.as_str(), v)).collect();
             for module in &modules {
                 match found.get(module.as_str()) {
                     Some(value) => {
@@ -6899,8 +7035,7 @@ impl WorldState {
                         updates.insert(k, Some(v));
                     }
                     None => {
-                        updates
-                            .insert(format!("module/{}", module), None);
+                        updates.insert(format!("module/{}", module), None);
                     }
                 }
             }
@@ -6956,10 +7091,7 @@ impl WorldState {
                         updates.insert(k, Some(v));
                     }
                     None => {
-                        updates.insert(
-                            format!("governance/proposal/{}", id),
-                            None,
-                        );
+                        updates.insert(format!("governance/proposal/{}", id), None);
                     }
                 }
             }
@@ -6974,12 +7106,10 @@ impl WorldState {
             .fetch_all_on(self)
             .await
             .map_err(|e| format!("merkle dirty votes: {}", e))?;
-            let found: std::collections::HashMap<(i64, &str), bool> =
-                rows.iter()
-                    .map(|(id, voter, vote_for)| {
-                        ((*id, voter.as_str()), *vote_for)
-                    })
-                    .collect();
+            let found: std::collections::HashMap<(i64, &str), bool> = rows
+                .iter()
+                .map(|(id, voter, vote_for)| ((*id, voter.as_str()), *vote_for))
+                .collect();
             for (id, voter) in &votes {
                 // Leaf key via the shared constructor (it
                 // owns the voter escaping); value replaced
@@ -6987,14 +7117,9 @@ impl WorldState {
                 let (k, v) = merkle_vote_entry(
                     *id,
                     voter,
-                    found
-                        .get(&(*id, voter.as_str()))
-                        .copied()
-                        .unwrap_or(false),
+                    found.get(&(*id, voter.as_str())).copied().unwrap_or(false),
                 );
-                let value = found
-                    .contains_key(&(*id, voter.as_str()))
-                    .then_some(v);
+                let value = found.contains_key(&(*id, voter.as_str())).then_some(v);
                 updates.insert(k, value);
             }
         }
@@ -7030,8 +7155,7 @@ impl WorldState {
     /// scan, never a wrong root.
     async fn pg_merkle_tree_current(
         &self,
-    ) -> Result<(String, Arc<super::merkle::IncrementalTree>), String>
-    {
+    ) -> Result<(String, Arc<super::merkle::IncrementalTree>), String> {
         let _guard = self.pg_merkle_lock.lock().await;
         // Batch 80: a root computed inside an ambient
         // transaction (speculative execution, block apply,
@@ -7086,8 +7210,7 @@ impl WorldState {
                 // correct root via full scan, trust stays
                 // off, nothing consumed.
                 let entries = self.state_merkle_entries().await?;
-                let (root, tree) =
-                    self.pg_merkle_tree_from_entries(&entries);
+                let (root, tree) = self.pg_merkle_tree_from_entries(&entries);
                 if !in_ambient {
                     self.merkle_cache
                         .lock()
@@ -7097,8 +7220,7 @@ impl WorldState {
                 return Ok((root, tree));
             }
         };
-        let owner_ok = owner.is_some()
-            && owner.as_deref() == self.pg_merkle_owner.as_deref();
+        let owner_ok = owner.is_some() && owner.as_deref() == self.pg_merkle_owner.as_deref();
         let parsed: Option<Vec<PgDirtyKey>> = dirty
             .iter()
             .map(|(key, revision)| {
@@ -7111,22 +7233,18 @@ impl WorldState {
             })
             .collect();
         let (base, trusted) = {
-            let cache = self
-                .merkle_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let cache = self.merkle_cache.lock().unwrap_or_else(|e| e.into_inner());
             (cache.pg_tree.clone(), cache.pg_tracking_trusted)
         };
         let incremental_ok = owner_ok
             && trusted
             && base.is_some()
-            && parsed.as_ref().is_some_and(|keys| {
-                !keys.contains(&PgDirtyKey::FullRebuild)
-            });
+            && parsed
+                .as_ref()
+                .is_some_and(|keys| !keys.contains(&PgDirtyKey::FullRebuild));
         if incremental_ok {
             let base = base.unwrap();
-            let mut updates =
-                self.pg_merkle_dirty_updates(&parsed.unwrap()).await?;
+            let mut updates = self.pg_merkle_dirty_updates(&parsed.unwrap()).await?;
             // Scheme leaf is env-bound; checked every root
             // exactly like the memory/KV path.
             let (scheme_key, scheme_value) = merkle_scheme_entry();
@@ -7152,16 +7270,11 @@ impl WorldState {
                 // re-derive from; hence the in-transaction
                 // path above mutates neither side.)
                 self.pg_merkle_dirty_consume(&dirty).await?;
-                let mut cache = self
-                    .merkle_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut cache = self.merkle_cache.lock().unwrap_or_else(|e| e.into_inner());
                 cache.incremental_updates += 1;
                 cache.leaves_changed += stats.leaves_changed as u64;
-                cache.nodes_recomputed +=
-                    stats.nodes_recomputed as u64;
-                cache.pg_tree =
-                    arc.has_values().then(|| arc.clone());
+                cache.nodes_recomputed += stats.nodes_recomputed as u64;
+                cache.pg_tree = arc.has_values().then(|| arc.clone());
             }
             return Ok((root, arc));
         }
@@ -7183,9 +7296,7 @@ impl WorldState {
                 .bind(owner)
                 .exec_on(self)
                 .await
-                .map_err(|e| {
-                    format!("merkle dirty owner claim: {}", e)
-                })?;
+                .map_err(|e| format!("merkle dirty owner claim: {}", e))?;
             }
         }
         // `dirty` was captured before this scan; consume
@@ -7215,9 +7326,7 @@ impl WorldState {
     /// the caller), so no inversion with admission mirrors
     /// (ambient -> op-snapshots -> live; this takes live
     /// only).
-    fn merkle_tree_current(
-        &self,
-    ) -> Option<(String, Arc<super::merkle::IncrementalTree>)> {
+    fn merkle_tree_current(&self) -> Option<(String, Arc<super::merkle::IncrementalTree>)> {
         let db_arc = self.mem()?;
         let (root, tree, delta) = {
             let mut db = db_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -7228,19 +7337,15 @@ impl WorldState {
                 // fail-closed rebuild if the tracking
                 // invariant was ever violated.
                 let entries = merkle_entries_from_db(&db);
-                let tree = Arc::new(super::merkle::IncrementalTree::build(
-                    &entries,
-                ));
+                let tree = Arc::new(super::merkle::IncrementalTree::build(&entries));
                 let root = format!("0x{}", tree.root_hex());
                 db.merkle_tree = Some(tree.clone());
                 db.clear_merkle_dirty();
                 (root, tree, MerkleRootDelta::FullBuild)
             } else {
                 let tree_arc = db.merkle_tree.clone().unwrap();
-                let mut updates: std::collections::BTreeMap<
-                    String,
-                    Option<Vec<u8>>,
-                > = std::collections::BTreeMap::new();
+                let mut updates: std::collections::BTreeMap<String, Option<Vec<u8>>> =
+                    std::collections::BTreeMap::new();
                 // Accounts: dirty key present = upsert,
                 // absent = tombstone delete.
                 for addr in db.accounts.merkle_dirty_keys() {
@@ -7278,19 +7383,11 @@ impl WorldState {
                     || db.unbonding.merkle_dirty_from().is_some()
                     || !db.slashed_evidence.merkle_dirty_keys().is_empty()
                 {
-                    let (k, v) = merkle_validators_entry(
-                        &validators_hash_json(
-                            &db.validator_stakes
-                                .values()
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                            db.unbonding.iter().collect(),
-                            &db.slashed_evidence
-                                .iter()
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                        ),
-                    );
+                    let (k, v) = merkle_validators_entry(&validators_hash_json(
+                        &db.validator_stakes.values().cloned().collect::<Vec<_>>(),
+                        db.unbonding.iter().collect(),
+                        &db.slashed_evidence.iter().cloned().collect::<Vec<_>>(),
+                    ));
                     updates.insert(k, Some(v));
                 }
                 // Governance proposals: append-only dirty
@@ -7302,21 +7399,16 @@ impl WorldState {
                 // skipped by value comparison in
                 // apply_updates.
                 if db.governance_proposals.merkle_shrunk()
-                    || db.governance_proposals.merkle_dirty_from()
-                        == Some(0)
+                    || db.governance_proposals.merkle_dirty_from() == Some(0)
                 {
                     let current: Vec<(String, Vec<u8>)> = db
                         .governance_proposals
                         .iter()
-                        .map(|p| {
-                            merkle_proposal_entry(&merkle_proposal_json(p))
-                        })
+                        .map(|p| merkle_proposal_entry(&merkle_proposal_json(p)))
                         .collect();
                     let current_keys: HashSet<&str> =
                         current.iter().map(|(k, _)| k.as_str()).collect();
-                    for key in
-                        tree_arc.keys_with_prefix("governance/proposal/")
-                    {
+                    for key in tree_arc.keys_with_prefix("governance/proposal/") {
                         if !current_keys.contains(key.as_str()) {
                             updates.insert(key, None);
                         }
@@ -7324,16 +7416,13 @@ impl WorldState {
                     for (k, v) in current {
                         updates.insert(k, Some(v));
                     }
-                } else if let Some(from) =
-                    db.governance_proposals.merkle_dirty_from()
-                {
+                } else if let Some(from) = db.governance_proposals.merkle_dirty_from() {
                     for p in db
                         .governance_proposals
                         .iter()
                         .skip(from.min(db.governance_proposals.len()))
                     {
-                        let (k, v) =
-                            merkle_proposal_entry(&merkle_proposal_json(p));
+                        let (k, v) = merkle_proposal_entry(&merkle_proposal_json(p));
                         updates.insert(k, Some(v));
                     }
                 }
@@ -7344,18 +7433,11 @@ impl WorldState {
                     let current: Vec<(String, Vec<u8>)> = db
                         .governance_votes
                         .iter()
-                        .map(|v| {
-                            merkle_vote_entry(
-                                v.proposal_id,
-                                &v.voter,
-                                v.vote_for,
-                            )
-                        })
+                        .map(|v| merkle_vote_entry(v.proposal_id, &v.voter, v.vote_for))
                         .collect();
                     let current_keys: HashSet<&str> =
                         current.iter().map(|(k, _)| k.as_str()).collect();
-                    for key in tree_arc.keys_with_prefix("governance/vote/")
-                    {
+                    for key in tree_arc.keys_with_prefix("governance/vote/") {
                         if !current_keys.contains(key.as_str()) {
                             updates.insert(key, None);
                         }
@@ -7363,19 +7445,13 @@ impl WorldState {
                     for (k, v) in current {
                         updates.insert(k, Some(v));
                     }
-                } else if let Some(from) =
-                    db.governance_votes.merkle_dirty_from()
-                {
+                } else if let Some(from) = db.governance_votes.merkle_dirty_from() {
                     for v in db
                         .governance_votes
                         .iter()
                         .skip(from.min(db.governance_votes.len()))
                     {
-                        let (k, val) = merkle_vote_entry(
-                            v.proposal_id,
-                            &v.voter,
-                            v.vote_for,
-                        );
+                        let (k, val) = merkle_vote_entry(v.proposal_id, &v.voter, v.vote_for);
                         updates.insert(k, Some(val));
                     }
                 }
@@ -7384,8 +7460,7 @@ impl WorldState {
                 // (apply_updates hash-compares when values
                 // were dropped for size).
                 let (scheme_key, scheme_value) = merkle_scheme_entry();
-                if tree_arc.value(&scheme_key) != Some(scheme_value.as_slice())
-                {
+                if tree_arc.value(&scheme_key) != Some(scheme_value.as_slice()) {
                     updates.insert(scheme_key, Some(scheme_value));
                 }
 
@@ -7395,9 +7470,7 @@ impl WorldState {
                     (
                         root,
                         tree_arc,
-                        MerkleRootDelta::Incremental(
-                            super::merkle::IncrementalStats::default(),
-                        ),
+                        MerkleRootDelta::Incremental(super::merkle::IncrementalStats::default()),
                     )
                 } else {
                     // Copy-on-write: if an ambient/op snapshot
@@ -7406,8 +7479,7 @@ impl WorldState {
                     // so the shared copy keeps serving its
                     // own root / rollback state.
                     let arc = db.merkle_tree.as_mut().unwrap();
-                    let stats = Arc::make_mut(arc)
-                        .apply_updates(updates.into_iter().collect());
+                    let stats = Arc::make_mut(arc).apply_updates(updates.into_iter().collect());
                     let tree = arc.clone();
                     let root = format!("0x{}", tree.root_hex());
                     db.clear_merkle_dirty();
@@ -7417,17 +7489,13 @@ impl WorldState {
         };
         // Stats + proof cache after releasing the db lock.
         {
-            let mut cache = self
-                .merkle_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.merkle_cache.lock().unwrap_or_else(|e| e.into_inner());
             match delta {
                 MerkleRootDelta::FullBuild => cache.full_builds += 1,
                 MerkleRootDelta::Incremental(stats) => {
                     cache.incremental_updates += 1;
                     cache.leaves_changed += stats.leaves_changed as u64;
-                    cache.nodes_recomputed +=
-                        stats.nodes_recomputed as u64;
+                    cache.nodes_recomputed += stats.nodes_recomputed as u64;
                 }
             }
         }
@@ -7446,10 +7514,7 @@ impl WorldState {
     /// leaves/nodes proportional to the block's dirty set,
     /// not to state size.
     pub fn merkle_root_stats(&self) -> (u64, u64, u64, u64) {
-        let cache = self
-            .merkle_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let cache = self.merkle_cache.lock().unwrap_or_else(|e| e.into_inner());
         (
             cache.full_builds,
             cache.incremental_updates,
@@ -7462,11 +7527,7 @@ impl WorldState {
     /// per-root cache, enforcing entry/byte caps. Trees
     /// whose values were dropped for size are not cached;
     /// proofs for them rebuild (batch-37 oversized rule).
-    fn cache_proof_tree(
-        &self,
-        root: &str,
-        tree: Arc<super::merkle::IncrementalTree>,
-    ) {
+    fn cache_proof_tree(&self, root: &str, tree: Arc<super::merkle::IncrementalTree>) {
         if !tree.has_values() {
             return;
         }
@@ -7474,10 +7535,7 @@ impl WorldState {
         if bytes > MERKLE_CACHE_MAX_ENTRY_BYTES {
             return;
         }
-        let mut cache = self
-            .merkle_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.merkle_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.entries.retain(|e| e.root != root);
         cache.entries.insert(
             0,
@@ -7488,8 +7546,7 @@ impl WorldState {
             },
         );
         while cache.entries.len() > MERKLE_CACHE_MAX_ENTRIES
-            || cache.entries.iter().map(|e| e.bytes).sum::<usize>()
-                > MERKLE_CACHE_MAX_TOTAL_BYTES
+            || cache.entries.iter().map(|e| e.bytes).sum::<usize>() > MERKLE_CACHE_MAX_TOTAL_BYTES
         {
             if cache.entries.pop().is_none() {
                 break;
@@ -7499,14 +7556,8 @@ impl WorldState {
 
     /// Batch 37: cached tree for exactly this root, if
     /// present (refreshes LRU order, counts the hit/miss).
-    fn cached_proof_tree(
-        &self,
-        root: &str,
-    ) -> Option<Arc<super::merkle::IncrementalTree>> {
-        let mut cache = self
-            .merkle_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    fn cached_proof_tree(&self, root: &str) -> Option<Arc<super::merkle::IncrementalTree>> {
+        let mut cache = self.merkle_cache.lock().unwrap_or_else(|e| e.into_inner());
         match cache.entries.iter().position(|e| e.root == root) {
             Some(pos) => {
                 cache.hits += 1;
@@ -7525,10 +7576,7 @@ impl WorldState {
     /// (cached_roots, hits, misses) of the batch-37 proof
     /// cache; honest counters for tests/status, no estimates.
     pub fn merkle_proof_cache_stats(&self) -> (usize, u64, u64) {
-        let cache = self
-            .merkle_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let cache = self.merkle_cache.lock().unwrap_or_else(|e| e.into_inner());
         (cache.entries.len(), cache.hits, cache.misses)
     }
 
@@ -7553,16 +7601,14 @@ impl WorldState {
         key: &str,
     ) -> Result<Option<(Vec<u8>, super::merkle::InclusionProof)>, ProofForRootError> {
         if let Some(tree) = self.cached_proof_tree(root) {
-            return Self::proof_from_tree(&tree, key)
-                .map_err(ProofForRootError::Internal);
+            return Self::proof_from_tree(&tree, key).map_err(ProofForRootError::Internal);
         }
         if let Some((current, tree)) = self.merkle_tree_current() {
             if current != root {
                 return Err(ProofForRootError::Diverged { current });
             }
             if tree.has_values() {
-                return Self::proof_from_tree(&tree, key)
-                    .map_err(ProofForRootError::Internal);
+                return Self::proof_from_tree(&tree, key).map_err(ProofForRootError::Internal);
             }
             // Oversized state (values dropped): fall through
             // to the full-entry rebuild below.
@@ -7578,8 +7624,7 @@ impl WorldState {
                 return Err(ProofForRootError::Diverged { current });
             }
             if tree.has_values() {
-                let out = Self::proof_from_tree(&tree, key)
-                    .map_err(ProofForRootError::Internal)?;
+                let out = Self::proof_from_tree(&tree, key).map_err(ProofForRootError::Internal)?;
                 self.cache_proof_tree(root, tree);
                 return Ok(out);
             }
@@ -7593,8 +7638,8 @@ impl WorldState {
         if current != root {
             return Err(ProofForRootError::Diverged { current });
         }
-        let out = Self::proof_from_entries(&entries, &tree, key)
-            .map_err(ProofForRootError::Internal)?;
+        let out =
+            Self::proof_from_entries(&entries, &tree, key).map_err(ProofForRootError::Internal)?;
         self.cache_proof_tree(root, tree);
         Ok(out)
     }
@@ -7715,7 +7760,6 @@ impl WorldState {
         let accounts: Vec<(String, String, String, i64)>;
         let validators: serde_json::Value;
         {
-
             let mut snaps: Vec<(String, serde_json::Value)> = sqlx::query_as(
                 "SELECT module, state FROM module_state ORDER BY module COLLATE \"C\" ASC",
             )
@@ -7876,10 +7920,7 @@ impl WorldState {
         .map_err(|e| format!("load_block_payloads({}): {}", from_height, e))?;
         rows.into_iter()
             .map(|(height, payload)| {
-                Ok((
-                    pg_u64_nonneg("block_data.height", height)? as u128,
-                    payload,
-                ))
+                Ok((pg_u64_nonneg("block_data.height", height)? as u128, payload))
             })
             .collect()
     }
@@ -7967,7 +8008,10 @@ impl WorldState {
             Ok(Some(_)) => return,
             Ok(None) => {}
             Err(e) => {
-                eprintln!("⛔ ensure_genesis_block: tip unreadable, refusing genesis insert: {}", e);
+                eprintln!(
+                    "⛔ ensure_genesis_block: tip unreadable, refusing genesis insert: {}",
+                    e
+                );
                 return;
             }
         }
@@ -7992,27 +8036,23 @@ impl WorldState {
         // Batch 40: unreadable/negative tip is reported,
         // not silently treated as genesis height 0 (which
         // would flag every receipt/payload as partial).
-        let tip: i64 = match sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(MAX(height), 0) FROM blocks",
-        )
-        .fetch_one(pool)
-        .await
-        {
-            Ok(t) if t >= 0 => t,
-            Ok(t) => {
-                eprintln!("⛔ Startup check: corrupt negative tip height {}", t);
-                return;
-            }
-            Err(e) => {
-                eprintln!("⛔ Startup check: tip query failed: {}", e);
-                return;
-            }
-        };
+        let tip: i64 =
+            match sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(height), 0) FROM blocks")
+                .fetch_one(pool)
+                .await
+            {
+                Ok(t) if t >= 0 => t,
+                Ok(t) => {
+                    eprintln!("⛔ Startup check: corrupt negative tip height {}", t);
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("⛔ Startup check: tip query failed: {}", e);
+                    return;
+                }
+            };
         for (table, col) in [("module_receipts", "height"), ("block_data", "height")] {
-            let sql = format!(
-                "SELECT COUNT(*) FROM {} WHERE {} > $1",
-                table, col
-            );
+            let sql = format!("SELECT COUNT(*) FROM {} WHERE {} > $1", table, col);
             if let Ok(n) = sqlx::query_scalar::<_, i64>(&sql)
                 .bind(tip)
                 .fetch_one(pool)
@@ -8075,7 +8115,7 @@ impl WorldState {
             INSERT INTO accounts (address, balance, nonce, sequence)
             VALUES ($1, $2, 0, 0)
             ON CONFLICT (address) DO NOTHING
-            "#
+            "#,
         )
         .bind(address)
         .bind(b)
@@ -8103,7 +8143,7 @@ impl WorldState {
             INSERT INTO accounts (address, balance, nonce, sequence)
             VALUES ($1, $2, 0, 0)
             ON CONFLICT (address) DO UPDATE SET balance = EXCLUDED.balance
-            "#
+            "#,
         )
         .bind(address)
         .bind(BigDecimal::from(balance))
@@ -8127,7 +8167,7 @@ impl WorldState {
             INSERT INTO accounts (address, balance, nonce, sequence)
             VALUES ($1, 0, 0, $2)
             ON CONFLICT (address) DO UPDATE SET sequence = EXCLUDED.sequence
-            "#
+            "#,
         )
         .bind(address)
         .bind(sequence as i64)
@@ -8192,10 +8232,7 @@ impl WorldState {
         Ok(result)
     }
 
-    pub async fn get_balance_and_sequence(
-        &self,
-        address: &str,
-    ) -> Option<(Option<u128>, u64)> {
+    pub async fn get_balance_and_sequence(&self, address: &str) -> Option<(Option<u128>, u64)> {
         read_fail_closed(
             "get_balance_and_sequence",
             self.try_get_balance_and_sequence(address).await,
@@ -8203,16 +8240,13 @@ impl WorldState {
         .map(|(b, seq)| (Some(b), seq))
     }
 
-    pub async fn try_get_block_by_hash(
-        &self,
-        hash: &str,
-    ) -> Result<Option<BlockInfo>, String> {
+    pub async fn try_get_block_by_hash(&self, hash: &str) -> Result<Option<BlockInfo>, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
             return Ok(db.blocks.iter().find(|b| b.hash == hash).cloned());
         }
         let row = sqlx::query_as::<_, BlockRow>(
-            r#"SELECT height, hash, prev_hash, ts, tx_count FROM blocks WHERE hash = $1"#
+            r#"SELECT height, hash, prev_hash, ts, tx_count FROM blocks WHERE hash = $1"#,
         )
         .bind(hash)
         .fetch_optional_on(self)
@@ -8252,7 +8286,7 @@ impl WorldState {
             VALUES ($1, $2, 0, 0)
             ON CONFLICT (address) DO UPDATE
             SET balance = accounts.balance + EXCLUDED.balance
-            "#
+            "#,
         )
         .bind(address)
         .bind(&amount_dec)
@@ -8269,13 +8303,11 @@ impl WorldState {
             let db = db.lock().unwrap();
             return Ok(db.accounts.get(address).map(|a| a.nonce));
         }
-        let row = sqlx::query_as::<_, NonceRow>(
-            r#"SELECT nonce FROM accounts WHERE address = $1"#
-        )
-        .bind(address)
-        .fetch_optional_on(self)
-        .await
-        .map_err(|e| format!("try_get_nonce: {}", e))?;
+        let row = sqlx::query_as::<_, NonceRow>(r#"SELECT nonce FROM accounts WHERE address = $1"#)
+            .bind(address)
+            .fetch_optional_on(self)
+            .await
+            .map_err(|e| format!("try_get_nonce: {}", e))?;
         row.map(|r| pg_u128_dec("accounts.nonce", &r.nonce))
             .transpose()
     }
@@ -8295,7 +8327,12 @@ impl WorldState {
         read_fail_closed("get_sequence", self.try_get_sequence(address).await)
     }
 
-    pub async fn transfer_balance(&self, from: &str, to: &str, amount: u128) -> Result<String, String> {
+    pub async fn transfer_balance(
+        &self,
+        from: &str,
+        to: &str,
+        amount: u128,
+    ) -> Result<String, String> {
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             let from_balance = db.accounts.get(from).map(|a| a.balance).unwrap_or(0);
@@ -8313,9 +8350,12 @@ impl WorldState {
             to_acc.balance += amount;
             drop(db);
             self.invalidate_cache_if_not_ambient();
-            return Ok(format!("0x{}", hex::encode(Sha256::digest(
-                format!("{}:{}:{}", from, to, amount).as_bytes(),
-            ))));
+            return Ok(format!(
+                "0x{}",
+                hex::encode(Sha256::digest(
+                    format!("{}:{}:{}", from, to, amount).as_bytes(),
+                ))
+            ));
         }
         let from = from.to_string();
         let to = to.to_string();
@@ -8323,8 +8363,8 @@ impl WorldState {
             .await?;
         self.invalidate_cache_if_not_ambient();
 
-        use std::time::{SystemTime, UNIX_EPOCH};
         use rand::Rng;
+        use std::time::{SystemTime, UNIX_EPOCH};
 
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -8376,7 +8416,9 @@ impl WorldState {
         let to = to.to_string();
         let result = self
             .with_db_unit(move |conn| {
-                Box::pin(apply_transaction_with_fee_pg(conn, from, to, nonce, value, fee))
+                Box::pin(apply_transaction_with_fee_pg(
+                    conn, from, to, nonce, value, fee,
+                ))
             })
             .await;
         if result.is_ok() {
@@ -8639,7 +8681,7 @@ impl WorldState {
             return Ok(db.blocks.iter().find(|b| b.height == height).cloned());
         }
         let row = sqlx::query_as::<_, BlockRow>(
-            r#"SELECT height, hash, prev_hash, ts, tx_count FROM blocks WHERE height = $1"#
+            r#"SELECT height, hash, prev_hash, ts, tx_count FROM blocks WHERE height = $1"#,
         )
         .bind(pg_height_i64("try_get_block", height)?)
         .fetch_optional_on(self)
@@ -8679,20 +8721,17 @@ impl WorldState {
             let height = db.blocks.iter().map(|b| b.height).max().unwrap_or(0);
             return Ok((height, db.transactions.len() as u128));
         }
-        let (height,): (i64,) = sqlx::query_as(
-            r#"SELECT COALESCE(MAX(height), 0) as height FROM blocks"#,
-        )
-        .fetch_optional_on(self)
-        .await
-        .map_err(|e| format!("try_get_chain_metrics height: {}", e))?
-        .ok_or_else(|| "try_get_chain_metrics: height aggregate missing".to_string())?;
-        let (tx_count,): (i64,) = sqlx::query_as(
-            r#"SELECT COUNT(*) as count FROM transactions"#,
-        )
-        .fetch_optional_on(self)
-        .await
-        .map_err(|e| format!("try_get_chain_metrics tx_count: {}", e))?
-        .ok_or_else(|| "try_get_chain_metrics: count aggregate missing".to_string())?;
+        let (height,): (i64,) =
+            sqlx::query_as(r#"SELECT COALESCE(MAX(height), 0) as height FROM blocks"#)
+                .fetch_optional_on(self)
+                .await
+                .map_err(|e| format!("try_get_chain_metrics height: {}", e))?
+                .ok_or_else(|| "try_get_chain_metrics: height aggregate missing".to_string())?;
+        let (tx_count,): (i64,) = sqlx::query_as(r#"SELECT COUNT(*) as count FROM transactions"#)
+            .fetch_optional_on(self)
+            .await
+            .map_err(|e| format!("try_get_chain_metrics tx_count: {}", e))?
+            .ok_or_else(|| "try_get_chain_metrics: count aggregate missing".to_string())?;
         Ok((
             pg_u64_nonneg("blocks.height(max)", height)? as u128,
             pg_u64_nonneg("transactions.count", tx_count)? as u128,
@@ -8734,7 +8773,7 @@ impl WorldState {
             ON CONFLICT (contract_id) DO UPDATE
               SET bytecode = EXCLUDED.bytecode,
                   commitment = EXCLUDED.commitment
-            "#
+            "#,
         )
         .bind(contract_id)
         .bind(bytecode)
@@ -8754,7 +8793,7 @@ impl WorldState {
             return Ok(out);
         }
         let rows = sqlx::query_as::<_, WasmContractRow>(
-            r#"SELECT contract_id, bytecode, commitment FROM wasm_contracts ORDER BY contract_id"#
+            r#"SELECT contract_id, bytecode, commitment FROM wasm_contracts ORDER BY contract_id"#,
         )
         .fetch_all_on(self)
         .await
@@ -8826,11 +8865,16 @@ impl WorldState {
             return Ok(());
         }
         // Get balances
-        let from_balance = self.get_balance(from).await
+        let from_balance = self
+            .get_balance(from)
+            .await
             .ok_or_else(|| format!("From account not found: {}", from))?;
 
         if from_balance < amount {
-            return Err(format!("Insufficient balance: {} < {}", from_balance, amount));
+            return Err(format!(
+                "Insufficient balance: {} < {}",
+                from_balance, amount
+            ));
         }
 
         // Deduct from sender
@@ -8850,7 +8894,7 @@ impl WorldState {
             VALUES ($1, $2, 0, 0)
             ON CONFLICT (address) DO UPDATE
             SET balance = accounts.balance + EXCLUDED.balance
-            "#
+            "#,
         )
         .bind(to)
         .bind(BigDecimal::from(amount))
@@ -8915,13 +8959,42 @@ struct PgSnapshot {
     auth_nonces: Vec<(String, i64)>,
     blocks: Vec<(i64, String, String, i64, i32)>,
     // hash,height,from,to,amount,fee,sequence,status,ts
-    transactions: Vec<(String, i64, String, String, String, String, i64, String, i64)>,
+    transactions: Vec<(
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        i64,
+    )>,
     block_data: Vec<(i64, serde_json::Value)>,
     pending: Vec<(String, serde_json::Value, String)>,
     // op_id,height,idx,success,http_status,response,signer,path
-    receipts: Vec<(String, i64, i64, bool, i32, serde_json::Value, String, String)>,
+    receipts: Vec<(
+        String,
+        i64,
+        i64,
+        bool,
+        i32,
+        serde_json::Value,
+        String,
+        String,
+    )>,
     // validator,stake,status,updated_height,suspended_at_height,jailed,jailed_at_height,signed_w,missed_w
-    stakes: Vec<(String, String, String, i64, Option<i64>, bool, Option<i64>, i64, i64)>,
+    stakes: Vec<(
+        String,
+        String,
+        String,
+        i64,
+        Option<i64>,
+        bool,
+        Option<i64>,
+        i64,
+        i64,
+    )>,
     unbonding: Vec<(i64, String, String, i64, bool)>,
     evidence: Vec<(String, String, i64)>,
     epochs: Vec<(i64, serde_json::Value, i64, serde_json::Value)>,
@@ -8970,10 +9043,7 @@ fn validators_hash_json(
 /// column: `{"v":1,"weights":{"<addr>":"<base units>"},"suspended":[...]}`.
 /// Keys sorted (serde_json Map preserves insertion order as built
 /// here from a BTreeMap) so the stored form is canonical.
-fn epoch_weights_json(
-    weights: &HashMap<String, u128>,
-    suspended: &[String],
-) -> serde_json::Value {
+fn epoch_weights_json(weights: &HashMap<String, u128>, suspended: &[String]) -> serde_json::Value {
     let sorted: std::collections::BTreeMap<&String, &u128> = weights.iter().collect();
     let weights_obj: serde_json::Map<String, serde_json::Value> = sorted
         .into_iter()
@@ -9003,14 +9073,9 @@ fn parse_epoch_weights_json(
         let mut out = HashMap::with_capacity(obj.len());
         for (addr, w) in obj {
             let weight = match w {
-                serde_json::Value::String(s) => {
-                    pg_u128_str("validator_epochs.weights", s)?
-                }
+                serde_json::Value::String(s) => pg_u128_str("validator_epochs.weights", s)?,
                 serde_json::Value::Number(n) => n.as_u64().map(|x| x as u128).ok_or_else(|| {
-                    format!(
-                        "corrupt validator_epochs.weights for {}: {}",
-                        addr, n
-                    )
+                    format!("corrupt validator_epochs.weights for {}: {}", addr, n)
                 })?,
                 other => {
                     return Err(format!(
@@ -9023,22 +9088,20 @@ fn parse_epoch_weights_json(
         }
         Ok(out)
     }
-    let obj = value.as_object().ok_or_else(|| {
-        format!("corrupt validator_epochs.weights: not an object: {}", value)
-    })?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| format!("corrupt validator_epochs.weights: not an object: {}", value))?;
     if obj.is_empty() {
         return Ok((HashMap::new(), Vec::new()));
     }
     match obj.get("weights") {
         Some(w) => {
-            let weights_obj = w.as_object().ok_or_else(|| {
-                format!("corrupt validator_epochs.weights: {}", w)
-            })?;
+            let weights_obj = w
+                .as_object()
+                .ok_or_else(|| format!("corrupt validator_epochs.weights: {}", w))?;
             let suspended = match obj.get("suspended") {
                 Some(sv) => serde_json::from_value::<Vec<String>>(sv.clone())
-                    .map_err(|e| {
-                        format!("corrupt validator_epochs.suspended: {}", e)
-                    })?,
+                    .map_err(|e| format!("corrupt validator_epochs.suspended: {}", e))?,
                 None => Vec::new(),
             };
             Ok((parse_map(weights_obj)?, suspended))
@@ -9052,9 +9115,7 @@ impl WorldState {
     /// All persisted module snapshots, sorted by module name. This is
     /// what the RPC restore hook needs to rebuild in-memory module
     /// services after a rollback.
-    pub async fn load_all_module_states(
-        &self,
-    ) -> Result<Vec<(String, serde_json::Value)>, String> {
+    pub async fn load_all_module_states(&self) -> Result<Vec<(String, serde_json::Value)>, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
             let mut out: Vec<(String, serde_json::Value)> = db
@@ -9213,11 +9274,11 @@ impl WorldState {
                     .bind(sequence));
                 }
                 for (module, state) in &s.module_state {
-                    exec!(sqlx::query(
-                        "INSERT INTO module_state (module, state) VALUES ($1, $2)"
-                    )
-                    .bind(module)
-                    .bind(state));
+                    exec!(
+                        sqlx::query("INSERT INTO module_state (module, state) VALUES ($1, $2)")
+                            .bind(module)
+                            .bind(state)
+                    );
                 }
                 for p in &s.proposals {
                     exec!(sqlx::query(
@@ -9252,11 +9313,11 @@ impl WorldState {
                     .bind(&v.4));
                 }
                 for (address, nonce) in &s.auth_nonces {
-                    exec!(sqlx::query(
-                        "INSERT INTO auth_nonces (address, nonce) VALUES ($1, $2)"
-                    )
-                    .bind(address)
-                    .bind(nonce));
+                    exec!(
+                        sqlx::query("INSERT INTO auth_nonces (address, nonce) VALUES ($1, $2)")
+                            .bind(address)
+                            .bind(nonce)
+                    );
                 }
                 for b in &s.blocks {
                     exec!(sqlx::query(
@@ -9299,11 +9360,11 @@ impl WorldState {
                     .bind(&tss));
                 }
                 for (height, payload) in &s.block_data {
-                    exec!(sqlx::query(
-                        "INSERT INTO block_data (height, payload) VALUES ($1, $2)"
-                    )
-                    .bind(height)
-                    .bind(payload));
+                    exec!(
+                        sqlx::query("INSERT INTO block_data (height, payload) VALUES ($1, $2)")
+                            .bind(height)
+                            .bind(payload)
+                    );
                 }
                 for (op_id, payload, status) in &s.pending {
                     exec!(sqlx::query(
@@ -9561,7 +9622,9 @@ fn snapshot_production_mode(get: &impl Fn(&str) -> Option<String>) -> bool {
             v.eq_ignore_ascii_case("mainnet") || v.eq_ignore_ascii_case("testnet")
         })
         .unwrap_or(false)
-        || get("VALIDATORS").map(|v| !v.trim().is_empty()).unwrap_or(false)
+        || get("VALIDATORS")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
         || get("NUSA_PRODUCTION")
             .map(|v| {
                 let v = v.trim();
@@ -9574,9 +9637,7 @@ fn snapshot_production_mode(get: &impl Fn(&str) -> Option<String>) -> bool {
 /// chars) is decoded; anything else is taken as raw bytes. Keys
 /// under 16 bytes are rejected outright — a configured-but-weak
 /// key must never silently downgrade to unsigned.
-fn snapshot_mac_key_from(
-    get: &impl Fn(&str) -> Option<String>,
-) -> Result<Option<Vec<u8>>, String> {
+fn snapshot_mac_key_from(get: &impl Fn(&str) -> Option<String>) -> Result<Option<Vec<u8>>, String> {
     let raw = match get(SNAPSHOT_MAC_KEY_ENV) {
         Some(v) if !v.trim().is_empty() => v.trim().to_string(),
         _ => return Ok(None),
@@ -9632,9 +9693,7 @@ impl ExportedStateSnapshot {
     /// a missing MAC is an error, never a pass.
     pub fn verify_snapshot_mac_with_key(&self, key: &[u8]) -> Result<(), String> {
         if self.snapshot_mac.trim().is_empty() {
-            return Err(
-                "snapshot missing snapshot_mac (unsigned snapshot rejected)".to_string(),
-            );
+            return Err("snapshot missing snapshot_mac (unsigned snapshot rejected)".to_string());
         }
         let expected = hmac_sha256(key, &self.canonical_mac_payload()?);
         let provided = hex::decode(self.snapshot_mac.trim())
@@ -9920,19 +9979,13 @@ impl WorldState {
                     validator: s.0,
                     stake: pg_u128_str("validator_stakes.stake", &s.1)?.to_string(),
                     status: s.2,
-                    updated_height: pg_u64_nonneg(
-                        "validator_stakes.updated_height",
-                        s.3,
-                    )?,
+                    updated_height: pg_u64_nonneg("validator_stakes.updated_height", s.3)?,
                     suspended_at_height: pg_opt_u64_nonneg(
                         "validator_stakes.suspended_at_height",
                         s.4,
                     )?,
                     jailed: s.5,
-                    jailed_at_height: pg_opt_u64_nonneg(
-                        "validator_stakes.jailed_at_height",
-                        s.6,
-                    )?,
+                    jailed_at_height: pg_opt_u64_nonneg("validator_stakes.jailed_at_height", s.6)?,
                     signed_blocks_window: pg_u64_nonneg(
                         "validator_stakes.signed_blocks_window",
                         s.7,
@@ -9952,12 +10005,8 @@ impl WorldState {
             .map(|u| {
                 Ok(ExportedUnbondingEntry {
                     validator: u.1,
-                    amount: pg_u128_str("validator_unbonding.amount", &u.2)?
-                        .to_string(),
-                    release_height: pg_u64_nonneg(
-                        "validator_unbonding.release_height",
-                        u.3,
-                    )?,
+                    amount: pg_u128_str("validator_unbonding.amount", &u.2)?.to_string(),
+                    release_height: pg_u64_nonneg("validator_unbonding.release_height", u.3)?,
                     slashed: u.4,
                 })
             })
@@ -9969,8 +10018,7 @@ impl WorldState {
                 .then(a.release_height.cmp(&b.release_height))
         });
 
-        let mut slashed_evidence: Vec<String> =
-            snap.evidence.into_iter().map(|e| e.0).collect();
+        let mut slashed_evidence: Vec<String> = snap.evidence.into_iter().map(|e| e.0).collect();
         slashed_evidence.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 
         // Batch 39: corrupt epoch row must fail the export,
@@ -9980,11 +10028,8 @@ impl WorldState {
             .into_iter()
             .map(|(epoch, vals_json, eff_h, weights_json)| {
                 let validators: Vec<String> = serde_json::from_value(vals_json)
-                    .map_err(|e| {
-                        format!("corrupt validator_epochs.validators: {}", e)
-                    })?;
-                let (weights_map, suspended) =
-                    parse_epoch_weights_json(&weights_json)?;
+                    .map_err(|e| format!("corrupt validator_epochs.validators: {}", e))?;
+                let (weights_map, suspended) = parse_epoch_weights_json(&weights_json)?;
                 let weights = weights_map
                     .into_iter()
                     .map(|(k, v)| (k, v.to_string()))
@@ -9994,10 +10039,7 @@ impl WorldState {
                     validators,
                     weights,
                     suspended,
-                    effective_height: pg_u64_nonneg(
-                        "validator_epochs.effective_height",
-                        eff_h,
-                    )?,
+                    effective_height: pg_u64_nonneg("validator_epochs.effective_height", eff_h)?,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -10018,8 +10060,7 @@ impl WorldState {
                     title: p.1,
                     description: p.2,
                     proposer: p.3,
-                    amount: pg_u128_str("governance_proposals.amount", &p.4)?
-                        .to_string(),
+                    amount: pg_u128_str("governance_proposals.amount", &p.4)?.to_string(),
                     recipient: p.5,
                     votes_for: p.6,
                     votes_against: p.7,
@@ -10247,12 +10288,12 @@ impl WorldState {
                     .slashed_evidence
                     .replace_all(snap.slashed_evidence.iter().cloned().collect());
                 guard.validator_epochs.replace_all(parsed_epochs);
-                guard.next_governance_proposal_id.set(
-                    parsed_gov_proposals.iter().map(|p| p.id).max().unwrap_or(0),
-                );
-                guard.next_governance_vote_id.set(
-                    parsed_gov_votes.iter().map(|v| v.id).max().unwrap_or(0),
-                );
+                guard
+                    .next_governance_proposal_id
+                    .set(parsed_gov_proposals.iter().map(|p| p.id).max().unwrap_or(0));
+                guard
+                    .next_governance_vote_id
+                    .set(parsed_gov_votes.iter().map(|v| v.id).max().unwrap_or(0));
                 guard.governance_proposals.replace_all(parsed_gov_proposals);
                 guard.governance_votes.replace_all(parsed_gov_votes);
                 guard.blocks.replace_all(vec![BlockInfo {
@@ -10290,14 +10331,12 @@ impl WorldState {
             .validator_epochs
             .iter()
             .map(|e| {
-                let mut w_map: HashMap<String, u128> =
-                    HashMap::with_capacity(e.weights.len());
+                let mut w_map: HashMap<String, u128> = HashMap::with_capacity(e.weights.len());
                 for (k, v) in &e.weights {
                     w_map.insert(
                         k.clone(),
-                        v.parse::<u128>().map_err(|_| {
-                            format!("invalid snapshot epoch weight for {}", k)
-                        })?,
+                        v.parse::<u128>()
+                            .map_err(|_| format!("invalid snapshot epoch weight for {}", k))?,
                     );
                 }
                 Ok((
@@ -10434,7 +10473,9 @@ impl WorldState {
         op: &crate::core::module_log::ModuleOp,
     ) -> Result<bool, String> {
         if op.contains_nul() {
-            return Err("persist_pending_op: module op contains NUL (\\u0000) character".to_string());
+            return Err(
+                "persist_pending_op: module op contains NUL (\\u0000) character".to_string(),
+            );
         }
         let op_id = op.id();
         // Mirror Postgres pool behavior (batch 35 ambient,
@@ -10481,9 +10522,7 @@ impl WorldState {
 
     /// All persisted pending ops, oldest first (restart recovery).
     /// Reads directly from `PgPool` outside any ambient block transaction.
-    pub async fn load_pending_ops(
-        &self,
-    ) -> Result<Vec<crate::core::module_log::ModuleOp>, String> {
+    pub async fn load_pending_ops(&self) -> Result<Vec<crate::core::module_log::ModuleOp>, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
             let mut ops: Vec<_> = db.pending_ops.values().cloned().collect();
@@ -10562,7 +10601,9 @@ impl WorldState {
             return Ok(());
         }
         let retention: i64 = resolve_receipt_retention_blocks(
-            std::env::var("MODULE_RECEIPT_RETENTION_BLOCKS").ok().as_deref(),
+            std::env::var("MODULE_RECEIPT_RETENTION_BLOCKS")
+                .ok()
+                .as_deref(),
         );
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
@@ -10584,10 +10625,8 @@ impl WorldState {
         }
         let ops = ops.to_vec();
         let receipts = receipts.to_vec();
-        self.with_db_unit(move |conn| {
-            Box::pin(persist_receipts_pg(conn, ops, receipts, retention))
-        })
-        .await
+        self.with_db_unit(move |conn| Box::pin(persist_receipts_pg(conn, ops, receipts, retention)))
+            .await
     }
 
     /// Finalized receipt by op id (survives restart).
@@ -10622,9 +10661,7 @@ impl WorldState {
                     "module_receipts.http_status",
                     http_status as i64,
                 )?)
-                .map_err(|_| {
-                    format!("corrupt module_receipts.http_status: {}", http_status)
-                })?,
+                .map_err(|_| format!("corrupt module_receipts.http_status: {}", http_status))?,
                 response,
             })
         })
@@ -10640,16 +10677,25 @@ impl WorldState {
             out.sort_by(|a, b| a.validator.cmp(&b.validator));
             return Ok(out);
         }
-        let rows: Vec<(String, String, String, i64, Option<i64>, bool, Option<i64>, i64, i64)> =
-            sqlx::query_as(
-                "SELECT validator, stake::text, status, updated_height, \
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            i64,
+            Option<i64>,
+            bool,
+            Option<i64>,
+            i64,
+            i64,
+        )> = sqlx::query_as(
+            "SELECT validator, stake::text, status, updated_height, \
                  suspended_at_height, jailed, jailed_at_height, \
                  signed_blocks_window, missed_blocks_window \
                  FROM validator_stakes ORDER BY validator COLLATE \"C\" ASC",
-            )
-            .fetch_all_on(self)
-            .await
-            .map_err(|e| format!("list_validator_stakes: {}", e))?;
+        )
+        .fetch_all_on(self)
+        .await
+        .map_err(|e| format!("list_validator_stakes: {}", e))?;
         // Batch 38 fail-closed: an unparseable stake is
         // corrupt state, not a zero stake — silently
         // zeroing it would derive a wrong epoch set and a
@@ -10762,8 +10808,9 @@ impl WorldState {
         // Batch 81: per-delegation rows (legacy blob still loads).
         match super::module_rows::load_module_snapshot(self, DELEGATIONS_STATE_KEY).await? {
             None => Ok(Vec::new()),
-            Some(v) => serde_json::from_value(v)
-                .map_err(|e| format!("delegations state malformed: {e}")),
+            Some(v) => {
+                serde_json::from_value(v).map_err(|e| format!("delegations state malformed: {e}"))
+            }
         }
     }
 
@@ -10789,13 +10836,15 @@ impl WorldState {
         }
         let canonical: Vec<DelegationEntry> = merged
             .into_iter()
-            .map(|((validator, delegator, status, release_height), amount)| DelegationEntry {
-                validator,
-                delegator,
-                amount: amount.to_string(),
-                status,
-                release_height,
-            })
+            .map(
+                |((validator, delegator, status, release_height), amount)| DelegationEntry {
+                    validator,
+                    delegator,
+                    amount: amount.to_string(),
+                    status,
+                    release_height,
+                },
+            )
             .collect();
         super::module_rows::save_module_snapshot(
             self,
@@ -10830,9 +10879,10 @@ impl WorldState {
                 .await
                 .map_err(|e| e.to_string())?;
                 match row {
-                    Some((stake, status)) => {
-                        Ok(Some((pg_u128_str("validator_stakes.stake", &stake)?, status)))
-                    }
+                    Some((stake, status)) => Ok(Some((
+                        pg_u128_str("validator_stakes.stake", &stake)?,
+                        status,
+                    ))),
                     None => Ok(None),
                 }
             })
@@ -10870,9 +10920,7 @@ impl WorldState {
             return Err("delegate amount must be > 0".to_string());
         }
         if validator == delegator {
-            return Err(
-                "self-delegation is not allowed; stake directly as validator".to_string(),
-            );
+            return Err("self-delegation is not allowed; stake directly as validator".to_string());
         }
         match self.validator_stake_record(validator).await? {
             Some((_, status)) if status == "active" => {}
@@ -10884,7 +10932,9 @@ impl WorldState {
             None => return Err(format!("no stake record for validator {validator}")),
         }
         self.transfer_balance(delegator, validator, amount).await?;
-        let total_stake = self.validator_stake_apply(validator, amount, height).await?;
+        let total_stake = self
+            .validator_stake_apply(validator, amount, height)
+            .await?;
         let mut entries = self.load_delegations().await?;
         entries.push(DelegationEntry {
             validator: validator.to_string(),
@@ -11095,8 +11145,11 @@ impl WorldState {
                 .iter()
                 .map(|e| {
                     if e.validator == validator && e.status == status {
-                        e.amount_u128()
-                            .map(|a| a.checked_mul(cut_total).map(|v| v / class_total).unwrap_or(0))
+                        e.amount_u128().map(|a| {
+                            a.checked_mul(cut_total)
+                                .map(|v| v / class_total)
+                                .unwrap_or(0)
+                        })
                     } else {
                         Ok(0)
                     }
@@ -11157,29 +11210,27 @@ impl WorldState {
                 ));
             }
             db.accounts.get_mut(validator).unwrap().balance -= amount;
-            let entry = db
-                .validator_stakes
-                .entry(validator.to_string())
-                .or_insert(ValidatorStake {
-                    validator: validator.to_string(),
-                    stake: 0,
-                    status: "active".to_string(),
-                    updated_height: height,
-                    suspended_at_height: None,
-                    jailed: false,
-                    jailed_at_height: None,
-                    signed_blocks_window: 0,
-                    missed_blocks_window: 0,
-                });
+            let entry =
+                db.validator_stakes
+                    .entry(validator.to_string())
+                    .or_insert(ValidatorStake {
+                        validator: validator.to_string(),
+                        stake: 0,
+                        status: "active".to_string(),
+                        updated_height: height,
+                        suspended_at_height: None,
+                        jailed: false,
+                        jailed_at_height: None,
+                        signed_blocks_window: 0,
+                        missed_blocks_window: 0,
+                    });
             entry.stake += amount;
             entry.updated_height = height;
             return Ok(entry.stake);
         }
         let validator = validator.to_string();
-        self.with_db_unit(move |conn| {
-            Box::pin(validator_stake_pg(conn, validator, amount, height))
-        })
-        .await
+        self.with_db_unit(move |conn| Box::pin(validator_stake_pg(conn, validator, amount, height)))
+            .await
     }
 
     /// Move `amount` of stake into unbonding, released at
@@ -11198,7 +11249,8 @@ impl WorldState {
         if amount == 0 {
             return Err("unstake amount must be > 0".to_string());
         }
-        let release_height = height.checked_add(unbonding_blocks)
+        let release_height = height
+            .checked_add(unbonding_blocks)
             .ok_or_else(|| "unbonding release height overflow".to_string())?;
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
@@ -11231,7 +11283,13 @@ impl WorldState {
         }
         let validator = validator.to_string();
         self.with_db_unit(move |conn| {
-            Box::pin(validator_unstake_pg(conn, validator, amount, height, release_height))
+            Box::pin(validator_unstake_pg(
+                conn,
+                validator,
+                amount,
+                height,
+                release_height,
+            ))
         })
         .await
     }
@@ -11256,20 +11314,20 @@ impl WorldState {
             }
             let pct = percent.min(100) as u128;
             let (stake_slashed, remaining) = {
-                let entry = db
-                    .validator_stakes
-                    .entry(validator.to_string())
-                    .or_insert(ValidatorStake {
-                        validator: validator.to_string(),
-                        stake: 0,
-                        status: "active".to_string(),
-                        updated_height: height,
-                        suspended_at_height: None,
-                        jailed: false,
-                        jailed_at_height: None,
-                        signed_blocks_window: 0,
-                        missed_blocks_window: 0,
-                    });
+                let entry =
+                    db.validator_stakes
+                        .entry(validator.to_string())
+                        .or_insert(ValidatorStake {
+                            validator: validator.to_string(),
+                            stake: 0,
+                            status: "active".to_string(),
+                            updated_height: height,
+                            suspended_at_height: None,
+                            jailed: false,
+                            jailed_at_height: None,
+                            signed_blocks_window: 0,
+                            missed_blocks_window: 0,
+                        });
                 let stake_slashed = (entry.stake / 100)
                     .saturating_mul(pct)
                     .saturating_add((entry.stake % 100) * pct / 100);
@@ -11304,7 +11362,13 @@ impl WorldState {
         let validator = validator.to_string();
         let evidence_hash = evidence_hash.to_string();
         self.with_db_unit(move |conn| {
-            Box::pin(validator_slash_pg(conn, validator, percent, height, evidence_hash))
+            Box::pin(validator_slash_pg(
+                conn,
+                validator,
+                percent,
+                height,
+                evidence_hash,
+            ))
         })
         .await
     }
@@ -11469,10 +11533,7 @@ impl WorldState {
     /// to their accounts. Called deterministically at the start of
     /// every block execution (speculative and real) for that height.
     /// Returns the released (validator, amount) pairs.
-    pub async fn process_unbonding(
-        &self,
-        height: u64,
-    ) -> Result<Vec<(String, u128)>, String> {
+    pub async fn process_unbonding(&self, height: u64) -> Result<Vec<(String, u128)>, String> {
         self.invalidate_cache_if_not_ambient();
         let mut released = if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
@@ -11573,13 +11634,12 @@ impl WorldState {
         let pool = self
             .pg()
             .ok_or_else(|| "load_consensus_wal requires Postgres or Memory backend".to_string())?;
-        let row: Option<(serde_json::Value,)> = sqlx::query_as(
-            "SELECT wal_json FROM consensus_wal WHERE node_id = $1",
-        )
-        .bind(node_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| format!("load_consensus_wal: {}", e))?;
+        let row: Option<(serde_json::Value,)> =
+            sqlx::query_as("SELECT wal_json FROM consensus_wal WHERE node_id = $1")
+                .bind(node_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| format!("load_consensus_wal: {}", e))?;
         Ok(row.map(|(v,)| v))
     }
 
@@ -11602,9 +11662,8 @@ impl WorldState {
     // across backends for the same op sequence.
 
     fn governance_mem(&self) -> Result<&Arc<Mutex<MemoryDb>>, String> {
-        self.mem().ok_or_else(|| {
-            "governance store called on Postgres backend".to_string()
-        })
+        self.mem()
+            .ok_or_else(|| "governance store called on Postgres backend".to_string())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11809,7 +11868,10 @@ impl WorldState {
         )
         .bind(pg_i64("validator_epochs.epoch", epoch)?)
         .bind(serde_json::json!(validators))
-        .bind(pg_i64("validator_epochs.effective_height", effective_height)?)
+        .bind(pg_i64(
+            "validator_epochs.effective_height",
+            effective_height,
+        )?)
         .bind(epoch_weights_json(weights, &suspended_sorted))
         .exec_on(self)
         .await
@@ -11849,9 +11911,8 @@ impl WorldState {
                 let (weights, suspended) = parse_epoch_weights_json(&weights)?;
                 Ok(Some(ValidatorEpochRecord {
                     epoch,
-                    validators: serde_json::from_value(validators).map_err(|e| {
-                        format!("corrupt validator_epochs.validators: {}", e)
-                    })?,
+                    validators: serde_json::from_value(validators)
+                        .map_err(|e| format!("corrupt validator_epochs.validators: {}", e))?,
                     weights,
                     suspended,
                     effective_height: pg_u64_nonneg(
@@ -11867,10 +11928,7 @@ impl WorldState {
 
     /// Stored block payload JSON at `height` (txs, module ops,
     /// precommits, state hashes), if present.
-    pub async fn block_payload(
-        &self,
-        height: u64,
-    ) -> Result<Option<serde_json::Value>, String> {
+    pub async fn block_payload(&self, height: u64) -> Result<Option<serde_json::Value>, String> {
         self.load_block_payload(height as u128).await
     }
 
@@ -11902,10 +11960,7 @@ impl WorldState {
     /// `[{op_id, index, path, signer, success, http_status, response}]`
     /// ordered by index. Sourced from persisted receipts (signer/path
     /// recorded at finalization).
-    pub async fn ops_at_height(
-        &self,
-        height: u64,
-    ) -> Result<Vec<serde_json::Value>, String> {
+    pub async fn ops_at_height(&self, height: u64) -> Result<Vec<serde_json::Value>, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
             let mut out: Vec<_> = db
@@ -11930,22 +11985,24 @@ impl WorldState {
             )
             .bind(pg_height_i64("ops_at_height", height as u128)?)
             .fetch_all_on(self)
-        .await
-        .map_err(|e| format!("ops_at_height: {}", e))?;
+            .await
+            .map_err(|e| format!("ops_at_height: {}", e))?;
         rows.into_iter()
-            .map(|(op_id, idx, success, http_status, response, signer, path)| {
-                Ok(serde_json::json!({
-                    "op_id": op_id,
-                    "index": pg_u64_nonneg("module_receipts.idx", idx)?,
-                    "height": height,
-                    "path": path, "signer": signer, "success": success,
-                    "http_status": pg_u64_nonneg(
-                        "module_receipts.http_status",
-                        http_status as i64,
-                    )?,
-                    "response": response,
-                }))
-            })
+            .map(
+                |(op_id, idx, success, http_status, response, signer, path)| {
+                    Ok(serde_json::json!({
+                        "op_id": op_id,
+                        "index": pg_u64_nonneg("module_receipts.idx", idx)?,
+                        "height": height,
+                        "path": path, "signer": signer, "success": success,
+                        "http_status": pg_u64_nonneg(
+                            "module_receipts.http_status",
+                            http_status as i64,
+                        )?,
+                        "response": response,
+                    }))
+                },
+            )
             .collect()
     }
 
@@ -11958,10 +12015,7 @@ impl WorldState {
         addr: &str,
         limit: u32,
     ) -> Result<serde_json::Value, String> {
-        let balance = self
-            .try_get_balance(addr)
-            .await?
-            .map(|b| b.to_string());
+        let balance = self.try_get_balance(addr).await?.map(|b| b.to_string());
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
             let mut txs: Vec<&TxInfo> = db
@@ -11992,17 +12046,16 @@ impl WorldState {
             .into_iter()
             .map(|row| pg_tx_info(row).map(|t| tx_info_json(&t)))
             .collect::<Result<Vec<_>, String>>()?;
-        let ops: Vec<(String, i64, i64, bool, i32, serde_json::Value, String)> =
-            sqlx::query_as(
-                "SELECT op_id, height, idx, success, http_status, response, path \
+        let ops: Vec<(String, i64, i64, bool, i32, serde_json::Value, String)> = sqlx::query_as(
+            "SELECT op_id, height, idx, success, http_status, response, path \
                  FROM module_receipts WHERE signer = $1 \
                  ORDER BY height DESC, idx DESC LIMIT $2",
-            )
-            .bind(addr)
-            .bind(limit as i64)
-            .fetch_all_on(self)
-            .await
-            .map_err(|e| format!("address_history ops: {}", e))?;
+        )
+        .bind(addr)
+        .bind(limit as i64)
+        .fetch_all_on(self)
+        .await
+        .map_err(|e| format!("address_history ops: {}", e))?;
         Ok(serde_json::json!({
             "address": addr,
             "balance": balance,
@@ -12086,14 +12139,14 @@ mod phase3_auth_block_data_tests {
         // Upsert replaces the payload at the same height.
         let p1b = serde_json::json!({"height": 1, "txs": ["a", "a2"]});
         state.save_block_payload(1, &p1b).await.unwrap();
-        assert_eq!(state.load_block_payload(1).await.unwrap(), Some(p1b.clone()));
+        assert_eq!(
+            state.load_block_payload(1).await.unwrap(),
+            Some(p1b.clone())
+        );
 
         // Range load: ascending order, from_height filter, limit.
         let all = state.load_block_payloads(1, 10).await.unwrap();
-        assert_eq!(
-            all,
-            vec![(1, p1b), (2, p2.clone()), (3, p3.clone())]
-        );
+        assert_eq!(all, vec![(1, p1b), (2, p2.clone()), (3, p3.clone())]);
         let tail = state.load_block_payloads(2, 1).await.unwrap();
         assert_eq!(tail, vec![(2, p2)]);
         assert!(state.load_block_payloads(99, 10).await.unwrap().is_empty());
@@ -12103,7 +12156,7 @@ mod phase3_auth_block_data_tests {
 #[cfg(test)]
 mod phase5_state_tests {
     use super::*;
-    use crate::core::module_log::{ModuleOp, ModuleReceipt};
+    use crate::core::module_log::ModuleOp;
 
     fn op(nonce: u64) -> ModuleOp {
         ModuleOp {
@@ -12191,12 +12244,18 @@ mod phase5_state_tests {
         let state = WorldState::new_in_memory();
         state.create_account("nusa1val".to_string(), 10_000).await;
         assert_eq!(
-            state.validator_stake_apply("nusa1val", 4_000, 1).await.unwrap(),
+            state
+                .validator_stake_apply("nusa1val", 4_000, 1)
+                .await
+                .unwrap(),
             4_000
         );
         assert_eq!(state.get_balance("nusa1val").await, Some(6_000));
         // Over-stake and over-unstake rejected without state change.
-        assert!(state.validator_stake_apply("nusa1val", 99_000, 1).await.is_err());
+        assert!(state
+            .validator_stake_apply("nusa1val", 99_000, 1)
+            .await
+            .is_err());
         assert!(state
             .validator_unstake_apply("nusa1val", 99_000, 1, 10)
             .await
@@ -12221,7 +12280,11 @@ mod phase5_state_tests {
             .unwrap();
         assert_eq!((slashed, remaining), (1_250, 1_250));
         assert_eq!(state.get_balance("system:treasury").await, Some(1_250));
-        let stake = state.get_validator_stake("nusa1val").await.unwrap().unwrap();
+        let stake = state
+            .get_validator_stake("nusa1val")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stake.status, "suspended");
         assert!(state
             .validator_slash_apply("nusa1val", 50, 21, "0xevidence")
@@ -12234,20 +12297,38 @@ mod phase5_state_tests {
         let state = WorldState::new_in_memory();
         state.create_account("nusa1val".to_string(), 10_000).await;
         state.create_account("nusa1del".to_string(), 10_000).await;
-        state.validator_stake_apply("nusa1val", 4_000, 1).await.unwrap();
+        state
+            .validator_stake_apply("nusa1val", 4_000, 1)
+            .await
+            .unwrap();
         // Self-delegation and unknown validator rejected.
-        assert!(state.delegate_stake_apply("nusa1val", "nusa1val", 1, 1).await.is_err());
-        assert!(state.delegate_stake_apply("nusa1ghost", "nusa1del", 1, 1).await.is_err());
+        assert!(state
+            .delegate_stake_apply("nusa1val", "nusa1val", 1, 1)
+            .await
+            .is_err());
+        assert!(state
+            .delegate_stake_apply("nusa1ghost", "nusa1del", 1, 1)
+            .await
+            .is_err());
         // Delegate 6000: total stake 10000, delegator owns 60%.
         assert_eq!(
-            state.delegate_stake_apply("nusa1val", "nusa1del", 6_000, 1).await.unwrap(),
+            state
+                .delegate_stake_apply("nusa1val", "nusa1del", 6_000, 1)
+                .await
+                .unwrap(),
             10_000
         );
         assert_eq!(state.get_balance("nusa1del").await, Some(4_000));
-        assert_eq!(state.delegated_active_total("nusa1val").await.unwrap(), 6_000);
+        assert_eq!(
+            state.delegated_active_total("nusa1val").await.unwrap(),
+            6_000
+        );
         // Block reward 5 ZRAX: 98% validator credit split
         // 60/40 delegator/proposer, 2% UBI pool.
-        let receipt = state.apply_block_economics(1, 1_700_000_000, "nusa1val", 0).await.unwrap();
+        let receipt = state
+            .apply_block_economics(1, 1_700_000_000, "nusa1val", 0)
+            .await
+            .unwrap();
         assert_eq!(receipt.validator_reward, 4_900_000_000_000);
         assert_eq!(
             state.get_balance("nusa1del").await,
@@ -12259,18 +12340,35 @@ mod phase5_state_tests {
         );
         // Undelegate 2000 -> unbonding until height 12.
         assert_eq!(
-            state.undelegate_stake_apply("nusa1val", "nusa1del", 2_000, 2, 10).await.unwrap(),
+            state
+                .undelegate_stake_apply("nusa1val", "nusa1del", 2_000, 2, 10)
+                .await
+                .unwrap(),
             12
         );
-        assert_eq!(state.validator_stake_record("nusa1val").await.unwrap().unwrap().0, 8_000);
-        assert_eq!(state.delegated_active_total("nusa1val").await.unwrap(), 4_000);
+        assert_eq!(
+            state
+                .validator_stake_record("nusa1val")
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            8_000
+        );
+        assert_eq!(
+            state.delegated_active_total("nusa1val").await.unwrap(),
+            4_000
+        );
         assert!(state.process_unbonding(11).await.unwrap().is_empty());
         assert_eq!(
             state.process_unbonding(12).await.unwrap(),
             vec![("nusa1del".to_string(), 2_000)]
         );
         // Over-undelegate rejected.
-        assert!(state.undelegate_stake_apply("nusa1val", "nusa1del", 4_001, 3, 10).await.is_err());
+        assert!(state
+            .undelegate_stake_apply("nusa1val", "nusa1del", 4_001, 3, 10)
+            .await
+            .is_err());
         // Slash 50%: stake 8000 -> 4000, active delegation
         // 4000 -> 2000 (delegated share of the actual cut).
         let (slashed, remaining) = state
@@ -12283,11 +12381,20 @@ mod phase5_state_tests {
             .await
             .unwrap();
         assert_eq!((active_cut, unbonding_cut), (2_000, 0));
-        assert_eq!(state.delegated_active_total("nusa1val").await.unwrap(), 2_000);
+        assert_eq!(
+            state.delegated_active_total("nusa1val").await.unwrap(),
+            2_000
+        );
         assert_eq!(state.get_balance("system:treasury").await, Some(4_000));
         // Suspended: delegate/undelegate locked.
-        assert!(state.delegate_stake_apply("nusa1val", "nusa1del", 1, 21).await.is_err());
-        assert!(state.undelegate_stake_apply("nusa1val", "nusa1del", 1, 21, 10).await.is_err());
+        assert!(state
+            .delegate_stake_apply("nusa1val", "nusa1del", 1, 21)
+            .await
+            .is_err());
+        assert!(state
+            .undelegate_stake_apply("nusa1val", "nusa1del", 1, 21, 10)
+            .await
+            .is_err());
         // Supply invariant: accounts + locked stake ==
         // initial 20000 + minted block reward 5 ZRAX.
         let accounts = state.total_account_balances().await.unwrap();
@@ -12336,7 +12443,10 @@ mod phase5_state_tests {
             .insert_block(1, "0xpartial", &genesis_block_hash(), 10, 0)
             .await
             .unwrap();
-        state.validator_stake_apply("nusa1alice", 1, 1).await.unwrap();
+        state
+            .validator_stake_apply("nusa1alice", 1, 1)
+            .await
+            .unwrap();
         // Pending ops persist outside the ambient block transaction (C4-3),
         // so rollback must NOT wipe a pending op admitted concurrently.
         let o = op(3);
@@ -12501,7 +12611,17 @@ mod phase5_state_tests {
         .execute(&pool)
         .await
         .unwrap();
-        for m in ["token", "dex", "lending", "stablecoin", "bridge", "marketplace", "rollups", "gamefi", "oracle"] {
+        for m in [
+            "token",
+            "dex",
+            "lending",
+            "stablecoin",
+            "bridge",
+            "marketplace",
+            "rollups",
+            "gamefi",
+            "oracle",
+        ] {
             state
                 .save_module_state(m, &serde_json::json!({"blob": "x".repeat(4096)}))
                 .await
@@ -12735,8 +12855,7 @@ mod phase5_state_tests {
             .unwrap()
             .expect("tokenomics row persisted by mint/genesis above");
         let mut tampered = original.clone();
-        tampered["total_minted"] =
-            serde_json::Value::String((MAX_SUPPLY + 1).to_string());
+        tampered["total_minted"] = serde_json::Value::String((MAX_SUPPLY + 1).to_string());
         state
             .save_module_state(TOKENOMICS_STATE_KEY, &tampered)
             .await
@@ -12848,7 +12967,10 @@ mod phase6_state_tests {
     async fn unsuspend_cooldown_min_stake_and_unstake_lock() {
         let state = WorldState::new_in_memory();
         state.create_account("nusa1val".to_string(), 10_000).await;
-        state.validator_stake_apply("nusa1val", 4_000, 1).await.unwrap();
+        state
+            .validator_stake_apply("nusa1val", 4_000, 1)
+            .await
+            .unwrap();
         // Unsuspend while active: rejected.
         assert!(state
             .validator_unsuspend_apply("nusa1val", 10, 100, 1_000)
@@ -12860,7 +12982,11 @@ mod phase6_state_tests {
             .await
             .unwrap();
         assert_eq!((slashed, remaining), (2_000, 2_000));
-        let stake = state.get_validator_stake("nusa1val").await.unwrap().unwrap();
+        let stake = state
+            .get_validator_stake("nusa1val")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stake.status, "suspended");
         assert_eq!(stake.suspended_at_height, Some(20));
         // Unstake while suspended: locked.
@@ -12882,8 +13008,15 @@ mod phase6_state_tests {
             .unwrap_err();
         assert!(err.contains("below minimum"), "unexpected: {}", err);
         // Top up while suspended (stays suspended), then unsuspend.
-        state.validator_stake_apply("nusa1val", 1_500, 121).await.unwrap();
-        let stake = state.get_validator_stake("nusa1val").await.unwrap().unwrap();
+        state
+            .validator_stake_apply("nusa1val", 1_500, 121)
+            .await
+            .unwrap();
+        let stake = state
+            .get_validator_stake("nusa1val")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stake.status, "suspended");
         assert_eq!(stake.suspended_at_height, Some(20));
         let (stake_amount, suspended_at) = state
@@ -12891,7 +13024,11 @@ mod phase6_state_tests {
             .await
             .unwrap();
         assert_eq!((stake_amount, suspended_at), (3_500, 20));
-        let stake = state.get_validator_stake("nusa1val").await.unwrap().unwrap();
+        let stake = state
+            .get_validator_stake("nusa1val")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stake.status, "active");
         assert_eq!(stake.suspended_at_height, None);
         // Unstake works again after unsuspend.
@@ -12913,7 +13050,11 @@ mod phase6_state_tests {
         state
             .save_validator_epoch(
                 1,
-                &["nusa1a".to_string(), "nusa1b".to_string(), "nusa1c".to_string()],
+                &[
+                    "nusa1a".to_string(),
+                    "nusa1b".to_string(),
+                    "nusa1c".to_string(),
+                ],
                 &weights,
                 &["nusa1z".to_string()],
                 100,
@@ -13030,7 +13171,10 @@ mod phase6_state_tests {
         }
         state.insert_transactions(1, &txs, &receipts).await.unwrap();
         // Idempotent re-insert of existing hashes must succeed without duplicating.
-        state.insert_transactions(1, &txs[..10], &receipts[..10]).await.unwrap();
+        state
+            .insert_transactions(1, &txs[..10], &receipts[..10])
+            .await
+            .unwrap();
         assert_eq!(state.get_tx("0xtx0000").await.unwrap().amount, "100");
         assert_eq!(state.get_tx("0xtx0999").await.unwrap().amount, "1099");
 
@@ -13054,8 +13198,14 @@ mod phase6_state_tests {
         let state = WorldState::new_in_memory();
         state.create_account("nusa1v1".to_string(), 10_000).await;
         state.create_account("nusa1v2".to_string(), 10_000).await;
-        state.validator_stake_apply("nusa1v1", 5_000, 1).await.unwrap();
-        state.validator_stake_apply("nusa1v2", 5_000, 1).await.unwrap();
+        state
+            .validator_stake_apply("nusa1v1", 5_000, 1)
+            .await
+            .unwrap();
+        state
+            .validator_stake_apply("nusa1v2", 5_000, 1)
+            .await
+            .unwrap();
 
         let active = vec!["nusa1v1".to_string(), "nusa1v2".to_string()];
         // Over a 4-block window (max missed 50% => >2 missed jails):
@@ -13080,25 +13230,47 @@ mod phase6_state_tests {
         let v2 = state.get_validator_stake("nusa1v2").await.unwrap().unwrap();
         assert!(v2.jailed);
         assert_eq!(v2.jailed_at_height, Some(5));
-        assert_eq!(v2.stake, 5_000, "jailing must not confiscate validator stake");
-        assert!(!state.get_validator_stake("nusa1v1").await.unwrap().unwrap().jailed);
+        assert_eq!(
+            v2.stake, 5_000,
+            "jailing must not confiscate validator stake"
+        );
+        assert!(
+            !state
+                .get_validator_stake("nusa1v1")
+                .await
+                .unwrap()
+                .unwrap()
+                .jailed
+        );
 
         // Unjail before cooldown (5 + 10 = 15) fails; at 15 succeeds.
-        assert!(state.validator_unjail_apply("nusa1v2", 14, 10, 1_000).await.is_err());
+        assert!(state
+            .validator_unjail_apply("nusa1v2", 14, 10, 1_000)
+            .await
+            .is_err());
         let (stake, jailed_at) = state
             .validator_unjail_apply("nusa1v2", 15, 10, 1_000)
             .await
             .unwrap();
         assert_eq!(stake, 5_000);
         assert_eq!(jailed_at, 5);
-        assert!(!state.get_validator_stake("nusa1v2").await.unwrap().unwrap().jailed);
+        assert!(
+            !state
+                .get_validator_stake("nusa1v2")
+                .await
+                .unwrap()
+                .unwrap()
+                .jailed
+        );
     }
 
     #[tokio::test]
     async fn fast_sync_snapshot_roundtrip_and_tamper_rejection() {
         let src = WorldState::new_in_memory();
         src.create_account("nusa1alice".to_string(), 9_000).await;
-        src.validator_stake_apply("nusa1alice", 2_000, 1).await.unwrap();
+        src.validator_stake_apply("nusa1alice", 2_000, 1)
+            .await
+            .unwrap();
         src.save_module_state("token", &serde_json::json!({"supply": "123"}))
             .await
             .unwrap();
@@ -13206,7 +13378,10 @@ mod phase6_state_tests {
         // Production with a key: sign + verify pass; tamper fails.
         let prod_key = lookup(vec![
             ("NUSA_NETWORK", "mainnet"),
-            (SNAPSHOT_MAC_KEY_ENV, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+            (
+                SNAPSHOT_MAC_KEY_ENV,
+                "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            ),
         ]);
         snap.apply_snapshot_mac_from(&prod_key).unwrap();
         assert_eq!(snap.snapshot_mac.len(), 64);
@@ -13313,7 +13488,10 @@ mod phase6_state_tests {
 
         // Cap at MAX_SUPPLY (defence in depth if a dev-chain
         // faucet/genesis mint ate into the bucket)
-        assert_eq!(capped_block_reward(1, MAX_SUPPLY - 3 * NUSA_UNIT), 3 * NUSA_UNIT);
+        assert_eq!(
+            capped_block_reward(1, MAX_SUPPLY - 3 * NUSA_UNIT),
+            3 * NUSA_UNIT
+        );
         assert_eq!(capped_block_reward(1, MAX_SUPPLY), 0);
 
         // 98% validator / 2% UBI block reward split (era 0:
@@ -13330,7 +13508,10 @@ mod phase6_state_tests {
 
         // Tx fee split: pre-50% (70% validator, 30% UBI, 0% burn) vs post-50% (20% validator, 30% UBI, 50% burn)
         assert_eq!(split_tx_fee(1_000, 1_000_000 * NUSA_UNIT), (700, 300, 0));
-        assert_eq!(split_tx_fee(1_000, DEFLATION_THRESHOLD_SUPPLY), (200, 300, 500));
+        assert_eq!(
+            split_tx_fee(1_000, DEFLATION_THRESHOLD_SUPPLY),
+            (200, 300, 500)
+        );
 
         // Batch 66 vesting: 6-month cliff (0 releasable), then
         // 24 monthly releases; full at month 30.
@@ -13357,11 +13538,18 @@ mod phase6_state_tests {
 
         // End-to-end WorldState economics + deflation + contract deploy 1% UBI fee
         let state = WorldState::new_in_memory();
-        state.create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION).await;
+        state
+            .create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION)
+            .await;
         state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
-        state.create_account("nusa1deployer".to_string(), 1_000 * NUSA_UNIT).await;
+        state
+            .create_account("nusa1deployer".to_string(), 1_000 * NUSA_UNIT)
+            .await;
 
-        let r1 = state.apply_block_economics(1, 1_700_000_000, "nusa1val1", 10 * NUSA_UNIT).await.unwrap();
+        let r1 = state
+            .apply_block_economics(1, 1_700_000_000, "nusa1val1", 10 * NUSA_UNIT)
+            .await
+            .unwrap();
         assert_eq!(r1.validator_reward, 49 * NUSA_UNIT / 10);
         assert_eq!(r1.ubi_reward, NUSA_UNIT / 10);
         assert_eq!(r1.validator_fees, 7 * NUSA_UNIT);
@@ -13377,7 +13565,10 @@ mod phase6_state_tests {
         );
 
         // 1% of 100 ZRAX deploy fee goes to UBI pool
-        let (ubi_cut, treasury_cut) = state.apply_contract_deploy_fee("nusa1deployer", 100 * NUSA_UNIT).await.unwrap();
+        let (ubi_cut, treasury_cut) = state
+            .apply_contract_deploy_fee("nusa1deployer", 100 * NUSA_UNIT)
+            .await
+            .unwrap();
         assert_eq!(ubi_cut, 1 * NUSA_UNIT);
         assert_eq!(treasury_cut, 99 * NUSA_UNIT);
         assert_eq!(
@@ -13389,14 +13580,20 @@ mod phase6_state_tests {
         let mut tok = state.load_tokenomics_state().await.unwrap();
         tok.total_minted = DEFLATION_THRESHOLD_SUPPLY;
         state.save_tokenomics_state(&tok).await.unwrap();
-        let r2 = state.apply_block_economics(2, 1_700_000_010, "nusa1val1", 10 * NUSA_UNIT).await.unwrap();
+        let r2 = state
+            .apply_block_economics(2, 1_700_000_010, "nusa1val1", 10 * NUSA_UNIT)
+            .await
+            .unwrap();
         assert_eq!(r2.validator_fees, 2 * NUSA_UNIT);
         assert_eq!(r2.ubi_fees, 3 * NUSA_UNIT);
         assert_eq!(r2.burned_fees, 5 * NUSA_UNIT);
 
         let sum = state.supply_summary(1_700_000_010).await.unwrap();
         assert_eq!(sum["deflation_active"], serde_json::json!(true));
-        assert_eq!(sum["total_burned"], serde_json::json!((5 * NUSA_UNIT).to_string()));
+        assert_eq!(
+            sum["total_burned"],
+            serde_json::json!((5 * NUSA_UNIT).to_string())
+        );
     }
 
     #[tokio::test]
@@ -13422,18 +13619,33 @@ mod phase6_state_tests {
         assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(0));
 
         // Fund pool with 7 ZRAX: first claim succeeds with 5 ZRAX, 2 ZRAX remains.
-        state.add_balance(UBI_POOL_ACCOUNT, 7 * NUSA_UNIT).await.unwrap();
+        state
+            .add_balance(UBI_POOL_ACCOUNT, 7 * NUSA_UNIT)
+            .await
+            .unwrap();
         let res = state
             .ubi_claim("nusa1alice", None, None, 1_700_000_100, 2)
             .await
             .unwrap();
-        assert_eq!(res["amount"], serde_json::json!((5 * NUSA_UNIT).to_string()));
-        assert_eq!(res["pool_remaining"], serde_json::json!((2 * NUSA_UNIT).to_string()));
+        assert_eq!(
+            res["amount"],
+            serde_json::json!((5 * NUSA_UNIT).to_string())
+        );
+        assert_eq!(
+            res["pool_remaining"],
+            serde_json::json!((2 * NUSA_UNIT).to_string())
+        );
         assert_eq!(state.get_balance("nusa1alice").await, Some(5 * NUSA_UNIT));
-        assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(2 * NUSA_UNIT));
+        assert_eq!(
+            state.get_balance(UBI_POOL_ACCOUNT).await,
+            Some(2 * NUSA_UNIT)
+        );
 
         // Second claim within 24h (< 86_400s) rejected by cooldown even if pool topped up.
-        state.add_balance(UBI_POOL_ACCOUNT, 10 * NUSA_UNIT).await.unwrap();
+        state
+            .add_balance(UBI_POOL_ACCOUNT, 10 * NUSA_UNIT)
+            .await
+            .unwrap();
         let err = state
             .ubi_claim("nusa1alice", None, None, 1_700_000_100 + 3_600, 3)
             .await
@@ -13442,7 +13654,13 @@ mod phase6_state_tests {
 
         // After 24h (>= 86_400s), second claim succeeds.
         let res2 = state
-            .ubi_claim("nusa1alice", None, None, 1_700_000_100 + UBI_COOLDOWN_SECS, 4)
+            .ubi_claim(
+                "nusa1alice",
+                None,
+                None,
+                1_700_000_100 + UBI_COOLDOWN_SECS,
+                4,
+            )
             .await
             .unwrap();
         assert_eq!(res2["claim_count"], serde_json::json!(2));
@@ -13501,10 +13719,16 @@ mod phase6_state_tests {
     #[tokio::test]
     async fn batch23_ubi_self_verify_rejected_by_default_operator_path_works() {
         // Resolution rules (pure, no env mutation).
-        assert!(resolve_ubi_require_operator_verify(None, false), "default true");
+        assert!(
+            resolve_ubi_require_operator_verify(None, false),
+            "default true"
+        );
         assert!(resolve_ubi_require_operator_verify(Some("true"), false));
         assert!(resolve_ubi_require_operator_verify(Some("garbage"), false));
-        assert!(!resolve_ubi_require_operator_verify(Some("false"), false), "dev opt-out");
+        assert!(
+            !resolve_ubi_require_operator_verify(Some("false"), false),
+            "dev opt-out"
+        );
         assert!(
             resolve_ubi_require_operator_verify(Some("false"), true),
             "production clamps opt-out"
@@ -13512,7 +13736,10 @@ mod phase6_state_tests {
 
         let state = WorldState::new_in_memory();
         state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
-        state.add_balance(UBI_POOL_ACCOUNT, 100 * NUSA_UNIT).await.unwrap();
+        state
+            .add_balance(UBI_POOL_ACCOUNT, 100 * NUSA_UNIT)
+            .await
+            .unwrap();
 
         // Invented proof_id, plausible provider label: rejected,
         // pool untouched, account not registered.
@@ -13528,20 +13755,31 @@ mod phase6_state_tests {
             .unwrap_err();
         assert!(err.contains("operator verification required"), "{err}");
         assert_eq!(state.get_balance("nusa1sybil").await, None);
-        assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(100 * NUSA_UNIT));
+        assert_eq!(
+            state.get_balance(UBI_POOL_ACCOUNT).await,
+            Some(100 * NUSA_UNIT)
+        );
         let ubi = state.load_ubi_state().await.unwrap();
         assert!(!ubi.verified_identities.contains_key("nusa1sybil"));
 
         // Operator verify path remains: register, then claim.
         state
-            .ubi_verify_identity("nusa1sybil", "registry", "operator-checked-001", 1_700_000_010)
+            .ubi_verify_identity(
+                "nusa1sybil",
+                "registry",
+                "operator-checked-001",
+                1_700_000_010,
+            )
             .await
             .unwrap();
         let res = state
             .ubi_claim("nusa1sybil", None, None, 1_700_000_020, 2)
             .await
             .unwrap();
-        assert_eq!(res["amount"], serde_json::json!((5 * NUSA_UNIT).to_string()));
+        assert_eq!(
+            res["amount"],
+            serde_json::json!((5 * NUSA_UNIT).to_string())
+        );
         assert_eq!(state.get_balance("nusa1sybil").await, Some(5 * NUSA_UNIT));
     }
 
@@ -13553,7 +13791,10 @@ mod phase6_state_tests {
         // Pure split math.
         assert_eq!(ubi_daily_amount(720 * NUSA_UNIT, 144), 5 * NUSA_UNIT);
         assert_eq!(ubi_daily_amount(720 * NUSA_UNIT, 720), NUSA_UNIT);
-        assert_eq!(ubi_daily_amount(720 * NUSA_UNIT, 1000), 72 * NUSA_UNIT / 100);
+        assert_eq!(
+            ubi_daily_amount(720 * NUSA_UNIT, 1000),
+            72 * NUSA_UNIT / 100
+        );
         assert_eq!(ubi_daily_amount(10_000 * NUSA_UNIT, 10), UBI_CLAIM_AMOUNT);
         assert_eq!(ubi_daily_amount(100, 0), 0);
 
@@ -13561,27 +13802,53 @@ mod phase6_state_tests {
         state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
         // 4 verified claimants, pool 8 ZRAX => 2 each that day.
         for (addr, proof) in [
-            ("nusa1a", "op-a"), ("nusa1b", "op-b"),
-            ("nusa1c", "op-c"), ("nusa1d", "op-d"),
+            ("nusa1a", "op-a"),
+            ("nusa1b", "op-b"),
+            ("nusa1c", "op-c"),
+            ("nusa1d", "op-d"),
         ] {
-            state.ubi_verify_identity(addr, "registry", proof, 1_700_000_000).await.unwrap();
+            state
+                .ubi_verify_identity(addr, "registry", proof, 1_700_000_000)
+                .await
+                .unwrap();
         }
-        state.add_balance(UBI_POOL_ACCOUNT, 8 * NUSA_UNIT).await.unwrap();
+        state
+            .add_balance(UBI_POOL_ACCOUNT, 8 * NUSA_UNIT)
+            .await
+            .unwrap();
         let day0 = 1_700_006_400; // exact UTC day boundary
         for addr in ["nusa1a", "nusa1b", "nusa1c"] {
-            let res = state.ubi_claim(addr, None, None, day0 + 60, 1).await.unwrap();
-            assert_eq!(res["amount"], serde_json::json!((2 * NUSA_UNIT).to_string()));
+            let res = state
+                .ubi_claim(addr, None, None, day0 + 60, 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                res["amount"],
+                serde_json::json!((2 * NUSA_UNIT).to_string())
+            );
         }
         // Pool top-up mid-day does not change today's amount.
-        state.add_balance(UBI_POOL_ACCOUNT, 100 * NUSA_UNIT).await.unwrap();
-        let res = state.ubi_claim("nusa1d", None, None, day0 + 120, 2).await.unwrap();
-        assert_eq!(res["amount"], serde_json::json!((2 * NUSA_UNIT).to_string()));
+        state
+            .add_balance(UBI_POOL_ACCOUNT, 100 * NUSA_UNIT)
+            .await
+            .unwrap();
+        let res = state
+            .ubi_claim("nusa1d", None, None, day0 + 120, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            res["amount"],
+            serde_json::json!((2 * NUSA_UNIT).to_string())
+        );
         // Next day recomputes: pool 100, 4 verified => cap 5.
         let res = state
             .ubi_claim("nusa1a", None, None, day0 + UBI_COOLDOWN_SECS + 60, 3)
             .await
             .unwrap();
-        assert_eq!(res["amount"], serde_json::json!((5 * NUSA_UNIT).to_string()));
+        assert_eq!(
+            res["amount"],
+            serde_json::json!((5 * NUSA_UNIT).to_string())
+        );
         // Persisted daily state round-trips and validates.
         let ubi = state.load_ubi_state().await.unwrap();
         assert_eq!(ubi.daily_amount, 5 * NUSA_UNIT);
@@ -13592,12 +13859,19 @@ mod phase6_state_tests {
         poor.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
         for i in 0..200 {
             poor.ubi_verify_identity(
-                &format!("nusa1u{}", i), "registry",
-                &format!("op-{}", i), 1_700_000_000,
-            ).await.unwrap();
+                &format!("nusa1u{}", i),
+                "registry",
+                &format!("op-{}", i),
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
         }
         poor.add_balance(UBI_POOL_ACCOUNT, NUSA_UNIT).await.unwrap();
-        assert!(poor.ubi_claim("nusa1u0", None, None, day0, 1).await.is_err());
+        assert!(poor
+            .ubi_claim("nusa1u0", None, None, day0, 1)
+            .await
+            .is_err());
         assert_eq!(poor.get_balance(UBI_POOL_ACCOUNT).await, Some(NUSA_UNIT));
         assert_eq!(poor.load_ubi_state().await.unwrap().daily_epoch, None);
     }
@@ -13607,7 +13881,9 @@ mod phase6_state_tests {
     #[tokio::test]
     async fn batch23_deploy_fee_refund_restores_balances_and_bookkeeping() {
         let state = WorldState::new_in_memory();
-        state.create_account("nusa1deployer".to_string(), 100 * NUSA_UNIT).await;
+        state
+            .create_account("nusa1deployer".to_string(), 100 * NUSA_UNIT)
+            .await;
         state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
         state.create_account(TREASURY_ACCOUNT.to_string(), 0).await;
         let (ubi_cut, treasury_cut) = state
@@ -13619,7 +13895,10 @@ mod phase6_state_tests {
             .refund_contract_deploy_fee("nusa1deployer", ubi_cut, treasury_cut)
             .await
             .unwrap();
-        assert_eq!(state.get_balance("nusa1deployer").await, Some(100 * NUSA_UNIT));
+        assert_eq!(
+            state.get_balance("nusa1deployer").await,
+            Some(100 * NUSA_UNIT)
+        );
         assert_eq!(state.get_balance(UBI_POOL_ACCOUNT).await, Some(0));
         assert_eq!(state.get_balance(TREASURY_ACCOUNT).await, Some(0));
         let tok = state.load_tokenomics_state().await.unwrap();
@@ -13638,7 +13917,11 @@ mod phase6_state_tests {
         // Second read is a cache hit.
         assert_eq!(state.get_balance("nusa1cache").await, Some(1_000));
         let (hits, _, _, _) = state.account_cache_stats();
-        assert!(hits >= 1, "expected cache hit, stats {:?}", state.account_cache_stats());
+        assert!(
+            hits >= 1,
+            "expected cache hit, stats {:?}",
+            state.account_cache_stats()
+        );
 
         // Direct mutation invalidates.
         state.add_balance("nusa1cache", 500).await.unwrap();
@@ -13655,7 +13938,10 @@ mod phase6_state_tests {
 
         // Commit path: post-commit read reflects the block effect.
         state.begin_ambient_tx().await.unwrap();
-        state.apply_nusa_tx("nusa1cache", "nusa1other", 0, 10, 1).await.unwrap();
+        state
+            .apply_nusa_tx("nusa1cache", "nusa1other", 0, 10, 1)
+            .await
+            .unwrap();
         state.commit_ambient_tx().await.unwrap();
         assert_eq!(state.get_balance("nusa1cache").await, Some(31));
         assert_eq!(state.get_sequence("nusa1cache").await, Some(1));
@@ -13686,7 +13972,10 @@ mod gate4_supply_tests {
     #[tokio::test]
     async fn faucet_mint_with_cap_counted_and_rejected_at_cap() {
         let state = WorldState::new_in_memory();
-        state.mint_with_cap("nusa1faucet", 100, "faucet").await.unwrap();
+        state
+            .mint_with_cap("nusa1faucet", 100, "faucet")
+            .await
+            .unwrap();
         assert_eq!(state.get_balance("nusa1faucet").await, Some(100));
         let tok = state.load_tokenomics_state().await.unwrap();
         assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL + 100);
@@ -13695,15 +13984,30 @@ mod gate4_supply_tests {
         let mut tok = tok;
         tok.total_minted = MAX_SUPPLY - 50;
         state.save_tokenomics_state(&tok).await.unwrap();
-        let err = state.mint_with_cap("nusa1faucet", 51, "faucet").await.unwrap_err();
+        let err = state
+            .mint_with_cap("nusa1faucet", 51, "faucet")
+            .await
+            .unwrap_err();
         assert!(err.contains("supply cap"), "unexpected: {}", err);
         assert_eq!(state.get_balance("nusa1faucet").await, Some(100));
-        assert_eq!(state.load_tokenomics_state().await.unwrap().total_minted, MAX_SUPPLY - 50);
+        assert_eq!(
+            state.load_tokenomics_state().await.unwrap().total_minted,
+            MAX_SUPPLY - 50
+        );
 
         // Exactly to cap succeeds; one more unit fails closed.
-        state.mint_with_cap("nusa1faucet", 50, "faucet").await.unwrap();
-        assert_eq!(state.load_tokenomics_state().await.unwrap().total_minted, MAX_SUPPLY);
-        assert!(state.mint_with_cap("nusa1faucet", 1, "faucet").await.is_err());
+        state
+            .mint_with_cap("nusa1faucet", 50, "faucet")
+            .await
+            .unwrap();
+        assert_eq!(
+            state.load_tokenomics_state().await.unwrap().total_minted,
+            MAX_SUPPLY
+        );
+        assert!(state
+            .mint_with_cap("nusa1faucet", 1, "faucet")
+            .await
+            .is_err());
         assert_eq!(state.get_balance("nusa1faucet").await, Some(150));
     }
 
@@ -13712,17 +14016,29 @@ mod gate4_supply_tests {
         let state = WorldState::new_in_memory();
         // Over cap (dev fund already counted): nothing credited/counted.
         let over = MAX_SUPPLY - GENESIS_ALLOCATION_TOTAL + 1;
-        assert!(state.apply_genesis_allocation("nusa1gen", over).await.is_err());
+        assert!(state
+            .apply_genesis_allocation("nusa1gen", over)
+            .await
+            .is_err());
         assert_eq!(state.get_balance("nusa1gen").await, None);
         assert_eq!(
             state.load_tokenomics_state().await.unwrap().total_minted,
             GENESIS_ALLOCATION_TOTAL
         );
         // System accounts cannot be genesis-allocated (double-count guard).
-        assert!(state.apply_genesis_allocation(DEV_FUND_ACCOUNT, 1).await.is_err());
+        assert!(state
+            .apply_genesis_allocation(DEV_FUND_ACCOUNT, 1)
+            .await
+            .is_err());
 
         // Normal allocation credited + counted exactly once.
-        assert_eq!(state.apply_genesis_allocation("nusa1gen", 1_000).await.unwrap(), "credited");
+        assert_eq!(
+            state
+                .apply_genesis_allocation("nusa1gen", 1_000)
+                .await
+                .unwrap(),
+            "credited"
+        );
         assert_eq!(state.get_balance("nusa1gen").await, Some(1_000));
         assert_eq!(
             state.load_tokenomics_state().await.unwrap().total_minted,
@@ -13730,7 +14046,10 @@ mod gate4_supply_tests {
         );
         // Restart re-application: no re-credit, no double-count.
         assert_eq!(
-            state.apply_genesis_allocation("nusa1gen", 1_000).await.unwrap(),
+            state
+                .apply_genesis_allocation("nusa1gen", 1_000)
+                .await
+                .unwrap(),
             "already-counted"
         );
         assert_eq!(state.get_balance("nusa1gen").await, Some(1_000));
@@ -13739,14 +14058,20 @@ mod gate4_supply_tests {
             GENESIS_ALLOCATION_TOTAL + 1_000
         );
         // Changed spec for a counted address fails closed.
-        assert!(state.apply_genesis_allocation("nusa1gen", 2_000).await.is_err());
+        assert!(state
+            .apply_genesis_allocation("nusa1gen", 2_000)
+            .await
+            .is_err());
         assert_eq!(state.get_balance("nusa1gen").await, Some(1_000));
 
         // Legacy chain: balance credited unaccounted before gate 4.
         // Backfill counts it once WITHOUT re-crediting.
         state.create_account("nusa1legacy".to_string(), 777).await;
         assert_eq!(
-            state.apply_genesis_allocation("nusa1legacy", 777).await.unwrap(),
+            state
+                .apply_genesis_allocation("nusa1legacy", 777)
+                .await
+                .unwrap(),
             "backfilled"
         );
         assert_eq!(state.get_balance("nusa1legacy").await, Some(777));
@@ -13755,7 +14080,10 @@ mod gate4_supply_tests {
             GENESIS_ALLOCATION_TOTAL + 1_000 + 777
         );
         assert_eq!(
-            state.apply_genesis_allocation("nusa1legacy", 777).await.unwrap(),
+            state
+                .apply_genesis_allocation("nusa1legacy", 777)
+                .await
+                .unwrap(),
             "already-counted"
         );
     }
@@ -13763,34 +14091,73 @@ mod gate4_supply_tests {
     #[tokio::test]
     async fn burn_reduces_supply_and_balances_sum_to_minted_minus_burned() {
         let state = WorldState::new_in_memory();
-        state.create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION).await;
-        state.create_account(FOUNDER_VESTING_ACCOUNT.to_string(), FOUNDER_GENESIS_ALLOCATION).await;
-        state.create_account(COMMUNITY_AIRDROP_ACCOUNT.to_string(), COMMUNITY_AIRDROP_ALLOCATION).await;
+        state
+            .create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION)
+            .await;
+        state
+            .create_account(
+                FOUNDER_VESTING_ACCOUNT.to_string(),
+                FOUNDER_GENESIS_ALLOCATION,
+            )
+            .await;
+        state
+            .create_account(
+                COMMUNITY_AIRDROP_ACCOUNT.to_string(),
+                COMMUNITY_AIRDROP_ALLOCATION,
+            )
+            .await;
         state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
         // Genesis up to exactly the 50% deflation threshold.
         let genesis = DEFLATION_THRESHOLD_SUPPLY - GENESIS_ALLOCATION_TOTAL;
-        state.apply_genesis_allocation("nusa1alice", genesis).await.unwrap();
+        state
+            .apply_genesis_allocation("nusa1alice", genesis)
+            .await
+            .unwrap();
         // Faucet mint counted too.
-        state.mint_with_cap("nusa1bob", 5 * NUSA_UNIT, "faucet").await.unwrap();
+        state
+            .mint_with_cap("nusa1bob", 5 * NUSA_UNIT, "faucet")
+            .await
+            .unwrap();
 
         // Alice pays a 10 ZRAX fee (debited, credited nowhere yet).
-        state.apply_nusa_tx("nusa1alice", "nusa1bob", 0, 0, 10 * NUSA_UNIT).await.unwrap();
+        state
+            .apply_nusa_tx("nusa1alice", "nusa1bob", 0, 0, 10 * NUSA_UNIT)
+            .await
+            .unwrap();
         // Block economics: +50 reward minted; fee split 20/30/50 burn.
-        let r = state.apply_block_economics(1, 1_700_000_000, "nusa1val", 10 * NUSA_UNIT).await.unwrap();
+        let r = state
+            .apply_block_economics(1, 1_700_000_000, "nusa1val", 10 * NUSA_UNIT)
+            .await
+            .unwrap();
         assert_eq!(r.burned_fees, 5 * NUSA_UNIT);
         // Same height again: no double reward, no double burn.
-        let r2 = state.apply_block_economics(1, 1_700_000_001, "nusa1val", 10 * NUSA_UNIT).await.unwrap();
+        let r2 = state
+            .apply_block_economics(1, 1_700_000_001, "nusa1val", 10 * NUSA_UNIT)
+            .await
+            .unwrap();
         assert_eq!(r2.block_reward, 0);
         assert_eq!(r2.burned_fees, 0);
 
         // UBI claim is a pool debit, not a mint: top pool up via an
         // accounted mint, claim, minted must not move on the claim.
-        state.mint_with_cap(UBI_POOL_ACCOUNT, 5 * NUSA_UNIT, "faucet").await.unwrap();
+        state
+            .mint_with_cap(UBI_POOL_ACCOUNT, 5 * NUSA_UNIT, "faucet")
+            .await
+            .unwrap();
         let minted_before_claim = state.load_tokenomics_state().await.unwrap().total_minted;
-        state.ubi_verify_identity("nusa1alice", "worldid", "wid-gate4-001", 1_700_000_100).await.unwrap();
-        state.ubi_claim("nusa1alice", None, None, 1_700_000_200, 2).await.unwrap();
+        state
+            .ubi_verify_identity("nusa1alice", "worldid", "wid-gate4-001", 1_700_000_100)
+            .await
+            .unwrap();
+        state
+            .ubi_claim("nusa1alice", None, None, 1_700_000_200, 2)
+            .await
+            .unwrap();
         let tok = state.load_tokenomics_state().await.unwrap();
-        assert_eq!(tok.total_minted, minted_before_claim, "UBI claim must not mint");
+        assert_eq!(
+            tok.total_minted, minted_before_claim,
+            "UBI claim must not mint"
+        );
         assert!(tok.total_minted <= MAX_SUPPLY);
 
         // Full equality (no active stake in this scenario):
@@ -13808,9 +14175,21 @@ mod gate4_supply_tests {
     #[tokio::test]
     async fn batch66_vesting_release_cliff_replay_and_no_mint() {
         let state = WorldState::new_in_memory();
-        state.create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION).await;
-        state.create_account(FOUNDER_VESTING_ACCOUNT.to_string(), FOUNDER_GENESIS_ALLOCATION).await;
-        state.create_account(COMMUNITY_AIRDROP_ACCOUNT.to_string(), COMMUNITY_AIRDROP_ALLOCATION).await;
+        state
+            .create_account(DEV_FUND_ACCOUNT.to_string(), DEV_FUND_GENESIS_ALLOCATION)
+            .await;
+        state
+            .create_account(
+                FOUNDER_VESTING_ACCOUNT.to_string(),
+                FOUNDER_GENESIS_ALLOCATION,
+            )
+            .await;
+        state
+            .create_account(
+                COMMUNITY_AIRDROP_ACCOUNT.to_string(),
+                COMMUNITY_AIRDROP_ALLOCATION,
+            )
+            .await;
         let g = 1_700_000_000i64;
         let mut tok = state.load_tokenomics_state().await.unwrap();
         assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL);
@@ -13819,17 +14198,35 @@ mod gate4_supply_tests {
 
         // Cliff: nothing releasable through month 6.
         assert!(state
-            .release_vested_allocation("dev", "r-cliff", "nusa1payee", 1, g + 6 * VESTING_MONTH_SECS)
+            .release_vested_allocation(
+                "dev",
+                "r-cliff",
+                "nusa1payee",
+                1,
+                g + 6 * VESTING_MONTH_SECS
+            )
             .await
             .is_err());
         // Month 7: exactly 1/24 of dev bucket releasable.
         let first = DEV_FUND_GENESIS_ALLOCATION / 24;
         assert!(state
-            .release_vested_allocation("dev", "r-over", "nusa1payee", first + 1, g + 7 * VESTING_MONTH_SECS)
+            .release_vested_allocation(
+                "dev",
+                "r-over",
+                "nusa1payee",
+                first + 1,
+                g + 7 * VESTING_MONTH_SECS
+            )
             .await
             .is_err());
         let receipt = state
-            .release_vested_allocation("dev", "r-1", "nusa1payee", first, g + 7 * VESTING_MONTH_SECS)
+            .release_vested_allocation(
+                "dev",
+                "r-1",
+                "nusa1payee",
+                first,
+                g + 7 * VESTING_MONTH_SECS,
+            )
             .await
             .unwrap();
         assert_eq!(receipt["amount"], serde_json::json!(first.to_string()));
@@ -13841,27 +14238,69 @@ mod gate4_supply_tests {
             .is_err());
         // System recipient / unknown bucket reject.
         assert!(state
-            .release_vested_allocation("dev", "r-2", "system:treasury", 1, g + 30 * VESTING_MONTH_SECS)
+            .release_vested_allocation(
+                "dev",
+                "r-2",
+                "system:treasury",
+                1,
+                g + 30 * VESTING_MONTH_SECS
+            )
             .await
             .is_err());
         assert!(state
-            .release_vested_allocation("treasury", "r-3", "nusa1payee", 1, g + 30 * VESTING_MONTH_SECS)
+            .release_vested_allocation(
+                "treasury",
+                "r-3",
+                "nusa1payee",
+                1,
+                g + 30 * VESTING_MONTH_SECS
+            )
             .await
             .is_err());
         // Month 30: remainder of dev + all Founder releasable;
         // total_minted never moves (transfer, not mint).
         state
-            .release_vested_allocation("dev", "r-4", "nusa1payee", DEV_FUND_GENESIS_ALLOCATION - first, g + 30 * VESTING_MONTH_SECS)
+            .release_vested_allocation(
+                "dev",
+                "r-4",
+                "nusa1payee",
+                DEV_FUND_GENESIS_ALLOCATION - first,
+                g + 30 * VESTING_MONTH_SECS,
+            )
             .await
             .unwrap();
         state
-            .release_vested_allocation("founder", "r-5", "nusa1founder", FOUNDER_GENESIS_ALLOCATION, g + 30 * VESTING_MONTH_SECS)
+            .release_vested_allocation(
+                "founder",
+                "r-5",
+                "nusa1founder",
+                FOUNDER_GENESIS_ALLOCATION,
+                g + 30 * VESTING_MONTH_SECS,
+            )
             .await
             .unwrap();
         // Batch 79 community airdrop bucket: cliff applies,
         // month-30 full release is a transfer, not a mint.
-        assert!(state.release_vested_allocation("community", "r-c0", "nusa1payee", 1, g + 6 * VESTING_MONTH_SECS).await.is_err());
-        state.release_vested_allocation("community", "r-c1", "nusa1payee", COMMUNITY_AIRDROP_ALLOCATION, g + 30 * VESTING_MONTH_SECS).await.unwrap();
+        assert!(state
+            .release_vested_allocation(
+                "community",
+                "r-c0",
+                "nusa1payee",
+                1,
+                g + 6 * VESTING_MONTH_SECS
+            )
+            .await
+            .is_err());
+        state
+            .release_vested_allocation(
+                "community",
+                "r-c1",
+                "nusa1payee",
+                COMMUNITY_AIRDROP_ALLOCATION,
+                g + 30 * VESTING_MONTH_SECS,
+            )
+            .await
+            .unwrap();
         let tok = state.load_tokenomics_state().await.unwrap();
         assert_eq!(tok.total_minted, GENESIS_ALLOCATION_TOTAL);
         assert_eq!(tok.community_released, COMMUNITY_AIRDROP_ALLOCATION);
@@ -13937,7 +14376,6 @@ mod gate4_supply_tests {
             .unwrap();
         assert_ne!(state.module_state_hash().await.unwrap(), hash_before);
     }
-
 }
 
 #[cfg(test)]
@@ -14211,7 +14649,9 @@ mod batch27_kv_tests {
                 .await;
         }
         state.persist_kv().await.unwrap();
-        let Backend::Kv(kv) = &state.backend else { panic!("kv backend") };
+        let Backend::Kv(kv) = &state.backend else {
+            panic!("kv backend")
+        };
         // No change -> no writes.
         assert_eq!(kv.persist_locked().unwrap(), 0);
         state.set_balance("nusa1user0042", 777).await;
@@ -14247,7 +14687,9 @@ mod batch27_kv_tests {
                 .await;
         }
         state.persist_kv().await.unwrap();
-        let Backend::Kv(kv) = &state.backend else { panic!("kv backend") };
+        let Backend::Kv(kv) = &state.backend else {
+            panic!("kv backend")
+        };
         // Hold the gate so the background flusher cannot race
         // the measured persists.
         let _gate = kv.gate.clone().lock_owned().await;
@@ -14282,7 +14724,9 @@ mod batch27_kv_tests {
         // and a reopen must reproduce the state hash.
         let path = temp_kv_path("dirtyequiv");
         let state = WorldState::new_kv(&path).await.unwrap();
-        state.create_account("nusa1alice".to_string(), 100_000).await;
+        state
+            .create_account("nusa1alice".to_string(), 100_000)
+            .await;
         state.create_account("nusa1bob".to_string(), 500).await;
         state.persist_kv().await.unwrap();
         state
@@ -14334,7 +14778,9 @@ mod batch27_kv_tests {
         assert_eq!(released.len(), 1);
         state.persist_kv().await.unwrap();
         let hash = state.module_state_hash().await.unwrap();
-        let Backend::Kv(kv) = &state.backend else { panic!("kv backend") };
+        let Backend::Kv(kv) = &state.backend else {
+            panic!("kv backend")
+        };
         let _gate = kv.gate.clone().lock_owned().await;
         // On-disk records == full encode of RAM, byte for byte.
         {
@@ -14429,7 +14875,9 @@ mod batch27_kv_tests {
         state.persist_kv().await.unwrap();
         let snap = state.snapshot_state().await.unwrap();
         let hash_before = state.module_state_hash().await.unwrap();
-        state.create_account("nusa1mallory".to_string(), 9_999).await;
+        state
+            .create_account("nusa1mallory".to_string(), 9_999)
+            .await;
         state
             .save_module_state("evil", &serde_json::json!({"x": 1}))
             .await
@@ -14486,19 +14934,13 @@ mod batch27_kv_tests {
             fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
                 self.inner.get(key)
             }
-            fn write_batch(
-                &self,
-                batch: &crate::core::kv_store::KvBatch,
-            ) -> Result<(), String> {
+            fn write_batch(&self, batch: &crate::core::kv_store::KvBatch) -> Result<(), String> {
                 if self.fail.load(Ordering::SeqCst) {
                     return Err("injected write failure".to_string());
                 }
                 self.inner.write_batch(batch)
             }
-            fn scan_prefix(
-                &self,
-                prefix: &[u8],
-            ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+            fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
                 self.inner.scan_prefix(prefix)
             }
             fn backend_name(&self) -> &'static str {
@@ -14513,7 +14955,11 @@ mod batch27_kv_tests {
         let mut db = MemoryDb::default();
         db.accounts.insert(
             "nusa1alice".to_string(),
-            MemAccount { balance: 42, nonce: 0, sequence: 0 },
+            MemAccount {
+                balance: 42,
+                nonce: 0,
+                sequence: 0,
+            },
         );
         let kv = KvBackend {
             db: Arc::new(Mutex::new(db)),
@@ -14549,7 +14995,11 @@ mod batch27_kv_tests {
             let mut accounts: HashMap<String, MemAccount> = HashMap::new();
             accounts.insert(
                 "nusa1legacy".to_string(),
-                MemAccount { balance: 4242, nonce: 3, sequence: 5 },
+                MemAccount {
+                    balance: 4242,
+                    nonce: 3,
+                    sequence: 5,
+                },
             );
             let blob = kv_blob(KV_CODEC_VERSION, "accounts", &accounts).unwrap();
             store
@@ -14581,8 +15031,12 @@ mod batch27_kv_tests {
         }
         {
             let store = crate::core::kv_store::open_kv_store(&path).unwrap();
-            let blob = kv_blob(KV_CODEC_VERSION, "accounts", &HashMap::<String, MemAccount>::new())
-                .unwrap();
+            let blob = kv_blob(
+                KV_CODEC_VERSION,
+                "accounts",
+                &HashMap::<String, MemAccount>::new(),
+            )
+            .unwrap();
             store
                 .write_batch(&vec![(b"col/accounts".to_vec(), Some(blob))])
                 .unwrap();
@@ -14605,7 +15059,11 @@ mod batch27_kv_tests {
                 .unwrap();
         }
         let err = WorldState::new_kv(&path).await.err().unwrap();
-        assert!(err.contains("unknown record collection"), "unexpected: {}", err);
+        assert!(
+            err.contains("unknown record collection"),
+            "unexpected: {}",
+            err
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -14649,8 +15107,15 @@ mod batch27_kv_tests {
         }
         let root_a = a.state_merkle_root().await.unwrap();
         assert_eq!(root_a, b.state_merkle_root().await.unwrap());
-        let proof = a.state_merkle_proof("account/nusa1alice").await.unwrap().unwrap();
-        let root_bytes: [u8; 32] = hex::decode(root_a.strip_prefix("0x").unwrap()).unwrap().try_into().unwrap();
+        let proof = a
+            .state_merkle_proof("account/nusa1alice")
+            .await
+            .unwrap()
+            .unwrap();
+        let root_bytes: [u8; 32] = hex::decode(root_a.strip_prefix("0x").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
         // Canonical account leaf value: balance|nonce|sequence.
         let nonce = a.get_nonce("nusa1alice").await.unwrap_or(0);
         let value = format!("500|{}|0", nonce);
@@ -14666,7 +15131,11 @@ mod batch27_kv_tests {
             b"999999|0|0",
             &proof
         ));
-        assert!(a.state_merkle_proof("account/nusa1nobody").await.unwrap().is_none());
+        assert!(a
+            .state_merkle_proof("account/nusa1nobody")
+            .await
+            .unwrap()
+            .is_none());
         // Balance change moves the root.
         a.set_balance("nusa1alice", 501).await;
         assert_ne!(a.state_merkle_root().await.unwrap(), root_a);
@@ -14685,13 +15154,16 @@ mod batch27_kv_tests {
         assert!(committed.starts_with("0x") && committed.len() == 66);
         // Inclusion proof verifies against the COMMITTED hash.
         let proof = s.state_merkle_proof("module/token").await.unwrap().unwrap();
-        let root_bytes: [u8; 32] =
-            hex::decode(committed.strip_prefix("0x").unwrap()).unwrap().try_into().unwrap();
-        let value = crate::core::module_log::canonical_json(
-            &serde_json::json!({"supply": "500"}),
-        );
+        let root_bytes: [u8; 32] = hex::decode(committed.strip_prefix("0x").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let value = crate::core::module_log::canonical_json(&serde_json::json!({"supply": "500"}));
         assert!(crate::core::merkle::verify_proof(
-            &root_bytes, "module/token", value.as_bytes(), &proof
+            &root_bytes,
+            "module/token",
+            value.as_bytes(),
+            &proof
         ));
         // Scheme leaf is present and bound to chain/genesis.
         let scheme_proof = s.state_merkle_proof("scheme").await.unwrap().unwrap();
@@ -14702,7 +15174,10 @@ mod batch27_kv_tests {
             genesis_block_hash()
         );
         assert!(crate::core::merkle::verify_proof(
-            &root_bytes, "scheme", scheme_value.as_bytes(), &scheme_proof
+            &root_bytes,
+            "scheme",
+            scheme_value.as_bytes(),
+            &scheme_proof
         ));
         // A different scheme string cannot verify (old-scheme
         // root over the same contents would differ).
@@ -14724,13 +15199,20 @@ mod batch27_kv_tests {
             .unwrap();
         let snap = src.export_state_snapshot(Vec::new()).await.unwrap();
         assert_eq!(snap.version, 2);
-        assert_eq!(snap.module_state_hash_post, src.module_state_hash().await.unwrap());
+        assert_eq!(
+            snap.module_state_hash_post,
+            src.module_state_hash().await.unwrap()
+        );
         // v1 (pre-34 full-scan hash) rejected explicitly.
         let mut old = snap.clone();
         old.version = 1;
         let dst = WorldState::new_in_memory();
         let err = dst.import_state_snapshot(&old).await.unwrap_err();
-        assert!(err.contains("version 2") && err.contains(STATE_HASH_SCHEME), "{}", err);
+        assert!(
+            err.contains("version 2") && err.contains(STATE_HASH_SCHEME),
+            "{}",
+            err
+        );
         // v2 imports and reproduces the committed Merkle root.
         let hash = dst.import_state_snapshot(&snap).await.unwrap();
         assert_eq!(hash, snap.module_state_hash_post);
@@ -15025,10 +15507,7 @@ mod batch37_tests {
             state.set_balance("nusa1alice", i).await;
             roots.push(state.module_state_hash().await.unwrap());
         }
-        assert_eq!(
-            state.merkle_proof_cache_stats().0,
-            MERKLE_CACHE_MAX_ENTRIES
-        );
+        assert_eq!(state.merkle_proof_cache_stats().0, MERKLE_CACHE_MAX_ENTRIES);
         // Oldest root evicted and state has moved on: Diverged,
         // never a proof against the wrong root.
         match state
@@ -15088,9 +15567,10 @@ mod batch37_tests {
             let admitted = op(round + 1);
             let admit_state = state.clone();
             let admit_op = admitted.clone();
-            let admit = tokio::spawn(async move {
-                admit_state.persist_pending_op(&admit_op).await.unwrap()
-            });
+            let admit =
+                tokio::spawn(
+                    async move { admit_state.persist_pending_op(&admit_op).await.unwrap() },
+                );
             state.rollback_ambient_tx().await.unwrap();
             assert!(admit.await.unwrap());
             let pending = state.load_pending_ops().await.unwrap();
@@ -15109,9 +15589,10 @@ mod batch37_tests {
             let admitted = op(round + 1);
             let admit_state = state.clone();
             let admit_op = admitted.clone();
-            let admit = tokio::spawn(async move {
-                admit_state.persist_pending_op(&admit_op).await.unwrap()
-            });
+            let admit =
+                tokio::spawn(
+                    async move { admit_state.persist_pending_op(&admit_op).await.unwrap() },
+                );
             state.rollback_op_savepoint(sp).await.unwrap();
             assert!(admit.await.unwrap());
             let pending = state.load_pending_ops().await.unwrap();
@@ -15199,10 +15680,7 @@ mod batch38_tests {
 
         // Local-only module row must not move the root.
         state
-            .save_module_state(
-                WASM_STORAGE_STATE_KEY,
-                &serde_json::json!({"local": true}),
-            )
+            .save_module_state(WASM_STORAGE_STATE_KEY, &serde_json::json!({"local": true}))
             .await
             .unwrap();
         assert_eq!(assert_root_equivalent(&state).await, root1);
@@ -15232,9 +15710,7 @@ mod batch38_tests {
         // marks proposals from 0 -> category diff), status
         // transition, second proposal + vote.
         let p = state
-            .governance_insert_proposal(
-                "t", "d", "nusa1acct0003", 100, None, 1_000, 2_000,
-            )
+            .governance_insert_proposal("t", "d", "nusa1acct0003", 100, None, 1_000, 2_000)
             .await
             .unwrap();
         assert_root_equivalent(&state).await;
@@ -15249,9 +15725,7 @@ mod batch38_tests {
             .unwrap());
         assert_root_equivalent(&state).await;
         let p2 = state
-            .governance_insert_proposal(
-                "t2", "d2", "nusa1acct0005", 50, None, 1_000, 2_000,
-            )
+            .governance_insert_proposal("t2", "d2", "nusa1acct0005", 50, None, 1_000, 2_000)
             .await
             .unwrap();
         state
@@ -15285,7 +15759,9 @@ mod batch38_tests {
         // the committed root again — incrementally.
         state.begin_ambient_tx().await.unwrap();
         state.set_balance("nusa1acct0001", 1).await;
-        state.create_account("nusa1speculative".to_string(), 9).await;
+        state
+            .create_account("nusa1speculative".to_string(), 9)
+            .await;
         let speculative = state.state_merkle_root().await.unwrap();
         assert_ne!(speculative, committed);
         assert_eq!(speculative, full_root(&state).await);
@@ -15295,7 +15771,9 @@ mod batch38_tests {
         // Commit path: same mutations, committed.
         state.begin_ambient_tx().await.unwrap();
         state.set_balance("nusa1acct0001", 1).await;
-        state.create_account("nusa1speculative".to_string(), 9).await;
+        state
+            .create_account("nusa1speculative".to_string(), 9)
+            .await;
         assert_eq!(state.state_merkle_root().await.unwrap(), speculative);
         state.commit_ambient_tx().await.unwrap();
         assert_eq!(assert_root_equivalent(&state).await, speculative);
@@ -15315,8 +15793,7 @@ mod batch38_tests {
         // Source with governance + validators + modules.
         let src = WorldState::new_in_memory();
         for i in 0..30 {
-            src.create_account(format!("nusa1acct{:04}", i), 900)
-                .await;
+            src.create_account(format!("nusa1acct{:04}", i), 900).await;
         }
         src.save_module_state("token", &serde_json::json!({"s": 1}))
             .await
@@ -15415,11 +15892,10 @@ mod batch38_tests {
             .unwrap();
         assert_eq!(root, committed);
         let (value, proof) = found.unwrap();
-        let root_bytes: [u8; 32] =
-            hex::decode(committed.strip_prefix("0x").unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap();
+        let root_bytes: [u8; 32] = hex::decode(committed.strip_prefix("0x").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
         assert!(super::super::merkle::verify_proof(
             &root_bytes,
             "account/nusa1acct0007",
@@ -15457,7 +15933,11 @@ mod batch38_tests {
         for i in 0..20_000 {
             db.accounts.insert(
                 format!("nusa1acct{:06}", i),
-                MemAccount { balance: i as u128, nonce: 0, sequence: 0 },
+                MemAccount {
+                    balance: i as u128,
+                    nonce: 0,
+                    sequence: 0,
+                },
             );
         }
         for h in 0..2_000u128 {
@@ -15487,14 +15967,15 @@ mod batch38_tests {
             .unwrap()
             .balance = 999_999;
         assert_eq!(snapshot.accounts.shared_shards(), shards - 1);
-        assert_eq!(
-            db.accounts.get("nusa1acct001234").unwrap().balance,
-            1234
-        );
+        assert_eq!(db.accounts.get("nusa1acct001234").unwrap().balance, 1234);
         // Insert a new account: at most one more shard.
         snapshot.accounts.insert(
             "nusa1newacct".to_string(),
-            MemAccount { balance: 1, nonce: 0, sequence: 0 },
+            MemAccount {
+                balance: 1,
+                nonce: 0,
+                sequence: 0,
+            },
         );
         assert!(snapshot.accounts.shared_shards() >= shards - 2);
         assert!(!db.accounts.contains_key("nusa1newacct"));
@@ -15505,10 +15986,7 @@ mod batch38_tests {
         let shared_before = snapshot.accounts.shared_shards();
         assert!(snapshot.accounts.remove("nusa1absent").is_none());
         assert_eq!(snapshot.accounts.shared_shards(), shared_before);
-        assert!(snapshot
-            .accounts
-            .dirty_keys()
-            .contains("nusa1absent"));
+        assert!(snapshot.accounts.dirty_keys().contains("nusa1absent"));
         // Entry on existing + vacant.
         snapshot
             .accounts
@@ -15569,15 +16047,11 @@ mod batch38_tests {
         }
         assert_eq!(db2.accounts.len(), 5_000);
         assert!(db2.accounts.shard_count() >= 16);
-        assert_eq!(
-            db2.accounts.get("nusa1entry004999").unwrap().balance,
-            4_999
-        );
+        assert_eq!(db2.accounts.get("nusa1entry004999").unwrap().balance, 4_999);
         // Serialize/deserialize round-trip preserves content
         // and marks full (fail-closed persist).
         let json = serde_json::to_string(&db.validator_epochs).unwrap();
-        let back: TrackedMap<u64, ValidatorEpochRecord> =
-            serde_json::from_str(&json).unwrap();
+        let back: TrackedMap<u64, ValidatorEpochRecord> = serde_json::from_str(&json).unwrap();
         assert_eq!(back.len(), 30_000);
         assert!(back.is_full());
         assert_eq!(back.get(&29_999).unwrap().epoch, 29_999);
@@ -15684,9 +16158,7 @@ mod batch38_tests {
     fn epoch_weights_corrupt_entries_fail_closed() {
         let (w, s) = parse_epoch_weights_json(&serde_json::json!({})).unwrap();
         assert!(w.is_empty() && s.is_empty());
-        let (w, _) =
-            parse_epoch_weights_json(&serde_json::json!({"nusa1a": "60"}))
-                .unwrap();
+        let (w, _) = parse_epoch_weights_json(&serde_json::json!({"nusa1a": "60"})).unwrap();
         assert_eq!(w["nusa1a"], 60);
         // Corrupt weight in v1 form: was silently dropped.
         assert!(parse_epoch_weights_json(&serde_json::json!({
@@ -15701,10 +16173,7 @@ mod batch38_tests {
         }))
         .is_err());
         // Corrupt bare-map weight + non-object top level.
-        assert!(parse_epoch_weights_json(
-            &serde_json::json!({"nusa1a": "-5"})
-        )
-        .is_err());
+        assert!(parse_epoch_weights_json(&serde_json::json!({"nusa1a": "-5"})).is_err());
         assert!(parse_epoch_weights_json(&serde_json::json!("junk")).is_err());
         assert!(parse_epoch_weights_json(&serde_json::json!({
             "v": 1, "weights": "junk"
@@ -15801,11 +16270,7 @@ mod batch38_tests {
             state.begin_ambient_tx().await.unwrap();
             for i in 0..10 {
                 state
-                    .transfer_balance(
-                        &format!("nusa1acct{:06}", i * 4999),
-                        "nusa1acct000001",
-                        1,
-                    )
+                    .transfer_balance(&format!("nusa1acct{:06}", i * 4999), "nusa1acct000001", 1)
                     .await
                     .unwrap();
             }
@@ -15815,10 +16280,7 @@ mod batch38_tests {
             "100 ambient begin+10 transfers+rollback / 50k: {:?}",
             t.elapsed()
         );
-        assert_eq!(
-            state.get_balance("nusa1acct000001").await,
-            Some(1_000_000)
-        );
+        assert_eq!(state.get_balance("nusa1acct000001").await, Some(1_000_000));
     }
 
     /// Batch 38 honest measurement (ignored; run with
@@ -15943,10 +16405,7 @@ mod batch60_tests {
             "slashed_evidence",
         ] {
             assert!(
-                ddl.contains(&format!(
-                    "AFTER INSERT OR UPDATE OR DELETE ON {}",
-                    table
-                )),
+                ddl.contains(&format!("AFTER INSERT OR UPDATE OR DELETE ON {}", table)),
                 "row trigger missing for {}",
                 table
             );
@@ -15981,27 +16440,15 @@ mod batch60_tests {
     fn batch60_dirty_incremental_root_matches_full_build() {
         use std::collections::{BTreeMap, BTreeSet};
         // Model rows.
-        let mut accounts: BTreeMap<String, (String, String, i64)> =
-            BTreeMap::new();
-        let mut modules: BTreeMap<String, serde_json::Value> =
-            BTreeMap::new();
-        let mut proposals: BTreeMap<i64, serde_json::Value> =
-            BTreeMap::new();
+        let mut accounts: BTreeMap<String, (String, String, i64)> = BTreeMap::new();
+        let mut modules: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut proposals: BTreeMap<i64, serde_json::Value> = BTreeMap::new();
         let mut votes: BTreeMap<(i64, String), bool> = BTreeMap::new();
         let mut validators = serde_json::json!({"stakes": []});
 
-        let full_entries = |accounts: &BTreeMap<
-            String,
-            (String, String, i64),
-        >,
-                            modules: &BTreeMap<
-            String,
-            serde_json::Value,
-        >,
-                            proposals: &BTreeMap<
-            i64,
-            serde_json::Value,
-        >,
+        let full_entries = |accounts: &BTreeMap<String, (String, String, i64)>,
+                            modules: &BTreeMap<String, serde_json::Value>,
+                            proposals: &BTreeMap<i64, serde_json::Value>,
                             votes: &BTreeMap<(i64, String), bool>,
                             validators: &serde_json::Value|
          -> Vec<(String, Vec<u8>)> {
@@ -16038,8 +16485,7 @@ mod batch60_tests {
             serde_json::json!({"id": 1, "title": "t", "votes_for": 0}),
         );
         votes.insert((1, "nusa1acct000".into()), true);
-        let entries =
-            full_entries(&accounts, &modules, &proposals, &votes, &validators);
+        let entries = full_entries(&accounts, &modules, &proposals, &votes, &validators);
         let mut tree = super::super::merkle::IncrementalTree::build(&entries);
 
         // Deterministic pseudo-random mutation rounds; each
@@ -16057,27 +16503,21 @@ mod batch60_tests {
                 match next() % 9 {
                     0 => {
                         // Balance change / new account.
-                        let addr =
-                            format!("nusa1acct{:03}", next() % 48);
-                        accounts.insert(
-                            addr.clone(),
-                            (format!("{}", next() % 99999), "1".into(), 3),
-                        );
+                        let addr = format!("nusa1acct{:03}", next() % 48);
+                        accounts
+                            .insert(addr.clone(), (format!("{}", next() % 99999), "1".into(), 3));
                         dirty.insert(format!("account/{}", addr));
                     }
                     1 => {
                         // Account delete.
-                        let addr =
-                            format!("nusa1acct{:03}", next() % 48);
+                        let addr = format!("nusa1acct{:03}", next() % 48);
                         accounts.remove(&addr);
                         dirty.insert(format!("account/{}", addr));
                     }
                     2 => {
                         // Account rename: old + new dirty.
-                        let old =
-                            format!("nusa1acct{:03}", next() % 48);
-                        let new =
-                            format!("nusa1renamed{:03}", next() % 8);
+                        let old = format!("nusa1acct{:03}", next() % 48);
+                        let new = format!("nusa1renamed{:03}", next() % 8);
                         if let Some(row) = accounts.remove(&old) {
                             accounts.insert(new.clone(), row);
                         }
@@ -16085,8 +16525,7 @@ mod batch60_tests {
                         dirty.insert(format!("account/{}", new));
                     }
                     3 => {
-                        let module = ["token", "dex", "lending"]
-                            [(next() % 3) as usize];
+                        let module = ["token", "dex", "lending"][(next() % 3) as usize];
                         modules.insert(
                             module.into(),
                             serde_json::json!({"round": round, "v": next() % 100}),
@@ -16097,10 +16536,7 @@ mod batch60_tests {
                         // Local-only module write: dirty row
                         // exists, leaf must never appear.
                         let local = LOCAL_ONLY_MODULE_STATE_KEYS[0];
-                        modules.insert(
-                            local.into(),
-                            serde_json::json!({"local": round}),
-                        );
+                        modules.insert(local.into(), serde_json::json!({"local": round}));
                         dirty.insert(format!("module/{}", local));
                     }
                     5 => {
@@ -16116,15 +16552,11 @@ mod batch60_tests {
                     }
                     6 => {
                         let id = (next() % 5) as i64 + 1;
-                        let voter =
-                            format!("nusa1voter/{:02}", next() % 6);
+                        let voter = format!("nusa1voter/{:02}", next() % 6);
                         if next() % 4 == 0 {
                             votes.remove(&(id, voter.clone()));
                         } else {
-                            votes.insert(
-                                (id, voter.clone()),
-                                next() % 2 == 0,
-                            );
+                            votes.insert((id, voter.clone()), next() % 2 == 0);
                         }
                         dirty.insert(format!("vote/{}/{}", id, voter));
                     }
@@ -16137,8 +16569,7 @@ mod batch60_tests {
                     }
                     _ => {
                         // Module delete.
-                        let module = ["token", "dex", "lending"]
-                            [(next() % 3) as usize];
+                        let module = ["token", "dex", "lending"][(next() % 3) as usize];
                         modules.remove(module);
                         dirty.insert(format!("module/{}", module));
                     }
@@ -16149,58 +16580,39 @@ mod batch60_tests {
             let mut updates: Vec<(String, Option<Vec<u8>>)> = Vec::new();
             for key in &dirty {
                 match parse_pg_dirty_key(key).expect("simulated dirty key") {
-                    PgDirtyKey::Account(addr) => {
-                        match accounts.get(&addr) {
-                            Some((bal, nonce, seq)) => {
-                                let (k, v) = merkle_account_entry(
-                                    &addr, bal, nonce, *seq,
-                                );
-                                updates.push((k, Some(v)));
-                            }
-                            None => updates
-                                .push((format!("account/{}", addr), None)),
+                    PgDirtyKey::Account(addr) => match accounts.get(&addr) {
+                        Some((bal, nonce, seq)) => {
+                            let (k, v) = merkle_account_entry(&addr, bal, nonce, *seq);
+                            updates.push((k, Some(v)));
                         }
-                    }
+                        None => updates.push((format!("account/{}", addr), None)),
+                    },
                     PgDirtyKey::Module(module) => {
-                        if LOCAL_ONLY_MODULE_STATE_KEYS
-                            .contains(&module.as_str())
-                        {
+                        if LOCAL_ONLY_MODULE_STATE_KEYS.contains(&module.as_str()) {
                             continue;
                         }
                         match modules.get(&module) {
                             Some(value) => {
-                                let (k, v) =
-                                    merkle_module_entry(&module, value);
+                                let (k, v) = merkle_module_entry(&module, value);
                                 updates.push((k, Some(v)));
                             }
-                            None => updates
-                                .push((format!("module/{}", module), None)),
+                            None => updates.push((format!("module/{}", module), None)),
                         }
                     }
-                    PgDirtyKey::Proposal(id) => {
-                        match proposals.get(&id) {
-                            Some(p) => {
-                                let (k, v) = merkle_proposal_entry(p);
-                                updates.push((k, Some(v)));
-                            }
-                            None => updates.push((
-                                format!("governance/proposal/{}", id),
-                                None,
-                            )),
+                    PgDirtyKey::Proposal(id) => match proposals.get(&id) {
+                        Some(p) => {
+                            let (k, v) = merkle_proposal_entry(p);
+                            updates.push((k, Some(v)));
                         }
-                    }
+                        None => updates.push((format!("governance/proposal/{}", id), None)),
+                    },
                     PgDirtyKey::Vote(id, voter) => {
                         let (k, v) = merkle_vote_entry(
                             id,
                             &voter,
-                            votes
-                                .get(&(id, voter.clone()))
-                                .copied()
-                                .unwrap_or(false),
+                            votes.get(&(id, voter.clone())).copied().unwrap_or(false),
                         );
-                        let value = votes
-                            .contains_key(&(id, voter))
-                            .then_some(v);
+                        let value = votes.contains_key(&(id, voter)).then_some(v);
                         updates.push((k, value));
                     }
                     PgDirtyKey::Validators => {
@@ -16213,11 +16625,8 @@ mod batch60_tests {
                 }
             }
             tree.apply_updates(updates);
-            let entries = full_entries(
-                &accounts, &modules, &proposals, &votes, &validators,
-            );
-            let full =
-                super::super::merkle::IncrementalTree::build(&entries);
+            let entries = full_entries(&accounts, &modules, &proposals, &votes, &validators);
+            let full = super::super::merkle::IncrementalTree::build(&entries);
             assert_eq!(
                 tree.root_hex(),
                 full.root_hex(),
@@ -16253,20 +16662,17 @@ mod batch60_tests {
                 let entries = state.state_merkle_entries().await.unwrap();
                 format!(
                     "0x{}",
-                    super::super::merkle::IncrementalTree::build(&entries)
-                        .root_hex()
+                    super::super::merkle::IncrementalTree::build(&entries).root_hex()
                 )
             }
         };
         let dirty_count = |pool: &PgPool| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT COUNT(*) FROM merkle_dirty",
-                )
-                .fetch_one(&pool)
-                .await
-                .unwrap()
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM merkle_dirty")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
             }
         };
 
@@ -16290,12 +16696,10 @@ mod batch60_tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
-            "DELETE FROM accounts WHERE address = 'nusa1dirtyb'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query("DELETE FROM accounts WHERE address = 'nusa1dirtyb'")
+            .execute(&pool)
+            .await
+            .unwrap();
         assert!(dirty_count(&pool).await > 0);
         let (full_before, incr_before, _, _) = state.merkle_root_stats();
         assert_eq!(
@@ -16345,10 +16749,7 @@ mod batch60_tests {
         assert_ne!(speculative2, root_committed);
         assert_ne!(speculative2, speculative);
         state.rollback_ambient_tx().await.unwrap();
-        assert_eq!(
-            state.state_merkle_root().await.unwrap(),
-            root_committed
-        );
+        assert_eq!(state.state_merkle_root().await.unwrap(), root_committed);
         assert_eq!(dirty_count(&pool).await, 0);
 
         // Commit path: root inside the tx, then commit —

@@ -33,8 +33,8 @@ fn build_ed25519_batch(count: usize, seed: u8) -> (String, String, Vec<String>) 
 fn verify_sequential(raw_txs: &[String]) -> Result<Vec<NusaTxV1>, String> {
     let mut out = Vec::with_capacity(raw_txs.len());
     for raw in raw_txs {
-        let bytes = hex::decode(raw.trim_start_matches("0x"))
-            .map_err(|_| "bad tx hex".to_string())?;
+        let bytes =
+            hex::decode(raw.trim_start_matches("0x")).map_err(|_| "bad tx hex".to_string())?;
         let tx = NusaTxV1::decode_raw(&bytes)?;
         tx.validate_chain_id()?;
         tx.verify_signature()?;
@@ -45,7 +45,7 @@ fn verify_sequential(raw_txs: &[String]) -> Result<Vec<NusaTxV1>, String> {
 
 #[tokio::main]
 async fn main() {
-    println!("=== Zarax High-TPS Benchmark ===");
+    println!("=== ZaraX in-memory pipeline benchmark (not chain TPS) ===");
     println!("Config: rayon_threads={}", rayon::current_num_threads());
 
     for count in [1_000usize, 2_500usize] {
@@ -68,16 +68,9 @@ async fn main() {
 
         let t_full = Instant::now();
         let verified = NusaTxV1::decode_and_verify_batch(&raw_txs).expect("par verify");
-        let outcome = execute_block_effects(
-            &state,
-            None,
-            &verified,
-            &[],
-            1,
-            1_700_000_001,
-        )
-        .await
-        .expect("block execution");
+        let outcome = execute_block_effects(&state, None, &verified, &[], 1, 1_700_000_001)
+            .await
+            .expect("block execution");
         state
             .insert_transactions(1, &verified, &outcome.tx_receipts)
             .await
@@ -115,10 +108,8 @@ async fn main() {
         let per_block = 1_000usize;
         for backend in ["memory", "kv"] {
             let (sender_addr, recipient_addr, _) = build_ed25519_batch(1, 7);
-            let kv_path = std::env::temp_dir().join(format!(
-                "nusa-tps-bench-kv-{}.redb",
-                std::process::id()
-            ));
+            let kv_path =
+                std::env::temp_dir().join(format!("nusa-tps-bench-kv-{}.redb", std::process::id()));
             let _ = std::fs::remove_file(&kv_path);
             let state = Arc::new(if backend == "kv" {
                 WorldState::new_kv(&kv_path).await.expect("kv open")
@@ -162,16 +153,11 @@ async fn main() {
                         .collect()
                 })
                 .collect();
-            let mut prev_hash = state
-                .latest_block()
-                .await
-                .expect("genesis tip")
-                .hash;
+            let mut prev_hash = state.latest_block().await.expect("genesis tip").hash;
             let mut commit_total = std::time::Duration::ZERO;
             let t_all = Instant::now();
             for (block, raw_txs) in pre_signed.iter().enumerate() {
-                let verified =
-                    NusaTxV1::decode_and_verify_batch(raw_txs).expect("par verify");
+                let verified = NusaTxV1::decode_and_verify_batch(raw_txs).expect("par verify");
                 state.begin_ambient_tx().await.expect("begin ambient");
                 let outcome = execute_block_effects(
                     &state,
@@ -237,7 +223,17 @@ async fn main() {
     let (pq_pk, pq_sk) = dilithium2::keypair();
     let pq_raw: Vec<String> = (0..pq_count as u64)
         .map(|seq| {
-            let tx = sign_nusa_tx_pq(&ed, &pq_pk, &pq_sk, to.clone(), 5, 1, seq, Vec::new(), NUSA_CHAIN_ID);
+            let tx = sign_nusa_tx_pq(
+                &ed,
+                &pq_pk,
+                &pq_sk,
+                to.clone(),
+                5,
+                1,
+                seq,
+                Vec::new(),
+                NUSA_CHAIN_ID,
+            );
             format!("0x{}", hex::encode(tx.encode_signed()))
         })
         .collect();
@@ -259,11 +255,9 @@ async fn main() {
 
     // Wasmtime L2 VM cold compile vs LRU cache hit throughput.
     const WASM_RETURN_42: &[u8] = &[
-        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
-        0x03, 0x02, 0x01, 0x00,
-        0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00,
-        0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00, 0x0a, 0x06,
+        0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
     ];
     let vm = NusaVM::new();
     let t_cold = Instant::now();

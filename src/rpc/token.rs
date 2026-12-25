@@ -414,9 +414,7 @@ impl TokenRegistry {
             // shadow token the live paths could never have
             // produced — reject it instead of letting resolution
             // pick between two tokens claiming one symbol.
-            if entry.symbol.trim().is_empty()
-                || address != format!("0xTOKEN_{}", entry.symbol)
-            {
+            if entry.symbol.trim().is_empty() || address != format!("0xTOKEN_{}", entry.symbol) {
                 return Err(format!(
                     "ERC20 snapshot address {} does not match symbol {:?}",
                     address, entry.symbol
@@ -524,17 +522,13 @@ impl TokenRegistry {
         let mut new_erc721_tokens: HashMap<String, Arc<ERC721Token>> = HashMap::new();
         let mut new_erc721_owners: HashMap<String, HashMap<u128, String>> = HashMap::new();
         let mut new_erc721_approvals: HashMap<String, HashMap<u128, String>> = HashMap::new();
-        let mut new_erc721_operators: HashMap<
-            String,
-            HashMap<String, HashMap<String, bool>>,
-        > = HashMap::new();
+        let mut new_erc721_operators: HashMap<String, HashMap<String, HashMap<String, bool>>> =
+            HashMap::new();
         for (address, entry) in snap.erc721 {
             // Batch 64: same address<->symbol binding as ERC20
             // (create derives `0xNFT_{symbol}`); a mismatched or
             // case-variant-reserved collection is counterfeit.
-            if entry.symbol.trim().is_empty()
-                || address != format!("0xNFT_{}", entry.symbol)
-            {
+            if entry.symbol.trim().is_empty() || address != format!("0xNFT_{}", entry.symbol) {
                 return Err(format!(
                     "ERC721 snapshot address {} does not match symbol {:?}",
                     address, entry.symbol
@@ -599,14 +593,12 @@ impl TokenRegistry {
             }
             let mut operators: HashMap<String, HashMap<String, bool>> = HashMap::new();
             for (owner, ops) in &entry.operators {
-                Self::check_nft_delegator(owner).map_err(|e| {
-                    format!("ERC721 snapshot for {}: {}", address, e)
-                })?;
+                Self::check_nft_delegator(owner)
+                    .map_err(|e| format!("ERC721 snapshot for {}: {}", address, e))?;
                 let mut parsed: HashMap<String, bool> = HashMap::new();
                 for operator in ops {
-                    Self::check_nft_delegatee(operator, "operator").map_err(|e| {
-                        format!("ERC721 snapshot for {}: {}", address, e)
-                    })?;
+                    Self::check_nft_delegatee(operator, "operator")
+                        .map_err(|e| format!("ERC721 snapshot for {}: {}", address, e))?;
                     if operator == owner {
                         return Err(format!(
                             "ERC721 snapshot for {}: operator is the owner {}",
@@ -710,9 +702,14 @@ impl TokenRegistry {
                 // Credit initial supply to creator (phase 3) so signed
                 // transfers work; core token starts at supply holder, so
                 // move it in core too to keep shadow == core.
-                let supply_holder = req.creator.clone().unwrap_or_else(|| ERC20_SUPPLY_HOLDER.to_string());
+                let supply_holder = req
+                    .creator
+                    .clone()
+                    .unwrap_or_else(|| ERC20_SUPPLY_HOLDER.to_string());
                 if supply_holder != ERC20_SUPPLY_HOLDER && req.total_supply > 0 {
-                    token.transfer(ERC20_SUPPLY_HOLDER, &supply_holder, req.total_supply).await?;
+                    token
+                        .transfer(ERC20_SUPPLY_HOLDER, &supply_holder, req.total_supply)
+                        .await?;
                 }
                 let mut balances = self.erc20_balances.write().await;
                 let mut holders = HashMap::new();
@@ -1571,10 +1568,7 @@ impl TokenRegistry {
             .and_then(|ops| ops.get(spender))
             .copied()
             .unwrap_or(false);
-        if spender != from
-            && approved_spender.as_deref() != Some(spender)
-            && !spender_is_operator
-        {
+        if spender != from && approved_spender.as_deref() != Some(spender) && !spender_is_operator {
             return Err(format!(
                 "403: spender {} is neither the owner, the approved spender, nor an operator for NFT #{}",
                 spender, token_id
@@ -1847,13 +1841,9 @@ mod tests {
         assert_eq!(reg.snapshot().await, before, "live state untouched");
 
         // Valid snapshot (with a normal allowance) still restores.
-        reg.restore(erc20(
-            "0xTOKEN_TST",
-            "TST",
-            json!({"alice": {"bob": "40"}}),
-        ))
-        .await
-        .unwrap();
+        reg.restore(erc20("0xTOKEN_TST", "TST", json!({"alice": {"bob": "40"}})))
+            .await
+            .unwrap();
         assert_eq!(
             reg.get_erc20_allowance("0xTOKEN_TST", "alice", "bob")
                 .await
@@ -2057,7 +2047,9 @@ mod tests {
     #[tokio::test]
     async fn c3_5_reserved_nusd_and_nusa_rejected_for_users() {
         let reg = registry();
-        for sym in ["ZRAXD", "zraxd", "ZRAX", "zrax", "WZRAX", "wzrax", "USDC", "usdc", "USDT", "WETH"] {
+        for sym in [
+            "ZRAXD", "zraxd", "ZRAX", "zrax", "WZRAX", "wzrax", "USDC", "usdc", "USDT", "WETH",
+        ] {
             let err = reg
                 .create_token(CreateTokenRequest {
                     creator: Some("attacker".into()),
@@ -2087,7 +2079,9 @@ mod tests {
     // ---- Batch 14: ERC-20-like approve/allowance/transferFrom ----
 
     async fn allowance(reg: &TokenRegistry, token: &str, owner: &str, spender: &str) -> String {
-        reg.get_erc20_allowance(token, owner, spender).await.unwrap()["allowance"]
+        reg.get_erc20_allowance(token, owner, spender)
+            .await
+            .unwrap()["allowance"]
             .as_str()
             .unwrap()
             .to_string()
@@ -2112,29 +2106,51 @@ mod tests {
     async fn batch14_approve_replace_revoke_and_query() {
         let reg = allowance_fixture().await;
         assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "0");
-        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 300).await.unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 300)
+            .await
+            .unwrap();
         assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "300");
         // Approve replaces, never adds.
-        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 50).await.unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 50)
+            .await
+            .unwrap();
         assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "50");
         // Independent spender does not inherit bob's allowance.
-        assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "mallory").await, "0");
+        assert_eq!(
+            allowance(&reg, "0xTOKEN_ALW", "alice", "mallory").await,
+            "0"
+        );
         // Approve above balance is allowed (ERC-20 semantics)...
-        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 5_000).await.unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 5_000)
+            .await
+            .unwrap();
         assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "5000");
         // ...and approving 0 revokes.
-        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 0).await.unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 0)
+            .await
+            .unwrap();
         assert_eq!(allowance(&reg, "0xTOKEN_ALW", "alice", "bob").await, "0");
         // Unknown token / empty spender rejected.
-        assert!(reg.approve_erc20("0xTOKEN_NOPE", "alice", "bob", 1).await.is_err());
-        assert!(reg.approve_erc20("0xTOKEN_ALW", "alice", "", 1).await.is_err());
-        assert!(reg.get_erc20_allowance("0xTOKEN_NOPE", "alice", "bob").await.is_err());
+        assert!(reg
+            .approve_erc20("0xTOKEN_NOPE", "alice", "bob", 1)
+            .await
+            .is_err());
+        assert!(reg
+            .approve_erc20("0xTOKEN_ALW", "alice", "", 1)
+            .await
+            .is_err());
+        assert!(reg
+            .get_erc20_allowance("0xTOKEN_NOPE", "alice", "bob")
+            .await
+            .is_err());
     }
 
     #[tokio::test]
     async fn batch14_transfer_from_exact_decrement_no_partial() {
         let reg = allowance_fixture().await;
-        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 300).await.unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 300)
+            .await
+            .unwrap();
 
         // Insufficient allowance: reject, nothing moves, allowance intact.
         let err = reg
@@ -2174,7 +2190,9 @@ mod tests {
 
         // Insufficient balance despite sufficient allowance: reject,
         // allowance NOT decremented (no partial consumption).
-        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 5_000).await.unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 5_000)
+            .await
+            .unwrap();
         assert!(reg
             .transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "carol", 701)
             .await
@@ -2192,7 +2210,9 @@ mod tests {
             .unwrap();
         assert_eq!(balance(&reg, "0xTOKEN_ALW", "alice").await, "1000");
 
-        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 100).await.unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 100)
+            .await
+            .unwrap();
         // Zero spend leaves allowance untouched.
         reg.transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "carol", 0)
             .await
@@ -2210,7 +2230,9 @@ mod tests {
             .transfer_from_erc20("0xTOKEN_ALW", "alice", "alice", "carol", 1)
             .await
             .is_err());
-        reg.approve_erc20("0xTOKEN_ALW", "alice", "alice", 10).await.unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "alice", 10)
+            .await
+            .unwrap();
         reg.transfer_from_erc20("0xTOKEN_ALW", "alice", "alice", "carol", 10)
             .await
             .unwrap();
@@ -2235,7 +2257,10 @@ mod tests {
             .await
             .unwrap();
             let addr = format!("0xTOKEN_{}", sym);
-            let err = reg.approve_erc20(&addr, "alice", "bob", 10).await.unwrap_err();
+            let err = reg
+                .approve_erc20(&addr, "alice", "bob", 10)
+                .await
+                .unwrap_err();
             assert!(err.contains("reserved"), "{}: {}", sym, err);
             assert!(reg
                 .transfer_from_erc20(&addr, "bob", "alice", "carol", 10)
@@ -2243,14 +2268,18 @@ mod tests {
                 .is_err());
             // Plain transfer still works for system tokens (stablecoin/
             // bridge internal flows rely on it) — guard is allowance-only.
-            reg.transfer_erc20(&addr, "alice", "carol", 1).await.unwrap();
+            reg.transfer_erc20(&addr, "alice", "carol", 1)
+                .await
+                .unwrap();
         }
         // System escrow / zero supply-holder can never delegate, even
         // on a normal user token.
         let reg = allowance_fixture().await;
         for owner in ["system:dex:pool1", ERC20_SUPPLY_HOLDER, ""] {
             assert!(
-                reg.approve_erc20("0xTOKEN_ALW", owner, "bob", 10).await.is_err(),
+                reg.approve_erc20("0xTOKEN_ALW", owner, "bob", 10)
+                    .await
+                    .is_err(),
                 "owner {:?} must be blocked",
                 owner
             );
@@ -2264,8 +2293,12 @@ mod tests {
     #[tokio::test]
     async fn batch14_allowance_snapshot_restore_and_legacy_compat() {
         let reg = allowance_fixture().await;
-        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 250).await.unwrap();
-        reg.approve_erc20("0xTOKEN_ALW", "alice", "carol", 7).await.unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 250)
+            .await
+            .unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "carol", 7)
+            .await
+            .unwrap();
         reg.transfer_from_erc20("0xTOKEN_ALW", "bob", "alice", "dave", 50)
             .await
             .unwrap();
@@ -2326,7 +2359,9 @@ mod tests {
     #[tokio::test]
     async fn batch14_concurrent_transfer_from_cannot_double_spend_allowance() {
         let reg = allowance_fixture().await;
-        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 100).await.unwrap();
+        reg.approve_erc20("0xTOKEN_ALW", "alice", "bob", 100)
+            .await
+            .unwrap();
         let reg_a = reg.clone();
         let reg_b = reg.clone();
         let (r1, r2) = tokio::join!(
@@ -2378,13 +2413,20 @@ mod tests {
             .transfer_nft("0xNFT_CNFT", "alice", 1, "alice".into())
             .await
             .unwrap_err();
-        assert!(steal_err.contains("not the owner"), "unexpected: {}", steal_err);
+        assert!(
+            steal_err.contains("not the owner"),
+            "unexpected: {}",
+            steal_err
+        );
 
         // Current owner bob can transfer to carol, and snapshot/restore retains creator.
         reg.transfer_nft("0xNFT_CNFT", "bob", 1, "carol".into())
             .await
             .unwrap();
-        assert_eq!(reg.get_nft_owner("0xNFT_CNFT", 1).await.unwrap()["owner"], json!("carol"));
+        assert_eq!(
+            reg.get_nft_owner("0xNFT_CNFT", 1).await.unwrap()["owner"],
+            json!("carol")
+        );
 
         let snap = reg.snapshot().await;
         let reg2 = registry();
@@ -2439,23 +2481,37 @@ mod tests {
     async fn batch15_approved_transfer_works_once_then_cleared() {
         let reg = nft_fixture().await;
         assert_eq!(nft_approved(&reg, 1).await, json!(null));
-        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob")).await.unwrap();
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob"))
+            .await
+            .unwrap();
         assert_eq!(nft_approved(&reg, 1).await, json!("bob"));
 
         // Approved spender moves it; approval is cleared on transfer.
-        reg.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "carol", 1).await.unwrap();
+        reg.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "carol", 1)
+            .await
+            .unwrap();
         assert_eq!(nft_owner(&reg, 1).await, json!("carol"));
         assert_eq!(nft_approved(&reg, 1).await, json!(null));
 
         // Second spend of the same approval must fail, state unchanged.
-        assert!(reg.transfer_from_nft("0xNFT_ANFT", "bob", "carol", "bob", 1).await.is_err());
+        assert!(reg
+            .transfer_from_nft("0xNFT_ANFT", "bob", "carol", "bob", 1)
+            .await
+            .is_err());
         assert_eq!(nft_owner(&reg, 1).await, json!("carol"));
 
         // Plain owner transfer also clears a live approval.
-        reg.approve_nft("0xNFT_ANFT", "alice", 2, Some("bob")).await.unwrap();
-        reg.transfer_nft("0xNFT_ANFT", "alice", 2, "dave".into()).await.unwrap();
+        reg.approve_nft("0xNFT_ANFT", "alice", 2, Some("bob"))
+            .await
+            .unwrap();
+        reg.transfer_nft("0xNFT_ANFT", "alice", 2, "dave".into())
+            .await
+            .unwrap();
         assert_eq!(nft_approved(&reg, 2).await, json!(null));
-        assert!(reg.transfer_from_nft("0xNFT_ANFT", "bob", "dave", "bob", 2).await.is_err());
+        assert!(reg
+            .transfer_from_nft("0xNFT_ANFT", "bob", "dave", "bob", 2)
+            .await
+            .is_err());
         assert_eq!(nft_owner(&reg, 2).await, json!("dave"));
     }
 
@@ -2463,24 +2519,38 @@ mod tests {
     async fn batch15_operator_all_approve_and_revoke() {
         let reg = nft_fixture().await;
         assert_eq!(
-            reg.is_approved_for_all_nft("0xNFT_ANFT", "alice", "op").await.unwrap()["approved"],
+            reg.is_approved_for_all_nft("0xNFT_ANFT", "alice", "op")
+                .await
+                .unwrap()["approved"],
             json!(false)
         );
-        reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", "op", true).await.unwrap();
+        reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", "op", true)
+            .await
+            .unwrap();
         assert_eq!(
-            reg.is_approved_for_all_nft("0xNFT_ANFT", "alice", "op").await.unwrap()["approved"],
+            reg.is_approved_for_all_nft("0xNFT_ANFT", "alice", "op")
+                .await
+                .unwrap()["approved"],
             json!(true)
         );
 
         // Operator transfers any of alice's tokens; operator grant
         // persists across transfers (per-owner, not per-token).
-        reg.transfer_from_nft("0xNFT_ANFT", "op", "alice", "carol", 1).await.unwrap();
-        reg.transfer_from_nft("0xNFT_ANFT", "op", "alice", "carol", 2).await.unwrap();
+        reg.transfer_from_nft("0xNFT_ANFT", "op", "alice", "carol", 1)
+            .await
+            .unwrap();
+        reg.transfer_from_nft("0xNFT_ANFT", "op", "alice", "carol", 2)
+            .await
+            .unwrap();
         assert_eq!(nft_owner(&reg, 2).await, json!("carol"));
 
         // Operator may also approve a spender on alice's behalf.
-        reg.approve_nft("0xNFT_ANFT", "op", 3, Some("bob")).await.unwrap();
-        reg.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "dave", 3).await.unwrap();
+        reg.approve_nft("0xNFT_ANFT", "op", 3, Some("bob"))
+            .await
+            .unwrap();
+        reg.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "dave", 3)
+            .await
+            .unwrap();
         assert_eq!(nft_owner(&reg, 3).await, json!("dave"));
 
         // Revoked operator can no longer transfer or approve.
@@ -2492,9 +2562,17 @@ mod tests {
         })
         .await
         .unwrap();
-        reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", "op", false).await.unwrap();
-        assert!(reg.transfer_from_nft("0xNFT_ANFT", "op", "alice", "op", 4).await.is_err());
-        assert!(reg.approve_nft("0xNFT_ANFT", "op", 4, Some("op")).await.is_err());
+        reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", "op", false)
+            .await
+            .unwrap();
+        assert!(reg
+            .transfer_from_nft("0xNFT_ANFT", "op", "alice", "op", 4)
+            .await
+            .is_err());
+        assert!(reg
+            .approve_nft("0xNFT_ANFT", "op", 4, Some("op"))
+            .await
+            .is_err());
         assert_eq!(nft_owner(&reg, 4).await, json!("alice"));
         assert_eq!(nft_approved(&reg, 4).await, json!(null));
     }
@@ -2502,15 +2580,27 @@ mod tests {
     #[tokio::test]
     async fn batch15_revoke_and_replace_per_token_approval() {
         let reg = nft_fixture().await;
-        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob")).await.unwrap();
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob"))
+            .await
+            .unwrap();
         // Replace: old spender loses rights immediately.
-        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("carol")).await.unwrap();
-        assert!(reg.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "bob", 1).await.is_err());
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("carol"))
+            .await
+            .unwrap();
+        assert!(reg
+            .transfer_from_nft("0xNFT_ANFT", "bob", "alice", "bob", 1)
+            .await
+            .is_err());
         assert_eq!(nft_owner(&reg, 1).await, json!("alice"));
         // Revoke with None.
-        reg.approve_nft("0xNFT_ANFT", "alice", 1, None).await.unwrap();
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, None)
+            .await
+            .unwrap();
         assert_eq!(nft_approved(&reg, 1).await, json!(null));
-        assert!(reg.transfer_from_nft("0xNFT_ANFT", "carol", "alice", "carol", 1).await.is_err());
+        assert!(reg
+            .transfer_from_nft("0xNFT_ANFT", "carol", "alice", "carol", 1)
+            .await
+            .is_err());
         assert_eq!(nft_owner(&reg, 1).await, json!("alice"));
     }
 
@@ -2518,29 +2608,60 @@ mod tests {
     async fn batch15_unauthorized_rejected_no_state_change() {
         let reg = nft_fixture().await;
         // Approve by non-owner/non-operator.
-        assert!(reg.approve_nft("0xNFT_ANFT", "mallory", 1, Some("mallory")).await.is_err());
+        assert!(reg
+            .approve_nft("0xNFT_ANFT", "mallory", 1, Some("mallory"))
+            .await
+            .is_err());
         assert_eq!(nft_approved(&reg, 1).await, json!(null));
         // TransferFrom by stranger.
-        assert!(reg.transfer_from_nft("0xNFT_ANFT", "mallory", "alice", "mallory", 1).await.is_err());
+        assert!(reg
+            .transfer_from_nft("0xNFT_ANFT", "mallory", "alice", "mallory", 1)
+            .await
+            .is_err());
         assert_eq!(nft_owner(&reg, 1).await, json!("alice"));
         // Approved spender but wrong `from`.
-        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob")).await.unwrap();
-        assert!(reg.transfer_from_nft("0xNFT_ANFT", "bob", "carol", "bob", 1).await.is_err());
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob"))
+            .await
+            .unwrap();
+        assert!(reg
+            .transfer_from_nft("0xNFT_ANFT", "bob", "carol", "bob", 1)
+            .await
+            .is_err());
         assert_eq!(nft_owner(&reg, 1).await, json!("alice"));
         assert_eq!(nft_approved(&reg, 1).await, json!("bob"));
         // Nonexistent token: approve / transferFrom / query all reject.
-        assert!(reg.approve_nft("0xNFT_ANFT", "alice", 99, Some("bob")).await.is_err());
-        assert!(reg.transfer_from_nft("0xNFT_ANFT", "alice", "alice", "bob", 99).await.is_err());
+        assert!(reg
+            .approve_nft("0xNFT_ANFT", "alice", 99, Some("bob"))
+            .await
+            .is_err());
+        assert!(reg
+            .transfer_from_nft("0xNFT_ANFT", "alice", "alice", "bob", 99)
+            .await
+            .is_err());
         assert!(reg.get_nft_approved("0xNFT_ANFT", 99).await.is_err());
         // Unknown collection.
-        assert!(reg.approve_nft("0xNFT_NOPE", "alice", 1, Some("bob")).await.is_err());
-        assert!(reg.set_approval_for_all_nft("0xNFT_NOPE", "alice", "op", true).await.is_err());
+        assert!(reg
+            .approve_nft("0xNFT_NOPE", "alice", 1, Some("bob"))
+            .await
+            .is_err());
+        assert!(reg
+            .set_approval_for_all_nft("0xNFT_NOPE", "alice", "op", true)
+            .await
+            .is_err());
         // Approve spender == current owner; setApprovalForAll self.
-        assert!(reg.approve_nft("0xNFT_ANFT", "alice", 2, Some("alice")).await.is_err());
+        assert!(reg
+            .approve_nft("0xNFT_ANFT", "alice", 2, Some("alice"))
+            .await
+            .is_err());
         assert_eq!(nft_approved(&reg, 2).await, json!(null));
-        assert!(reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", "alice", true).await.is_err());
+        assert!(reg
+            .set_approval_for_all_nft("0xNFT_ANFT", "alice", "alice", true)
+            .await
+            .is_err());
         // Owner self-transferFrom still works (standard ERC-721).
-        reg.transfer_from_nft("0xNFT_ANFT", "alice", "alice", "carol", 2).await.unwrap();
+        reg.transfer_from_nft("0xNFT_ANFT", "alice", "alice", "carol", 2)
+            .await
+            .unwrap();
         assert_eq!(nft_owner(&reg, 2).await, json!("carol"));
     }
 
@@ -2549,9 +2670,27 @@ mod tests {
         let reg = nft_fixture().await;
         // Zero/system/empty delegatees rejected, nothing recorded.
         for bad in ["", "system:escrow", ERC20_SUPPLY_HOLDER] {
-            assert!(reg.approve_nft("0xNFT_ANFT", "alice", 1, Some(bad)).await.is_err(), "spender {:?}", bad);
-            assert!(reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", bad, true).await.is_err(), "operator {:?}", bad);
-            assert!(reg.transfer_from_nft("0xNFT_ANFT", "alice", "alice", bad, 1).await.is_err(), "to {:?}", bad);
+            assert!(
+                reg.approve_nft("0xNFT_ANFT", "alice", 1, Some(bad))
+                    .await
+                    .is_err(),
+                "spender {:?}",
+                bad
+            );
+            assert!(
+                reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", bad, true)
+                    .await
+                    .is_err(),
+                "operator {:?}",
+                bad
+            );
+            assert!(
+                reg.transfer_from_nft("0xNFT_ANFT", "alice", "alice", bad, 1)
+                    .await
+                    .is_err(),
+                "to {:?}",
+                bad
+            );
         }
         assert_eq!(nft_approved(&reg, 1).await, json!(null));
         assert_eq!(nft_owner(&reg, 1).await, json!("alice"));
@@ -2566,10 +2705,21 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(reg.approve_nft("0xNFT_ANFT", "system:escrow", 9, Some("bob")).await.is_err());
-        assert!(reg.set_approval_for_all_nft("0xNFT_ANFT", "system:escrow", "bob", true).await.is_err());
-        assert!(reg.transfer_from_nft("0xNFT_ANFT", "system:escrow", "system:escrow", "bob", 9).await.is_err());
-        reg.transfer_nft("0xNFT_ANFT", "system:escrow", 9, "alice".into()).await.unwrap();
+        assert!(reg
+            .approve_nft("0xNFT_ANFT", "system:escrow", 9, Some("bob"))
+            .await
+            .is_err());
+        assert!(reg
+            .set_approval_for_all_nft("0xNFT_ANFT", "system:escrow", "bob", true)
+            .await
+            .is_err());
+        assert!(reg
+            .transfer_from_nft("0xNFT_ANFT", "system:escrow", "system:escrow", "bob", 9)
+            .await
+            .is_err());
+        reg.transfer_nft("0xNFT_ANFT", "system:escrow", 9, "alice".into())
+            .await
+            .unwrap();
         assert_eq!(nft_owner(&reg, 9).await, json!("alice"));
 
         // Protocol-reserved collection (system-created) excluded from
@@ -2592,29 +2742,51 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(reg.approve_nft("0xNFT_ZRAXD", "alice", 1, Some("bob")).await.is_err());
-        assert!(reg.set_approval_for_all_nft("0xNFT_ZRAXD", "alice", "bob", true).await.is_err());
-        assert!(reg.transfer_from_nft("0xNFT_ZRAXD", "alice", "alice", "bob", 1).await.is_err());
-        reg.transfer_nft("0xNFT_ZRAXD", "alice", 1, "bob".into()).await.unwrap();
+        assert!(reg
+            .approve_nft("0xNFT_ZRAXD", "alice", 1, Some("bob"))
+            .await
+            .is_err());
+        assert!(reg
+            .set_approval_for_all_nft("0xNFT_ZRAXD", "alice", "bob", true)
+            .await
+            .is_err());
+        assert!(reg
+            .transfer_from_nft("0xNFT_ZRAXD", "alice", "alice", "bob", 1)
+            .await
+            .is_err());
+        reg.transfer_nft("0xNFT_ZRAXD", "alice", 1, "bob".into())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn batch15_snapshot_restore_legacy_and_corrupt() {
         let reg = nft_fixture().await;
-        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob")).await.unwrap();
-        reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", "op", true).await.unwrap();
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob"))
+            .await
+            .unwrap();
+        reg.set_approval_for_all_nft("0xNFT_ANFT", "alice", "op", true)
+            .await
+            .unwrap();
         let snap = reg.snapshot().await;
 
         let reg2 = registry();
         reg2.restore(snap.clone()).await.unwrap();
         assert_eq!(nft_approved(&reg2, 1).await, json!("bob"));
         assert_eq!(
-            reg2.is_approved_for_all_nft("0xNFT_ANFT", "alice", "op").await.unwrap()["approved"],
+            reg2.is_approved_for_all_nft("0xNFT_ANFT", "alice", "op")
+                .await
+                .unwrap()["approved"],
             json!(true)
         );
         // Restored approval is spendable exactly once.
-        reg2.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "carol", 1).await.unwrap();
-        assert!(reg2.transfer_from_nft("0xNFT_ANFT", "bob", "carol", "bob", 1).await.is_err());
+        reg2.transfer_from_nft("0xNFT_ANFT", "bob", "alice", "carol", 1)
+            .await
+            .unwrap();
+        assert!(reg2
+            .transfer_from_nft("0xNFT_ANFT", "bob", "carol", "bob", 1)
+            .await
+            .is_err());
 
         // Legacy snapshot without approval fields restores fine.
         let legacy = json!({
@@ -2632,8 +2804,12 @@ mod tests {
         assert_eq!(nft_approved(&reg3, 1).await, json!(null));
         // No approvals -> snapshot emits no approval fields (old bytes).
         let legacy_snap = reg3.snapshot().await;
-        assert!(legacy_snap["erc721"]["0xNFT_ANFT"].get("approvals").is_none());
-        assert!(legacy_snap["erc721"]["0xNFT_ANFT"].get("operators").is_none());
+        assert!(legacy_snap["erc721"]["0xNFT_ANFT"]
+            .get("approvals")
+            .is_none());
+        assert!(legacy_snap["erc721"]["0xNFT_ANFT"]
+            .get("operators")
+            .is_none());
 
         // Corrupt approval data rejects the whole restore and leaves
         // existing state untouched.
@@ -2664,7 +2840,9 @@ mod tests {
     #[tokio::test]
     async fn batch15_concurrent_transfer_from_cannot_double_spend_approval() {
         let reg = nft_fixture().await;
-        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob")).await.unwrap();
+        reg.approve_nft("0xNFT_ANFT", "alice", 1, Some("bob"))
+            .await
+            .unwrap();
         let reg_a = reg.clone();
         let reg_b = reg.clone();
         let (r1, r2) = tokio::join!(
@@ -2674,5 +2852,4 @@ mod tests {
         assert_ne!(r1.is_ok(), r2.is_ok(), "r1={:?} r2={:?}", r1, r2);
         assert_eq!(nft_approved(&reg, 1).await, json!(null));
     }
-
 }

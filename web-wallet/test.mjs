@@ -41,6 +41,7 @@ import {
   validateSendForm,
   appendActivity,
   sanitizeActivityEntry,
+  historyPage,
 } from "./app.js";
 import { qrMatrix, QR_MAX_PAYLOAD_BYTES } from "./qr.js";
 
@@ -650,5 +651,14 @@ describe("batch 82: QR receive, send validation, activity log, airdrop honesty",
     assert.match(AIRDROP_NOT_OPEN_REASON, /belum dibuka/);
     assert.match(AIRDROP_NOT_OPEN_REASON, /2,000,000 ZRAX/);
     assert.match(AIRDROP_NOT_OPEN_REASON, /seed phrase/);
+  });
+
+  it("batch83 historyPage paginates fetched history honestly", () => {
+    const items = Array.from({ length: 75 }, (_, i) => i);
+    assert.equal(historyPage(items, 30).visible.length, 30);
+    assert.equal(historyPage(items, 30).hasMore, true);
+    assert.equal(historyPage(items, 90).visible.length, 75);
+    assert.equal(historyPage(items, 90).hasMore, false);
+    assert.deepEqual(historyPage(null, 30), { visible: [], shown: 0, total: 0, hasMore: false });
   });
 });

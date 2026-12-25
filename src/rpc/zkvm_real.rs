@@ -71,10 +71,9 @@ use winterfell::math::{fields::f64::BaseElement, FieldElement, ToElements};
 use winterfell::matrix::ColMatrix;
 use winterfell::{
     verify, AcceptableOptions, Air, AirContext, Assertion, AuxRandElements, BatchingMethod,
-    CompositionPoly, CompositionPolyTrace, DefaultConstraintCommitment,
-    DefaultConstraintEvaluator, DefaultTraceLde, EvaluationFrame, FieldExtension,
-    PartitionOptions, Proof, ProofOptions, Prover, StarkDomain, TraceInfo, TracePolyTable,
-    TraceTable, TransitionConstraintDegree,
+    CompositionPoly, CompositionPolyTrace, DefaultConstraintCommitment, DefaultConstraintEvaluator,
+    DefaultTraceLde, EvaluationFrame, FieldExtension, PartitionOptions, Proof, ProofOptions,
+    Prover, StarkDomain, TraceInfo, TracePolyTable, TraceTable, TransitionConstraintDegree,
 };
 
 /// Phase 7: run a winterfell prove/verify call converting any panic
@@ -83,10 +82,7 @@ use winterfell::{
 /// a node RPC handler must never panic on a user-supplied program.
 /// Requires panic=unwind (the default; a panic=abort build would
 /// still abort — documented in CHANGES-PHASE7-HARDENING.md).
-fn guarded<T>(
-    what: &str,
-    f: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
+fn guarded<T>(what: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(result) => result,
         Err(payload) => {
@@ -236,10 +232,14 @@ pub fn parse_program(json: &[InstructionJson]) -> Result<Vec<Instruction>, Strin
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("instruction {}: operand string is not a u64", i))?,
-            _ => return Err(format!("instruction {}: operand must be a number/string", i)),
+            _ => {
+                return Err(format!(
+                    "instruction {}: operand must be a number/string",
+                    i
+                ))
+            }
         };
-        validate_instruction(opcode, operand)
-            .map_err(|e| format!("instruction {}: {}", i, e))?;
+        validate_instruction(opcode, operand).map_err(|e| format!("instruction {}: {}", i, e))?;
         program.push(Instruction { opcode, operand });
     }
     Ok(program)
@@ -273,14 +273,20 @@ fn validate_instruction(opcode: u8, operand: u64) -> Result<(), String> {
         ));
     }
     if operand >= MODULUS {
-        return Err(format!("operand {} is not a field element (< {})", operand, MODULUS));
+        return Err(format!(
+            "operand {} is not a field element (< {})",
+            operand, MODULUS
+        ));
     }
     Ok(())
 }
 
 fn validate_field_value(name: &str, value: u64) -> Result<(), String> {
     if value >= MODULUS {
-        return Err(format!("{} {} is not a field element (< {})", name, value, MODULUS));
+        return Err(format!(
+            "{} {} is not a field element (< {})",
+            name, value, MODULUS
+        ));
     }
     Ok(())
 }
@@ -302,11 +308,7 @@ fn fe(value: u64) -> BaseElement {
 }
 
 /// Execute the VM (no proof). Returns the final accumulator.
-pub fn execute(
-    program: &[Instruction],
-    initial_acc: u64,
-    inputs: [u64; 4],
-) -> Result<u64, String> {
+pub fn execute(program: &[Instruction], initial_acc: u64, inputs: [u64; 4]) -> Result<u64, String> {
     validate_field_value("initial_acc", initial_acc)?;
     for (i, v) in inputs.iter().enumerate() {
         validate_field_value(&format!("public_inputs[{}]", i), *v)?;
@@ -388,11 +390,10 @@ const EPILOGUE: &[(u8, u64)] = &[
 
 fn extended_program(program: &[Instruction]) -> Vec<Instruction> {
     let mut extended = program.to_vec();
-    extended.extend(
-        EPILOGUE
-            .iter()
-            .map(|(opcode, operand)| Instruction { opcode: *opcode, operand: *operand }),
-    );
+    extended.extend(EPILOGUE.iter().map(|(opcode, operand)| Instruction {
+        opcode: *opcode,
+        operand: *operand,
+    }));
     extended
 }
 
@@ -421,7 +422,10 @@ fn build_trace(
         let instr = if row < extended.len() {
             extended[row]
         } else {
-            Instruction { opcode: OP_NOP, operand: 0 }
+            Instruction {
+                opcode: OP_NOP,
+                operand: 0,
+            }
         };
         trace.set(COL_ACC, row, acc);
         for i in 0..4 {
@@ -430,11 +434,7 @@ fn build_trace(
         trace.set(COL_OPCODE, row, fe(instr.opcode as u64));
         trace.set(COL_OPERAND, row, fe(instr.operand));
         for bit in 0..4 {
-            trace.set(
-                COL_BITS + bit,
-                row,
-                fe(((instr.opcode >> bit) & 1) as u64),
-            );
+            trace.set(COL_BITS + bit, row, fe(((instr.opcode >> bit) & 1) as u64));
         }
         // Advance acc by this row's instruction (NOP padding: same).
         if row < extended.len() {
@@ -480,9 +480,7 @@ impl ToElements<BaseElement> for VmPublicInputs {
         // Bind program (via its sha256 id in 4 u64 chunks — each
         // chunk reduced mod p), inputs, output, and the
         // public/private initial-acc flag+value into Fiat-Shamir.
-        let id_bytes = Sha256::digest(
-            program_id(&self.program).as_bytes(),
-        );
+        let id_bytes = Sha256::digest(program_id(&self.program).as_bytes());
         let mut elements = Vec::new();
         for chunk in id_bytes.chunks(8) {
             let mut buf = [0u8; 8];
@@ -610,26 +608,24 @@ impl Air for VmAir {
         // main constraint, selector 4 + P 4 + acc 1 = 9 for
         // ASSERT_EQR). They do not change which traces satisfy
         // the constraints.
-        let p_operand = x
-            * (x - E::ONE)
-            * (x - E::from(2u32))
-            * (x - E::from(3u32));
+        let p_operand = x * (x - E::ONE) * (x - E::from(2u32)) * (x - E::from(3u32));
         let sel_register = sel(OP_MOVR)
             + sel(OP_ADDR)
             + sel(OP_SUBR)
             + sel(OP_MULR)
             + sel(OP_MIXR)
             + sel(OP_ASSERT_EQR);
-        result[0] = next[COL_ACC] - expected
-            + sel_register * p_operand * acc * acc;
+        result[0] = next[COL_ACC] - expected + sel_register * p_operand * acc * acc;
         result[1] = sel(OP_INV) * (next[COL_ACC] * acc - E::ONE);
-        result[2] = sel(OP_ASSERT_EQR) * (acc - va)
-            + sel(OP_ASSERT_EQR) * p_operand * acc;
+        result[2] = sel(OP_ASSERT_EQR) * (acc - va) + sel(OP_ASSERT_EQR) * p_operand * acc;
         for bit in 0..4 {
             result[3 + bit] = bits[bit] * (bits[bit] - E::ONE);
         }
         result[7] = cur[COL_OPCODE]
-            - (bits[0] + E::from(2u32) * bits[1] + E::from(4u32) * bits[2] + E::from(8u32) * bits[3]);
+            - (bits[0]
+                + E::from(2u32) * bits[1]
+                + E::from(4u32) * bits[2]
+                + E::from(8u32) * bits[3]);
         for i in 0..4 {
             result[8 + i] = next[COL_IN0 + i] - cur[COL_IN0 + i];
         }
@@ -643,13 +639,20 @@ impl Air for VmAir {
             let instr = if row < extended.len() {
                 extended[row]
             } else {
-                Instruction { opcode: OP_NOP, operand: 0 }
+                Instruction {
+                    opcode: OP_NOP,
+                    operand: 0,
+                }
             };
             assertions.push(Assertion::single(COL_OPCODE, row, fe(instr.opcode as u64)));
             assertions.push(Assertion::single(COL_OPERAND, row, fe(instr.operand)));
         }
         for i in 0..4 {
-            assertions.push(Assertion::single(COL_IN0 + i, 0, fe(self.pub_inputs.inputs[i])));
+            assertions.push(Assertion::single(
+                COL_IN0 + i,
+                0,
+                fe(self.pub_inputs.inputs[i]),
+            ));
         }
         if let Some(initial) = self.pub_inputs.initial_acc {
             assertions.push(Assertion::single(COL_ACC, 0, fe(initial)));
@@ -766,10 +769,7 @@ pub fn prove(
     inputs: [u64; 4],
 ) -> Result<ProveOutcome, String> {
     if program.is_empty() || program.len() > MAX_PROGRAM_LEN {
-        return Err(format!(
-            "program length must be 1..={}",
-            MAX_PROGRAM_LEN
-        ));
+        return Err(format!("program length must be 1..={}", MAX_PROGRAM_LEN));
     }
     if uses_v2_opcodes(program) {
         return Err("program uses v2 opcodes; use prove_v2 (version 2)".to_string());
@@ -814,7 +814,8 @@ fn validate_stark_proof_bounds(
     if proof_bytes.len() > MAX_STARK_PROOF_BYTES {
         return Err(format!(
             "invalid proof: {} bytes exceeds maximum {} bytes",
-            proof_bytes.len(), MAX_STARK_PROOF_BYTES
+            proof_bytes.len(),
+            MAX_STARK_PROOF_BYTES
         ));
     }
     if proof_bytes.len() < 1024 || proof_bytes.iter().all(|b| *b == 0) || proof_bytes == [1, 2, 3] {
@@ -830,7 +831,8 @@ fn validate_stark_proof_bounds(
     if info.width() != expected_width {
         return Err(format!(
             "invalid proof trace width: expected {}, got {}",
-            expected_width, info.width()
+            expected_width,
+            info.width()
         ));
     }
     let trace_len = info.length();
@@ -1014,16 +1016,30 @@ const C_PC: usize = 5;
 const C_OPCODE: usize = 6;
 const C_OPERAND: usize = 7;
 const C_PCBITS: usize = 8; // pc_bits bits
-// Column offsets after the pc bits depend on pc_bits (legacy values
-// in parentheses): opcode bits (14), address bits (19), addr (24),
-// is-zero z (25), inverse witness w (26), memory cells (27).
-const fn c_obits(pc_bits: usize) -> usize { C_PCBITS + pc_bits }
-const fn c_abits(pc_bits: usize) -> usize { c_obits(pc_bits) + 5 }
-const fn c_addr(pc_bits: usize) -> usize { c_abits(pc_bits) + 5 }
-const fn c_z(pc_bits: usize) -> usize { c_addr(pc_bits) + 1 }
-const fn c_w(pc_bits: usize) -> usize { c_z(pc_bits) + 1 }
-const fn c_mem0(pc_bits: usize) -> usize { c_w(pc_bits) + 1 }
-const fn v2_width(pc_bits: usize) -> usize { c_mem0(pc_bits) + MEM_CELLS }
+                           // Column offsets after the pc bits depend on pc_bits (legacy values
+                           // in parentheses): opcode bits (14), address bits (19), addr (24),
+                           // is-zero z (25), inverse witness w (26), memory cells (27).
+const fn c_obits(pc_bits: usize) -> usize {
+    C_PCBITS + pc_bits
+}
+const fn c_abits(pc_bits: usize) -> usize {
+    c_obits(pc_bits) + 5
+}
+const fn c_addr(pc_bits: usize) -> usize {
+    c_abits(pc_bits) + 5
+}
+const fn c_z(pc_bits: usize) -> usize {
+    c_addr(pc_bits) + 1
+}
+const fn c_w(pc_bits: usize) -> usize {
+    c_z(pc_bits) + 1
+}
+const fn c_mem0(pc_bits: usize) -> usize {
+    c_w(pc_bits) + 1
+}
+const fn v2_width(pc_bits: usize) -> usize {
+    c_mem0(pc_bits) + MEM_CELLS
+}
 
 /// Field arithmetic helpers (Goldilocks), for callers that mirror
 /// guest computations in Rust (e.g. the shielded pool).
@@ -1077,9 +1093,7 @@ pub fn validate_program_v2(program: &[Instruction]) -> Result<(), String> {
             ));
         }
     }
-    if program.len() == MAX_V2_PROGRAM_LEN
-        && program[program.len() - 1].opcode != OP_HALT
-    {
+    if program.len() == MAX_V2_PROGRAM_LEN && program[program.len() - 1].opcode != OP_HALT {
         return Err(format!(
             "{}-instruction v2 program must end with HALT (pc would leave the table)",
             MAX_V2_PROGRAM_LEN
@@ -1107,7 +1121,10 @@ fn v2_instruction_at(program: &[Instruction], pc: usize) -> Instruction {
     if pc < program.len() {
         program[pc]
     } else {
-        Instruction { opcode: OP_HALT, operand: 0 }
+        Instruction {
+            opcode: OP_HALT,
+            operand: 0,
+        }
     }
 }
 
@@ -1296,7 +1313,11 @@ fn build_trace_v2(
         trace.set(
             c_w(pc_bits),
             row,
-            if is_zero { BaseElement::ZERO } else { state.acc.inv() },
+            if is_zero {
+                BaseElement::ZERO
+            } else {
+                state.acc.inv()
+            },
         );
         for i in 0..MEM_CELLS {
             trace.set(c_mem0(pc_bits) + i, row, state.mem[i]);
@@ -1360,19 +1381,19 @@ fn v2_constraint_degrees(pc_bits: usize) -> Vec<TransitionConstraintDegree> {
     // (stab*acc^5), degree 8 wide (stab*acc^6).
     let mle_degree = if pc_bits <= 6 { 7 } else { 8 };
     let mut degrees = vec![
-        12, // 0 main acc transition
-        8,  // 1 INV
-        10, // 2 ASSERT_EQR
-        8,  // 3 pc transition
+        12,         // 0 main acc transition
+        8,          // 1 INV
+        10,         // 2 ASSERT_EQR
+        8,          // 3 pc transition
         mle_degree, // 4 opcode = MLE(pc bits)
         mle_degree, // 5 operand = MLE(pc bits)
-        1,  // 6 pc reconstruction (clean)
-        1,  // 7 opcode reconstruction (clean)
-        7,  // 8 direct address bits = operand
-        7,  // 9 indirect address bits = addr
-        7,  // 10 addr transition
-        2,  // 11 acc * z = 0 (clean; stabilizer factor W)
-        2,  // 12 acc * w + z = 1 (clean)
+        1,          // 6 pc reconstruction (clean)
+        1,          // 7 opcode reconstruction (clean)
+        7,          // 8 direct address bits = operand
+        7,          // 9 indirect address bits = addr
+        7,          // 10 addr transition
+        2,          // 11 acc * z = 0 (clean; stabilizer factor W)
+        2,          // 12 acc * w + z = 1 (clean)
         1, 1, 1, 1, // 13..16 input constancy (clean)
     ];
     // Boolean bits: pc_bits + 5 opcode + 5 address.
@@ -1451,15 +1472,11 @@ impl Air for VmAirV2 {
         };
         // Register select va = in[operand] (Lagrange, as v1).
         let x = operand;
-        let l0 = -((x - E::from(1u32)) * (x - E::from(2u32)) * (x - E::from(3u32))
-            / E::from(6u32));
+        let l0 = -((x - E::from(1u32)) * (x - E::from(2u32)) * (x - E::from(3u32)) / E::from(6u32));
         let l1 = x * (x - E::from(2u32)) * (x - E::from(3u32)) / E::from(2u32);
         let l2 = -(x * (x - E::ONE) * (x - E::from(3u32)) / E::from(2u32));
         let l3 = x * (x - E::ONE) * (x - E::from(2u32)) / E::from(6u32);
-        let va = l0 * cur[C_IN0]
-            + l1 * cur[C_IN0 + 1]
-            + l2 * cur[C_IN0 + 2]
-            + l3 * cur[C_IN0 + 3];
+        let va = l0 * cur[C_IN0] + l1 * cur[C_IN0 + 1] + l2 * cur[C_IN0 + 2] + l3 * cur[C_IN0 + 3];
         // Memory select mv = mem[address bits], eq_i selectors.
         let mut eq_mem = [E::ZERO; MEM_CELLS];
         let mut mv = E::ZERO;
@@ -1541,7 +1558,11 @@ impl Air for VmAirV2 {
         result[3] = next[C_PC] - expected_pc + stab * acc6;
         // Wide AIR: MLE degree 8 needs the degree-8 stabilizer;
         // legacy keeps stab*acc5 (degree 7) exactly as phase 6.
-        let mle_stab = if pc_bits <= 6 { stab * acc5 } else { stab * acc6 };
+        let mle_stab = if pc_bits <= 6 {
+            stab * acc5
+        } else {
+            stab * acc6
+        };
         result[4] = cur[C_OPCODE] - mle_opcode + mle_stab;
         result[5] = operand - mle_operand + mle_stab;
 
@@ -1560,14 +1581,9 @@ impl Air for VmAirV2 {
         for bit in 0..5 {
             addr_recon += E::from(1u32 << bit) * abits[bit];
         }
-        let sel_direct = sel(OP_LOAD)
-            + sel(OP_STORE)
-            + sel(OP_ADDM)
-            + sel(OP_SUBM)
-            + sel(OP_MULM);
+        let sel_direct = sel(OP_LOAD) + sel(OP_STORE) + sel(OP_ADDM) + sel(OP_SUBM) + sel(OP_MULM);
         result[8] = sel_direct * (operand - addr_recon) + stab * acc5;
-        result[9] = (sel(OP_LOADIND) + sel(OP_STOREIND)) * (addr - addr_recon)
-            + stab * acc5;
+        result[9] = (sel(OP_LOADIND) + sel(OP_STOREIND)) * (addr - addr_recon) + stab * acc5;
         let sel_setaddr = sel(OP_SETADDR);
         result[10] = sel_setaddr * (next[c_addr(pc_bits)] - acc)
             + (E::ONE - sel_setaddr) * (next[c_addr(pc_bits)] - addr)
@@ -1599,7 +1615,11 @@ impl Air for VmAirV2 {
         let mut assertions = Vec::new();
         assertions.push(Assertion::single(C_PC, 0, BaseElement::ZERO));
         for i in 0..4 {
-            assertions.push(Assertion::single(C_IN0 + i, 0, fe(self.pub_inputs.inputs[i])));
+            assertions.push(Assertion::single(
+                C_IN0 + i,
+                0,
+                fe(self.pub_inputs.inputs[i]),
+            ));
         }
         for i in 0..MEM_CELLS {
             if self.pub_inputs.public_mem_mask[i] {
@@ -1613,11 +1633,7 @@ impl Air for VmAirV2 {
         if let Some(initial) = self.pub_inputs.initial_acc {
             assertions.push(Assertion::single(C_ACC, 0, fe(initial)));
         }
-        assertions.push(Assertion::single(
-            C_OPCODE,
-            len - 1,
-            fe(OP_HALT as u64),
-        ));
+        assertions.push(Assertion::single(C_OPCODE, len - 1, fe(OP_HALT as u64)));
         assertions.push(Assertion::single(
             C_ACC,
             len - 1,
@@ -1768,7 +1784,15 @@ pub fn verify_proof_v2(
             validate_field_value(&format!("initial_mem[{}]", i), initial_mem[i])?;
         }
     }
-    let proof = validate_stark_proof_bounds(proof_bytes, if program.len() <= LEGACY_V2_PROGRAM_LEN { 59 } else { 61 }, MAX_STARK_TRACE_LEN)?;
+    let proof = validate_stark_proof_bounds(
+        proof_bytes,
+        if program.len() <= LEGACY_V2_PROGRAM_LEN {
+            59
+        } else {
+            61
+        },
+        MAX_STARK_TRACE_LEN,
+    )?;
     let pub_inputs = VmPublicInputsV2 {
         program: program.to_vec(),
         initial_acc,
@@ -1939,7 +1963,12 @@ mod tests {
             prog(&[("NOP", 0)]),
             prog(&[("LOADI", 12345)]),
             prog(&[("MOVR", 3), ("ASSERT_EQR", 3)]),
-            (0..200).map(|i| Instruction { opcode: OP_ADDI, operand: i }).collect(),
+            (0..200)
+                .map(|i| Instruction {
+                    opcode: OP_ADDI,
+                    operand: i,
+                })
+                .collect(),
         ];
         for program in cases {
             let outcome = prove(&program, 7, false, [0, 0, 0, 0]).unwrap();
@@ -2033,13 +2062,27 @@ mod tests {
         tampered[mid] ^= 0xff;
         assert!(verify_proof_v2(&program, None, None, [0; 4], a, mem, mask, &tampered).is_err());
         assert!(verify_proof_v2(
-            &program, None, None, [0; 4], a + 1, mem, mask, &outcome.proof_bytes
+            &program,
+            None,
+            None,
+            [0; 4],
+            a + 1,
+            mem,
+            mask,
+            &outcome.proof_bytes
         )
         .is_err());
         let mut wrong_mem = mem;
         wrong_mem[2] = 24;
         assert!(verify_proof_v2(
-            &program, None, None, [0; 4], a, wrong_mem, mask, &outcome.proof_bytes
+            &program,
+            None,
+            None,
+            [0; 4],
+            a,
+            wrong_mem,
+            mask,
+            &outcome.proof_bytes
         )
         .is_err());
         let mut other = program.clone();
@@ -2055,7 +2098,17 @@ mod tests {
             &outcome.proof_bytes,
         )
         .is_err());
-        assert!(verify_proof_v2(&other, None, None, [0; 4], a, mem, mask, &outcome.proof_bytes).is_err());
+        assert!(verify_proof_v2(
+            &other,
+            None,
+            None,
+            [0; 4],
+            a,
+            mem,
+            mask,
+            &outcome.proof_bytes
+        )
+        .is_err());
         // Fake proofs rejected.
         assert!(verify_proof_v2(&program, None, None, [0; 4], a, mem, mask, &[1, 2, 3]).is_err());
     }
@@ -2115,7 +2168,14 @@ mod tests {
             verify_ms
         );
         assert!(verify_proof_v2(
-            &program, None, None, [0; 4], 31, mem, mask, &outcome.proof_bytes
+            &program,
+            None,
+            None,
+            [0; 4],
+            31,
+            mem,
+            mask,
+            &outcome.proof_bytes
         )
         .is_err());
     }
@@ -2145,16 +2205,21 @@ mod tests {
     #[test]
     fn v2_wide_256_instruction_program_proves_and_verifies() {
         let mut program: Vec<Instruction> = (0..255)
-            .map(|_| Instruction { opcode: OP_ADDI, operand: 1 })
+            .map(|_| Instruction {
+                opcode: OP_ADDI,
+                operand: 1,
+            })
             .collect();
-        program.push(Instruction { opcode: OP_HALT, operand: 0 });
+        program.push(Instruction {
+            opcode: OP_HALT,
+            operand: 0,
+        });
         assert_eq!(program.len(), MAX_V2_PROGRAM_LEN);
         let exec = execute_v2(&program, 0, [0; 4], [0; MEM_CELLS]).unwrap();
         assert_eq!(exec.output, 255);
         assert_eq!(exec.steps, 256);
         let mask = [true; MEM_CELLS];
-        let outcome =
-            prove_v2(&program, 0, false, [0; 4], [0; MEM_CELLS], mask).unwrap();
+        let outcome = prove_v2(&program, 0, false, [0; 4], [0; MEM_CELLS], mask).unwrap();
         assert_eq!(outcome.output, 255);
         let verify_ms = verify_proof_v2(
             &program,
@@ -2175,17 +2240,40 @@ mod tests {
         );
         // Wrong output rejected on the wide AIR too.
         assert!(verify_proof_v2(
-            &program, None, None, [0; 4], 254, [0; MEM_CELLS], mask,
+            &program,
+            None,
+            None,
+            [0; 4],
+            254,
+            [0; MEM_CELLS],
+            mask,
             &outcome.proof_bytes
         )
         .is_err());
         // Jump beyond the phase-6 limit: JMP 200, HALT padding, ADDI+HALT.
-        let mut jump_prog = vec![Instruction { opcode: OP_JMP, operand: 200 }];
-        jump_prog.resize(200, Instruction { opcode: OP_HALT, operand: 0 });
-        jump_prog.push(Instruction { opcode: OP_ADDI, operand: 7 });
-        jump_prog.push(Instruction { opcode: OP_HALT, operand: 0 });
+        let mut jump_prog = vec![Instruction {
+            opcode: OP_JMP,
+            operand: 200,
+        }];
+        jump_prog.resize(
+            200,
+            Instruction {
+                opcode: OP_HALT,
+                operand: 0,
+            },
+        );
+        jump_prog.push(Instruction {
+            opcode: OP_ADDI,
+            operand: 7,
+        });
+        jump_prog.push(Instruction {
+            opcode: OP_HALT,
+            operand: 0,
+        });
         assert_eq!(
-            execute_v2(&jump_prog, 0, [0; 4], [0; MEM_CELLS]).unwrap().output,
+            execute_v2(&jump_prog, 0, [0; 4], [0; MEM_CELLS])
+                .unwrap()
+                .output,
             7
         );
     }
@@ -2200,8 +2288,14 @@ mod tests {
             Ok(outcome) => {
                 assert_eq!(outcome.output, 5);
                 verify_proof_v2(
-                    &p, None, None, [0; 4], 5, [0; MEM_CELLS],
-                    [true; MEM_CELLS], &outcome.proof_bytes,
+                    &p,
+                    None,
+                    None,
+                    [0; 4],
+                    5,
+                    [0; MEM_CELLS],
+                    [true; MEM_CELLS],
+                    &outcome.proof_bytes,
                 )
                 .unwrap();
             }
@@ -2221,23 +2315,57 @@ mod tests {
         // INV of zero: all graceful Err.
         assert!(prove_v2(&[], 0, false, [0; 4], [0; MEM_CELLS], [true; MEM_CELLS]).is_err());
         assert!(execute_v2(&[], 0, [0; 4], [0; MEM_CELLS]).is_err());
-        let oversized = vec![Instruction { opcode: OP_NOP, operand: 0 }; 257];
+        let oversized = vec![
+            Instruction {
+                opcode: OP_NOP,
+                operand: 0
+            };
+            257
+        ];
         assert!(validate_program_v2(&oversized).is_err());
-        assert!(prove_v2(&oversized, 0, false, [0; 4], [0; MEM_CELLS], [true; MEM_CELLS]).is_err());
-        let unknown = vec![Instruction { opcode: 99, operand: 0 }];
+        assert!(prove_v2(
+            &oversized,
+            0,
+            false,
+            [0; 4],
+            [0; MEM_CELLS],
+            [true; MEM_CELLS]
+        )
+        .is_err());
+        let unknown = vec![Instruction {
+            opcode: 99,
+            operand: 0,
+        }];
         assert!(execute_v2(&unknown, 0, [0; 4], [0; MEM_CELLS]).is_err());
         let bad_mem = prog(&[("LOAD", 32), ("HALT", 0)]);
         assert!(execute_v2(&bad_mem, 0, [0; 4], [0; MEM_CELLS]).is_err());
         let inv_zero = prog(&[("LOADI", 0), ("INV", 0), ("HALT", 0)]);
-        assert!(prove_v2(&inv_zero, 0, false, [0; 4], [0; MEM_CELLS], [true; MEM_CELLS]).is_err());
+        assert!(prove_v2(
+            &inv_zero,
+            0,
+            false,
+            [0; 4],
+            [0; MEM_CELLS],
+            [true; MEM_CELLS]
+        )
+        .is_err());
         // 256-instruction program not ending in HALT is rejected.
-        let no_halt = vec![Instruction { opcode: OP_ADDI, operand: 1 }; 256];
+        let no_halt = vec![
+            Instruction {
+                opcode: OP_ADDI,
+                operand: 1
+            };
+            256
+        ];
         assert!(validate_program_v2(&no_halt).is_err());
     }
 
     #[test]
     fn c3_14_malformed_proof_width_and_size_return_err_without_panic() {
-        let p_v1 = vec![Instruction { opcode: OP_ADDI, operand: 1 }];
+        let p_v1 = vec![Instruction {
+            opcode: OP_ADDI,
+            operand: 1,
+        }];
         let out_v1 = prove(&p_v1, 2, false, [0; 4]).unwrap();
         let p_v2 = fib_program();
         let mut mem = [0u64; MEM_CELLS];
@@ -2247,7 +2375,17 @@ mod tests {
         let out_v2 = prove_v2(&p_v2, 1, false, [0; 4], mem, mask).unwrap();
         let err1 = verify_proof(&p_v1, None, None, [0; 4], 3, &out_v2.proof_bytes).unwrap_err();
         assert!(err1.contains("trace width"), "unexpected: {}", err1);
-        let err2 = verify_proof_v2(&p_v2, None, None, [0; 4], out_v2.output, mem, mask, &out_v1.proof_bytes).unwrap_err();
+        let err2 = verify_proof_v2(
+            &p_v2,
+            None,
+            None,
+            [0; 4],
+            out_v2.output,
+            mem,
+            mask,
+            &out_v1.proof_bytes,
+        )
+        .unwrap_err();
         assert!(err2.contains("trace width"), "unexpected: {}", err2);
         let huge = vec![0xabu8; MAX_STARK_PROOF_BYTES + 1];
         assert!(verify_proof(&p_v1, None, None, [0; 4], 3, &huge).is_err());

@@ -134,9 +134,9 @@
 //!   local-testing decision (`NUSA_ENABLE_EXPERIMENTAL_ZK=true`).
 
 use crate::crypto::aes::AES256;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use crate::rpc::privacy::experimental_zk_enabled;
 use crate::rpc::zkvm_real::{self, Instruction};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -296,7 +296,9 @@ pub fn auth_signing_key(secret: OwnerSecret, contract_id: &str) -> SigningKey {
 
 /// Public auth key stored in the registry record.
 pub fn auth_pubkey(secret: OwnerSecret, contract_id: &str) -> [u8; 32] {
-    auth_signing_key(secret, contract_id).verifying_key().to_bytes()
+    auth_signing_key(secret, contract_id)
+        .verifying_key()
+        .to_bytes()
 }
 
 /// Standard hash commitment binding owner secret + contract data
@@ -927,7 +929,14 @@ fn validate_record_fields(
         .map_err(|_| "auth_pubkey must be 32 bytes".to_string())?;
     VerifyingKey::from_bytes(&auth_key_bytes)
         .map_err(|_| "auth_pubkey is not a valid Ed25519 public key".to_string())?;
-    Ok((blob, wrapped_owner, wrapped_auditor, hash_commit, auth_key, hash))
+    Ok((
+        blob,
+        wrapped_owner,
+        wrapped_auditor,
+        hash_commit,
+        auth_key,
+        hash,
+    ))
 }
 
 /// Private-contract registry: contracts by id plus the global
@@ -1081,7 +1090,9 @@ impl PrivateContractRegistry {
         let blob = canonical_hex("new_encrypted_blob", new_encrypted_blob, MIN_BLOB_BYTES)?;
         let new_hash_commit = canonical_hex("new_hash_commitment", new_hash_commitment_value, 32)?;
         if new_hash_commit.len() != 64 || new_hash_commit.chars().all(|c| c == '0') {
-            return Err("new_hash_commitment must be a nonzero 32-byte BLAKE3 commitment".to_string());
+            return Err(
+                "new_hash_commitment must be a nonzero 32-byte BLAKE3 commitment".to_string(),
+            );
         }
         if new_commitment == 0 || new_commitment >= zkvm_real::MODULUS {
             return Err("new commitment must be a nonzero field element".to_string());
@@ -1703,7 +1714,15 @@ mod private_contract_tests {
             .is_err());
         assert!(fx
             .registry
-            .apply_call("vault-wrong-old", &call.new_encrypted_blob, 0, 7, &call.new_hash_commitment, &call.auth_signature, &[])
+            .apply_call(
+                "vault-wrong-old",
+                &call.new_encrypted_blob,
+                0,
+                7,
+                &call.new_hash_commitment,
+                &call.auth_signature,
+                &[]
+            )
             .is_err());
     }
 
@@ -1729,7 +1748,15 @@ mod private_contract_tests {
             .unwrap_err();
         assert!(err.contains("disabled"), "{}", err);
         let err = registry
-            .apply_call("vault-off", &prepared.encrypted_blob, 123, 456, &prepared.hash_commitment, &[0u8; 64], &[])
+            .apply_call(
+                "vault-off",
+                &prepared.encrypted_blob,
+                123,
+                456,
+                &prepared.hash_commitment,
+                &[0u8; 64],
+                &[],
+            )
             .unwrap_err();
         assert!(err.contains("disabled"), "{}", err);
         assert_eq!(registry.contract_count(), 0);
@@ -1817,7 +1844,16 @@ mod private_contract_tests {
         ] {
             assert!(
                 fx.registry
-                    .deploy(id, blob, wrapped, None, p.initial_commitment, &p.hash_commitment, &p.auth_pubkey, hash)
+                    .deploy(
+                        id,
+                        blob,
+                        wrapped,
+                        None,
+                        p.initial_commitment,
+                        &p.hash_commitment,
+                        &p.auth_pubkey,
+                        hash
+                    )
                     .is_err(),
                 "deploy should reject id={:?} blob={:?}",
                 id,
@@ -2021,10 +2057,23 @@ mod private_contract_tests {
         assert_ne!(forged, fx.secret);
         assert_eq!(algebraic_commitment(forged, digest), current);
         assert_ne!(
-            hash_commitment(forged, "vault-forge", attacker_old_state, &fx.prepared.program_hash),
-            hash_commitment(fx.secret, "vault-forge", STATE_V0, &fx.prepared.program_hash)
+            hash_commitment(
+                forged,
+                "vault-forge",
+                attacker_old_state,
+                &fx.prepared.program_hash
+            ),
+            hash_commitment(
+                fx.secret,
+                "vault-forge",
+                STATE_V0,
+                &fx.prepared.program_hash
+            )
         );
-        assert_ne!(auth_pubkey(forged, "vault-forge"), auth_pubkey(fx.secret, "vault-forge"));
+        assert_ne!(
+            auth_pubkey(forged, "vault-forge"),
+            auth_pubkey(fx.secret, "vault-forge")
+        );
 
         // Attacker prepares a call with the forged secret (algebraic
         // proof really proves) and a blob under a key they control.
@@ -2088,7 +2137,10 @@ mod private_contract_tests {
         let base = hash_commitment(secret, "vault-a", STATE_V0, &prog);
         assert_ne!(base, hash_commitment(secret, "vault-b", STATE_V0, &prog));
         assert_ne!(base, hash_commitment(secret, "vault-a", STATE_V1, &prog));
-        assert_ne!(base, hash_commitment(derive_owner_secret(b"other"), "vault-a", STATE_V0, &prog));
+        assert_ne!(
+            base,
+            hash_commitment(derive_owner_secret(b"other"), "vault-a", STATE_V0, &prog)
+        );
         assert_eq!(base, hash_commitment(secret, "vault-a", STATE_V0, &prog));
     }
 }

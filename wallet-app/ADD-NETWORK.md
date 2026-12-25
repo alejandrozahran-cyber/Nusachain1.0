@@ -1,4 +1,4 @@
-# Add Zarax to a wallet (EIP-3085) — local package, NOT live
+# Add ZaraX to a wallet (EIP-3085) — local package, NOT live
 
 > **⛔ Do not use yet.** No public RPC or block-explorer URL has been published, and the
 > testnet is **OFF by owner order**. Do not add this network or send funds until the owner
@@ -17,7 +17,7 @@ phrase/private key and never sends a transaction.
 
 | Field | Mainnet | Testnet |
 |---|---|---|
-| `chainName` | `Zarax` | `Zarax Testnet` |
+| `chainName` | `ZaraX` | `ZaraX Testnet` |
 | Chain ID (decimal) | `1313376900` | `1313376901` |
 | `chainId` (hex, EIP-3085) | `0x4e488a84` | `0x4e488a85` |
 | `nativeCurrency` | `{ name: "ZRAX", symbol: "ZRAX", decimals: 18 }` | same |
@@ -35,7 +35,7 @@ Example request (URLs are placeholders until the owner publishes real ones):
   "method": "wallet_addEthereumChain",
   "params": [{
     "chainId": "0x4e488a84",
-    "chainName": "Zarax",
+    "chainName": "ZaraX",
     "nativeCurrency": { "name": "ZRAX", "symbol": "ZRAX", "decimals": 18 },
     "rpcUrls": ["https://RPC-URL-TO-BE-PUBLISHED-BY-OWNER.example"],
     "blockExplorerUrls": ["https://EXPLORER-URL-TO-BE-PUBLISHED-BY-OWNER.example"]
@@ -65,7 +65,7 @@ If the automatic add fails in Trust Wallet (menu labels vary by version):
 1. Open Trust Wallet → **Settings → Networks** (some versions: tap the network selector
    at the top of the home screen, then **+ / Add custom network**).
 2. Tap **Add custom network**, choose the **Ethereum / EVM** network type.
-3. Fill in: Network name `Zarax` (or `Zarax Testnet`), Chain ID `1313376900`
+3. Fill in: Network name `ZaraX` (or `ZaraX Testnet`), Chain ID `1313376900`
    (or `1313376901`; hex `0x4e488a84` / `0x4e488a85` if the form asks for hex),
    Symbol `ZRAX`, Decimals `18`, RPC URL = owner-published URL (none exists yet —
    wait for it), Block explorer URL = owner-published URL or blank.

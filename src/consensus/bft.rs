@@ -434,14 +434,8 @@ pub fn sign_vote_v3_with_chain_id(
     state_hash: &str,
 ) -> Vote {
     let pubkey = signing_key.verifying_key().to_bytes();
-    let payload = vote_payload_v3_with_chain_id(
-        chain_id,
-        phase,
-        height,
-        round,
-        block_hash,
-        state_hash,
-    );
+    let payload =
+        vote_payload_v3_with_chain_id(chain_id, phase, height, round, block_hash, state_hash);
     let signature = signing_key.sign(&payload);
     Vote {
         chain_id,
@@ -751,15 +745,34 @@ pub fn proposal_payload_v4_with_chain_id(
 
 #[allow(clippy::too_many_arguments)]
 pub fn proposal_payload_v5_with_chain_id(
-    chain_id: u32, height: u64, round: u64, prev_hash: &str, block_hash: &str,
-    timestamp: i64, txs: &[String], module_ops: &[ModuleOp],
-    module_state_hash_prev: &str, module_state_hash_post: &str,
-    valid_round: Option<u64>, block_proposer: Option<&str>,
-    last_commit_signers: &[String], weights_hash: &str,
+    chain_id: u32,
+    height: u64,
+    round: u64,
+    prev_hash: &str,
+    block_hash: &str,
+    timestamp: i64,
+    txs: &[String],
+    module_ops: &[ModuleOp],
+    module_state_hash_prev: &str,
+    module_state_hash_post: &str,
+    valid_round: Option<u64>,
+    block_proposer: Option<&str>,
+    last_commit_signers: &[String],
+    weights_hash: &str,
 ) -> Vec<u8> {
     let mut payload = proposal_payload_v4_with_chain_id(
-        chain_id, height, round, prev_hash, block_hash, timestamp, txs, module_ops,
-        module_state_hash_prev, module_state_hash_post, valid_round, block_proposer,
+        chain_id,
+        height,
+        round,
+        prev_hash,
+        block_hash,
+        timestamp,
+        txs,
+        module_ops,
+        module_state_hash_prev,
+        module_state_hash_post,
+        valid_round,
+        block_proposer,
         last_commit_signers,
     );
     payload.extend_from_slice(b"\nweights_hash:");
@@ -959,25 +972,56 @@ pub fn sign_proposal_with_commit(
 /// sign_proposal_with_commit plus the epoch weights hash.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_proposal_with_commit_and_weights(
-    signing_key: &SigningKey, chain_id: u32, height: u64, round: u64,
-    prev_hash: &str, block_hash: &str, timestamp: i64, txs: Vec<String>,
-    module_ops: Vec<ModuleOp>, module_state_hash_prev: String,
-    module_state_hash_post: String, valid_round: Option<u64>,
-    polka_votes: Vec<Vote>, block_proposer: Option<String>,
-    last_commit_signers: Vec<String>, weights_hash: String,
+    signing_key: &SigningKey,
+    chain_id: u32,
+    height: u64,
+    round: u64,
+    prev_hash: &str,
+    block_hash: &str,
+    timestamp: i64,
+    txs: Vec<String>,
+    module_ops: Vec<ModuleOp>,
+    module_state_hash_prev: String,
+    module_state_hash_post: String,
+    valid_round: Option<u64>,
+    polka_votes: Vec<Vote>,
+    block_proposer: Option<String>,
+    last_commit_signers: Vec<String>,
+    weights_hash: String,
 ) -> Proposal {
     let mut proposal = sign_proposal_with_commit(
-        signing_key, chain_id, height, round, prev_hash, block_hash, timestamp,
-        txs, module_ops, module_state_hash_prev, module_state_hash_post,
-        valid_round, polka_votes, block_proposer, last_commit_signers,
+        signing_key,
+        chain_id,
+        height,
+        round,
+        prev_hash,
+        block_hash,
+        timestamp,
+        txs,
+        module_ops,
+        module_state_hash_prev,
+        module_state_hash_post,
+        valid_round,
+        polka_votes,
+        block_proposer,
+        last_commit_signers,
     );
     proposal.weights_hash = weights_hash;
     let payload = proposal_payload_v5_with_chain_id(
-        proposal.chain_id, proposal.height, proposal.round, &proposal.prev_hash,
-        &proposal.block_hash, proposal.timestamp, &proposal.txs, &proposal.module_ops,
-        &proposal.module_state_hash_prev, &proposal.module_state_hash_post,
-        proposal.valid_round, proposal.block_proposer.as_deref(),
-        &proposal.last_commit_signers, &proposal.weights_hash,
+        proposal.chain_id,
+        proposal.height,
+        proposal.round,
+        &proposal.prev_hash,
+        &proposal.block_hash,
+        proposal.timestamp,
+        &proposal.txs,
+        &proposal.module_ops,
+        &proposal.module_state_hash_prev,
+        &proposal.module_state_hash_post,
+        proposal.valid_round,
+        proposal.block_proposer.as_deref(),
+        &proposal.last_commit_signers,
+        &proposal.weights_hash,
     );
     proposal.signature = format!("0x{}", hex::encode(signing_key.sign(&payload).to_bytes()));
     proposal
@@ -1015,10 +1059,12 @@ impl Proposal {
         }
         match proposer_for_weighted(validators, weights, suspended, self.height, self.round) {
             Some(expected) if expected == self.proposer => {}
-            Some(expected) => return Err(format!(
-                "wrong proposer for height {} round {}: expected {}, got {}",
-                self.height, self.round, expected, self.proposer
-            )),
+            Some(expected) => {
+                return Err(format!(
+                    "wrong proposer for height {} round {}: expected {}, got {}",
+                    self.height, self.round, expected, self.proposer
+                ))
+            }
             None => return Err("empty validator set".to_string()),
         }
         if !self.weights_hash.is_empty() {
@@ -1050,26 +1096,36 @@ impl Proposal {
             VerifyingKey::from_bytes(&pubkey).map_err(|_| "invalid public key".to_string())?;
         let payload = if self.weights_hash.is_empty() {
             proposal_payload_v4_with_chain_id(
-            self.chain_id,
-            self.height,
-            self.round,
-            &self.prev_hash,
-            &self.block_hash,
-            self.timestamp,
-            &self.txs,
-            &self.module_ops,
-            &self.module_state_hash_prev,
-            &self.module_state_hash_post,
-            self.valid_round,
-            self.block_proposer.as_deref(),
-            &self.last_commit_signers,
+                self.chain_id,
+                self.height,
+                self.round,
+                &self.prev_hash,
+                &self.block_hash,
+                self.timestamp,
+                &self.txs,
+                &self.module_ops,
+                &self.module_state_hash_prev,
+                &self.module_state_hash_post,
+                self.valid_round,
+                self.block_proposer.as_deref(),
+                &self.last_commit_signers,
             )
         } else {
             proposal_payload_v5_with_chain_id(
-                self.chain_id, self.height, self.round, &self.prev_hash, &self.block_hash,
-                self.timestamp, &self.txs, &self.module_ops, &self.module_state_hash_prev,
-                &self.module_state_hash_post, self.valid_round, self.block_proposer.as_deref(),
-                &self.last_commit_signers, &self.weights_hash,
+                self.chain_id,
+                self.height,
+                self.round,
+                &self.prev_hash,
+                &self.block_hash,
+                self.timestamp,
+                &self.txs,
+                &self.module_ops,
+                &self.module_state_hash_prev,
+                &self.module_state_hash_post,
+                self.valid_round,
+                self.block_proposer.as_deref(),
+                &self.last_commit_signers,
+                &self.weights_hash,
             )
         };
         verifying_key
@@ -1348,15 +1404,7 @@ pub fn vote_tally(
     block_hash: &str,
 ) -> VoteTally {
     vote_tally_certified(
-        votes,
-        validators,
-        weights,
-        suspended,
-        phase,
-        height,
-        round,
-        block_hash,
-        None,
+        votes, validators, weights, suspended, phase, height, round, block_hash, None,
     )
 }
 
@@ -1405,8 +1453,7 @@ pub fn vote_tally_certified(
             (map, total, weighted_quorum_threshold(total), true)
         }
         None => {
-            let map: HashMap<&str, u128> =
-                active.iter().map(|v| (v.as_str(), 1u128)).collect();
+            let map: HashMap<&str, u128> = active.iter().map(|v| (v.as_str(), 1u128)).collect();
             (
                 map,
                 active.len() as u128,
@@ -1468,8 +1515,10 @@ pub fn has_weighted_quorum(
     round: u64,
     block_hash: &str,
 ) -> bool {
-    vote_tally(votes, validators, weights, suspended, phase, height, round, block_hash)
-        .quorum_reached
+    vote_tally(
+        votes, validators, weights, suspended, phase, height, round, block_hash,
+    )
+    .quorum_reached
 }
 
 /// Sum of weights of distinct active validators with a valid matching
@@ -1486,7 +1535,10 @@ pub fn count_valid_vote_weight(
     round: u64,
     block_hash: &str,
 ) -> u128 {
-    vote_tally(votes, validators, weights, suspended, phase, height, round, block_hash).weight
+    vote_tally(
+        votes, validators, weights, suspended, phase, height, round, block_hash,
+    )
+    .weight
 }
 
 /// Strictly more than 1/3 of `total_weight`: `floor(total / 3) + 1` (Tendermint round-skip rule).
@@ -1538,8 +1590,7 @@ pub fn has_round_skip_quorum(
             (map, total)
         }
         None => {
-            let map: HashMap<&str, u128> =
-                active.iter().map(|v| (v.as_str(), 1u128)).collect();
+            let map: HashMap<&str, u128> = active.iter().map(|v| (v.as_str(), 1u128)).collect();
             (map, active.len() as u128)
         }
     };
@@ -1605,18 +1656,25 @@ pub fn verify_polka_votes(
             || vote.round != valid_round
             || vote.block_hash != block_hash
         {
-            return Err("polka vote does not match (height, valid_round, block_hash, Prevote)".to_string());
+            return Err(
+                "polka vote does not match (height, valid_round, block_hash, Prevote)".to_string(),
+            );
         }
         // Batch 20: polka prevotes must be state-bound like every
         // other quorum tally; a prevote for the same block hash but
         // a different post-state hash must not unlock anyone.
         if let Some(exp) = expected_state_hash {
             if !exp.is_empty() && vote.state_hash != exp {
-                return Err("polka vote state_hash does not match proposal post-state hash".to_string());
+                return Err(
+                    "polka vote state_hash does not match proposal post-state hash".to_string(),
+                );
             }
         }
         if !seen.insert(vote.validator.as_str()) {
-            return Err(format!("duplicate validator {} in polka_votes", vote.validator));
+            return Err(format!(
+                "duplicate validator {} in polka_votes",
+                vote.validator
+            ));
         }
         vote.verify_vote(validators)?;
     }
@@ -2175,8 +2233,10 @@ mod tests {
         forged.signature = format!("0x{}", "00".repeat(64));
         assert!(check_equivocation(&accused, &a, &EvidenceMessage::Vote(forged)).is_err());
         // Two conflicting proposals also count.
-        let p1 = EvidenceMessage::Proposal(sign_proposal(&key(1), 10, 0, "prev", "hashA", 5, vec![]));
-        let p2 = EvidenceMessage::Proposal(sign_proposal(&key(1), 10, 0, "prev", "hashB", 5, vec![]));
+        let p1 =
+            EvidenceMessage::Proposal(sign_proposal(&key(1), 10, 0, "prev", "hashA", 5, vec![]));
+        let p2 =
+            EvidenceMessage::Proposal(sign_proposal(&key(1), 10, 0, "prev", "hashB", 5, vec![]));
         assert!(check_equivocation(&accused, &p1, &p2).is_ok());
     }
 
@@ -2201,23 +2261,81 @@ mod tests {
         let none_suspended = HashSet::new();
         let vote = |seed: u8, phase: VotePhase| sign_vote(&key(seed), phase, 10, 0, "abc123");
         let minority = vec![vote(2, VotePhase::Precommit), vote(3, VotePhase::Precommit)];
-        let tally = vote_tally(&minority, &v, Some(&weights), &none_suspended, VotePhase::Precommit, 10, 0, "abc123");
+        let tally = vote_tally(
+            &minority,
+            &v,
+            Some(&weights),
+            &none_suspended,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123",
+        );
         assert!(tally.weighted);
-        assert_eq!((tally.count, tally.weight, tally.total_weight, tally.threshold_weight), (2, 30, 60, 41));
+        assert_eq!(
+            (
+                tally.count,
+                tally.weight,
+                tally.total_weight,
+                tally.threshold_weight
+            ),
+            (2, 30, 60, 41)
+        );
         assert!(!tally.quorum_reached);
         // Whale alone (capped 20) cannot finalize.
-        assert!(!has_weighted_quorum(&[vote(1, VotePhase::Precommit)], &v, Some(&weights), &none_suspended, VotePhase::Precommit, 10, 0, "abc123"));
+        assert!(!has_weighted_quorum(
+            &[vote(1, VotePhase::Precommit)],
+            &v,
+            Some(&weights),
+            &none_suspended,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123"
+        ));
         // Whale + two small = 20+20+10 = 50 >= 41: finalizes.
         for phase in [VotePhase::Prevote, VotePhase::Precommit] {
             let trio = vec![vote(1, phase), vote(2, phase), vote(3, phase)];
-            assert!(has_weighted_quorum(&trio, &v, Some(&weights), &none_suspended, phase, 10, 0, "abc123"));
-            assert_eq!(count_valid_vote_weight(&trio, &v, Some(&weights), &none_suspended, phase, 10, 0, "abc123"), 50);
+            assert!(has_weighted_quorum(
+                &trio,
+                &v,
+                Some(&weights),
+                &none_suspended,
+                phase,
+                10,
+                0,
+                "abc123"
+            ));
+            assert_eq!(
+                count_valid_vote_weight(
+                    &trio,
+                    &v,
+                    Some(&weights),
+                    &none_suspended,
+                    phase,
+                    10,
+                    0,
+                    "abc123"
+                ),
+                50
+            );
         }
         // Duplicate whale vote does not double-count weight.
         let dup = vec![vote(1, VotePhase::Precommit), vote(1, VotePhase::Precommit)];
-        assert_eq!(count_valid_vote_weight(&dup, &v, Some(&weights), &none_suspended, VotePhase::Precommit, 10, 0, "abc123"), 20);
+        assert_eq!(
+            count_valid_vote_weight(
+                &dup,
+                &v,
+                Some(&weights),
+                &none_suspended,
+                VotePhase::Precommit,
+                10,
+                0,
+                "abc123"
+            ),
+            20
+        );
     }
-
 
     #[test]
     fn batch22_weight_cap_single_validator_never_finalizes_alone() {
@@ -2229,7 +2347,16 @@ mod tests {
             .collect();
         let none_suspended = HashSet::new();
         let whale = vec![sign_vote(&key(1), VotePhase::Precommit, 10, 0, "abc123")];
-        let tally = vote_tally(&whale, &v, Some(&weights), &none_suspended, VotePhase::Precommit, 10, 0, "abc123");
+        let tally = vote_tally(
+            &whale,
+            &v,
+            Some(&weights),
+            &none_suspended,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123",
+        );
         assert!(!tally.quorum_reached);
         assert_eq!(tally.count, 1);
         // Two validators: both capped to the smaller weight,
@@ -2238,18 +2365,44 @@ mod tests {
         let w2: ValidatorWeights = [(v2[0].clone(), 1_000), (v2[1].clone(), 1)]
             .into_iter()
             .collect();
-        let tally = vote_tally(&whale, &v2, Some(&w2), &none_suspended, VotePhase::Precommit, 10, 0, "abc123");
+        let tally = vote_tally(
+            &whale,
+            &v2,
+            Some(&w2),
+            &none_suspended,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123",
+        );
         assert!(!tally.quorum_reached);
         let both = vec![
             sign_vote(&key(1), VotePhase::Precommit, 10, 0, "abc123"),
             sign_vote(&key(2), VotePhase::Precommit, 10, 0, "abc123"),
         ];
-        assert!(vote_tally(&both, &v2, Some(&w2), &none_suspended, VotePhase::Precommit, 10, 0, "abc123").quorum_reached);
+        assert!(
+            vote_tally(
+                &both,
+                &v2,
+                Some(&w2),
+                &none_suspended,
+                VotePhase::Precommit,
+                10,
+                0,
+                "abc123"
+            )
+            .quorum_reached
+        );
         // Cap fixed point: every effective weight <= total/3.
         let mut ws = vec![1_000_000u128, 5, 7, 11, 13];
         cap_validator_weights(&mut ws);
         let total: u128 = ws.iter().sum();
-        assert!(ws.iter().all(|w| w * 3 <= total), "{:?} total {}", ws, total);
+        assert!(
+            ws.iter().all(|w| w * 3 <= total),
+            "{:?} total {}",
+            ws,
+            total
+        );
         // Single validator set is untouched (bootstrap of 1).
         let mut one = vec![42u128];
         cap_validator_weights(&mut one);
@@ -2263,7 +2416,11 @@ mod tests {
         // the two 20s finalize without it and its vote adds nothing.
         let (weights, suspended) = weights_from_stakes(
             &v,
-            &[(v[0].clone(), 60, true), (v[1].clone(), 20, false), (v[2].clone(), 20, false)],
+            &[
+                (v[0].clone(), 60, true),
+                (v[1].clone(), 20, false),
+                (v[2].clone(), 20, false),
+            ],
             1,
         );
         assert!(suspended.contains(&v[0]));
@@ -2273,13 +2430,31 @@ mod tests {
             sign_vote(&key(2), VotePhase::Precommit, 10, 0, "abc123"),
             sign_vote(&key(3), VotePhase::Precommit, 10, 0, "abc123"),
         ];
-        let tally = vote_tally(&votes, &v, Some(&weights), &suspended, VotePhase::Precommit, 10, 0, "abc123");
+        let tally = vote_tally(
+            &votes,
+            &v,
+            Some(&weights),
+            &suspended,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123",
+        );
         // Remaining weights are equal (20/20) -> equal-weight fallback
         // over the 2 active validators: quorum(2) = 2, reached.
         assert_eq!(tally.count, 2);
         assert!(tally.quorum_reached);
         // Suspended whale + one small validator is NOT a quorum.
-        let tally = vote_tally(&votes[..2], &v, Some(&weights), &suspended, VotePhase::Precommit, 10, 0, "abc123");
+        let tally = vote_tally(
+            &votes[..2],
+            &v,
+            Some(&weights),
+            &suspended,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123",
+        );
         assert_eq!(tally.count, 1);
         assert!(!tally.quorum_reached);
     }
@@ -2293,21 +2468,59 @@ mod tests {
             sign_vote(&key(2), VotePhase::Precommit, 10, 0, "abc123"),
         ];
         // No weights at all: phase 3-5 behaviour (2 of 3).
-        let tally = vote_tally(&two, &v, None, &none_suspended, VotePhase::Precommit, 10, 0, "abc123");
+        let tally = vote_tally(
+            &two,
+            &v,
+            None,
+            &none_suspended,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123",
+        );
         assert!(!tally.weighted && tally.quorum_reached);
         // All-equal weights: same fallback (strict >2/3 would need 3).
         let equal: ValidatorWeights = v.iter().map(|a| (a.clone(), 50)).collect();
-        let tally = vote_tally(&two, &v, Some(&equal), &none_suspended, VotePhase::Precommit, 10, 0, "abc123");
+        let tally = vote_tally(
+            &two,
+            &v,
+            Some(&equal),
+            &none_suspended,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123",
+        );
         assert!(!tally.weighted && tally.quorum_reached);
         // Incomplete weights (one validator missing): fallback, not a
         // partial-weight tally.
-        let partial: ValidatorWeights = [(v[0].clone(), 60), (v[1].clone(), 20)].into_iter().collect();
-        let tally = vote_tally(&two, &v, Some(&partial), &none_suspended, VotePhase::Precommit, 10, 0, "abc123");
+        let partial: ValidatorWeights = [(v[0].clone(), 60), (v[1].clone(), 20)]
+            .into_iter()
+            .collect();
+        let tally = vote_tally(
+            &two,
+            &v,
+            Some(&partial),
+            &none_suspended,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123",
+        );
         assert!(!tally.weighted && tally.quorum_reached);
         // Static set with no stake rows gets equal base weight.
         let (weights, suspended) = weights_from_stakes(&v, &[], 1_000_000_000_000);
         assert!(suspended.is_empty());
-        assert!(has_weighted_quorum(&two, &v, Some(&weights), &suspended, VotePhase::Precommit, 10, 0, "abc123"));
+        assert!(has_weighted_quorum(
+            &two,
+            &v,
+            Some(&weights),
+            &suspended,
+            VotePhase::Precommit,
+            10,
+            0,
+            "abc123"
+        ));
     }
 
     #[test]
@@ -2388,16 +2601,43 @@ mod tests {
             sign_vote(&key(3), VotePhase::Prevote, 10, 1, "block_B"),
             sign_vote(&key(4), VotePhase::Prevote, 10, 1, "block_B"),
         ];
-        assert!(!lock.try_unlock(&valid_polka, &v, None, &none_suspended, 1, 1, "block_B", None));
+        assert!(!lock.try_unlock(
+            &valid_polka,
+            &v,
+            None,
+            &none_suspended,
+            1,
+            1,
+            "block_B",
+            None
+        ));
 
         // Oversized polka (> active_validators.len()) must be rejected.
         let mut oversized_polka = valid_polka.clone();
         oversized_polka.push(sign_vote(&key(1), VotePhase::Prevote, 10, 1, "block_B"));
         oversized_polka.push(sign_vote(&key(1), VotePhase::Prevote, 10, 1, "block_B"));
-        assert!(!lock.try_unlock(&oversized_polka, &v, None, &none_suspended, 2, 1, "block_B", None));
+        assert!(!lock.try_unlock(
+            &oversized_polka,
+            &v,
+            None,
+            &none_suspended,
+            2,
+            1,
+            "block_B",
+            None
+        ));
 
         // Valid +2/3 polka (3/4 prevotes) for block_B at valid_round = 1 < proposal_round = 2 unlocks.
-        assert!(lock.try_unlock(&valid_polka, &v, None, &none_suspended, 2, 1, "block_B", None));
+        assert!(lock.try_unlock(
+            &valid_polka,
+            &v,
+            None,
+            &none_suspended,
+            2,
+            1,
+            "block_B",
+            None
+        ));
         assert_eq!(lock.valid_round, Some(1));
         assert_eq!(lock.valid_value.as_deref(), Some("block_B"));
         assert!(lock.can_prevote("block_B"));
@@ -2489,20 +2729,35 @@ mod tests {
         assert_eq!(weighted_one_third_threshold(100), 34);
         // Single 30-weight validator (< 34) cannot force round skip.
         let one = vec![sign_vote(&key(1), VotePhase::Prevote, 10, 5, "h")];
-        assert!(!has_round_skip_quorum(&one, &v, Some(&weights), &none_suspended, 10, 5));
+        assert!(!has_round_skip_quorum(
+            &one,
+            &v,
+            Some(&weights),
+            &none_suspended,
+            10,
+            5
+        ));
         // 30 + 10 = 40 (>= 34) reaches > 1/3 round-skip threshold.
         let two = vec![
             sign_vote(&key(1), VotePhase::Prevote, 10, 5, "h"),
             sign_vote(&key(4), VotePhase::Precommit, 10, 5, "h2"),
         ];
-        assert!(has_round_skip_quorum(&two, &v, Some(&weights), &none_suspended, 10, 5));
+        assert!(has_round_skip_quorum(
+            &two,
+            &v,
+            Some(&weights),
+            &none_suspended,
+            10,
+            5
+        ));
     }
 
     #[test]
     fn cross_chain_vote_and_proposal_replay_rejected() {
         let foreign_chain = crate::core::nusa_tx::NUSA_CHAIN_ID + 1;
         let v = validators3();
-        let foreign_vote = sign_vote_with_chain_id(&key(1), foreign_chain, VotePhase::Prevote, 10, 0, "abc");
+        let foreign_vote =
+            sign_vote_with_chain_id(&key(1), foreign_chain, VotePhase::Prevote, 10, 0, "abc");
         let err = foreign_vote.verify_vote(&v).unwrap_err();
         assert!(err.contains("chain_id mismatch"), "unexpected err: {err}");
 
@@ -2523,10 +2778,13 @@ mod tests {
             None,
         );
         let err_prop = foreign_prop.verify_proposal(&v).unwrap_err();
-        assert!(err_prop.contains("chain_id mismatch"), "unexpected err: {err_prop}");
+        assert!(
+            err_prop.contains("chain_id mismatch"),
+            "unexpected err: {err_prop}"
+        );
     }
 
-#[test]
+    #[test]
     fn weighted_proposer_proportional_to_stake() {
         // Batch 22: 4 validators (a 3-set distribution collapses
         // toward equal under the 1/3 effective cap); 30/30/20/20
@@ -2557,7 +2815,10 @@ mod tests {
         // Round change advances the schedule (view change moves on).
         let r0 = proposer_for_weighted(&v, Some(&weights), &none_suspended, 7, 0);
         let r1 = proposer_for_weighted(&v, Some(&weights), &none_suspended, 7, 1);
-        assert_eq!(r1, proposer_for_weighted(&v, Some(&weights), &none_suspended, 8, 0));
+        assert_eq!(
+            r1,
+            proposer_for_weighted(&v, Some(&weights), &none_suspended, 8, 0)
+        );
         let _ = r0;
         // Equal weights / no weights: exact phase 3-6 rotation.
         let equal: ValidatorWeights = v.iter().map(|a| (a.clone(), 50)).collect();
@@ -2595,7 +2856,7 @@ mod tests {
         }
     }
 
-#[test]
+    #[test]
     fn weights_hash_commits_to_distribution() {
         // Batch 22: 4 validators so distributions differ after
         // the 1/3 effective cap (3-set 60/20/20 vs 20/60/20 both
@@ -2618,15 +2879,21 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        assert_ne!(weights_hash(&v, Some(&w1), &none_suspended),
-                   weights_hash(&v, Some(&w2), &none_suspended));
+        assert_ne!(
+            weights_hash(&v, Some(&w1), &none_suspended),
+            weights_hash(&v, Some(&w2), &none_suspended)
+        );
         // Equal weights hash the same as absent weights (epoch 0).
         let equal: ValidatorWeights = v.iter().map(|a| (a.clone(), 7)).collect();
-        assert_eq!(weights_hash(&v, Some(&equal), &none_suspended),
-                   weights_hash(&v, None, &none_suspended));
+        assert_eq!(
+            weights_hash(&v, Some(&equal), &none_suspended),
+            weights_hash(&v, None, &none_suspended)
+        );
         // Suspension changes the commitment.
         let suspended: HashSet<String> = [v[2].clone()].into_iter().collect();
-        assert_ne!(weights_hash(&v, Some(&w1), &none_suspended),
-                   weights_hash(&v, Some(&w1), &suspended));
+        assert_ne!(
+            weights_hash(&v, Some(&w1), &none_suspended),
+            weights_hash(&v, Some(&w1), &suspended)
+        );
     }
 }

@@ -46,12 +46,15 @@ impl VersionedStateCache {
     }
 
     pub(crate) fn apply_write(&mut self, addr: &str, write: AccountWrite) {
-        let entry = self.accounts.entry(addr.to_string()).or_insert(CachedAccount {
-            balance: 0,
-            sequence: 0,
-            version: 0,
-            exists: false,
-        });
+        let entry = self
+            .accounts
+            .entry(addr.to_string())
+            .or_insert(CachedAccount {
+                balance: 0,
+                sequence: 0,
+                version: 0,
+                exists: false,
+            });
         entry.balance = write.balance;
         entry.sequence = write.sequence;
         entry.exists = true;

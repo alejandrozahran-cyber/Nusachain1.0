@@ -100,7 +100,11 @@ mod tests {
     use super::*;
 
     fn acc(address: &str, balance: u128, sequence: u64) -> CachedAccount {
-        CachedAccount { address: address.to_string(), balance, sequence }
+        CachedAccount {
+            address: address.to_string(),
+            balance,
+            sequence,
+        }
     }
 
     #[test]
@@ -119,7 +123,11 @@ mod tests {
     #[test]
     fn batch_load_only_returns_cached_accounts() {
         let cache = InMemoryAccountCache::new();
-        cache.warm((0..100).map(|i| acc(&format!("user{i}"), 1000, 0)).collect());
+        cache.warm(
+            (0..100)
+                .map(|i| acc(&format!("user{i}"), 1000, 0))
+                .collect(),
+        );
         let addrs: Vec<String> = (0..100).map(|i| format!("user{i}")).collect();
         assert_eq!(cache.batch_load(&addrs).len(), 100);
         assert!(cache.batch_load(&["ghost".to_string()]).is_empty());

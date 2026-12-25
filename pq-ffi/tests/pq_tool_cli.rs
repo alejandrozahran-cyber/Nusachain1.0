@@ -29,7 +29,11 @@ fn pq_tool_keygen_sign_verify_roundtrip() {
             .args(["keygen", scheme, pk.to_str().unwrap(), sk.to_str().unwrap()])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{scheme} keygen: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{scheme} keygen: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(pk.exists() && sk.exists());
 
         #[cfg(unix)]
@@ -40,13 +44,29 @@ fn pq_tool_keygen_sign_verify_roundtrip() {
         }
 
         let out = Command::new(tool())
-            .args(["sign", scheme, sk.to_str().unwrap(), msg.to_str().unwrap(), sig.to_str().unwrap()])
+            .args([
+                "sign",
+                scheme,
+                sk.to_str().unwrap(),
+                msg.to_str().unwrap(),
+                sig.to_str().unwrap(),
+            ])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{scheme} sign: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{scheme} sign: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
 
         let out = Command::new(tool())
-            .args(["verify", scheme, pk.to_str().unwrap(), msg.to_str().unwrap(), sig.to_str().unwrap()])
+            .args([
+                "verify",
+                scheme,
+                pk.to_str().unwrap(),
+                msg.to_str().unwrap(),
+                sig.to_str().unwrap(),
+            ])
             .output()
             .unwrap();
         assert!(out.status.success(), "{scheme} verify should pass");
@@ -54,7 +74,13 @@ fn pq_tool_keygen_sign_verify_roundtrip() {
         // Tampered message: exit 1, not a crash.
         std::fs::write(&msg, b"tampered payload").unwrap();
         let out = Command::new(tool())
-            .args(["verify", scheme, pk.to_str().unwrap(), msg.to_str().unwrap(), sig.to_str().unwrap()])
+            .args([
+                "verify",
+                scheme,
+                pk.to_str().unwrap(),
+                msg.to_str().unwrap(),
+                sig.to_str().unwrap(),
+            ])
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{scheme} tamper must exit 1");

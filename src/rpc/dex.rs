@@ -20,9 +20,9 @@ use crate::core::WorldState;
 use crate::rpc::token::TokenRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use std::collections::HashMap;
 
 pub const MINIMUM_LIQUIDITY: u128 = 1_000;
 pub const DEX_BURN_ADDRESS: &str = "system:dex:burn";
@@ -131,9 +131,9 @@ fn escrow_account(pool_id: &str) -> String {
 /// lossless for full u128) or, for robustness, as a JSON number.
 fn parse_u128_value(v: &serde_json::Value) -> Result<u128, String> {
     match v {
-        serde_json::Value::String(s) => {
-            s.parse::<u128>().map_err(|_| format!("invalid u128 in snapshot: {}", s))
-        }
+        serde_json::Value::String(s) => s
+            .parse::<u128>()
+            .map_err(|_| format!("invalid u128 in snapshot: {}", s)),
         serde_json::Value::Number(n) => n
             .as_u64()
             .map(|x| x as u128)
@@ -148,7 +148,10 @@ fn get_u128(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Resu
         .and_then(parse_u128_value)
 }
 
-fn get_string(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<String, String> {
+fn get_string(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<String, String> {
     obj.get(key)
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
@@ -492,10 +495,7 @@ impl DEX {
                         .try_get_balance(&escrow)
                         .await
                         .map_err(|e| {
-                            format!(
-                                "DEX snapshot pool {} escrow unavailable: {}",
-                                pool_id, e
-                            )
+                            format!("DEX snapshot pool {} escrow unavailable: {}", pool_id, e)
                         })?
                         .unwrap_or(0)
                 } else {
@@ -699,9 +699,9 @@ impl DEX {
             return Err("Pool tokens must differ".to_string());
         }
         let pool_id = format!("{}-{}", token_a, token_b);
-        
+
         let mut pools = self.pools.write().await;
-        
+
         if pools.contains_key(&pool_id) {
             return Err(format!("Pool already exists: {}", pool_id));
         }
@@ -714,7 +714,7 @@ impl DEX {
                 reversed_id
             ));
         }
-        
+
         let fee = pool_fee_bps(&token_a, &token_b);
         let pool = LiquidityPool {
             token_a: token_a.clone(),
@@ -724,9 +724,9 @@ impl DEX {
             total_shares: 0,
             fee,
         };
-        
+
         pools.insert(pool_id.clone(), pool);
-        
+
         Ok(json!({
             "success": true,
             "pool_id": pool_id,
@@ -776,14 +776,18 @@ impl DEX {
     /// native via WorldState, non-native via TokenRegistry; if any
     /// debit fails (insufficient balance / unknown token) pool and
     /// positions are unchanged.
-    pub async fn add_liquidity(&self, req: AddLiquidityRequest) -> Result<serde_json::Value, String> {
+    pub async fn add_liquidity(
+        &self,
+        req: AddLiquidityRequest,
+    ) -> Result<serde_json::Value, String> {
         check_deadline(req.deadline)?;
         if req.amount_a == 0 || req.amount_b == 0 {
             return Err("Amounts must be > 0".to_string());
         }
 
         let mut pools = self.pools.write().await;
-        let pool = pools.get(&req.pool_id)
+        let pool = pools
+            .get(&req.pool_id)
             .ok_or(format!("Pool not found: {}", req.pool_id))?;
 
         // Calculate shares and optimal deposit amounts using 256-bit math
@@ -844,8 +848,14 @@ impl DEX {
         let token_b = pool.token_b.clone();
         let escrow = escrow_account(&req.pool_id);
         // Pre-compute post-state so nothing after the transfer can fail.
-        let new_reserve_a = pool.reserve_a.checked_add(used_a).ok_or("Overflow in calculation")?;
-        let new_reserve_b = pool.reserve_b.checked_add(used_b).ok_or("Overflow in calculation")?;
+        let new_reserve_a = pool
+            .reserve_a
+            .checked_add(used_a)
+            .ok_or("Overflow in calculation")?;
+        let new_reserve_b = pool
+            .reserve_b
+            .checked_add(used_b)
+            .ok_or("Overflow in calculation")?;
         let added_total_shares = shares
             .checked_add(locked_burn_shares)
             .ok_or("Overflow in calculation")?;
@@ -862,9 +872,18 @@ impl DEX {
             .get(&req.provider)
             .and_then(|list| list.iter().find(|pos| pos.pool_id == req.pool_id))
         {
-            existing.shares.checked_add(shares).ok_or("Overflow in calculation")?;
-            existing.token_a_deposited.checked_add(used_a).ok_or("Overflow in calculation")?;
-            existing.token_b_deposited.checked_add(used_b).ok_or("Overflow in calculation")?;
+            existing
+                .shares
+                .checked_add(shares)
+                .ok_or("Overflow in calculation")?;
+            existing
+                .token_a_deposited
+                .checked_add(used_a)
+                .ok_or("Overflow in calculation")?;
+            existing
+                .token_b_deposited
+                .checked_add(used_b)
+                .ok_or("Overflow in calculation")?;
         }
 
         // Debit both legs (only optimal amounts) first; on failure nothing has mutated.
@@ -904,14 +923,20 @@ impl DEX {
         // Merge into the provider's existing position in this
         // pool (batch 54): one entry per (provider, pool) instead
         // of an unbounded Vec push per deposit.
-        let list = positions.entry(req.provider.clone()).or_insert_with(Vec::new);
+        let list = positions
+            .entry(req.provider.clone())
+            .or_insert_with(Vec::new);
         if let Some(existing) = list.iter_mut().find(|pos| pos.pool_id == position.pool_id) {
-            existing.shares = existing.shares.checked_add(position.shares)
+            existing.shares = existing
+                .shares
+                .checked_add(position.shares)
                 .ok_or("Overflow in calculation")?;
-            existing.token_a_deposited = existing.token_a_deposited
+            existing.token_a_deposited = existing
+                .token_a_deposited
                 .checked_add(position.token_a_deposited)
                 .ok_or("Overflow in calculation")?;
-            existing.token_b_deposited = existing.token_b_deposited
+            existing.token_b_deposited = existing
+                .token_b_deposited
                 .checked_add(position.token_b_deposited)
                 .ok_or("Overflow in calculation")?;
         } else {
@@ -939,12 +964,16 @@ impl DEX {
     /// escrow holder to the provider before any ledger mutation; if
     /// the escrow cannot pay either leg, pool and positions are
     /// unchanged.
-    pub async fn remove_liquidity(&self, req: RemoveLiquidityRequest) -> Result<serde_json::Value, String> {
+    pub async fn remove_liquidity(
+        &self,
+        req: RemoveLiquidityRequest,
+    ) -> Result<serde_json::Value, String> {
         check_deadline(req.deadline)?;
         let mut pools = self.pools.write().await;
         let mut positions = self.positions.write().await;
 
-        let pool = pools.get(&req.pool_id)
+        let pool = pools
+            .get(&req.pool_id)
             .ok_or(format!("Pool not found: {}", req.pool_id))?;
 
         if req.shares == 0 || req.shares > pool.total_shares {
@@ -981,9 +1010,17 @@ impl DEX {
             return Err("Shares too small to return any liquidity".to_string());
         }
 
-        let native_credit = (if is_native(&pool.token_a) { amount_a } else { 0 })
-            .checked_add(if is_native(&pool.token_b) { amount_b } else { 0 })
-            .ok_or("Overflow in calculation")?;
+        let native_credit = (if is_native(&pool.token_a) {
+            amount_a
+        } else {
+            0
+        })
+        .checked_add(if is_native(&pool.token_b) {
+            amount_b
+        } else {
+            0
+        })
+        .ok_or("Overflow in calculation")?;
         let token_a = pool.token_a.clone();
         let token_b = pool.token_b.clone();
         let escrow = escrow_account(&req.pool_id);
@@ -1144,7 +1181,8 @@ impl DEX {
         }
 
         let mut pools = self.pools.write().await;
-        let pool = pools.get(&req.pool_id)
+        let pool = pools
+            .get(&req.pool_id)
             .ok_or(format!("Pool not found: {}", req.pool_id))?;
 
         // Validate token (native identifier is case-insensitive)
@@ -1189,20 +1227,26 @@ impl DEX {
 
         // Check slippage protection
         if amount_out < req.min_amount_out {
-            return Err(format!("Slippage too high. Expected: {}, Got: {}",
-                req.min_amount_out, amount_out));
+            return Err(format!(
+                "Slippage too high. Expected: {}, Got: {}",
+                req.min_amount_out, amount_out
+            ));
         }
 
         // Pre-compute post-swap reserves first so unchecked addition cannot panic.
         let (new_reserve_a, new_reserve_b) = if token_in_is_a {
             (
-                pool.reserve_a.checked_add(req.amount_in).ok_or("Overflow in calculation")?,
+                pool.reserve_a
+                    .checked_add(req.amount_in)
+                    .ok_or("Overflow in calculation")?,
                 pool.reserve_b - amount_out,
             )
         } else {
             (
                 pool.reserve_a - amount_out,
-                pool.reserve_b.checked_add(req.amount_in).ok_or("Overflow in calculation")?,
+                pool.reserve_b
+                    .checked_add(req.amount_in)
+                    .ok_or("Overflow in calculation")?,
             )
         };
 
@@ -1212,7 +1256,11 @@ impl DEX {
             Self::price_impact_bps(reserve_in, reserve_out, req.amount_in, amount_out);
 
         let escrow = escrow_account(&req.pool_id);
-        let native_debit = if is_native(&req.token_in) { req.amount_in } else { 0 };
+        let native_debit = if is_native(&req.token_in) {
+            req.amount_in
+        } else {
+            0
+        };
         let native_credit = if is_native(&token_out) { amount_out } else { 0 };
 
         // Move both legs first (pools lock held throughout, so the
@@ -1253,27 +1301,28 @@ impl DEX {
     /// Get pool info
     pub async fn get_pool(&self, pool_id: String) -> Result<serde_json::Value, String> {
         let pools = self.pools.read().await;
-        
-        let pool = pools.get(&pool_id)
+
+        let pool = pools
+            .get(&pool_id)
             .ok_or(format!("Pool not found: {}", pool_id))?;
 
         let dec_a = self.tokens.asset_decimals_or_default(&pool.token_a).await;
         let dec_b = self.tokens.asset_decimals_or_default(&pool.token_b).await;
         let whole_a = pool.reserve_a as f64 / TokenRegistry::scale_factor(dec_a);
         let whole_b = pool.reserve_b as f64 / TokenRegistry::scale_factor(dec_b);
-        
+
         let price_a_to_b = if whole_a > 0.0 {
             whole_b / whole_a
         } else {
             0.0
         };
-        
+
         let price_b_to_a = if whole_b > 0.0 {
             whole_a / whole_b
         } else {
             0.0
         };
-        
+
         Ok(json!({
             "pool_id": pool_id,
             "token_a": pool.token_a,
@@ -1295,18 +1344,21 @@ impl DEX {
     /// List all pools
     pub async fn list_pools(&self) -> Result<serde_json::Value, String> {
         let pools = self.pools.read().await;
-        
-        let pool_list: Vec<serde_json::Value> = pools.iter().map(|(pool_id, pool)| {
-            json!({
-                "pool_id": pool_id,
-                "token_a": pool.token_a,
-                "token_b": pool.token_b,
-                "reserve_a": pool.reserve_a.to_string(),
-                "reserve_b": pool.reserve_b.to_string(),
-                "total_shares": pool.total_shares.to_string()
+
+        let pool_list: Vec<serde_json::Value> = pools
+            .iter()
+            .map(|(pool_id, pool)| {
+                json!({
+                    "pool_id": pool_id,
+                    "token_a": pool.token_a,
+                    "token_b": pool.token_b,
+                    "reserve_a": pool.reserve_a.to_string(),
+                    "reserve_b": pool.reserve_b.to_string(),
+                    "total_shares": pool.total_shares.to_string()
+                })
             })
-        }).collect();
-        
+            .collect();
+
         Ok(json!({
             "pools": pool_list,
             "count": pool_list.len()
@@ -1316,18 +1368,23 @@ impl DEX {
     /// Get user LP positions
     pub async fn get_positions(&self, user: String) -> Result<serde_json::Value, String> {
         let positions = self.positions.read().await;
-        
-        let user_positions = positions.get(&user)
+
+        let user_positions = positions
+            .get(&user)
             .map(|pos| {
-                pos.iter().map(|p| json!({
-                    "pool_id": p.pool_id,
-                    "shares": p.shares.to_string(),
-                    "token_a_deposited": p.token_a_deposited.to_string(),
-                    "token_b_deposited": p.token_b_deposited.to_string()
-                })).collect::<Vec<_>>()
+                pos.iter()
+                    .map(|p| {
+                        json!({
+                            "pool_id": p.pool_id,
+                            "shares": p.shares.to_string(),
+                            "token_a_deposited": p.token_a_deposited.to_string(),
+                            "token_b_deposited": p.token_b_deposited.to_string()
+                        })
+                    })
+                    .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        
+
         Ok(json!({
             "user": user,
             "positions": user_positions,
@@ -1336,12 +1393,18 @@ impl DEX {
     }
 
     /// Calculate swap output (preview, no execution)
-    pub async fn quote_swap(&self, pool_id: String, token_in: String, amount_in: u128) -> Result<serde_json::Value, String> {
+    pub async fn quote_swap(
+        &self,
+        pool_id: String,
+        token_in: String,
+        amount_in: u128,
+    ) -> Result<serde_json::Value, String> {
         let pools = self.pools.read().await;
-        
-        let pool = pools.get(&pool_id)
+
+        let pool = pools
+            .get(&pool_id)
             .ok_or(format!("Pool not found: {}", pool_id))?;
-        
+
         let (reserve_in, reserve_out, token_out) = if token_in == pool.token_a {
             (pool.reserve_a, pool.reserve_b, pool.token_b.clone())
         } else if token_in == pool.token_b {
@@ -1349,10 +1412,10 @@ impl DEX {
         } else {
             return Err("Invalid token".to_string());
         };
-        
+
         let (amount_out, amount_in_with_fee) =
             Self::swap_amount_out(amount_in, reserve_in, reserve_out, pool.fee)?;
-        
+
         // Batch 45: same exact formula as execution (was
         // amount_in/reserve_in, a different and larger number).
         let price_impact_bps =
@@ -1362,7 +1425,7 @@ impl DEX {
         let dec_out = self.tokens.asset_decimals_or_default(&token_out).await;
         let whole_in = amount_in as f64 / TokenRegistry::scale_factor(dec_in);
         let whole_out = amount_out as f64 / TokenRegistry::scale_factor(dec_out);
-        
+
         Ok(json!({
             "pool_id": pool_id,
             "token_in": token_in,
@@ -1426,7 +1489,7 @@ mod tests {
                 provider: "provider".to_string(),
                 amount_a: 10_000,
                 amount_b: 10_000,
-            deadline: None,
+                deadline: None,
                 min_shares: 0,
             })
             .await
@@ -1444,7 +1507,7 @@ mod tests {
                 token_in: "zrax".to_string(), // native id is case-insensitive
                 amount_in: 100,
                 min_amount_out: 1,
-            deadline: None,
+                deadline: None,
             })
             .await
             .unwrap();
@@ -1460,7 +1523,7 @@ mod tests {
                 token_in: "TOK".to_string(),
                 amount_in: 50,
                 min_amount_out: 1,
-            deadline: None,
+                deadline: None,
             })
             .await
             .unwrap();
@@ -1480,12 +1543,17 @@ mod tests {
                 pool_id: "ZRAX-TOK".to_string(),
                 provider: "provider".to_string(),
                 shares: provider_shares,
-            deadline: None,
-                min_amount_a: 0, min_amount_b: 0,
+                deadline: None,
+                min_amount_a: 0,
+                min_amount_b: 0,
             })
             .await
             .unwrap();
-        let paid: u128 = removed["native_credited"].as_str().unwrap().parse().unwrap();
+        let paid: u128 = removed["native_credited"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
         assert_eq!(paid, escrow_before * 9 / 10);
         assert_eq!(state.get_balance("provider").await, Some(10_000 + paid));
         assert_eq!(
@@ -1504,9 +1572,9 @@ mod tests {
             provider: "provider".to_string(),
             amount_a: 10_000,
             amount_b: 10_000,
-        deadline: None,
-                min_shares: 0,
-            })
+            deadline: None,
+            min_shares: 0,
+        })
         .await
         .unwrap();
         let before = dex.snapshot().await;
@@ -1519,7 +1587,7 @@ mod tests {
                 token_in: "ZRAX".to_string(),
                 amount_in: 500,
                 min_amount_out: 1,
-            deadline: None,
+                deadline: None,
             })
             .await
             .unwrap_err();
@@ -1532,7 +1600,7 @@ mod tests {
                 provider: "poor".to_string(),
                 amount_a: 500,
                 amount_b: 500,
-            deadline: None,
+                deadline: None,
                 min_shares: 0,
             })
             .await
@@ -1544,8 +1612,9 @@ mod tests {
                 pool_id: "ZRAX-TOK".to_string(),
                 provider: "poor".to_string(),
                 shares: 1,
-            deadline: None,
-                min_amount_a: 0, min_amount_b: 0,
+                deadline: None,
+                min_amount_a: 0,
+                min_amount_b: 0,
             })
             .await
             .is_err());
@@ -1564,9 +1633,9 @@ mod tests {
             provider: "provider".to_string(),
             amount_a: 1_000,
             amount_b: 2_000,
-        deadline: None,
-                min_shares: 0,
-            })
+            deadline: None,
+            min_shares: 0,
+        })
         .await
         .unwrap();
 
@@ -1644,9 +1713,9 @@ mod tests {
             provider: "lp".to_string(),
             amount_a: 20_000 * usdc_whole,
             amount_b: 10 * weth_whole,
-        deadline: None,
-                min_shares: 0,
-            })
+            deadline: None,
+            min_shares: 0,
+        })
         .await
         .unwrap();
 
@@ -1658,7 +1727,11 @@ mod tests {
 
         // Quote swapping 2000 USDC -> WETH (~0.9066 WETH after fee + price impact).
         let quote = dex
-            .quote_swap("USDC-WETH".to_string(), "USDC".to_string(), 2_000 * usdc_whole)
+            .quote_swap(
+                "USDC-WETH".to_string(),
+                "USDC".to_string(),
+                2_000 * usdc_whole,
+            )
             .await
             .unwrap();
         assert_eq!(quote["decimals_in"], json!(6));
@@ -1673,16 +1746,22 @@ mod tests {
             token_in: "USDC".to_string(),
             amount_in: 2_000 * usdc_whole,
             min_amount_out: 1,
-        deadline: None,
+            deadline: None,
         })
         .await
         .unwrap();
         assert_eq!(
-            dex.tokens.erc20_balance_amount("0xTOKEN_WETH", "trader").await.unwrap(),
+            dex.tokens
+                .erc20_balance_amount("0xTOKEN_WETH", "trader")
+                .await
+                .unwrap(),
             out_raw
         );
         assert_eq!(
-            dex.tokens.erc20_balance_amount("0xTOKEN_USDC", "trader").await.unwrap(),
+            dex.tokens
+                .erc20_balance_amount("0xTOKEN_USDC", "trader")
+                .await
+                .unwrap(),
             0
         );
     }
@@ -1740,7 +1819,7 @@ mod tests {
                 provider: "lp2".to_string(),
                 amount_a: 1_000,
                 amount_b: 1_000,
-            deadline: None,
+                deadline: None,
                 min_shares: 0,
             })
             .await
@@ -1753,7 +1832,7 @@ mod tests {
                 provider: "lp1".to_string(),
                 amount_a: 100_000 * weth_whole,
                 amount_b: 100_000 * dai_whole,
-            deadline: None,
+                deadline: None,
                 min_shares: 0,
             })
             .await
@@ -1775,7 +1854,7 @@ mod tests {
                 provider: "lp2".to_string(),
                 amount_a: 50_000 * dai_whole,
                 amount_b: 10_000 * weth_whole,
-            deadline: None,
+                deadline: None,
                 min_shares: 0,
             })
             .await
@@ -1783,7 +1862,10 @@ mod tests {
         assert_eq!(added2["amount_a"], (10_000 * dai_whole).to_string());
         assert_eq!(added2["amount_b"], (10_000 * weth_whole).to_string());
         assert_eq!(
-            dex.tokens.erc20_balance_amount("0xTOKEN_DAI", "lp2").await.unwrap(),
+            dex.tokens
+                .erc20_balance_amount("0xTOKEN_DAI", "lp2")
+                .await
+                .unwrap(),
             40_000 * dai_whole
         );
 
@@ -1795,7 +1877,7 @@ mod tests {
                 token_in: "DAI".to_string(),
                 amount_in: 5_000 * dai_whole,
                 min_amount_out: 1,
-            deadline: None,
+                deadline: None,
             })
             .await
             .unwrap();
@@ -1807,9 +1889,12 @@ mod tests {
     async fn global_pools_nusa_usdc_and_nusd_usdc_fees_and_swaps() {
         use ed25519_dalek::SigningKey;
         let op_key = SigningKey::from_bytes(&[11u8; 32]);
-        let op_addr = crate::core::NusaTxV1::address_from_pubkey(&op_key.verifying_key().to_bytes());
+        let op_addr =
+            crate::core::NusaTxV1::address_from_pubkey(&op_key.verifying_key().to_bytes());
         let op2 = crate::core::NusaTxV1::address_from_pubkey(
-            &SigningKey::from_bytes(&[12u8; 32]).verifying_key().to_bytes(),
+            &SigningKey::from_bytes(&[12u8; 32])
+                .verifying_key()
+                .to_bytes(),
         );
         std::env::set_var("OPERATOR_ADDRESSES", format!("{},{}", op_addr, op2));
 
@@ -1852,12 +1937,21 @@ mod tests {
             .unwrap();
 
         // Non-operator bootstrap rejected; operator bootstrap creates ZRAX-USDC & ZRAXD-USDC idempotently.
-        assert!(dex.bootstrap_global_pools(Some("nusa1nobody")).await.is_err());
+        assert!(dex
+            .bootstrap_global_pools(Some("nusa1nobody"))
+            .await
+            .is_err());
         let boot = dex.bootstrap_global_pools(Some(&op_addr)).await.unwrap();
-        assert_eq!(boot["created"], serde_json::json!(["ZRAX-USDC", "ZRAXD-USDC"]));
+        assert_eq!(
+            boot["created"],
+            serde_json::json!(["ZRAX-USDC", "ZRAXD-USDC"])
+        );
         let boot2 = dex.bootstrap_global_pools(Some(&op_addr)).await.unwrap();
         assert_eq!(boot2["created"], serde_json::json!([]));
-        assert_eq!(boot2["existing"], serde_json::json!(["ZRAX-USDC", "ZRAXD-USDC"]));
+        assert_eq!(
+            boot2["existing"],
+            serde_json::json!(["ZRAX-USDC", "ZRAXD-USDC"])
+        );
 
         // Reverse order is canonicalized onto existing global pools (no liquidity fragmentation).
         assert!(dex
@@ -1889,9 +1983,9 @@ mod tests {
             provider: "lp".to_string(),
             amount_a: 100_000 * nusa_whole,
             amount_b: 100_000 * usdc_whole,
-        deadline: None,
-                min_shares: 0,
-            })
+            deadline: None,
+            min_shares: 0,
+        })
         .await
         .unwrap();
         dex.add_liquidity(AddLiquidityRequest {
@@ -1899,9 +1993,9 @@ mod tests {
             provider: "lp".to_string(),
             amount_a: 100_000 * nusd_whole,
             amount_b: 100_000 * usdc_whole,
-        deadline: None,
-                min_shares: 0,
-            })
+            deadline: None,
+            min_shares: 0,
+        })
         .await
         .unwrap();
 
@@ -1913,7 +2007,7 @@ mod tests {
                 token_in: "USDC".to_string(),
                 amount_in: 1_000 * usdc_whole,
                 min_amount_out: 1,
-            deadline: None,
+                deadline: None,
             })
             .await
             .unwrap();
@@ -1926,7 +2020,7 @@ mod tests {
                 token_in: "USDC".to_string(),
                 amount_in: 1_000 * usdc_whole,
                 min_amount_out: 1,
-            deadline: None,
+                deadline: None,
             })
             .await
             .unwrap();
@@ -1941,8 +2035,14 @@ mod tests {
         let snap = dex.snapshot().await;
         let dex2 = DEX::with_tokens(state.clone(), dex.tokens.clone());
         dex2.restore(snap).await.unwrap();
-        assert_eq!(dex2.get_pool("ZRAXD-USDC".to_string()).await.unwrap()["fee_bps"], "5");
-        assert_eq!(dex2.get_pool("ZRAX-USDC".to_string()).await.unwrap()["fee_bps"], "30");
+        assert_eq!(
+            dex2.get_pool("ZRAXD-USDC".to_string()).await.unwrap()["fee_bps"],
+            "5"
+        );
+        assert_eq!(
+            dex2.get_pool("ZRAX-USDC".to_string()).await.unwrap()["fee_bps"],
+            "30"
+        );
     }
 
     #[tokio::test]
@@ -2029,11 +2129,16 @@ mod tests {
                 provider: "trader".to_string(),
                 shares: shares / 2,
                 deadline: None,
-                min_amount_a: 0, min_amount_b: 0,
+                min_amount_a: 0,
+                min_amount_b: 0,
             })
             .await
             .unwrap();
-        let paid: u128 = removed["native_credited"].as_str().unwrap().parse().unwrap();
+        let paid: u128 = removed["native_credited"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
         assert!(paid > 0);
         assert_eq!(state.get_balance("trader").await, Some(10_000 + paid));
     }
@@ -2094,7 +2199,10 @@ mod tests {
         // (amount_in/reserve_in) reported 10.00%.
         let (amount_out, _) = DEX::swap_amount_out(1_000, 10_000, 10_000, 30).unwrap();
         assert_eq!(amount_out, 906);
-        assert_eq!(DEX::price_impact_bps(10_000, 10_000, 1_000, amount_out), 1_733);
+        assert_eq!(
+            DEX::price_impact_bps(10_000, 10_000, 1_000, amount_out),
+            1_733
+        );
         assert_eq!(bps_percent_string(1_733), "17.33%");
         // Exact at magnitudes where f64 has no integer precision.
         let r = 1u128 << 100;

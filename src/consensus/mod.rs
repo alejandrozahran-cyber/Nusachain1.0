@@ -1,7 +1,7 @@
 pub mod bft;
+pub mod miner;
 pub mod p2p;
 pub mod producer;
-pub mod miner;
 
 pub use producer::BlockProducer;
 // Batch 71: Miner is no longer re-exported as a live

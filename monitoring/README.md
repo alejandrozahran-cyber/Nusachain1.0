@@ -26,7 +26,7 @@ nusa-node:8545/metrics ──scrape 15s──▶ prometheus:9090 ──query─�
   also scrapes itself (job `prometheus`).
 - Grafana is provisioned from `grafana/provisioning/`: the Prometheus
   datasource (`datasources/prometheus.yml`, default, pointing at
-  `http://prometheus:9090` on the compose network) and the **Zarax Node**
+  `http://prometheus:9090` on the compose network) and the **ZaraX Node**
   dashboard (`dashboards/nusa-node.json`, loaded via
   `dashboards/dashboard.yml`). Edit these files in git; UI edits to the
   provisioned dashboard/datasource are disabled so config stays the

@@ -717,12 +717,12 @@ def check_docs(rep, root):
             rep.err(f"README.md: minimum .env list omits required {var[:-1]}")
     if "nusa-go-sidecar" not in readme:
         rep.err("README.md: service table omits nusa-go-sidecar")
-    quick = (root / "DOCKER_QUICKSTART.md").read_text()
+    quick = (root / "docs" / "archive" / "DOCKER_QUICKSTART.md").read_text()
     for stale in ("retired `l1-core`", "docker-compose up",
                   "Update passwords in docker-compose.yml",
                   "zahran-2-chain/issues"):
         if stale in quick:
-            rep.err(f"DOCKER_QUICKSTART.md: stale claim {stale!r}")
+            rep.err(f"docs/archive/DOCKER_QUICKSTART.md: stale claim {stale!r}")
     monitoring = (root / "monitoring/README.md").read_text()
     if "In the compose stack `GO_EVENT_URL=off`" in monitoring:
         rep.err("monitoring/README.md: claims GO_EVENT_URL=off in compose; "

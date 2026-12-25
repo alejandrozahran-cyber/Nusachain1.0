@@ -66,9 +66,7 @@ impl ExecutorMode {
     pub fn from_env() -> Self {
         match std::env::var("NUSA_EXECUTOR_MODE") {
             Ok(v) => Self::parse(&v).unwrap_or_else(|| {
-                eprintln!(
-                    "⚠️ NUSA_EXECUTOR_MODE={v:?} not recognized; falling back to sequential"
-                );
+                eprintln!("⚠️ NUSA_EXECUTOR_MODE={v:?} not recognized; falling back to sequential");
                 Self::Sequential
             }),
             Err(_) => Self::Sequential,
@@ -166,10 +164,7 @@ impl TransactionExecutor {
             ExecutorMode::Sequential => {
                 let mut receipts = Vec::with_capacity(transactions.len());
                 for tx in &transactions {
-                    receipts.push(
-                        self.execute_at_timestamp(tx, block_number, block_ts)
-                            .await,
-                    );
+                    receipts.push(self.execute_at_timestamp(tx, block_number, block_ts).await);
                 }
                 receipts
             }
@@ -255,18 +250,14 @@ impl TransactionExecutor {
 
         let mut receipts = Vec::with_capacity(transactions.len());
         for tx in &transactions {
-            receipts.push(
-                self.execute_at_timestamp(tx, block_number, block_ts)
-                    .await,
-            );
+            receipts.push(self.execute_at_timestamp(tx, block_number, block_ts).await);
         }
         receipts
     }
 
     /// Verify multiple signatures in parallel (CPU-intensive).
     pub fn verify_signatures_parallel(&self, transactions: &[NusaTxV1]) -> Vec<bool> {
-        super::gpu_verify::ParallelSignatureVerifier::new()
-            .verify_transactions(transactions)
+        super::gpu_verify::ParallelSignatureVerifier::new().verify_transactions(transactions)
     }
 
     /// Calculate hashes for multiple transactions in parallel.
@@ -307,8 +298,14 @@ mod tests {
 
     #[test]
     fn mode_parse_and_fallback() {
-        assert_eq!(ExecutorMode::parse("sequential"), Some(ExecutorMode::Sequential));
-        assert_eq!(ExecutorMode::parse(" Block-STM "), Some(ExecutorMode::BlockStm));
+        assert_eq!(
+            ExecutorMode::parse("sequential"),
+            Some(ExecutorMode::Sequential)
+        );
+        assert_eq!(
+            ExecutorMode::parse(" Block-STM "),
+            Some(ExecutorMode::BlockStm)
+        );
         assert_eq!(ExecutorMode::parse("mega"), Some(ExecutorMode::Mega));
         assert_eq!(ExecutorMode::parse("turbo"), None);
         for mode in ALL_MODES {
@@ -326,13 +323,14 @@ mod tests {
     async fn every_mode_matches_sequential_through_dispatch() {
         let f = fixture();
         let seq_state = seeded_state(&f).await;
-        let seq_receipts = TransactionExecutor::with_mode(
-            Arc::clone(&seq_state),
-            ExecutorMode::Sequential,
-        )
-        .execute_batch_at(f.txs.clone(), 7, 1234)
-        .await;
-        assert_eq!(statuses(&seq_receipts), vec![true, true, false, true, false, true]);
+        let seq_receipts =
+            TransactionExecutor::with_mode(Arc::clone(&seq_state), ExecutorMode::Sequential)
+                .execute_batch_at(f.txs.clone(), 7, 1234)
+                .await;
+        assert_eq!(
+            statuses(&seq_receipts),
+            vec![true, true, false, true, false, true]
+        );
         let seq_snapshot = snapshot(&seq_state, &f).await;
 
         for mode in ALL_MODES {
@@ -340,7 +338,12 @@ mod tests {
             let receipts = TransactionExecutor::with_mode(Arc::clone(&state), mode)
                 .execute_batch_at(f.txs.clone(), 7, 1234)
                 .await;
-            assert_eq!(statuses(&receipts), statuses(&seq_receipts), "mode {}", mode.as_str());
+            assert_eq!(
+                statuses(&receipts),
+                statuses(&seq_receipts),
+                "mode {}",
+                mode.as_str()
+            );
             assert!(
                 receipts.iter().all(|r| r.ts == 1234 && r.height == 7),
                 "mode {} receipt ts/height",
@@ -352,7 +355,12 @@ mod tests {
                 "mode {} receipt order",
                 mode.as_str()
             );
-            assert_eq!(snapshot(&state, &f).await, seq_snapshot, "mode {}", mode.as_str());
+            assert_eq!(
+                snapshot(&state, &f).await,
+                seq_snapshot,
+                "mode {}",
+                mode.as_str()
+            );
         }
     }
 
@@ -373,7 +381,15 @@ mod tests {
         let chain = 1_313_376_900;
         let mut txs = Vec::new();
         for seq in 0..20u64 {
-            txs.push(sign_nusa_tx(&alice_key, bob.clone(), 10, 1, seq, vec![], chain));
+            txs.push(sign_nusa_tx(
+                &alice_key,
+                bob.clone(),
+                10,
+                1,
+                seq,
+                vec![],
+                chain,
+            ));
             if seq % 5 == 0 {
                 // Bob spends back; his sequence advances only if the
                 // earlier alice->bob txs landed first.
@@ -389,7 +405,18 @@ mod tests {
             }
         }
 
-        async fn run(mode: ExecutorMode, txs: Vec<NusaTxV1>, alice: &str, bob: &str) -> (Vec<bool>, Option<u128>, Option<u128>, Option<u64>, Option<u64>) {
+        async fn run(
+            mode: ExecutorMode,
+            txs: Vec<NusaTxV1>,
+            alice: &str,
+            bob: &str,
+        ) -> (
+            Vec<bool>,
+            Option<u128>,
+            Option<u128>,
+            Option<u64>,
+            Option<u64>,
+        ) {
             let state = Arc::new(WorldState::new_in_memory());
             state.create_account(alice.to_string(), 10_000).await;
             state.create_account(bob.to_string(), 1_000).await;
@@ -406,7 +433,11 @@ mod tests {
         }
 
         let seq = run(ExecutorMode::Sequential, txs.clone(), &alice, &bob).await;
-        for mode in [ExecutorMode::BlockStm, ExecutorMode::BlockStmOptimized, ExecutorMode::Parallel] {
+        for mode in [
+            ExecutorMode::BlockStm,
+            ExecutorMode::BlockStmOptimized,
+            ExecutorMode::Parallel,
+        ] {
             let got = run(mode, txs.clone(), &alice, &bob).await;
             assert_eq!(got, seq, "mode {}", mode.as_str());
         }

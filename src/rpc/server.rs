@@ -1,48 +1,70 @@
-use warp::{Filter, Reply};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::sync::Arc;
-use std::path::{Component, Path};
-use tokio::sync::Mutex;
 use crate::consensus::{BlockProducer, P2pNode};
 use crate::core::auth;
+use crate::core::contract::ContractEngine;
 use crate::core::module_log::{
-    is_replicated_path, local_mutation_guard, AdmitOutcome, ModuleDispatch,
-    ModuleMempool, ModuleOp,
+    is_replicated_path, local_mutation_guard, AdmitOutcome, ModuleDispatch, ModuleMempool, ModuleOp,
 };
 use crate::core::nusa_tx::active_chain_id;
-use reqwest::Client;
-use crate::core::nusa_tx::{WALLET_GAS_PRICE_WEI, ETH_TRANSFER_GAS};
 #[cfg(test)]
 use crate::core::nusa_tx::MAINNET_CHAIN_ID;
-use crate::core::{decode_eth_transfer, WorldState, Mempool, NusaTxV1};
+use crate::core::nusa_tx::WALLET_GAS_PRICE_WEI;
+use crate::core::{decode_eth_transfer, Mempool, NusaTxV1, WorldState};
+use crate::rpc::bridge::{
+    BridgeService, BurnUnlockRequest, Chain, ExternalCheckpoint, ExternalDepositRequest,
+    ExternalWithdrawRequest, LockAssetsRequest, MintWrappedRequest,
+};
+use crate::rpc::dex::{
+    AddLiquidityRequest, CreatePoolRequest, RemoveLiquidityRequest, SwapRequest,
+    TransferSharesRequest, DEX,
+};
 use crate::rpc::eth::{
     format_block, format_log, format_pending_tx, format_receipt, format_tx, hex_quantity,
     merge_evm_receipt, native_to_wei, parse_account_address, parse_block_tag, parse_call_object,
     rpc_error, BlockTag,
 };
-use crate::core::contract::ContractEngine;
-use crate::vm::WasmVM;
-use crate::rpc::governance::{GovernanceRpc, CreateProposalRequest, VoteRequest};
-use crate::rpc::token::{TokenRegistry, CreateTokenRequest, TransferTokenRequest, MintNFTRequest, ApproveTokenRequest, TransferFromTokenRequest, ApproveNFTRequest, SetApprovalForAllNFTRequest, TransferFromNFTRequest};
-use crate::rpc::marketplace::{NFTMarketplace, MintNFTRequest as MarketplaceMintRequest, ListNFTRequest, BuyNFTRequest, CreateAuctionRequest, PlaceBidRequest, CancelMarketplaceRequest};
-use crate::rpc::dex::{DEX, CreatePoolRequest, AddLiquidityRequest, RemoveLiquidityRequest, SwapRequest, TransferSharesRequest};
-use crate::rpc::lending::{LendingProtocol, CreatePoolRequest as LendingCreatePoolRequest, SupplyRequest, WithdrawRequest, BorrowRequest, DepositCollateralRequest, WithdrawCollateralRequest, RepayRequest, FlashLoanRequest, LiquidateRequest};
-use crate::rpc::stablecoin::{Stablecoin, MintRequest as StablecoinMintRequest, BurnRequest as StablecoinBurnRequest, RebalanceRequest};
-use crate::rpc::bridge::{BridgeService, ExternalCheckpoint, ExternalDepositRequest, ExternalWithdrawRequest, LockAssetsRequest, MintWrappedRequest, BurnUnlockRequest, Chain};
+use crate::rpc::gamefi::GameFiService;
+use crate::rpc::governance::{CreateProposalRequest, GovernanceRpc, VoteRequest};
+use crate::rpc::lending::{
+    BorrowRequest, CreatePoolRequest as LendingCreatePoolRequest, DepositCollateralRequest,
+    FlashLoanRequest, LendingProtocol, LiquidateRequest, RepayRequest, SupplyRequest,
+    WithdrawCollateralRequest, WithdrawRequest,
+};
+use crate::rpc::marketplace::{
+    BuyNFTRequest, CancelMarketplaceRequest, CreateAuctionRequest, ListNFTRequest,
+    MintNFTRequest as MarketplaceMintRequest, NFTMarketplace, PlaceBidRequest,
+};
+use crate::rpc::oracle::{OracleService, SubmitPriceRequest};
 use crate::rpc::privacy::{
     ShieldedPool, SHIELDED_CAPACITY, SHIELDED_ESCROW_ACCOUNT, SHIELDED_TREE_DEPTH,
 };
 use crate::rpc::private_contract::PrivateContractRegistry;
+use crate::rpc::rollups::RollupService;
+use crate::rpc::stablecoin::{
+    BurnRequest as StablecoinBurnRequest, MintRequest as StablecoinMintRequest, RebalanceRequest,
+    Stablecoin,
+};
+use crate::rpc::token::{
+    ApproveNFTRequest, ApproveTokenRequest, CreateTokenRequest, MintNFTRequest,
+    SetApprovalForAllNFTRequest, TokenRegistry, TransferFromNFTRequest, TransferFromTokenRequest,
+    TransferTokenRequest,
+};
+use crate::rpc::wasm::{
+    CallRequest as WasmCallRequest, DeployRequest as WasmDeployRequest,
+    ExecuteRequest as WasmExecuteRequest, WasmRpc,
+};
 use crate::rpc::zkvm::{
     CompressZkVmRequest, ExecuteZkVmRequest, VerifyCompressedRequest, VerifyZkProofRequest,
     ZkVmService,
 };
-use crate::rpc::oracle::{OracleService, SubmitPriceRequest};
-use crate::rpc::rollups::RollupService;
-use crate::rpc::wasm::{WasmRpc, DeployRequest as WasmDeployRequest, ExecuteRequest as WasmExecuteRequest, CallRequest as WasmCallRequest};
-use crate::rpc::gamefi::GameFiService;
+use crate::vm::WasmVM;
 use hex;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::{Component, Path};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use warp::{Filter, Reply};
 
 /// PQ signature schemes actually implemented (hybrid Dilithium2 in
 /// signed-request auth). Everything else previously advertised here
@@ -63,8 +85,6 @@ const PQ_SCHEMES_NOT_IMPLEMENTED: [&str; 11] = [
     "SPHINCS+-SHA2-256f-simple",
     "SPHINCS+-SHA2-256s-simple",
 ];
-
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
@@ -96,7 +116,7 @@ struct BridgeFeeEstimateRequest {
     to_chain: String,
 }
 
-#[derive(Clone)] 
+#[derive(Clone)]
 pub struct RpcServer {
     state: Arc<WorldState>,
     mempool: Arc<Mempool>,
@@ -222,18 +242,12 @@ impl RpcServer {
         // non-native legs; lending/stablecoin share the oracle.
         let oracle = OracleService::new();
         let dex = DEX::with_tokens(state.clone(), token_registry.clone());
-        let lending = LendingProtocol::with_deps(
-            state.clone(),
-            token_registry.clone(),
-            oracle.clone(),
-        );
+        let lending =
+            LendingProtocol::with_deps(state.clone(), token_registry.clone(), oracle.clone());
         // Phase 6: stablecoin shares the node's TokenRegistry so
         // ZRAXD is the real token, plus the shared oracle.
-        let stablecoin = Stablecoin::with_deps(
-            state.clone(),
-            token_registry.clone(),
-            oracle.clone(),
-        );
+        let stablecoin =
+            Stablecoin::with_deps(state.clone(), token_registry.clone(), oracle.clone());
         // Phase 6 bridge light client: resolve the external
         // checkpoint from env at startup and fail fast on partial
         // config / BRIDGE_REQUIRE_LIGHT_CLIENT=1 without a
@@ -286,16 +300,48 @@ impl RpcServer {
             .map(|v| v.min(1_000_000_000_000_000))
             .unwrap_or(10_000_000_000_000);
         let faucet_cooldown_secs = resolve_capped_u64(
-            std::env::var("FAUCET_COOLDOWN_SECS").ok().as_deref(), 60, 0, 86_400,
+            std::env::var("FAUCET_COOLDOWN_SECS").ok().as_deref(),
+            60,
+            0,
+            86_400,
         );
         if faucet_enabled {
-            println!("🚰 Dev faucet ENABLED (nusa_faucet, max {} units, cooldown {}s) — local/dev only!", faucet_max_amount, faucet_cooldown_secs);
+            println!(
+                "🚰 Dev faucet ENABLED (nusa_faucet, max {} units, cooldown {}s) — local/dev only!",
+                faucet_max_amount, faucet_cooldown_secs
+            );
         }
         let chain_id = active_chain_id();
-        let server = Self { state, mempool, block_producer: block_producer.clone(), trusted_rpc, chain_id, wasm_vm, contract_engine, token_registry, nft_marketplace, dex, lending, stablecoin, bridge, oracle, shielded, private_contracts, zkvm, rollups, wasm_rpc, gamefi, faucet_enabled, faucet_max_amount, faucet_cooldown_secs, faucet_last_claim: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        let server = Self {
+            state,
+            mempool,
+            block_producer: block_producer.clone(),
+            trusted_rpc,
+            chain_id,
+            wasm_vm,
+            contract_engine,
+            token_registry,
+            nft_marketplace,
+            dex,
+            lending,
+            stablecoin,
+            bridge,
+            oracle,
+            shielded,
+            private_contracts,
+            zkvm,
+            rollups,
+            wasm_rpc,
+            gamefi,
+            faucet_enabled,
+            faucet_max_amount,
+            faucet_cooldown_secs,
+            faucet_last_claim: Arc::new(Mutex::new(std::collections::HashMap::new())),
             api_key: std::env::var("RPC_API_KEY").ok().filter(|v| !v.is_empty()),
             p2p: Arc::new(Mutex::new(None)),
-            auth_window_secs: auth::resolve_auth_window_secs(std::env::var("AUTH_WINDOW_SECS").ok().as_deref()),
+            auth_window_secs: auth::resolve_auth_window_secs(
+                std::env::var("AUTH_WINDOW_SECS").ok().as_deref(),
+            ),
             module_mempool: Arc::new(ModuleMempool::new()),
             internal_secret: {
                 use rand::RngCore;
@@ -303,15 +349,20 @@ impl RpcServer {
                 rand::rng().fill_bytes(&mut buf);
                 hex::encode(buf)
             },
-            module_wait_secs: resolve_capped_u64(std::env::var("MODULE_OP_WAIT_SECS").ok().as_deref(), 20, 1, 120),
+            module_wait_secs: resolve_capped_u64(
+                std::env::var("MODULE_OP_WAIT_SECS").ok().as_deref(),
+                20,
+                1,
+                120,
+            ),
             // Batch 71: mining mode cannot be enabled by env.
             mining_mode: false,
-            compute_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                resolve_capped_usize_env(
-                    std::env::var("RPC_MAX_CONCURRENT_COMPUTE").ok().as_deref(),
-                    4, 1, 64,
-                ),
-            )),
+            compute_semaphore: Arc::new(tokio::sync::Semaphore::new(resolve_capped_usize_env(
+                std::env::var("RPC_MAX_CONCURRENT_COMPUTE").ok().as_deref(),
+                4,
+                1,
+                64,
+            ))),
             proof_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 std::env::var("RPC_MAX_CONCURRENT_PROOFS")
                     .ok()
@@ -322,31 +373,41 @@ impl RpcServer {
             )),
             max_body_bytes: resolve_capped_usize_env(
                 std::env::var("RPC_MAX_BODY_BYTES").ok().as_deref(),
-                2 * 1024 * 1024, 1024, 16 * 1024 * 1024,
+                2 * 1024 * 1024,
+                1024,
+                16 * 1024 * 1024,
             ),
             max_connections: resolve_capped_usize_env(
                 std::env::var("RPC_MAX_CONNECTIONS").ok().as_deref(),
-                256, 1, 4_096,
+                256,
+                1,
+                4_096,
             ),
             header_read_timeout_secs: resolve_capped_u64(
-                std::env::var("RPC_HEADER_READ_TIMEOUT_SECS").ok().as_deref(),
-                10, 1, 120,
+                std::env::var("RPC_HEADER_READ_TIMEOUT_SECS")
+                    .ok()
+                    .as_deref(),
+                10,
+                1,
+                120,
             ),
             body_read_timeout_secs: resolve_capped_u64(
                 std::env::var("RPC_BODY_READ_TIMEOUT_SECS").ok().as_deref(),
-                15, 1, 300,
+                15,
+                1,
+                300,
             ),
             dirty_modules: Arc::new(std::sync::Mutex::new(
-                ALL_PERSISTED_MODULES.iter().map(|s| (*s).to_string()).collect(),
+                ALL_PERSISTED_MODULES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
             )),
             upgrade: crate::rpc::upgrade::UpgradeService::disabled(),
         };
         // Phase 4: single-node producer executes module ops from the
         // same mempool via loopback dispatch.
-        block_producer.set_module_runtime(
-            server.module_mempool.clone(),
-            server.module_dispatch(),
-        );
+        block_producer.set_module_runtime(server.module_mempool.clone(), server.module_dispatch());
         server
     }
 
@@ -416,7 +477,9 @@ impl RpcServer {
     async fn gossip_tx(&self, tx: &NusaTxV1) {
         if let Some(node) = self.p2p.lock().await.clone() {
             let raw = format!("0x{}", hex::encode(tx.encode_signed()));
-            tokio::spawn(async move { node.broadcast_tx(&raw).await; });
+            tokio::spawn(async move {
+                node.broadcast_tx(&raw).await;
+            });
         }
     }
 
@@ -426,11 +489,15 @@ impl RpcServer {
     }
 
     fn parse_decimal_u128(value: &str) -> Result<u128, String> {
-        value.parse::<u128>().map_err(|_| format!("Invalid number: {}", value))
+        value
+            .parse::<u128>()
+            .map_err(|_| format!("Invalid number: {}", value))
     }
 
     fn parse_decimal_u64(value: &str) -> Result<u64, String> {
-        value.parse::<u64>().map_err(|_| format!("Invalid number: {}", value))
+        value
+            .parse::<u64>()
+            .map_err(|_| format!("Invalid number: {}", value))
     }
 
     fn parse_bridge_chain(value: &str) -> Chain {
@@ -477,14 +544,32 @@ impl RpcServer {
         state: Arc<WorldState>,
     ) -> Result<String, String> {
         const MIN_FEE: u128 = 1;
-        let from = tx_params.get("from").and_then(|v| v.as_str()).ok_or_else(|| "Missing from".to_string())?;
-        let to = tx_params.get("to").and_then(|v| v.as_str()).ok_or_else(|| "Missing to".to_string())?;
-        let amount_str = tx_params.get("amount").and_then(|v| v.as_str()).ok_or_else(|| "Missing amount".to_string())?;
-        let fee_str = tx_params.get("fee").and_then(|v| v.as_str()).ok_or_else(|| "Missing fee".to_string())?;
-        let seq_str = tx_params.get("sequence").and_then(|v| v.as_str()).ok_or_else(|| "Missing sequence".to_string())?;
+        let from = tx_params
+            .get("from")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing from".to_string())?;
+        let to = tx_params
+            .get("to")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing to".to_string())?;
+        let amount_str = tx_params
+            .get("amount")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing amount".to_string())?;
+        let fee_str = tx_params
+            .get("fee")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing fee".to_string())?;
+        let seq_str = tx_params
+            .get("sequence")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing sequence".to_string())?;
         let expected_chain_id = active_chain_id();
         let default_chain_id = expected_chain_id.to_string();
-        let chain_str = tx_params.get("chain_id").and_then(|v| v.as_str()).unwrap_or(&default_chain_id);
+        let chain_str = tx_params
+            .get("chain_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&default_chain_id);
         let version = match tx_params.get("version") {
             Some(v) if v.is_u64() => {
                 let raw = v.as_u64().unwrap_or(1);
@@ -492,12 +577,19 @@ impl RpcServer {
             }
             Some(v) if v.as_str().is_some() => {
                 let s = v.as_str().unwrap_or("1");
-                s.parse::<u8>().map_err(|_| format!("Unsupported tx version: {}", s))?
+                s.parse::<u8>()
+                    .map_err(|_| format!("Unsupported tx version: {}", s))?
             }
             _ => 1,
         };
-        let pubkey_hex = tx_params.get("pubkey").and_then(|v| v.as_str()).ok_or_else(|| "Missing pubkey".to_string())?;
-        let sig_hex = tx_params.get("signature").and_then(|v| v.as_str()).ok_or_else(|| "Missing signature".to_string())?;
+        let pubkey_hex = tx_params
+            .get("pubkey")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing pubkey".to_string())?;
+        let sig_hex = tx_params
+            .get("signature")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing signature".to_string())?;
         let pq_pubkey_hex = tx_params.get("pq_pubkey").and_then(|v| v.as_str());
         let pq_sig_hex = tx_params.get("pq_signature").and_then(|v| v.as_str());
         let memo_hex = tx_params.get("memo").and_then(|v| v.as_str());
@@ -505,9 +597,14 @@ impl RpcServer {
         let amount = Self::parse_decimal_u128(amount_str)?;
         let fee = Self::parse_decimal_u128(fee_str)?;
         let sequence = Self::parse_decimal_u64(seq_str)?;
-        let chain_id: u32 = chain_str.parse::<u32>().map_err(|_| "Invalid chain_id".to_string())?;
+        let chain_id: u32 = chain_str
+            .parse::<u32>()
+            .map_err(|_| "Invalid chain_id".to_string())?;
         if chain_id != expected_chain_id {
-            return Err(format!("Invalid chain_id: expected {}, got {}", expected_chain_id, chain_id));
+            return Err(format!(
+                "Invalid chain_id: expected {}, got {}",
+                expected_chain_id, chain_id
+            ));
         }
 
         if fee < MIN_FEE {
@@ -539,7 +636,10 @@ impl RpcServer {
             None
         };
 
-        let memo = memo_hex.map(Self::parse_hex_bytes).transpose()?.unwrap_or_default();
+        let memo = memo_hex
+            .map(Self::parse_hex_bytes)
+            .transpose()?
+            .unwrap_or_default();
 
         if NusaTxV1::address_to_bytes(to).is_err() {
             return Err("Invalid to address".to_string());
@@ -582,13 +682,24 @@ impl RpcServer {
 
         // Batch 40: corrupt sender row errors distinctly;
         // it must not read as sequence/balance 0 at admission.
-        let expected_sequence = state.try_get_sequence(from).await?.ok_or_else(|| "Sender not found".to_string())?;
+        let expected_sequence = state
+            .try_get_sequence(from)
+            .await?
+            .ok_or_else(|| "Sender not found".to_string())?;
         if expected_sequence != sequence {
-            return Err(format!("Invalid sequence: expected {}, got {}", expected_sequence, sequence));
+            return Err(format!(
+                "Invalid sequence: expected {}, got {}",
+                expected_sequence, sequence
+            ));
         }
 
-        let balance = state.try_get_balance(from).await?.ok_or_else(|| "Sender not found".to_string())?;
-        let total_cost = amount.checked_add(fee).ok_or_else(|| "Overflow when computing total cost".to_string())?;
+        let balance = state
+            .try_get_balance(from)
+            .await?
+            .ok_or_else(|| "Sender not found".to_string())?;
+        let total_cost = amount
+            .checked_add(fee)
+            .ok_or_else(|| "Overflow when computing total cost".to_string())?;
         if balance < total_cost {
             return Err(format!(
                 "Insufficient balance: has {}, needs {} (amount {} + fee {})",
@@ -596,7 +707,10 @@ impl RpcServer {
             ));
         }
 
-        self.mempool.add_transaction(tx.clone()).await.map_err(|e| e.to_string())?;
+        self.mempool
+            .add_transaction(tx.clone())
+            .await
+            .map_err(|e| e.to_string())?;
         self.gossip_tx(&tx).await;
         Ok(tx.hash)
     }
@@ -628,9 +742,7 @@ impl RpcServer {
         let (balance, expected_sequence) =
             match state.try_get_balance_and_sequence(&tx.from).await? {
                 Some(pair) => pair,
-                None if strict_sender => {
-                    return Err("Sender not found".to_string())
-                }
+                None if strict_sender => return Err("Sender not found".to_string()),
                 // EVM wallets expect a fresh address to read
                 // as nonce 0 / balance 0 rather than an error.
                 None => (0, 0),
@@ -705,7 +817,7 @@ impl RpcServer {
         match req.method.as_str() {
             "eth_chainId" => (json!(hex_quantity(self.chain_id as u128)), None),
             "net_version" => (json!(self.chain_id.to_string()), None),
-            "web3_clientVersion" => (json!("Zarax/1.0.0"), None),
+            "web3_clientVersion" => (json!("ZaraX/1.0.0"), None),
             "net_listening" => (json!(true), None),
             "eth_syncing" => (json!(false), None),
             "eth_accounts" => (json!([]), None),
@@ -828,9 +940,7 @@ impl RpcServer {
                     }
                 };
                 match outcome {
-                    Ok(outcome)
-                        if outcome.status == crate::vm::evm::EvmStatus::Success =>
-                    {
+                    Ok(outcome) if outcome.status == crate::vm::evm::EvmStatus::Success => {
                         (
                             // Batch 75: gas_used already
                             // includes intrinsic gas.
@@ -903,20 +1013,14 @@ impl RpcServer {
                     .to_lowercase();
                 match state.try_get_tx(&hash).await {
                     Ok(Some(row)) => {
-                        let block_hash =
-                            match state.try_get_block(row.height).await {
-                                Ok(b) => b.map(|b| b.hash),
-                                Err(e) => return err(-32603, e),
-                            };
+                        let block_hash = match state.try_get_block(row.height).await {
+                            Ok(b) => b.map(|b| b.hash),
+                            Err(e) => return err(-32603, e),
+                        };
                         let receipt = format_receipt(&row, block_hash.as_deref());
                         match crate::core::evm_state::evm_get_receipt(&state, &hash).await {
                             Ok(Some(evm)) => (
-                                merge_evm_receipt(
-                                    receipt,
-                                    &evm,
-                                    block_hash.as_deref(),
-                                    &hash,
-                                ),
+                                merge_evm_receipt(receipt, &evm, block_hash.as_deref(), &hash),
                                 None,
                             ),
                             Ok(None) => (receipt, None),
@@ -933,9 +1037,7 @@ impl RpcServer {
                 let block = match parse_block_tag(params, 0) {
                     BlockTag::Earliest => state.try_get_block(0).await,
                     BlockTag::Number(n) => state.try_get_block(n).await,
-                    BlockTag::Latest | BlockTag::Pending => {
-                        state.try_latest_block().await
-                    }
+                    BlockTag::Latest | BlockTag::Pending => state.try_latest_block().await,
                 };
                 match block {
                     Ok(Some(block)) => {
@@ -1055,14 +1157,10 @@ impl RpcServer {
                 )
                 .await
                 {
-                    Ok(outcome)
-                        if outcome.status == crate::vm::evm::EvmStatus::Success =>
-                    {
-                        (
-                            json!(format!("0x{}", hex::encode(&outcome.return_data))),
-                            None,
-                        )
-                    }
+                    Ok(outcome) if outcome.status == crate::vm::evm::EvmStatus::Success => (
+                        json!(format!("0x{}", hex::encode(&outcome.return_data))),
+                        None,
+                    ),
                     Ok(outcome) => (
                         serde_json::Value::Null,
                         Some(json!({
@@ -1083,9 +1181,7 @@ impl RpcServer {
                 let parse_tag = |value: Option<&serde_json::Value>, default: u64| -> u64 {
                     match value {
                         Some(serde_json::Value::String(s)) if s == "earliest" => 0,
-                        Some(serde_json::Value::String(s))
-                            if s == "latest" || s == "pending" =>
-                        {
+                        Some(serde_json::Value::String(s)) if s == "latest" || s == "pending" => {
                             latest
                         }
                         Some(v) => crate::rpc::eth::parse_hex_quantity(v)
@@ -1254,29 +1350,45 @@ impl RpcServer {
         let (result, error) = match req.method.as_str() {
             "nusa_getBalance" => {
                 let address = match &req.params {
-                    serde_json::Value::Array(arr) if !arr.is_empty() => arr[0].as_str().unwrap_or(""),
+                    serde_json::Value::Array(arr) if !arr.is_empty() => {
+                        arr[0].as_str().unwrap_or("")
+                    }
                     _ => "",
                 };
                 if NusaTxV1::address_to_bytes(address).is_err() {
-                    (serde_json::Value::Null, Some(json!({"code": -32000, "message": "Invalid address"})))
+                    (
+                        serde_json::Value::Null,
+                        Some(json!({"code": -32000, "message": "Invalid address"})),
+                    )
                 } else {
                     match state.try_get_balance(address).await {
                         Ok(bal) => (json!(bal.unwrap_or(0).to_string()), None),
-                        Err(e) => (serde_json::Value::Null, Some(json!({"code": -32603, "message": e}))),
+                        Err(e) => (
+                            serde_json::Value::Null,
+                            Some(json!({"code": -32603, "message": e})),
+                        ),
                     }
                 }
             }
             "nusa_getSequence" => {
                 let address = match &req.params {
-                    serde_json::Value::Array(arr) if !arr.is_empty() => arr[0].as_str().unwrap_or(""),
+                    serde_json::Value::Array(arr) if !arr.is_empty() => {
+                        arr[0].as_str().unwrap_or("")
+                    }
                     _ => "",
                 };
                 if NusaTxV1::address_to_bytes(address).is_err() {
-                    (serde_json::Value::Null, Some(json!({"code": -32000, "message": "Invalid address"})))
+                    (
+                        serde_json::Value::Null,
+                        Some(json!({"code": -32000, "message": "Invalid address"})),
+                    )
                 } else {
                     match state.try_get_sequence(address).await {
                         Ok(seq) => (json!(seq.unwrap_or(0).to_string()), None),
-                        Err(e) => (serde_json::Value::Null, Some(json!({"code": -32603, "message": e}))),
+                        Err(e) => (
+                            serde_json::Value::Null,
+                            Some(json!({"code": -32603, "message": e})),
+                        ),
                     }
                 }
             }
@@ -1286,45 +1398,76 @@ impl RpcServer {
             }
             "nusa_sendRawTx" => {
                 if let Some(raw_hex) = req.params.get(0).and_then(|v| v.as_str()) {
-                    match self.handle_nusa_send_raw_tx(raw_hex.to_string(), state.clone()).await {
+                    match self
+                        .handle_nusa_send_raw_tx(raw_hex.to_string(), state.clone())
+                        .await
+                    {
                         Ok(hash) => (json!(hash), None),
-                        Err(err) => (serde_json::Value::Null, Some(json!({"code": -32000, "message": err}))),
+                        Err(err) => (
+                            serde_json::Value::Null,
+                            Some(json!({"code": -32000, "message": err})),
+                        ),
                     }
                 } else {
-                    (serde_json::Value::Null, Some(json!({"code": -32602, "message": "Missing raw tx"})))
+                    (
+                        serde_json::Value::Null,
+                        Some(json!({"code": -32602, "message": "Missing raw tx"})),
+                    )
                 }
             }
             "nusa_sendTx" => {
                 if !self.trusted_rpc {
-                    (serde_json::Value::Null, Some(json!({"code": -32000, "message": "nusa_sendTx disabled; use nusa_sendRawTx"})))
+                    (
+                        serde_json::Value::Null,
+                        Some(
+                            json!({"code": -32000, "message": "nusa_sendTx disabled; use nusa_sendRawTx"}),
+                        ),
+                    )
                 } else if let Some(tx_params) = req.params.get(0) {
-                    match self.handle_nusa_send_tx(tx_params.clone(), state.clone()).await {
+                    match self
+                        .handle_nusa_send_tx(tx_params.clone(), state.clone())
+                        .await
+                    {
                         Ok(hash) => (json!(hash), None),
-                        Err(err) => (serde_json::Value::Null, Some(json!({"code": -32000, "message": err}))),
+                        Err(err) => (
+                            serde_json::Value::Null,
+                            Some(json!({"code": -32000, "message": err})),
+                        ),
                     }
                 } else {
-                    (serde_json::Value::Null, Some(json!({"code": -32602, "message": "Missing tx"})))
+                    (
+                        serde_json::Value::Null,
+                        Some(json!({"code": -32602, "message": "Missing tx"})),
+                    )
                 }
             }
             "nusa_getTx" => {
                 let hash = match &req.params {
-                    serde_json::Value::Array(arr) if !arr.is_empty() => arr[0].as_str().unwrap_or(""),
+                    serde_json::Value::Array(arr) if !arr.is_empty() => {
+                        arr[0].as_str().unwrap_or("")
+                    }
                     _ => "",
                 };
                 match state.try_get_tx(hash).await {
-                    Ok(Some(row)) => (json!({
-                        "hash": row.hash,
-                        "height": row.height,
-                        "from": row.from_addr,
-                        "to": row.to_addr,
-                        "amount": row.amount,
-                        "fee": row.fee,
-                        "sequence": row.sequence,
-                        "status": row.status,
-                        "ts": row.ts,
-                    }), None),
+                    Ok(Some(row)) => (
+                        json!({
+                            "hash": row.hash,
+                            "height": row.height,
+                            "from": row.from_addr,
+                            "to": row.to_addr,
+                            "amount": row.amount,
+                            "fee": row.fee,
+                            "sequence": row.sequence,
+                            "status": row.status,
+                            "ts": row.ts,
+                        }),
+                        None,
+                    ),
                     Ok(None) => (serde_json::Value::Null, None),
-                    Err(e) => (serde_json::Value::Null, Some(json!({"code": -32603, "message": e}))),
+                    Err(e) => (
+                        serde_json::Value::Null,
+                        Some(json!({"code": -32603, "message": e})),
+                    ),
                 }
             }
             "nusa_getBlock" => {
@@ -1339,59 +1482,95 @@ impl RpcServer {
                     _ => 0,
                 };
                 match state.try_get_block(height_val as u128).await {
-                    Ok(Some(row)) => (json!({
+                    Ok(Some(row)) => (
+                        json!({
+                            "height": row.height,
+                            "hash": row.hash,
+                            "prev_hash": row.prev_hash,
+                            "ts": row.ts,
+                            "tx_count": row.tx_count,
+                        }),
+                        None,
+                    ),
+                    Ok(None) => (serde_json::Value::Null, None),
+                    Err(e) => (
+                        serde_json::Value::Null,
+                        Some(json!({"code": -32603, "message": e})),
+                    ),
+                }
+            }
+            "nusa_getLatestBlock" => match state.try_latest_block().await {
+                Ok(Some(row)) => (
+                    json!({
                         "height": row.height,
                         "hash": row.hash,
                         "prev_hash": row.prev_hash,
                         "ts": row.ts,
                         "tx_count": row.tx_count,
-                    }), None),
-                    Ok(None) => (serde_json::Value::Null, None),
-                    Err(e) => (serde_json::Value::Null, Some(json!({"code": -32603, "message": e}))),
-                }
-            }
-            "nusa_getLatestBlock" => {
-                match state.try_latest_block().await {
-                    Ok(Some(row)) => (json!({
-                        "height": row.height,
-                        "hash": row.hash,
-                        "prev_hash": row.prev_hash,
-                        "ts": row.ts,
-                        "tx_count": row.tx_count,
-                    }), None),
-                    Ok(None) => (serde_json::Value::Null, None),
-                    Err(e) => (serde_json::Value::Null, Some(json!({"code": -32603, "message": e}))),
-                }
-            }
+                    }),
+                    None,
+                ),
+                Ok(None) => (serde_json::Value::Null, None),
+                Err(e) => (
+                    serde_json::Value::Null,
+                    Some(json!({"code": -32603, "message": e})),
+                ),
+            },
             "nusa_faucet" => {
                 // Dev-only faucet. Params: ["nusa1...", "amount"] or
                 // [{"address": "nusa1...", "amount": "123"}]. Amount is
                 // optional and capped by FAUCET_MAX_AMOUNT.
                 if !self.faucet_enabled {
-                    (serde_json::Value::Null, Some(json!({"code": -32000, "message": "Faucet disabled; set FAUCET_ENABLED=true for local/dev use"})))
+                    (
+                        serde_json::Value::Null,
+                        Some(
+                            json!({"code": -32000, "message": "Faucet disabled; set FAUCET_ENABLED=true for local/dev use"}),
+                        ),
+                    )
                 } else {
                     let (address, amount_str) = match &req.params {
                         serde_json::Value::Array(arr) => {
-                            let addr = arr.get(0).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let addr = arr
+                                .get(0)
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
                             let amt = arr.get(1).and_then(|v| v.as_str()).map(|s| s.to_string());
                             (addr, amt)
                         }
                         serde_json::Value::Object(obj) => {
-                            let addr = obj.get("address").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            let amt = obj.get("amount").and_then(|v| v.as_str()).map(|s| s.to_string());
+                            let addr = obj
+                                .get("address")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let amt = obj
+                                .get("amount")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
                             (addr, amt)
                         }
                         _ => (String::new(), None),
                     };
                     if NusaTxV1::address_to_bytes(&address).is_err() {
-                        (serde_json::Value::Null, Some(json!({"code": -32000, "message": "Invalid address: expected bech32 nusa1..."})))
+                        (
+                            serde_json::Value::Null,
+                            Some(
+                                json!({"code": -32000, "message": "Invalid address: expected bech32 nusa1..."}),
+                            ),
+                        )
                     } else {
                         let amount = match amount_str {
                             Some(s) => Self::parse_decimal_u128(&s).unwrap_or(0),
                             None => self.faucet_max_amount,
                         };
                         if amount == 0 || amount > self.faucet_max_amount {
-                            (serde_json::Value::Null, Some(json!({"code": -32000, "message": format!("Amount must be 1..={} units", self.faucet_max_amount)})))
+                            (
+                                serde_json::Value::Null,
+                                Some(
+                                    json!({"code": -32000, "message": format!("Amount must be 1..={} units", self.faucet_max_amount)}),
+                                ),
+                            )
                         } else {
                             // Phase 6: faucet credit is a local-only
                             // mutation; hold the local-mutation guard
@@ -1403,7 +1582,12 @@ impl RpcServer {
                                 let mut last = self.faucet_last_claim.lock().await;
                                 let now = std::time::Instant::now();
                                 match last.get(&address) {
-                                    Some(t) if now.duration_since(*t).as_secs() < self.faucet_cooldown_secs => false,
+                                    Some(t)
+                                        if now.duration_since(*t).as_secs()
+                                            < self.faucet_cooldown_secs =>
+                                    {
+                                        false
+                                    }
                                     _ => {
                                         last.insert(address.clone(), now);
                                         true
@@ -1411,7 +1595,12 @@ impl RpcServer {
                                 }
                             };
                             if !cooldown_ok {
-                                (serde_json::Value::Null, Some(json!({"code": -32000, "message": format!("Faucet cooldown: wait {}s between claims for this address", self.faucet_cooldown_secs)})))
+                                (
+                                    serde_json::Value::Null,
+                                    Some(
+                                        json!({"code": -32000, "message": format!("Faucet cooldown: wait {}s between claims for this address", self.faucet_cooldown_secs)}),
+                                    ),
+                                )
                             } else {
                                 // Gate 4: faucet units are NEW supply — counted in
                                 // total_minted and rejected at MAX_SUPPLY, never
@@ -1426,26 +1615,37 @@ impl RpcServer {
                                         let balance = match state.try_get_balance(&address).await {
                                             Ok(bal) => bal.unwrap_or(0),
                                             Err(e) => {
-                                                self.faucet_last_claim.lock().await.remove(&address);
+                                                self.faucet_last_claim
+                                                    .lock()
+                                                    .await
+                                                    .remove(&address);
                                                 return JsonRpcResponse {
                                                     jsonrpc: "2.0".to_string(),
                                                     result: serde_json::Value::Null,
-                                                    error: Some(json!({"code": -32603, "message": format!("faucet minted {} but balance re-read failed: {}", amount, e)})),
+                                                    error: Some(
+                                                        json!({"code": -32603, "message": format!("faucet minted {} but balance re-read failed: {}", amount, e)}),
+                                                    ),
                                                     id: req.id,
                                                 };
                                             }
                                         };
-                                        (json!({
-                                            "address": address,
-                                            "amount": amount.to_string(),
-                                            "balance": balance.to_string(),
-                                        }), None)
+                                        (
+                                            json!({
+                                                "address": address,
+                                                "amount": amount.to_string(),
+                                                "balance": balance.to_string(),
+                                            }),
+                                            None,
+                                        )
                                     }
                                     Err(err) => {
                                         // Failed mint (e.g. supply cap) must not
                                         // consume the cooldown.
                                         self.faucet_last_claim.lock().await.remove(&address);
-                                        (serde_json::Value::Null, Some(json!({"code": -32000, "message": err})))
+                                        (
+                                            serde_json::Value::Null,
+                                            Some(json!({"code": -32000, "message": err})),
+                                        )
                                     }
                                 }
                             }
@@ -1460,7 +1660,10 @@ impl RpcServer {
                 {
                     self.handle_eth_request(&req, state.clone()).await
                 } else {
-                    (serde_json::Value::Null, Some(json!({"code": -32601, "message": "Method not found"})))
+                    (
+                        serde_json::Value::Null,
+                        Some(json!({"code": -32601, "message": "Method not found"})),
+                    )
                 }
             }
         };
@@ -1472,7 +1675,6 @@ impl RpcServer {
             id: req.id,
         }
     }
-
 
     // ===== Phase 5 explorer RPC =====
     //
@@ -1513,12 +1715,7 @@ impl RpcServer {
         };
         let block = match self.state.try_get_block(height).await {
             Ok(Some(b)) => b,
-            Ok(None) => {
-                return (
-                    404,
-                    json!({"error": format!("block {} not found", height)}),
-                )
-            }
+            Ok(None) => return (404, json!({"error": format!("block {} not found", height)})),
             Err(e) => return err500(e),
         };
         // Checked binds: `height as i64` wrapped a huge
@@ -1632,9 +1829,7 @@ impl RpcServer {
                 .await
                 {
                     Ok(rows) => rows,
-                    Err(e) => {
-                        return err500(format!("explorer receipt query: {}", e))
-                    }
+                    Err(e) => return err500(format!("explorer receipt query: {}", e)),
                 };
                 for row in rows {
                     match (
@@ -1644,12 +1839,7 @@ impl RpcServer {
                         (Ok(op_id), Ok(success)) => {
                             success_by_op.insert(op_id, success);
                         }
-                        _ => {
-                            return err500(format!(
-                                "corrupt receipt row at height {}",
-                                height
-                            ))
-                        }
+                        _ => return err500(format!("corrupt receipt row at height {}", height)),
                     }
                 }
             } else {
@@ -1670,12 +1860,9 @@ impl RpcServer {
             }
             if let Some(ops) = payload.get("module_ops").and_then(|v| v.as_array()) {
                 for op in ops {
-                    let parsed: Option<ModuleOp> =
-                        serde_json::from_value(op.clone()).ok();
+                    let parsed: Option<ModuleOp> = serde_json::from_value(op.clone()).ok();
                     let op_id = parsed.as_ref().map(|o| o.id());
-                    let success = op_id
-                        .as_ref()
-                        .and_then(|id| success_by_op.get(id).copied());
+                    let success = op_id.as_ref().and_then(|id| success_by_op.get(id).copied());
                     module_ops.push(json!({
                         "op_id": op_id,
                         "path": op.get("path").and_then(|v| v.as_str()).unwrap_or_default(),
@@ -1711,16 +1898,14 @@ impl RpcServer {
         limit_raw: Option<&str>,
         offset_raw: Option<&str>,
     ) -> (u16, serde_json::Value) {
-        let parse_page = |raw: Option<&str>, default: usize, max: usize, name: &str| {
-            match raw {
-                None => Ok(default),
-                Some(v) => v
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| *n <= max && (name != "limit" || *n >= 1))
-                    .ok_or_else(|| format!("invalid {}: {:?}", name, v)),
-            }
+        let parse_page = |raw: Option<&str>, default: usize, max: usize, name: &str| match raw {
+            None => Ok(default),
+            Some(v) => v
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n <= max && (name != "limit" || *n >= 1))
+                .ok_or_else(|| format!("invalid {}: {:?}", name, v)),
         };
         let (limit, offset) = match (
             parse_page(limit_raw, 200, 200, "limit"),
@@ -1732,14 +1917,17 @@ impl RpcServer {
             }
         };
         let fetch = offset + limit + 1; // +1 detects truncation
-        // Batch 41: same absent-vs-corrupt split — absent
-        // account reads balance 0 with empty history (an
-        // address need not exist to be queried), corrupt
-        // row / DB error is 500, never a fake empty history.
+                                        // Batch 41: same absent-vs-corrupt split — absent
+                                        // account reads balance 0 with empty history (an
+                                        // address need not exist to be queried), corrupt
+                                        // row / DB error is 500, never a fake empty history.
         let err500 = |e: String| (500, json!({"error": e}));
         let addr = addr.trim();
         if addr.is_empty() || addr.len() > 128 || addr.chars().any(|c| c.is_whitespace()) {
-            return (400, json!({"error": format!("invalid address: {:?}", addr)}));
+            return (
+                400,
+                json!({"error": format!("invalid address: {:?}", addr)}),
+            );
         }
         let balance = match self.state.try_get_balance(addr).await {
             Ok(bal) => bal.unwrap_or(0),
@@ -1777,8 +1965,7 @@ impl RpcServer {
                     (Ok(hash), Ok(height), Ok(from), Ok(to), Ok(amount), Ok(status)) => {
                         if height < 0 {
                             return err500(
-                                "corrupt tx row in history: negative height"
-                                    .to_string(),
+                                "corrupt tx row in history: negative height".to_string(),
                             );
                         }
                         let direction = if from == addr && to == addr {
@@ -1799,10 +1986,7 @@ impl RpcServer {
                         }));
                     }
                     _ => {
-                        return err500(
-                            "corrupt tx row in history: undecodable column"
-                                .to_string(),
-                        )
+                        return err500("corrupt tx row in history: undecodable column".to_string())
                     }
                 }
             }
@@ -1820,9 +2004,7 @@ impl RpcServer {
             .await
             {
                 Ok(rows) => rows,
-                Err(e) => {
-                    return err500(format!("explorer payload query: {}", e))
-                }
+                Err(e) => return err500(format!("explorer payload query: {}", e)),
             };
             for row in payload_rows {
                 let (height, payload) = match (
@@ -1830,17 +2012,12 @@ impl RpcServer {
                     row.try_get::<serde_json::Value, _>("payload"),
                 ) {
                     (Ok(h), Ok(p)) if h >= 0 => (h, p),
-                    _ => {
-                        return err500(
-                            "corrupt block_data row in history".to_string(),
-                        )
-                    }
+                    _ => return err500("corrupt block_data row in history".to_string()),
                 };
                 if let Some(ops) = payload.get("module_ops").and_then(|v| v.as_array()) {
                     for op in ops {
                         if op.get("signer").and_then(|v| v.as_str()) == Some(addr) {
-                            let parsed: Option<ModuleOp> =
-                                serde_json::from_value(op.clone()).ok();
+                            let parsed: Option<ModuleOp> = serde_json::from_value(op.clone()).ok();
                             history.push(json!({
                                 "height": height as u64,
                                 "kind": "module_op",
@@ -1907,12 +2084,12 @@ impl RpcServer {
                     if height > window_top {
                         continue;
                     }
-                if let Some(ops) = payload.get("module_ops").and_then(|v| v.as_array()) {
-                    for op in ops {
-                        if op.get("signer").and_then(|v| v.as_str()) == Some(addr) {
-                            let parsed: Option<ModuleOp> =
-                                serde_json::from_value(op.clone()).ok();
-                            history.push(json!({
+                    if let Some(ops) = payload.get("module_ops").and_then(|v| v.as_array()) {
+                        for op in ops {
+                            if op.get("signer").and_then(|v| v.as_str()) == Some(addr) {
+                                let parsed: Option<ModuleOp> =
+                                    serde_json::from_value(op.clone()).ok();
+                                history.push(json!({
                                 "height": height as u64,
                                 "kind": "module_op",
                                 "hash": parsed.as_ref().map(|o| o.id()),
@@ -1921,10 +2098,10 @@ impl RpcServer {
                                 "direction": "self",
                                 "path": op.get("path").and_then(|v| v.as_str()).unwrap_or_default(),
                             }));
-                            ops_found += 1;
+                                ops_found += 1;
+                            }
                         }
                     }
-                }
                     if ops_found >= fetch {
                         break 'scan;
                     }
@@ -1947,8 +2124,7 @@ impl RpcServer {
                 .cmp(&a.get("height").and_then(|v| v.as_u64()))
         });
         let truncated = scan_truncated || history.len() > offset + limit;
-        let page: Vec<serde_json::Value> =
-            history.into_iter().skip(offset).take(limit).collect();
+        let page: Vec<serde_json::Value> = history.into_iter().skip(offset).take(limit).collect();
         (
             200,
             json!({
@@ -1998,10 +2174,7 @@ impl RpcServer {
     // Handler errors are {"success":false,"error":..} (HTTP 200),
     // matching other module handlers / receipt semantics.
 
-    fn parse_field_element(
-        body: &serde_json::Value,
-        field: &str,
-    ) -> Result<u64, String> {
+    fn parse_field_element(body: &serde_json::Value, field: &str) -> Result<u64, String> {
         let value = body
             .get(field)
             .ok_or_else(|| format!("missing {}", field))?;
@@ -2033,10 +2206,9 @@ impl RpcServer {
             Err(e) => return err(e),
         };
         let parse_hex32 = |field: &str| -> Result<[u8; 32], String> {
-            let text = body
-                .get(field)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("missing {} (batch 24 v2 binding record required)", field))?;
+            let text = body.get(field).and_then(|v| v.as_str()).ok_or_else(|| {
+                format!("missing {} (batch 24 v2 binding record required)", field)
+            })?;
             let bytes = hex::decode(text.trim().trim_start_matches("0x"))
                 .map_err(|_| format!("{} is not valid hex", field))?;
             <[u8; 32]>::try_from(bytes.as_slice())
@@ -2126,9 +2298,8 @@ impl RpcServer {
             }
         }
         if let Some(program_id) = body.get("program_id").and_then(|v| v.as_str()) {
-            let expected = crate::rpc::zkvm_real::program_id_v2(
-                &crate::rpc::privacy::withdraw_program(),
-            );
+            let expected =
+                crate::rpc::zkvm_real::program_id_v2(&crate::rpc::privacy::withdraw_program());
             if program_id.trim().trim_start_matches("0x").to_lowercase() != expected {
                 return err(
                     "program_id mismatch: proof is not for the shielded withdraw program"
@@ -2166,20 +2337,19 @@ impl RpcServer {
             Some(v) => v as usize,
             None => return err("missing leaf_index (batch 24 v2 binding required)".to_string()),
         };
-        let auth_signature: [u8; 64] = match body
-            .get("auth_signature")
-            .and_then(|v| v.as_str())
-            .and_then(|h| hex::decode(h.trim().trim_start_matches("0x")).ok())
-            .and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok())
-        {
-            Some(v) => v,
-            None => {
-                return err(
+        let auth_signature: [u8; 64] =
+            match body
+                .get("auth_signature")
+                .and_then(|v| v.as_str())
+                .and_then(|h| hex::decode(h.trim().trim_start_matches("0x")).ok())
+                .and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok())
+            {
+                Some(v) => v,
+                None => return err(
                     "missing/invalid auth_signature (64-byte hex, batch 24 v2 binding required)"
                         .to_string(),
-                )
-            }
-        };
+                ),
+            };
         let mut pool = self.shielded.lock().await;
         if !pool.is_experimental_zk_enabled() {
             return err(
@@ -2190,18 +2360,9 @@ impl RpcServer {
         let denomination = pool.denomination();
         // Pre-check escrow BEFORE consuming the nullifier: after
         // apply_withdraw succeeds the credit must not fail.
-        let escrow_balance = match self
-            .state
-            .try_get_balance(SHIELDED_ESCROW_ACCOUNT)
-            .await
-        {
+        let escrow_balance = match self.state.try_get_balance(SHIELDED_ESCROW_ACCOUNT).await {
             Ok(bal) => bal.unwrap_or(0),
-            Err(e) => {
-                return err(format!(
-                    "shielded escrow balance read failed: {}",
-                    e
-                ))
-            }
+            Err(e) => return err(format!("shielded escrow balance read failed: {}", e)),
         };
         if escrow_balance < denomination {
             return err(format!(
@@ -2288,11 +2449,7 @@ impl RpcServer {
         let pool = self.shielded.lock().await;
         // Display read: corrupt escrow row surfaces as an
         // explicit error field, never a fake 0 balance.
-        let escrow_balance = match self
-            .state
-            .try_get_balance(SHIELDED_ESCROW_ACCOUNT)
-            .await
-        {
+        let escrow_balance = match self.state.try_get_balance(SHIELDED_ESCROW_ACCOUNT).await {
             Ok(bal) => bal.unwrap_or(0),
             Err(e) => {
                 return json!({"success": false, "error": format!("shielded escrow balance read failed: {}", e)})
@@ -2311,7 +2468,6 @@ impl RpcServer {
         })
     }
 
-
     // ===== Batch 8 private contracts =====
     // Replicated module ops (signed, ordered log). Payloads are
     // ciphertext/commitments/proofs only; plaintext code/state and
@@ -2328,7 +2484,11 @@ impl RpcServer {
 
     async fn private_contract_deploy(&self, body: serde_json::Value) -> serde_json::Value {
         let err = |msg: String| json!({"success": false, "error": msg});
-        let get_str = |field: &str| body.get(field).and_then(|v| v.as_str()).map(|v| v.trim().to_string());
+        let get_str = |field: &str| {
+            body.get(field)
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().to_string())
+        };
         let (contract_id, blob, wrapped_owner, program_hash, hash_commitment, auth_pubkey) = match (
             get_str("contract_id"), get_str("encrypted_blob"),
             get_str("wrapped_owner_key"), get_str("program_hash"),
@@ -2348,7 +2508,16 @@ impl RpcServer {
             Err(e) => return err(e),
         };
         let mut registry = self.private_contracts.lock().await;
-        match registry.deploy(&contract_id, &blob, &wrapped_owner, wrapped_auditor.as_deref(), commitment, &hash_commitment, &auth_pubkey, &program_hash) {
+        match registry.deploy(
+            &contract_id,
+            &blob,
+            &wrapped_owner,
+            wrapped_auditor.as_deref(),
+            commitment,
+            &hash_commitment,
+            &auth_pubkey,
+            &program_hash,
+        ) {
             Ok(r) => json!({"success": true, "contract_id": r.contract_id,
                 "commitment": r.commitment.to_string(), "version": r.version,
                 "state_root": r.state_root}),
@@ -2358,7 +2527,11 @@ impl RpcServer {
 
     async fn private_contract_call(&self, body: serde_json::Value) -> serde_json::Value {
         let err = |msg: String| json!({"success": false, "error": msg});
-        let get_str = |field: &str| body.get(field).and_then(|v| v.as_str()).map(|v| v.trim().to_string());
+        let get_str = |field: &str| {
+            body.get(field)
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().to_string())
+        };
         let contract_id = match body.get("contract_id").and_then(|v| v.as_str()) {
             Some(v) if !v.trim().is_empty() => v.trim().to_string(),
             _ => return err("missing contract_id".to_string()),
@@ -2368,31 +2541,48 @@ impl RpcServer {
             _ => return err("missing new_encrypted_blob".to_string()),
         };
         let new_commitment = match Self::parse_field_element(&body, "new_commitment") {
-            Ok(c) => c, Err(e) => return err(e),
+            Ok(c) => c,
+            Err(e) => return err(e),
         };
         let nullifier = match Self::parse_field_element(&body, "nullifier") {
-            Ok(c) => c, Err(e) => return err(e),
+            Ok(c) => c,
+            Err(e) => return err(e),
         };
         let proof_hex = match body.get("proof_hex").and_then(|v| v.as_str()) {
             Some(v) if !v.trim().is_empty() => v.trim().to_string(),
             _ => return err("missing proof_hex".to_string()),
         };
         let proof = match hex::decode(proof_hex.trim_start_matches("0x")) {
-            Ok(b) => b, Err(_) => return err("proof_hex is not valid hex".to_string()),
+            Ok(b) => b,
+            Err(_) => return err("proof_hex is not valid hex".to_string()),
         };
         let new_hash_commitment = match get_str("new_hash_commitment") {
             Some(v) if !v.is_empty() => v,
-            _ => return err("missing new_hash_commitment (batch 24 v2 binding required)".to_string()),
+            _ => {
+                return err("missing new_hash_commitment (batch 24 v2 binding required)".to_string())
+            }
         };
-        let auth_signature: [u8; 64] = match get_str("auth_signature")
-            .and_then(|h| hex::decode(h.trim_start_matches("0x")).ok())
-            .and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok())
-        {
-            Some(v) => v,
-            None => return err("missing/invalid auth_signature (64-byte hex, batch 24 v2 binding required)".to_string()),
-        };
+        let auth_signature: [u8; 64] =
+            match get_str("auth_signature")
+                .and_then(|h| hex::decode(h.trim_start_matches("0x")).ok())
+                .and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok())
+            {
+                Some(v) => v,
+                None => return err(
+                    "missing/invalid auth_signature (64-byte hex, batch 24 v2 binding required)"
+                        .to_string(),
+                ),
+            };
         let mut registry = self.private_contracts.lock().await;
-        match registry.apply_call(&contract_id, &blob, new_commitment, nullifier, &new_hash_commitment, &auth_signature, &proof) {
+        match registry.apply_call(
+            &contract_id,
+            &blob,
+            new_commitment,
+            nullifier,
+            &new_hash_commitment,
+            &auth_signature,
+            &proof,
+        ) {
             Ok(r) => json!({"success": true, "contract_id": r.contract_id,
                 "old_commitment": r.old_commitment.to_string(),
                 "new_commitment": r.new_commitment.to_string(),
@@ -2437,7 +2627,9 @@ impl RpcServer {
         load!("oracle", self.oracle);
         // Shielded pool: sync restore; snapshot denomination wins
         // over env (warn on mismatch — validators must agree).
-        if let Some(v) = crate::core::module_rows::load_module_snapshot(&self.state, "shielded").await? {
+        if let Some(v) =
+            crate::core::module_rows::load_module_snapshot(&self.state, "shielded").await?
+        {
             let env_denomination = crate::rpc::privacy::denomination_from_env();
             let escrow_bal = self
                 .state
@@ -2456,20 +2648,28 @@ impl RpcServer {
                 );
             }
         }
-        if let Some(v) = crate::core::module_rows::load_module_snapshot(&self.state, "private-contracts").await? {
+        if let Some(v) =
+            crate::core::module_rows::load_module_snapshot(&self.state, "private-contracts").await?
+        {
             let mut registry = self.private_contracts.lock().await;
-            registry.restore(v).map_err(|e| format!("restore private-contracts failed: {}", e))?;
+            registry
+                .restore(v)
+                .map_err(|e| format!("restore private-contracts failed: {}", e))?;
             println!("💾 Restored module state: private-contracts");
         }
         // Rollups/GameFi use sync Mutex state.
-        if let Some(v) = crate::core::module_rows::load_module_snapshot(&self.state, "rollups").await? {
+        if let Some(v) =
+            crate::core::module_rows::load_module_snapshot(&self.state, "rollups").await?
+        {
             self.rollups
                 .restore_checked(v)
                 .await
                 .map_err(|e| format!("restore rollups failed: {}", e))?;
             println!("💾 Restored module state: rollups");
         }
-        if let Some(v) = crate::core::module_rows::load_module_snapshot(&self.state, "gamefi").await? {
+        if let Some(v) =
+            crate::core::module_rows::load_module_snapshot(&self.state, "gamefi").await?
+        {
             self.gamefi
                 .restore(v)
                 .await
@@ -2492,7 +2692,10 @@ impl RpcServer {
     #[allow(dead_code)]
     pub fn mark_module_dirty(&self, module: &str) {
         if ALL_PERSISTED_MODULES.contains(&module) {
-            self.dirty_modules.lock().unwrap().insert(module.to_string());
+            self.dirty_modules
+                .lock()
+                .unwrap()
+                .insert(module.to_string());
         }
     }
 
@@ -2588,11 +2791,7 @@ impl RpcServer {
             self.bridge,
             BridgeService::new(self.state.clone()).snapshot().await
         );
-        restore_async!(
-            "oracle",
-            self.oracle,
-            OracleService::new().snapshot().await
-        );
+        restore_async!("oracle", self.oracle, OracleService::new().snapshot().await);
 
         let rollups_v = match by_name.remove("rollups") {
             Some(v) => v,
@@ -2614,9 +2813,7 @@ impl RpcServer {
 
         let shielded_v = match by_name.remove("shielded") {
             Some(v) => v,
-            None => {
-                ShieldedPool::new(crate::rpc::privacy::denomination_from_env()).snapshot()
-            }
+            None => ShieldedPool::new(crate::rpc::privacy::denomination_from_env()).snapshot(),
         };
         {
             let escrow_bal = self
@@ -2729,22 +2926,19 @@ impl RpcServer {
             .and(warp::path::end())
             .and(warp::body::json())
             .and_then(move |req: JsonRpcRequest| {
-    let state = state.clone();
-    let this = rpc_self.clone();
-    async move {
-        let response = this.handle_request(req, state).await;
-        // Konversi JsonRpcResponse ke warp::reply::json()
-        Ok::<_, warp::Rejection>(warp::reply::json(&response))
-    }
-}); 
+                let state = state.clone();
+                let this = rpc_self.clone();
+                async move {
+                    let response = this.handle_request(req, state).await;
+                    // Konversi JsonRpcResponse ke warp::reply::json()
+                    Ok::<_, warp::Rejection>(warp::reply::json(&response))
+                }
+            });
 
         // GET / for Web3 wallet checks (Metamask/Rabby compatibility)
-        let root = warp::get()
-            .and(warp::path::end())
-            .and_then(handle_get_root);
+        let root = warp::get().and(warp::path::end()).and_then(handle_get_root);
 
-        let health = warp::path("health")
-            .map(|| warp::reply::json(&json!({"status": "healthy"})));
+        let health = warp::path("health").map(|| warp::reply::json(&json!({"status": "healthy"})));
 
         // Batch 46: long-poll tip watcher for the explorer;
         // batch 61 added the websocket stream at /events/ws
@@ -2756,9 +2950,8 @@ impl RpcServer {
             .and_then(move |q: std::collections::HashMap<String, String>| {
                 let state = events_state.clone();
                 async move {
-                    let since: Option<u128> = q
-                        .get("since")
-                        .and_then(|v| v.trim().parse::<u128>().ok());
+                    let since: Option<u128> =
+                        q.get("since").and_then(|v| v.trim().parse::<u128>().ok());
                     let timeout_ms =
                         resolve_poll_timeout_ms(q.get("timeout_ms").map(|s| s.as_str()));
                     let _guard = match EventPollGuard::acquire() {
@@ -2772,8 +2965,8 @@ impl RpcServer {
                             ));
                         }
                     };
-                    let deadline = tokio::time::Instant::now()
-                        + std::time::Duration::from_millis(timeout_ms);
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
                     loop {
                         let tip = match state.try_latest_block().await {
                             Ok(t) => t,
@@ -2789,8 +2982,7 @@ impl RpcServer {
                             }
                         };
                         let tip_height = tip.as_ref().map(|b| b.height);
-                        if tip_changed(since, tip_height)
-                            || tokio::time::Instant::now() >= deadline
+                        if tip_changed(since, tip_height) || tokio::time::Instant::now() >= deadline
                         {
                             return Ok(warp::reply::with_status(
                                 warp::reply::json(&json!({
@@ -2807,7 +2999,8 @@ impl RpcServer {
             });
 
         let metrics_state = self.state.clone();
-        let go_event_url = std::env::var("GO_EVENT_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".to_string());
+        let go_event_url =
+            std::env::var("GO_EVENT_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".to_string());
         let http_client = Client::new();
         #[derive(Debug)]
         struct MetricsUnavailable;
@@ -2904,10 +3097,7 @@ impl RpcServer {
                     if let Some(reply) = local_contract_route_gate() {
                         return Ok::<_, warp::Rejection>(reply);
                     }
-                    let bytecode_hex = body
-                        .get("bytecode")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                    let bytecode_hex = body.get("bytecode").and_then(|v| v.as_str()).unwrap_or("");
                     if bytecode_hex.is_empty() {
                         return Ok::<_, warp::Rejection>(warp::reply::with_status(
                             warp::reply::json(&json!({"error": "missing bytecode"})),
@@ -2929,7 +3119,8 @@ impl RpcServer {
                             warp::http::StatusCode::BAD_REQUEST,
                         ));
                     }
-                    let deploy_fee: u128 = match body.get("fee").or_else(|| body.get("deploy_fee")) {
+                    let deploy_fee: u128 = match body.get("fee").or_else(|| body.get("deploy_fee"))
+                    {
                         Some(serde_json::Value::String(s)) => match s.trim().parse::<u128>() {
                             Ok(v) => v,
                             Err(_) => {
@@ -2978,21 +3169,20 @@ impl RpcServer {
                     // this route already holds the local-mutation
                     // guard.
                     let mut vm = wasm_vm.lock().await;
-                    let (contract_id, already_deployed) =
-                        match vm.preview_deploy(&bytecode) {
-                            Ok(pair) => pair,
-                            Err(e) => {
-                                let status = if e.contains("already exists") {
-                                    warp::http::StatusCode::CONFLICT
-                                } else {
-                                    warp::http::StatusCode::BAD_REQUEST
-                                };
-                                return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                                    warp::reply::json(&json!({"error": e})),
-                                    status,
-                                ));
-                            }
-                        };
+                    let (contract_id, already_deployed) = match vm.preview_deploy(&bytecode) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let status = if e.contains("already exists") {
+                                warp::http::StatusCode::CONFLICT
+                            } else {
+                                warp::http::StatusCode::BAD_REQUEST
+                            };
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": e})),
+                                status,
+                            ));
+                        }
+                    };
                     if already_deployed {
                         let commitment = format!(
                             "0x{}",
@@ -3017,7 +3207,10 @@ impl RpcServer {
                     let mut fee_cuts = (0u128, 0u128);
                     if deploy_fee > 0 {
                         let payer = payer.as_deref().unwrap_or_default();
-                        match wasm_state.apply_contract_deploy_fee(payer, deploy_fee).await {
+                        match wasm_state
+                            .apply_contract_deploy_fee(payer, deploy_fee)
+                            .await
+                        {
                             Ok(cuts) => fee_cuts = cuts,
                             Err(err) => {
                                 return Ok::<_, warp::Rejection>(warp::reply::with_status(
@@ -3027,7 +3220,9 @@ impl RpcServer {
                             }
                         }
                     }
-                    let refund_fee = |state: Arc<WorldState>, payer: Option<String>, cuts: (u128, u128)| async move {
+                    let refund_fee = |state: Arc<WorldState>,
+                                      payer: Option<String>,
+                                      cuts: (u128, u128)| async move {
                         match payer {
                             Some(payer) if cuts.0 + cuts.1 > 0 => state
                                 .refund_contract_deploy_fee(&payer, cuts.0, cuts.1)
@@ -3319,10 +3514,7 @@ impl RpcServer {
                     if let Some(reply) = local_contract_route_gate() {
                         return Ok::<_, warp::Rejection>(reply);
                     }
-                    let address = body
-                        .get("address")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                    let address = body.get("address").and_then(|v| v.as_str()).unwrap_or("");
                     if address.is_empty() {
                         return Ok::<_, warp::Rejection>(warp::reply::with_status(
                             warp::reply::json(&json!({"error": "missing address"})),
@@ -3335,29 +3527,25 @@ impl RpcServer {
                         .unwrap_or("call");
                     // Batch 9: typed ABI call when `args` JSON array present.
                     if let Some(args) = body.get("args").and_then(|v| v.as_array()) {
-                        return Ok::<_, warp::Rejection>(match engine
-                            .call_typed_json(address, method, args)
-                            .await
-                        {
-                            Ok(value) => warp::reply::with_status(
-                                warp::reply::json(&json!({
-                                    "address": address,
-                                    "method": method,
-                                    "result": value,
-                                    "replicated": false,
-                                })),
-                                warp::http::StatusCode::OK,
-                            ),
-                            Err(err) => warp::reply::with_status(
-                                warp::reply::json(&json!({"error": err.to_string()})),
-                                warp::http::StatusCode::BAD_REQUEST,
-                            ),
-                        });
+                        return Ok::<_, warp::Rejection>(
+                            match engine.call_typed_json(address, method, args).await {
+                                Ok(value) => warp::reply::with_status(
+                                    warp::reply::json(&json!({
+                                        "address": address,
+                                        "method": method,
+                                        "result": value,
+                                        "replicated": false,
+                                    })),
+                                    warp::http::StatusCode::OK,
+                                ),
+                                Err(err) => warp::reply::with_status(
+                                    warp::reply::json(&json!({"error": err.to_string()})),
+                                    warp::http::StatusCode::BAD_REQUEST,
+                                ),
+                            },
+                        );
                     }
-                    let params_hex = body
-                        .get("params")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("0x");
+                    let params_hex = body.get("params").and_then(|v| v.as_str()).unwrap_or("0x");
                     let params = match RpcServer::parse_hex_bytes(params_hex) {
                         Ok(bytes) => bytes,
                         Err(_) => {
@@ -3434,78 +3622,86 @@ impl RpcServer {
             });
 
         let assets_dir = std::env::var("NUSA_ASSETS_DIR").unwrap_or_else(|_| "assets".to_string());
-        let assets = warp::path("assets")
-            .and(warp::path::tail())
-            .and_then(move |tail: warp::path::Tail| {
-                let assets_dir = assets_dir.clone();
-                async move {
-                    let rel = tail.as_str();
-                    if rel.is_empty() {
-                        let reply = warp::reply::with_status(
-                            warp::reply::json(&json!({"error": "missing asset path"})),
-                            warp::http::StatusCode::NOT_FOUND,
-                        )
-                        .into_response();
-                        return Ok::<warp::reply::Response, warp::Rejection>(reply);
-                    }
-
-                    let rel_path = Path::new(rel);
-                    if rel_path.is_absolute()
-                        || rel_path
-                            .components()
-                            .any(|comp| matches!(comp, Component::ParentDir))
-                    {
-                        let reply = warp::reply::with_status(
-                            warp::reply::json(&json!({"error": "invalid asset path"})),
-                            warp::http::StatusCode::BAD_REQUEST,
-                        )
-                        .into_response();
-                        return Ok::<warp::reply::Response, warp::Rejection>(reply);
-                    }
-
-                    let ext = rel_path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .map(|ext| ext.to_ascii_lowercase());
-                    let allowed = matches!(
-                        ext.as_deref(),
-                        Some("png") | Some("jpg") | Some("jpeg") | Some("svg") | Some("webp") | Some("gif")
-                    );
-                    if !allowed {
-                        let reply: warp::reply::Response = warp::reply::with_status(
-                            warp::reply::json(&json!({"error": "file type not allowed"})),
-                            warp::http::StatusCode::NOT_FOUND,
-                        )
-                        .into_response();
-                        return Ok::<warp::reply::Response, warp::Rejection>(reply);
-                    }
-
-                    let full_path = Path::new(&assets_dir).join(rel);
-                    let bytes = match tokio::fs::read(&full_path).await {
-                        Ok(data) => data,
-                        Err(_) => {
-                            let reply: warp::reply::Response = warp::reply::with_status(
-                                warp::reply::json(&json!({"error": "asset not found"})),
+        let assets =
+            warp::path("assets")
+                .and(warp::path::tail())
+                .and_then(move |tail: warp::path::Tail| {
+                    let assets_dir = assets_dir.clone();
+                    async move {
+                        let rel = tail.as_str();
+                        if rel.is_empty() {
+                            let reply = warp::reply::with_status(
+                                warp::reply::json(&json!({"error": "missing asset path"})),
                                 warp::http::StatusCode::NOT_FOUND,
                             )
                             .into_response();
                             return Ok::<warp::reply::Response, warp::Rejection>(reply);
                         }
-                    };
 
-                    let mime = mime_guess::from_path(&full_path)
-                        .first_or_octet_stream()
-                        .to_string();
-                    let reply = warp::reply::with_header(bytes, "Content-Type", mime);
-                    let reply = warp::reply::with_header(reply, "Cache-Control", "public, max-age=86400");
-                    let reply: warp::reply::Response = warp::reply::with_status(
-                        reply,
-                        warp::http::StatusCode::OK,
-                    )
-                    .into_response();
-                    Ok::<warp::reply::Response, warp::Rejection>(reply)
-                }
-            });
+                        let rel_path = Path::new(rel);
+                        if rel_path.is_absolute()
+                            || rel_path
+                                .components()
+                                .any(|comp| matches!(comp, Component::ParentDir))
+                        {
+                            let reply = warp::reply::with_status(
+                                warp::reply::json(&json!({"error": "invalid asset path"})),
+                                warp::http::StatusCode::BAD_REQUEST,
+                            )
+                            .into_response();
+                            return Ok::<warp::reply::Response, warp::Rejection>(reply);
+                        }
+
+                        let ext = rel_path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .map(|ext| ext.to_ascii_lowercase());
+                        let allowed = matches!(
+                            ext.as_deref(),
+                            Some("png")
+                                | Some("jpg")
+                                | Some("jpeg")
+                                | Some("svg")
+                                | Some("webp")
+                                | Some("gif")
+                        );
+                        if !allowed {
+                            let reply: warp::reply::Response = warp::reply::with_status(
+                                warp::reply::json(&json!({"error": "file type not allowed"})),
+                                warp::http::StatusCode::NOT_FOUND,
+                            )
+                            .into_response();
+                            return Ok::<warp::reply::Response, warp::Rejection>(reply);
+                        }
+
+                        let full_path = Path::new(&assets_dir).join(rel);
+                        let bytes = match tokio::fs::read(&full_path).await {
+                            Ok(data) => data,
+                            Err(_) => {
+                                let reply: warp::reply::Response = warp::reply::with_status(
+                                    warp::reply::json(&json!({"error": "asset not found"})),
+                                    warp::http::StatusCode::NOT_FOUND,
+                                )
+                                .into_response();
+                                return Ok::<warp::reply::Response, warp::Rejection>(reply);
+                            }
+                        };
+
+                        let mime = mime_guess::from_path(&full_path)
+                            .first_or_octet_stream()
+                            .to_string();
+                        let reply = warp::reply::with_header(bytes, "Content-Type", mime);
+                        let reply = warp::reply::with_header(
+                            reply,
+                            "Cache-Control",
+                            "public, max-age=86400",
+                        );
+                        let reply: warp::reply::Response =
+                            warp::reply::with_status(reply, warp::http::StatusCode::OK)
+                                .into_response();
+                        Ok::<warp::reply::Response, warp::Rejection>(reply)
+                    }
+                });
 
         // Governance endpoints
         let gov_rpc = GovernanceRpc::new(self.state.clone());
@@ -3601,7 +3797,8 @@ impl RpcServer {
             .and_then(move |id: i64, body: serde_json::Value| {
                 let gov = gov_rpc_exec.clone();
                 async move {
-                    let executor = body.get("executor")
+                    let executor = body
+                        .get("executor")
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown")
                         .to_string();
@@ -3648,12 +3845,17 @@ impl RpcServer {
                 let reg = token_reg_transfer.clone();
                 async move {
                     if let Some(amount) = body.amount {
-                        match reg.transfer_erc20(&body.token_address, &body.from, &body.to, amount).await {
+                        match reg
+                            .transfer_erc20(&body.token_address, &body.from, &body.to, amount)
+                            .await
+                        {
                             Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                             Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                         }
                     } else {
-                        Ok(warp::reply::json(&json!({"error": "amount required for ERC20 transfer"})))
+                        Ok(warp::reply::json(
+                            &json!({"error": "amount required for ERC20 transfer"}),
+                        ))
                     }
                 }
             });
@@ -3671,7 +3873,10 @@ impl RpcServer {
             .and_then(move |body: ApproveTokenRequest| {
                 let reg = token_reg_approve.clone();
                 async move {
-                    match reg.approve_erc20(&body.token_address, &body.owner, &body.spender, body.amount).await {
+                    match reg
+                        .approve_erc20(&body.token_address, &body.owner, &body.spender, body.amount)
+                        .await
+                    {
                         Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                         Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                     }
@@ -3681,15 +3886,20 @@ impl RpcServer {
         let token_reg_allowance = self.token_registry.clone();
         let token_allowance = warp::path!("token" / "allowance" / String / String / String)
             .and(warp::get())
-            .and_then(move |token_address: String, owner: String, spender: String| {
-                let reg = token_reg_allowance.clone();
-                async move {
-                    match reg.get_erc20_allowance(&token_address, &owner, &spender).await {
-                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
-                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+            .and_then(
+                move |token_address: String, owner: String, spender: String| {
+                    let reg = token_reg_allowance.clone();
+                    async move {
+                        match reg
+                            .get_erc20_allowance(&token_address, &owner, &spender)
+                            .await
+                        {
+                            Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                            Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                        }
                     }
-                }
-            });
+                },
+            );
 
         let token_reg_transfer_from = self.token_registry.clone();
         let token_transfer_from = warp::path!("token" / "transfer-from")
@@ -3698,7 +3908,16 @@ impl RpcServer {
             .and_then(move |body: TransferFromTokenRequest| {
                 let reg = token_reg_transfer_from.clone();
                 async move {
-                    match reg.transfer_from_erc20(&body.token_address, &body.spender, &body.from, &body.to, body.amount).await {
+                    match reg
+                        .transfer_from_erc20(
+                            &body.token_address,
+                            &body.spender,
+                            &body.from,
+                            &body.to,
+                            body.amount,
+                        )
+                        .await
+                    {
                         Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                         Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                     }
@@ -3758,14 +3977,21 @@ impl RpcServer {
                 async move {
                     if let Some(token_id) = body.token_id {
                         match reg
-                            .transfer_nft(&body.token_address, &body.from, token_id, body.to.clone())
+                            .transfer_nft(
+                                &body.token_address,
+                                &body.from,
+                                token_id,
+                                body.to.clone(),
+                            )
                             .await
                         {
                             Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                             Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                         }
                     } else {
-                        Ok(warp::reply::json(&json!({"error": "token_id required for NFT transfer"})))
+                        Ok(warp::reply::json(
+                            &json!({"error": "token_id required for NFT transfer"}),
+                        ))
                     }
                 }
             });
@@ -3783,7 +4009,15 @@ impl RpcServer {
             .and_then(move |body: ApproveNFTRequest| {
                 let reg = nft_reg_approve.clone();
                 async move {
-                    match reg.approve_nft(&body.token_address, &body.caller, body.token_id, body.spender.as_deref()).await {
+                    match reg
+                        .approve_nft(
+                            &body.token_address,
+                            &body.caller,
+                            body.token_id,
+                            body.spender.as_deref(),
+                        )
+                        .await
+                    {
                         Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                         Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                     }
@@ -3813,7 +4047,15 @@ impl RpcServer {
             .and_then(move |body: SetApprovalForAllNFTRequest| {
                 let reg = nft_reg_set_approval.clone();
                 async move {
-                    match reg.set_approval_for_all_nft(&body.token_address, &body.owner, &body.operator, body.approved).await {
+                    match reg
+                        .set_approval_for_all_nft(
+                            &body.token_address,
+                            &body.owner,
+                            &body.operator,
+                            body.approved,
+                        )
+                        .await
+                    {
                         Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                         Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                     }
@@ -3823,15 +4065,20 @@ impl RpcServer {
         let nft_reg_is_approved = self.token_registry.clone();
         let nft_is_approved = warp::path!("nft" / "is-approved-for-all" / String / String / String)
             .and(warp::get())
-            .and_then(move |token_address: String, owner: String, operator: String| {
-                let reg = nft_reg_is_approved.clone();
-                async move {
-                    match reg.is_approved_for_all_nft(&token_address, &owner, &operator).await {
-                        Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
-                        Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+            .and_then(
+                move |token_address: String, owner: String, operator: String| {
+                    let reg = nft_reg_is_approved.clone();
+                    async move {
+                        match reg
+                            .is_approved_for_all_nft(&token_address, &owner, &operator)
+                            .await
+                        {
+                            Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
+                            Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
+                        }
                     }
-                }
-            });
+                },
+            );
 
         let nft_reg_transfer_from = self.token_registry.clone();
         let nft_transfer_from = warp::path!("nft" / "transfer-from")
@@ -3840,7 +4087,16 @@ impl RpcServer {
             .and_then(move |body: TransferFromNFTRequest| {
                 let reg = nft_reg_transfer_from.clone();
                 async move {
-                    match reg.transfer_from_nft(&body.token_address, &body.spender, &body.from, &body.to, body.token_id).await {
+                    match reg
+                        .transfer_from_nft(
+                            &body.token_address,
+                            &body.spender,
+                            &body.from,
+                            &body.to,
+                            body.token_id,
+                        )
+                        .await
+                    {
                         Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                         Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
                     }
@@ -4165,7 +4421,7 @@ impl RpcServer {
             });
 
         // ===== LENDING ENDPOINTS =====
-        
+
         // POST /lending/pool/create - Create lending pool
         let lending = self.lending.clone();
         let lending_create_pool = warp::path!("lending" / "pool" / "create")
@@ -4180,7 +4436,7 @@ impl RpcServer {
                     }
                 }
             });
-        
+
         // POST /lending/supply - Supply assets to earn interest
         let lending = self.lending.clone();
         let lending_supply = warp::path!("lending" / "supply")
@@ -4210,7 +4466,7 @@ impl RpcServer {
                     }
                 }
             });
-        
+
         // POST /lending/borrow - Borrow assets (requires collateral)
         let lending = self.lending.clone();
         let lending_borrow = warp::path!("lending" / "borrow")
@@ -4225,7 +4481,7 @@ impl RpcServer {
                     }
                 }
             });
-        
+
         // POST /lending/collateral/deposit - Deposit collateral
         let lending = self.lending.clone();
         let lending_deposit = warp::path!("lending" / "collateral" / "deposit")
@@ -4269,7 +4525,7 @@ impl RpcServer {
                     }
                 }
             });
-        
+
         // POST /lending/repay - Repay borrowed assets
         let lending = self.lending.clone();
         let lending_repay = warp::path!("lending" / "repay")
@@ -4284,7 +4540,7 @@ impl RpcServer {
                     }
                 }
             });
-        
+
         // POST /lending/flashloan - Execute flash loan
         let lending = self.lending.clone();
         let lending_flashloan = warp::path!("lending" / "flashloan")
@@ -4299,7 +4555,7 @@ impl RpcServer {
                     }
                 }
             });
-        
+
         // POST /lending/liquidate - Liquidate undercollateralized position
         let lending = self.lending.clone();
         let lending_liquidate = warp::path!("lending" / "liquidate")
@@ -4314,7 +4570,7 @@ impl RpcServer {
                     }
                 }
             });
-        
+
         // GET /lending/pool/:asset - Get pool information
         let lending = self.lending.clone();
         let lending_pool_info = warp::path!("lending" / "pool" / String)
@@ -4328,31 +4584,30 @@ impl RpcServer {
                     }
                 }
             });
-        
+
         // GET /lending/pools - List all lending pools
         let lending = self.lending.clone();
-        let lending_list_pools = warp::path!("lending" / "pools")
-            .and(warp::get())
-            .and_then(move || {
-                let lending = lending.clone();
-                async move {
-                    // Batch 41: corrupt tip = 500, not a pool
-                    // list accrued against a fake height 0.
-                    match lending.list_pools().await {
-                        Ok(result) => Ok::<_, warp::Rejection>(
-                            warp::reply::with_status(
+        let lending_list_pools =
+            warp::path!("lending" / "pools")
+                .and(warp::get())
+                .and_then(move || {
+                    let lending = lending.clone();
+                    async move {
+                        // Batch 41: corrupt tip = 500, not a pool
+                        // list accrued against a fake height 0.
+                        match lending.list_pools().await {
+                            Ok(result) => Ok::<_, warp::Rejection>(warp::reply::with_status(
                                 warp::reply::json(&result),
                                 warp::http::StatusCode::OK,
-                            ),
-                        ),
-                        Err(err) => Ok(warp::reply::with_status(
-                            warp::reply::json(&json!({"error": err})),
-                            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        )),
+                            )),
+                            Err(err) => Ok(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": err})),
+                                warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            )),
+                        }
                     }
-                }
-            });
-        
+                });
+
         // GET /lending/position/:user - Get user lending position
         let lending = self.lending.clone();
         let lending_position = warp::path!("lending" / "position" / String)
@@ -4457,11 +4712,7 @@ impl RpcServer {
                         Err(e) => return Ok(err500(e)),
                     };
                     let stored = match &tip {
-                        Some(t) => match server
-                            .state
-                            .load_block_payload(t.height)
-                            .await
-                        {
+                        Some(t) => match server.state.load_block_payload(t.height).await {
                             Ok(payload) => payload
                                 .and_then(|v| {
                                     v.get("module_state_hash")
@@ -4495,9 +4746,9 @@ impl RpcServer {
                 let server = module_op_self.clone();
                 async move {
                     match server.module_mempool.receipt(&op_id).await {
-                        Some(receipt) => Ok::<_, warp::Rejection>(
-                            warp::reply::json(&serde_json::to_value(receipt).unwrap_or(json!(null))),
-                        ),
+                        Some(receipt) => Ok::<_, warp::Rejection>(warp::reply::json(
+                            &serde_json::to_value(receipt).unwrap_or(json!(null)),
+                        )),
                         None => Ok(warp::reply::json(
                             &json!({"error": "op not finalized on this node (pending or unknown)"}),
                         )),
@@ -4559,7 +4810,7 @@ impl RpcServer {
             .or(contract_code)
             .or(contract_abi)
             .or(assets);
-        
+
         // Group governance routes
         let gov_routes = gov_create_proposal
             .or(gov_vote)
@@ -4567,7 +4818,7 @@ impl RpcServer {
             .or(gov_get_proposals)
             .or(gov_cancel)
             .or(gov_execute);
-        
+
         // Group token routes
         let token_routes = token_create
             .or(token_balance)
@@ -4576,7 +4827,7 @@ impl RpcServer {
             .or(token_allowance)
             .or(token_transfer_from)
             .or(token_list);
-        
+
         // Group NFT routes
         let nft_routes = nft_mint
             .or(nft_owner)
@@ -4587,7 +4838,7 @@ impl RpcServer {
             .or(nft_is_approved)
             .or(nft_transfer_from)
             .or(nft_list);
-        
+
         // Group marketplace routes
         let marketplace_routes = marketplace_mint
             .or(marketplace_list_nft)
@@ -4600,7 +4851,7 @@ impl RpcServer {
             .or(marketplace_listings)
             .or(marketplace_auctions)
             .or(marketplace_get_nft);
-        
+
         // Group DEX routes
         let dex_routes = dex_create
             .or(dex_bootstrap)
@@ -4612,7 +4863,7 @@ impl RpcServer {
             .or(dex_list_pools)
             .or(dex_positions)
             .or(dex_quote_swap);
-        
+
         // POST /lending/pause & /lending/unpause (batch 25, operator)
         let lending = self.lending.clone();
         let lending_pause = warp::path!("lending" / "pause")
@@ -4623,7 +4874,11 @@ impl RpcServer {
                 async move {
                     let operator = serde_json::from_slice::<serde_json::Value>(&body)
                         .ok()
-                        .and_then(|v| v.get("operator").and_then(|o| o.as_str()).map(|s| s.to_string()));
+                        .and_then(|v| {
+                            v.get("operator")
+                                .and_then(|o| o.as_str())
+                                .map(|s| s.to_string())
+                        });
                     match lending.pause(operator.as_deref()).await {
                         Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                         Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
@@ -4639,7 +4894,11 @@ impl RpcServer {
                 async move {
                     let operator = serde_json::from_slice::<serde_json::Value>(&body)
                         .ok()
-                        .and_then(|v| v.get("operator").and_then(|o| o.as_str()).map(|s| s.to_string()));
+                        .and_then(|v| {
+                            v.get("operator")
+                                .and_then(|o| o.as_str())
+                                .map(|s| s.to_string())
+                        });
                     match lending.unpause(operator.as_deref()).await {
                         Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
                         Err(err) => Ok(warp::reply::json(&json!({"error": err}))),
@@ -4663,9 +4922,9 @@ impl RpcServer {
             .or(lending_pool_info)
             .or(lending_list_pools)
             .or(lending_position);
-        
+
         // ===== Stablecoin Routes =====
-        
+
         let server_stablecoin_mint = self.clone();
         let stablecoin_mint = warp::path!("stablecoin" / "mint")
             .and(warp::post())
@@ -4675,11 +4934,13 @@ impl RpcServer {
                 async move {
                     match server.stablecoin.mint(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
-        
+
         let server_stablecoin_burn = self.clone();
         let stablecoin_burn = warp::path!("stablecoin" / "burn")
             .and(warp::post())
@@ -4689,11 +4950,13 @@ impl RpcServer {
                 async move {
                     match server.stablecoin.burn(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
-        
+
         let server_stablecoin_rebalance = self.clone();
         let stablecoin_rebalance = warp::path!("stablecoin" / "rebalance")
             .and(warp::post())
@@ -4703,11 +4966,13 @@ impl RpcServer {
                 async move {
                     match server.stablecoin.rebalance(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
-        
+
         let server_stablecoin_stats = self.clone();
         let stablecoin_stats = warp::path!("stablecoin" / "stats")
             .and(warp::get())
@@ -4718,25 +4983,28 @@ impl RpcServer {
                     Ok::<_, warp::Rejection>(warp::reply::json(&stats))
                 }
             });
-        
+
         let server_stablecoin_position = self.clone();
         let stablecoin_position = warp::path!("stablecoin" / "position" / String)
             .and(warp::get())
             .and(warp::query::<std::collections::HashMap<String, String>>())
-            .and_then(move |user: String, params: std::collections::HashMap<String, String>| {
-                let server = server_stablecoin_position.clone();
-                async move {
-                    let nusa_price = params.get("nusa_price")
-                        .and_then(|p| p.parse::<f64>().ok())
-                        .unwrap_or(1.0);
-                    
-                    match server.stablecoin.get_position(&user, nusa_price).await {
-                        Ok(pos) => Ok::<_, warp::Rejection>(warp::reply::json(&pos)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"error": e}))),
+            .and_then(
+                move |user: String, params: std::collections::HashMap<String, String>| {
+                    let server = server_stablecoin_position.clone();
+                    async move {
+                        let nusa_price = params
+                            .get("nusa_price")
+                            .and_then(|p| p.parse::<f64>().ok())
+                            .unwrap_or(1.0);
+
+                        match server.stablecoin.get_position(&user, nusa_price).await {
+                            Ok(pos) => Ok::<_, warp::Rejection>(warp::reply::json(&pos)),
+                            Err(e) => Ok(warp::reply::json(&serde_json::json!({"error": e}))),
+                        }
                     }
-                }
-            });
-        
+                },
+            );
+
         let server_stablecoin_positions = self.clone();
         let stablecoin_positions = warp::path!("stablecoin" / "positions")
             .and(warp::get())
@@ -4749,35 +5017,56 @@ impl RpcServer {
                     }
                 }
             });
-        
+
         let server_stablecoin_liquidate = self.clone();
         let stablecoin_liquidate = warp::path!("stablecoin" / "liquidate" / String)
             .and(warp::post())
             .and(warp::header::optional::<String>("x-nusa-signer"))
             .and(warp::query::<std::collections::HashMap<String, String>>())
             .and(warp::body::bytes())
-            .and_then(move |user: String, signer_hdr: Option<String>, params: std::collections::HashMap<String, String>, body: bytes::Bytes| {
-                let server = server_stablecoin_liquidate.clone();
-                async move {
-                    let nusa_price = params.get("nusa_price")
-                        .and_then(|p| p.parse::<f64>().ok())
-                        .unwrap_or(1.0);
-                    let liquidator = serde_json::from_slice::<serde_json::Value>(&body)
-                        .ok()
-                        .and_then(|v| v.get("liquidator").and_then(|x| x.as_str()).map(|s| s.trim().to_string()))
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| signer_hdr.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
-                    let res = match liquidator {
-                        Some(liq) => server.stablecoin.liquidate_with_liquidator(&liq, &user, nusa_price).await,
-                        None => server.stablecoin.liquidate(&user, nusa_price).await,
-                    };
-                    match res {
-                        Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+            .and_then(
+                move |user: String,
+                      signer_hdr: Option<String>,
+                      params: std::collections::HashMap<String, String>,
+                      body: bytes::Bytes| {
+                    let server = server_stablecoin_liquidate.clone();
+                    async move {
+                        let nusa_price = params
+                            .get("nusa_price")
+                            .and_then(|p| p.parse::<f64>().ok())
+                            .unwrap_or(1.0);
+                        let liquidator = serde_json::from_slice::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("liquidator")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| s.trim().to_string())
+                            })
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                signer_hdr
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                            });
+                        let res = match liquidator {
+                            Some(liq) => {
+                                server
+                                    .stablecoin
+                                    .liquidate_with_liquidator(&liq, &user, nusa_price)
+                                    .await
+                            }
+                            None => server.stablecoin.liquidate(&user, nusa_price).await,
+                        };
+                        match res {
+                            Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
+                            Err(e) => Ok(warp::reply::json(
+                                &serde_json::json!({"success": false, "error": e}),
+                            )),
+                        }
                     }
-                }
-            });
-        
+                },
+            );
+
         let server_stablecoin_pause = self.clone();
         let stablecoin_pause = warp::path!("stablecoin" / "pause")
             .and(warp::post())
@@ -4788,14 +5077,20 @@ impl RpcServer {
                     // Operator-only (phase 5): body {"operator":"nusa1..."}
                     let operator = serde_json::from_slice::<serde_json::Value>(&body)
                         .ok()
-                        .and_then(|v| v.get("operator").and_then(|o| o.as_str()).map(|s| s.to_string()));
+                        .and_then(|v| {
+                            v.get("operator")
+                                .and_then(|o| o.as_str())
+                                .map(|s| s.to_string())
+                        });
                     match server.stablecoin.pause(operator.as_deref()).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
-        
+
         let server_stablecoin_unpause = self.clone();
         let stablecoin_unpause = warp::path!("stablecoin" / "unpause")
             .and(warp::post())
@@ -4806,14 +5101,20 @@ impl RpcServer {
                     // Operator-only (phase 5): body {"operator":"nusa1..."}
                     let operator = serde_json::from_slice::<serde_json::Value>(&body)
                         .ok()
-                        .and_then(|v| v.get("operator").and_then(|o| o.as_str()).map(|s| s.to_string()));
+                        .and_then(|v| {
+                            v.get("operator")
+                                .and_then(|o| o.as_str())
+                                .map(|s| s.to_string())
+                        });
                     match server.stablecoin.unpause(operator.as_deref()).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
-        
+
         // Group Stablecoin routes
         let stablecoin_routes = stablecoin_mint
             .or(stablecoin_burn)
@@ -4836,7 +5137,9 @@ impl RpcServer {
                 async move {
                     match server.bridge.lock_assets(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -4850,7 +5153,9 @@ impl RpcServer {
                 async move {
                     match server.bridge.mint_wrapped(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -4864,7 +5169,9 @@ impl RpcServer {
                 async move {
                     match server.bridge.burn_and_unlock(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -4877,7 +5184,9 @@ impl RpcServer {
                 async move {
                     match server.bridge.get_transaction(&tx_id).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -4913,9 +5222,15 @@ impl RpcServer {
                 async move {
                     let from_chain = RpcServer::parse_bridge_chain(&req.from_chain);
                     let to_chain = RpcServer::parse_bridge_chain(&req.to_chain);
-                    match server.bridge.estimate_fee(req.amount, from_chain, to_chain).await {
+                    match server
+                        .bridge
+                        .estimate_fee(req.amount, from_chain, to_chain)
+                        .await
+                    {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -4929,7 +5244,9 @@ impl RpcServer {
                 async move {
                     match server.bridge.deposit_external(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -4943,7 +5260,9 @@ impl RpcServer {
                 async move {
                     match server.bridge.withdraw_external(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -5011,16 +5330,15 @@ impl RpcServer {
                 }
             });
         let server_shielded_root = self.clone();
-        let shielded_root = warp::path!("shielded" / "root")
-            .and(warp::get())
-            .and_then(move || {
-                let server = server_shielded_root.clone();
-                async move {
-                    Ok::<_, warp::Rejection>(
-                        warp::reply::json(&server.shielded_root().await),
-                    )
-                }
-            });
+        let shielded_root =
+            warp::path!("shielded" / "root")
+                .and(warp::get())
+                .and_then(move || {
+                    let server = server_shielded_root.clone();
+                    async move {
+                        Ok::<_, warp::Rejection>(warp::reply::json(&server.shielded_root().await))
+                    }
+                });
         let server_shielded_path = self.clone();
         let shielded_path = warp::path!("shielded" / "path" / String)
             .and(warp::get())
@@ -5035,43 +5353,55 @@ impl RpcServer {
                 }
             });
         let server_shielded_stats = self.clone();
-        let shielded_stats = warp::path!("shielded" / "stats")
-            .and(warp::get())
-            .and_then(move || {
-                let server = server_shielded_stats.clone();
-                async move {
-                    Ok::<_, warp::Rejection>(
-                        warp::reply::json(&server.shielded_stats().await),
-                    )
-                }
-            });
+        let shielded_stats =
+            warp::path!("shielded" / "stats")
+                .and(warp::get())
+                .and_then(move || {
+                    let server = server_shielded_stats.clone();
+                    async move {
+                        Ok::<_, warp::Rejection>(warp::reply::json(&server.shielded_stats().await))
+                    }
+                });
         let shielded_routes = shielded_deposit
             .or(shielded_withdraw)
             .or(shielded_root)
             .or(shielded_path)
             .or(shielded_stats);
 
-
         let server_pc_deploy = self.clone();
         let pc_deploy = warp::path!("private-contracts" / "deploy")
-            .and(warp::post()).and(warp::body::json())
+            .and(warp::post())
+            .and(warp::body::json())
             .and_then(move |body: serde_json::Value| {
                 let server = server_pc_deploy.clone();
-                async move { Ok::<_, warp::Rejection>(warp::reply::json(&server.private_contract_deploy(body).await)) }
+                async move {
+                    Ok::<_, warp::Rejection>(warp::reply::json(
+                        &server.private_contract_deploy(body).await,
+                    ))
+                }
             });
         let server_pc_call = self.clone();
         let pc_call = warp::path!("private-contracts" / "call")
-            .and(warp::post()).and(warp::body::json())
+            .and(warp::post())
+            .and(warp::body::json())
             .and_then(move |body: serde_json::Value| {
                 let server = server_pc_call.clone();
-                async move { Ok::<_, warp::Rejection>(warp::reply::json(&server.private_contract_call(body).await)) }
+                async move {
+                    Ok::<_, warp::Rejection>(warp::reply::json(
+                        &server.private_contract_call(body).await,
+                    ))
+                }
             });
         let server_pc_stats = self.clone();
         let pc_stats = warp::path!("private-contracts" / "stats")
             .and(warp::get())
             .and_then(move || {
                 let server = server_pc_stats.clone();
-                async move { Ok::<_, warp::Rejection>(warp::reply::json(&server.private_contract_stats().await)) }
+                async move {
+                    Ok::<_, warp::Rejection>(warp::reply::json(
+                        &server.private_contract_stats().await,
+                    ))
+                }
             });
         let private_contract_routes = pc_deploy.or(pc_call).or(pc_stats);
 
@@ -5086,7 +5416,9 @@ impl RpcServer {
                 async move {
                     match server.zkvm.execute(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -5101,15 +5433,19 @@ impl RpcServer {
                     let _permit = match server.compute_semaphore.clone().acquire_owned().await {
                         Ok(p) => p,
                         Err(_) => {
-                            return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({
-                                "success": false,
-                                "error": "compute limiter closed"
-                            })));
+                            return Ok::<_, warp::Rejection>(warp::reply::json(
+                                &serde_json::json!({
+                                    "success": false,
+                                    "error": "compute limiter closed"
+                                }),
+                            ));
                         }
                     };
                     match server.zkvm.prove(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -5140,15 +5476,19 @@ impl RpcServer {
                     let _permit = match server.compute_semaphore.clone().acquire_owned().await {
                         Ok(p) => p,
                         Err(_) => {
-                            return Ok::<_, warp::Rejection>(warp::reply::json(&serde_json::json!({
-                                "success": false,
-                                "error": "compute limiter closed"
-                            })));
+                            return Ok::<_, warp::Rejection>(warp::reply::json(
+                                &serde_json::json!({
+                                    "success": false,
+                                    "error": "compute limiter closed"
+                                }),
+                            ));
                         }
                     };
                     match server.zkvm.compress(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -5319,7 +5659,9 @@ impl RpcServer {
                 async move {
                     match server.wasm_rpc.get_contract(contract_id).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -5332,7 +5674,9 @@ impl RpcServer {
                 async move {
                     match server.wasm_rpc.list_contracts().await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -5345,7 +5689,9 @@ impl RpcServer {
                 async move {
                     match server.wasm_rpc.get_stats().await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -5357,7 +5703,6 @@ impl RpcServer {
             .or(wasm_list)
             .or(wasm_stats);
 
-
         // ===== Oracle Routes (phase 5) =====
         let server_oracle_submit = self.clone();
         let oracle_submit = warp::path!("oracle" / "price")
@@ -5368,7 +5713,9 @@ impl RpcServer {
                 async move {
                     match server.oracle.submit_price(req).await {
                         Ok(resp) => Ok::<_, warp::Rejection>(warp::reply::json(&resp)),
-                        Err(e) => Ok(warp::reply::json(&serde_json::json!({"success": false, "error": e}))),
+                        Err(e) => Ok(warp::reply::json(
+                            &serde_json::json!({"success": false, "error": e}),
+                        )),
                     }
                 }
             });
@@ -5428,22 +5775,24 @@ impl RpcServer {
         let explorer_address = warp::path!("explorer" / "address" / String / "history")
             .and(warp::get())
             .and(warp::query::<std::collections::HashMap<String, String>>())
-            .and_then(move |addr: String, q: std::collections::HashMap<String, String>| {
-                let server = server_explorer_address.clone();
-                async move {
-                    let (status, body) = server
-                        .explorer_address_history(
-                            &addr,
-                            q.get("limit").map(|v| v.as_str()),
-                            q.get("offset").map(|v| v.as_str()),
-                        )
-                        .await;
-                    Ok::<_, warp::Rejection>(warp::reply::with_status(
-                        warp::reply::json(&body),
-                        warp::http::StatusCode::from_u16(status).unwrap(),
-                    ))
-                }
-            });
+            .and_then(
+                move |addr: String, q: std::collections::HashMap<String, String>| {
+                    let server = server_explorer_address.clone();
+                    async move {
+                        let (status, body) = server
+                            .explorer_address_history(
+                                &addr,
+                                q.get("limit").map(|v| v.as_str()),
+                                q.get("offset").map(|v| v.as_str()),
+                            )
+                            .await;
+                        Ok::<_, warp::Rejection>(warp::reply::with_status(
+                            warp::reply::json(&body),
+                            warp::http::StatusCode::from_u16(status).unwrap(),
+                        ))
+                    }
+                },
+            );
         let explorer_routes = explorer_block.or(explorer_address);
 
         // ===== Rollups Routes =====
@@ -5451,57 +5800,56 @@ impl RpcServer {
 
         // ===== GameFi Routes =====
         let gamefi_routes = crate::rpc::gamefi::gamefi_routes(self.gamefi.clone());
-        
+
         // ===== Tokenomics Supply & Unified L1 UBI Routes =====
         let supply_state = self.state.clone();
-        let supply_route = warp::path!("supply")
-            .and(warp::get())
-            .and_then(move || {
-                let state = supply_state.clone();
-                async move {
-                    let now_ts = chrono::Utc::now().timestamp();
-                    match state.supply_summary(now_ts).await {
-                        Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&val),
-                            warp::http::StatusCode::OK,
-                        )),
-                        Err(e) => Ok(warp::reply::with_status(
-                            warp::reply::json(&json!({"error": e})),
-                            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        )),
-                    }
+        let supply_route = warp::path!("supply").and(warp::get()).and_then(move || {
+            let state = supply_state.clone();
+            async move {
+                let now_ts = chrono::Utc::now().timestamp();
+                match state.supply_summary(now_ts).await {
+                    Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                        warp::reply::json(&val),
+                        warp::http::StatusCode::OK,
+                    )),
+                    Err(e) => Ok(warp::reply::with_status(
+                        warp::reply::json(&json!({"error": e})),
+                        warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    )),
                 }
-            });
+            }
+        });
 
         let circ_state = self.state.clone();
-        let circulating_supply_route = warp::path!("circulating-supply")
-            .and(warp::get())
-            .and_then(move || {
-                let state = circ_state.clone();
-                async move {
-                    let now_ts = chrono::Utc::now().timestamp();
-                    match state.supply_summary(now_ts).await {
-                        Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&json!({
-                                "decimals": val["decimals"],
-                                "max_supply": val["max_supply"],
-                                "total_supply": val["total_supply"],
-                                "total_supply_nusa": val["total_supply_nusa"],
-                                "circulating_supply": val["circulating_supply"],
-                                "circulating_supply_nusa": val["circulating_supply_nusa"],
-                                "total_burned": val["total_burned"],
-                                "dev_fund_locked": val["dev_fund_locked"],
-                                "ubi_pool_balance": val["ubi_pool_balance"],
-                            })),
-                            warp::http::StatusCode::OK,
-                        )),
-                        Err(e) => Ok(warp::reply::with_status(
-                            warp::reply::json(&json!({"error": e})),
-                            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        )),
+        let circulating_supply_route =
+            warp::path!("circulating-supply")
+                .and(warp::get())
+                .and_then(move || {
+                    let state = circ_state.clone();
+                    async move {
+                        let now_ts = chrono::Utc::now().timestamp();
+                        match state.supply_summary(now_ts).await {
+                            Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&json!({
+                                    "decimals": val["decimals"],
+                                    "max_supply": val["max_supply"],
+                                    "total_supply": val["total_supply"],
+                                    "total_supply_nusa": val["total_supply_nusa"],
+                                    "circulating_supply": val["circulating_supply"],
+                                    "circulating_supply_nusa": val["circulating_supply_nusa"],
+                                    "total_burned": val["total_burned"],
+                                    "dev_fund_locked": val["dev_fund_locked"],
+                                    "ubi_pool_balance": val["ubi_pool_balance"],
+                                })),
+                                warp::http::StatusCode::OK,
+                            )),
+                            Err(e) => Ok(warp::reply::with_status(
+                                warp::reply::json(&json!({"error": e})),
+                                warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            )),
+                        }
                     }
-                }
-            });
+                });
 
         let ubi_pool_state = self.state.clone();
         let ubi_pool_route = warp::path!("ubi" / "pool")
@@ -5550,14 +5898,20 @@ impl RpcServer {
                 let state = ubi_verify_state.clone();
                 async move {
                     let address = body.get("address").and_then(|v| v.as_str()).unwrap_or("");
-                    let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("registry");
+                    let provider = body
+                        .get("provider")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("registry");
                     let proof_id = body
                         .get("proof_id")
                         .or_else(|| body.get("human_id"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let now_ts = crate::core::module_log::deterministic_now_secs();
-                    match state.ubi_verify_identity(address, provider, proof_id, now_ts).await {
+                    match state
+                        .ubi_verify_identity(address, provider, proof_id, now_ts)
+                        .await
+                    {
                         Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
                             warp::reply::json(&val),
                             warp::http::StatusCode::OK,
@@ -5583,7 +5937,11 @@ impl RpcServer {
                         .and_then(|v| v.as_str())
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
-                        .or_else(|| signer_hdr.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+                        .or_else(|| {
+                            signer_hdr
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        })
                         .unwrap_or_default();
                     let provider = body
                         .get("provider")
@@ -5603,16 +5961,17 @@ impl RpcServer {
                                 .map(|b| u64::try_from(b.height).unwrap_or(u64::MAX))
                                 .unwrap_or(0),
                             Err(e) => {
-                                return Ok::<_, warp::Rejection>(
-                                    warp::reply::with_status(
-                                        warp::reply::json(&json!({"success": false, "error": e})),
-                                        warp::http::StatusCode::INTERNAL_SERVER_ERROR,
-                                    ),
-                                )
+                                return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                    warp::reply::json(&json!({"success": false, "error": e})),
+                                    warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                ))
                             }
                         },
                     };
-                    match state.ubi_claim(&address, provider, proof_id, now_ts, height).await {
+                    match state
+                        .ubi_claim(&address, provider, proof_id, now_ts, height)
+                        .await
+                    {
                         Ok(val) => Ok::<_, warp::Rejection>(warp::reply::with_status(
                             warp::reply::json(&val),
                             warp::http::StatusCode::OK,
@@ -5650,7 +6009,7 @@ impl RpcServer {
             .or(gamefi_routes)
             .or(oracle_routes)
             .or(explorer_routes);
-        
+
         // Phase 2 RPC hardening:
         // - Bind 127.0.0.1 by default (env RPC_BIND to widen, RPC_PORT).
         // - If RPC_API_KEY is set, every POST needs header x-api-key.
@@ -5667,7 +6026,10 @@ impl RpcServer {
                     match &api_key {
                         Some(expected)
                             if method == warp::http::Method::POST
-                                && !key.as_deref().map(|k| ct_eq(k, expected.as_str())).unwrap_or(false) =>
+                                && !key
+                                    .as_deref()
+                                    .map(|k| ct_eq(k, expected.as_str()))
+                                    .unwrap_or(false) =>
                         {
                             Err(warp::reject::custom(Unauthorized))
                         }
@@ -5689,7 +6051,9 @@ impl RpcServer {
             .recover(|rej: warp::Rejection| async move {
                 if rej.find::<Unauthorized>().is_some() {
                     Ok::<_, warp::Rejection>(warp::reply::with_status(
-                        warp::reply::json(&json!({"error": "unauthorized: missing or wrong x-api-key"})),
+                        warp::reply::json(
+                            &json!({"error": "unauthorized: missing or wrong x-api-key"}),
+                        ),
                         warp::http::StatusCode::UNAUTHORIZED,
                     ))
                 } else if rej.find::<warp::reject::PayloadTooLarge>().is_some() {
@@ -5709,7 +6073,10 @@ impl RpcServer {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(8545);
-        println!("📡 RPC bind: {}:{} (RPC_BIND/RPC_PORT to override)", bind_ip, bind_port);
+        println!(
+            "📡 RPC bind: {}:{} (RPC_BIND/RPC_PORT to override)",
+            bind_ip, bind_port
+        );
         if self.api_key.is_some() {
             println!("🔐 RPC_API_KEY set: POST requests require x-api-key header");
         } else {
@@ -5735,16 +6102,13 @@ impl RpcServer {
         // of queueing events. `/events/poll` stays as fallback.
         let (ws_tip_tx, ws_tip_rx) =
             tokio::sync::watch::channel(None::<crate::rpc::websocket::TipEvent>);
-        let (ws_shutdown_tx, ws_shutdown_rx) =
-            tokio::sync::watch::channel(false);
-        let ws_limiter = crate::rpc::websocket::WsConnectionLimiter::new(
-            resolve_capped_usize_env(
-                std::env::var("RPC_WS_MAX_CONNECTIONS").ok().as_deref(),
-                crate::rpc::websocket::DEFAULT_MAX_WS_CONNECTIONS,
-                1,
-                1_024,
-            ),
-        );
+        let (ws_shutdown_tx, ws_shutdown_rx) = tokio::sync::watch::channel(false);
+        let ws_limiter = crate::rpc::websocket::WsConnectionLimiter::new(resolve_capped_usize_env(
+            std::env::var("RPC_WS_MAX_CONNECTIONS").ok().as_deref(),
+            crate::rpc::websocket::DEFAULT_MAX_WS_CONNECTIONS,
+            1,
+            1_024,
+        ));
         {
             let watcher_state = self.state.clone();
             let mut watcher_shutdown = ws_shutdown_rx.clone();
@@ -6166,7 +6530,11 @@ impl RpcServer {
                             }).await;
                             match res {
                                 Ok(mut resp) => {
-                                    attach_cors_headers(&mut resp, req_origin.as_deref(), &cors_origins);
+                                    attach_cors_headers(
+                                        &mut resp,
+                                        req_origin.as_deref(),
+                                        &cors_origins,
+                                    );
                                     Ok(resp)
                                 }
                                 Err(e) => match e {},
@@ -6234,12 +6602,16 @@ impl RpcServer {
                     .to_string(),
             ));
         }
-        let _permit = self.proof_semaphore.clone().try_acquire_owned().map_err(|_| {
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                "too many concurrent proof requests; retry shortly".to_string(),
-            )
-        })?;
+        let _permit = self
+            .proof_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many concurrent proof requests; retry shortly".to_string(),
+                )
+            })?;
         // Batch 41: absent tip = 409 (nothing committed
         // yet), corrupt tip row = 500 — different operator
         // responses, no longer folded together.
@@ -6296,7 +6668,10 @@ impl RpcServer {
         let root = committed.clone();
         let (value, proof) = found.ok_or((
             StatusCode::NOT_FOUND,
-            format!("key not present in committed state at height {}", tip.height),
+            format!(
+                "key not present in committed state at height {}",
+                tip.height
+            ),
         ))?;
         if value.len() > MAX_VALUE_BYTES {
             return Err((
@@ -6458,7 +6833,6 @@ fn cors_preflight_response(
         })
 }
 
-
 /// Batch 29: legacy local-only contract routes
 /// (`/v1/wasm/deploy|execute`, `/v1/contract/deploy|call`)
 /// mutate node-local state that is NOT replicated and NOT in
@@ -6475,10 +6849,11 @@ pub(crate) fn local_contract_routes_allowed(value: Option<&str>) -> bool {
     matches!(value, Some("1") | Some("true") | Some("TRUE") | Some("yes"))
 }
 
-fn local_contract_route_gate(
-) -> Option<warp::reply::WithStatus<warp::reply::Json>> {
+fn local_contract_route_gate() -> Option<warp::reply::WithStatus<warp::reply::Json>> {
     if local_contract_routes_allowed(
-        std::env::var("NUSA_ALLOW_LOCAL_CONTRACT_ROUTES").ok().as_deref(),
+        std::env::var("NUSA_ALLOW_LOCAL_CONTRACT_ROUTES")
+            .ok()
+            .as_deref(),
     ) {
         return None;
     }
@@ -6513,8 +6888,7 @@ pub(crate) fn resolve_deploy_payer(
             }
             None => {
                 return Err(
-                    "deployer named but no verified signer: deploy fee payer must sign"
-                        .to_string(),
+                    "deployer named but no verified signer: deploy fee payer must sign".to_string(),
                 );
             }
         }
@@ -6602,7 +6976,10 @@ where
             if len > max_body_bytes_cap(max_bytes) {
                 return Err((
                     413,
-                    format!("payload too large: {} bytes exceeds limit {}", len, max_bytes),
+                    format!(
+                        "payload too large: {} bytes exceeds limit {}",
+                        len, max_bytes
+                    ),
                 ));
             }
         }
@@ -6632,7 +7009,7 @@ fn max_body_bytes_cap(max_bytes: usize) -> usize {
 async fn handle_get_root() -> Result<impl warp::Reply, warp::Rejection> {
     Ok(warp::reply::json(&serde_json::json!({
         "jsonrpc": "2.0",
-        "result": "Zarax JSON-RPC Server",
+        "result": "ZaraX JSON-RPC Server",
         "version": "1.0.0"
     })))
 }
@@ -6659,8 +7036,7 @@ fn default_pq_scheme() -> String {
 /// `crate::rpc::websocket`); this long-poll remains the
 /// fallback when the upgrade is unavailable or rejected.
 pub const MAX_EVENT_POLL_WAITERS: usize = 64;
-static EVENT_POLL_WAITERS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static EVENT_POLL_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct EventPollGuard;
 impl EventPollGuard {
@@ -6749,16 +7125,12 @@ async fn handle_ws_upgrade(
         return json_err(403, "origin not allowed for websocket");
     }
     let Some(ws_guard) = limiter.try_acquire() else {
-        return json_err(
-            503,
-            "too many websocket sessions; retry with /events/poll",
-        );
+        return json_err(503, "too many websocket sessions; retry with /events/poll");
     };
     let Ok(conn_permit) = conn_semaphore.clone().try_acquire_owned() else {
         return json_err(503, "too many connections; retry shortly");
     };
-    let since = ws::query_param(&query, "since")
-        .and_then(|v| v.trim().parse::<u128>().ok());
+    let since = ws::query_param(&query, "since").and_then(|v| v.trim().parse::<u128>().ok());
     let upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         let _ws_guard = ws_guard;
@@ -6766,14 +7138,9 @@ async fn handle_ws_upgrade(
         match tokio::time::timeout(std::time::Duration::from_secs(10), upgrade).await {
             Ok(Ok(upgraded)) => {
                 let io = hyper_util::rt::TokioIo::new(upgraded);
-                let end = ws::run_ws_session(
-                    io,
-                    tip_rx,
-                    shutdown_rx,
-                    ws::WsConfig::default(),
-                    since,
-                )
-                .await;
+                let end =
+                    ws::run_ws_session(io, tip_rx, shutdown_rx, ws::WsConfig::default(), since)
+                        .await;
                 if end != ws::WsSessionEnd::ClientClose {
                     eprintln!("🔌 /events/ws session ended: {:?}", end);
                 }
@@ -6856,10 +7223,9 @@ fn api_key_authorized(expected: Option<&str>, provided: Option<&str>) -> bool {
 fn require_api_key(
     api_key: Option<String>,
 ) -> impl Filter<Extract = (bool,), Error = warp::Rejection> + Clone {
-    warp::header::optional::<String>("x-api-key")
-        .map(move |provided: Option<String>| {
-            api_key_authorized(api_key.as_deref(), provided.as_deref())
-        })
+    warp::header::optional::<String>("x-api-key").map(move |provided: Option<String>| {
+        api_key_authorized(api_key.as_deref(), provided.as_deref())
+    })
 }
 
 /// 401 reply for endpoints gated by [`require_api_key`].
@@ -6921,23 +7287,16 @@ mod phase6_shielded_tests {
             "auth_pubkey": hex::encode(privacy::auth_pubkey(secret, denomination)),
         });
         // Deposit: debit from -> escrow, leaf appended.
-        let resp = server
-            .shielded_deposit(deposit_body.clone())
-            .await;
+        let resp = server.shielded_deposit(deposit_body.clone()).await;
         assert_eq!(resp["success"], true, "{:?}", resp);
         assert_eq!(resp["leaf_index"], 0);
-        assert_eq!(
-            state.get_balance(from).await,
-            Some(denomination)
-        );
+        assert_eq!(state.get_balance(from).await, Some(denomination));
         assert_eq!(
             state.get_balance(SHIELDED_ESCROW_ACCOUNT).await,
             Some(denomination)
         );
         // Duplicate commitment: rejected and refunded (no strand).
-        let resp = server
-            .shielded_deposit(deposit_body.clone())
-            .await;
+        let resp = server.shielded_deposit(deposit_body.clone()).await;
         assert_eq!(resp["success"], false, "{:?}", resp);
         assert_eq!(state.get_balance(from).await, Some(denomination));
         assert_eq!(
@@ -6955,12 +7314,7 @@ mod phase6_shielded_tests {
         let (status, _) = server.shielded_path("5").await;
         assert_eq!(status, 404);
         // Withdraw with a locally-proven proof to a fresh recipient.
-        let merkle_path = server
-            .shielded
-            .lock()
-            .await
-            .merkle_path(0)
-            .unwrap();
+        let merkle_path = server.shielded.lock().await.merkle_path(0).unwrap();
         let proof =
             privacy::prove_withdraw(secret, &merkle_path, "nusa1recipient", denomination).unwrap();
         let resp = server
@@ -6994,7 +7348,10 @@ mod phase6_shielded_tests {
             .await;
         assert_eq!(resp["success"], false, "{:?}", resp);
         server.persist_module_states_inner().await.unwrap();
-        let snap = crate::core::module_rows::load_module_snapshot(&state, "shielded").await.unwrap().unwrap();
+        let snap = crate::core::module_rows::load_module_snapshot(&state, "shielded")
+            .await
+            .unwrap()
+            .unwrap();
         let mut restored = ShieldedPool::new(1);
         restored.restore(snap).unwrap();
         assert_eq!(restored.leaf_count(), 1);
@@ -7027,38 +7384,134 @@ mod wave1_p0_regression_tests {
     #[tokio::test]
     async fn c4_1_persist_and_compute_isolation() {
         // Read-only GETs, 404/401, JSON-RPC, and non-internal compute paths must NEVER persist.
-        assert!(!should_persist_module_states("GET", "/health", false, false, 200));
-        assert!(!should_persist_module_states("GET", "/module/state-hash", false, false, 200));
-        assert!(!should_persist_module_states("POST", "/", false, false, 200));
-        assert!(!should_persist_module_states("POST", "/zkvm/prove", false, false, 200));
-        assert!(!should_persist_module_states("POST", "/v1/wasm/execute", false, false, 200));
-        assert!(!should_persist_module_states("POST", "/token/create", false, false, 401));
-        assert!(!should_persist_module_states("POST", "/token/create", true, false, 500));
+        assert!(!should_persist_module_states(
+            "GET", "/health", false, false, 200
+        ));
+        assert!(!should_persist_module_states(
+            "GET",
+            "/module/state-hash",
+            false,
+            false,
+            200
+        ));
+        assert!(!should_persist_module_states(
+            "POST", "/", false, false, 200
+        ));
+        assert!(!should_persist_module_states(
+            "POST",
+            "/zkvm/prove",
+            false,
+            false,
+            200
+        ));
+        assert!(!should_persist_module_states(
+            "POST",
+            "/v1/wasm/execute",
+            false,
+            false,
+            200
+        ));
+        assert!(!should_persist_module_states(
+            "POST",
+            "/token/create",
+            false,
+            false,
+            401
+        ));
+        assert!(!should_persist_module_states(
+            "POST",
+            "/token/create",
+            true,
+            false,
+            500
+        ));
 
         // Successful internal dispatch or mining-mode replicated op DOES persist.
-        assert!(should_persist_module_states("POST", "/token/create", true, false, 200));
-        assert!(should_persist_module_states("POST", "/token/create", false, true, 200));
+        assert!(should_persist_module_states(
+            "POST",
+            "/token/create",
+            true,
+            false,
+            200
+        ));
+        assert!(should_persist_module_states(
+            "POST",
+            "/token/create",
+            false,
+            true,
+            200
+        ));
 
         // Compute endpoints must NOT take EXECUTION_LOCK.
-        assert!(!needs_local_mutation_guard("POST", "/zkvm/prove", false, false));
-        assert!(!needs_local_mutation_guard("POST", "/zkvm/execute", false, false));
+        assert!(!needs_local_mutation_guard(
+            "POST",
+            "/zkvm/prove",
+            false,
+            false
+        ));
+        assert!(!needs_local_mutation_guard(
+            "POST",
+            "/zkvm/execute",
+            false,
+            false
+        ));
         // Batch 16: wasm executes persist host storage, so they
         // take the guard; the read-only call does not.
-        assert!(needs_local_mutation_guard("POST", "/v1/wasm/execute", false, false));
+        assert!(needs_local_mutation_guard(
+            "POST",
+            "/v1/wasm/execute",
+            false,
+            false
+        ));
         // Batch 19: replicated wasm ops must not hold the
         // execution lock during consensus admission; mining
         // (single-node) mode still guards them.
-        assert!(!needs_local_mutation_guard("POST", "/wasm/execute", false, false));
-        assert!(!needs_local_mutation_guard("POST", "/wasm/deploy", false, false));
-        assert!(needs_local_mutation_guard("POST", "/wasm/execute", false, true));
-        assert!(needs_local_mutation_guard("POST", "/wasm/deploy", false, true));
-        assert!(!needs_local_mutation_guard("POST", "/wasm/call", false, false));
-        assert!(needs_local_mutation_guard("POST", "/v1/wasm/deploy", false, false));
+        assert!(!needs_local_mutation_guard(
+            "POST",
+            "/wasm/execute",
+            false,
+            false
+        ));
+        assert!(!needs_local_mutation_guard(
+            "POST",
+            "/wasm/deploy",
+            false,
+            false
+        ));
+        assert!(needs_local_mutation_guard(
+            "POST",
+            "/wasm/execute",
+            false,
+            true
+        ));
+        assert!(needs_local_mutation_guard(
+            "POST",
+            "/wasm/deploy",
+            false,
+            true
+        ));
+        assert!(!needs_local_mutation_guard(
+            "POST",
+            "/wasm/call",
+            false,
+            false
+        ));
+        assert!(needs_local_mutation_guard(
+            "POST",
+            "/v1/wasm/deploy",
+            false,
+            false
+        ));
 
         // Prove compute_semaphore + spawn_blocking can execute while execution_guard is held.
         let (_state, server) = test_server();
         let _exec_guard = crate::core::module_log::execution_guard().await;
-        let _permit = server.compute_semaphore.clone().acquire_owned().await.unwrap();
+        let _permit = server
+            .compute_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
         let err = tokio::task::spawn_blocking(move || {
             WasmVM::execute_code(&wasmtime::Engine::default(), "missing", b"", "run", vec![])
         })
@@ -7072,7 +7525,7 @@ mod wave1_p0_regression_tests {
     /// verified signer — naming a victim as `deployer` (the old
     /// /v1/wasm/deploy drain) is rejected, as is a fee with no
     /// signer at all.
-        #[test]
+    #[test]
     fn local_contract_routes_fail_closed_by_default() {
         // Batch 29: only explicit opt-in values enable the
         // legacy local-only mutating routes.
@@ -7103,7 +7556,10 @@ mod wave1_p0_regression_tests {
             Some("nusa1alice".to_string())
         );
         // No fee: no payer, but a mismatched deployer still fails.
-        assert_eq!(resolve_deploy_payer(Some("nusa1alice"), None, 0).unwrap(), None);
+        assert_eq!(
+            resolve_deploy_payer(Some("nusa1alice"), None, 0).unwrap(),
+            None
+        );
         assert!(resolve_deploy_payer(Some("nusa1alice"), Some("nusa1victim"), 0).is_err());
     }
 
@@ -7137,8 +7593,14 @@ mod wave1_p0_regression_tests {
         let (state, server) = test_server();
         // Clean baseline persisted at boot.
         server.init_module_states_at_boot().await.unwrap();
-        let baseline_token = crate::core::module_rows::load_module_snapshot(&state, "token").await.unwrap().unwrap();
-        let baseline_lending = crate::core::module_rows::load_module_snapshot(&state, "lending").await.unwrap().unwrap();
+        let baseline_token = crate::core::module_rows::load_module_snapshot(&state, "token")
+            .await
+            .unwrap()
+            .unwrap();
+        let baseline_lending = crate::core::module_rows::load_module_snapshot(&state, "lending")
+            .await
+            .unwrap()
+            .unwrap();
 
         // Simulate dirty speculative in-memory mutations.
         server
@@ -7181,20 +7643,23 @@ mod wave1_p0_regression_tests {
         assert_eq!(server.token_registry.snapshot().await, baseline_token);
         assert_eq!(server.lending.snapshot().await, baseline_lending);
         assert_eq!(
-            crate::core::module_rows::load_module_snapshot(&state, "token").await.unwrap().unwrap(),
+            crate::core::module_rows::load_module_snapshot(&state, "token")
+                .await
+                .unwrap()
+                .unwrap(),
             baseline_token
         );
         assert_eq!(
-            crate::core::module_rows::load_module_snapshot(&state, "lending").await.unwrap().unwrap(),
+            crate::core::module_rows::load_module_snapshot(&state, "lending")
+                .await
+                .unwrap()
+                .unwrap(),
             baseline_lending
         );
 
         // Corrupt snapshot must propagate Err (never silently swallowed).
         assert!(server
-            .restore_module_states_from_snapshots(vec![(
-                "token".to_string(),
-                json!({"v": 999}),
-            )])
+            .restore_module_states_from_snapshots(vec![("token".to_string(), json!({"v": 999}),)])
             .await
             .is_err());
     }
@@ -7202,7 +7667,10 @@ mod wave1_p0_regression_tests {
     #[tokio::test]
     async fn dirty_module_tracking_persists_only_mutated_modules() {
         let (state, server) = test_server();
-        assert_eq!(server.dirty_modules_snapshot().len(), ALL_PERSISTED_MODULES.len());
+        assert_eq!(
+            server.dirty_modules_snapshot().len(),
+            ALL_PERSISTED_MODULES.len()
+        );
 
         // Clear dirty flags and verify persist writes nothing.
         server.clear_dirty_modules();
@@ -7210,7 +7678,10 @@ mod wave1_p0_regression_tests {
         server.persist_module_states_inner().await.unwrap();
         for m in ALL_PERSISTED_MODULES {
             assert!(
-                crate::core::module_rows::load_module_snapshot(&state, m).await.unwrap().is_none(),
+                crate::core::module_rows::load_module_snapshot(&state, m)
+                    .await
+                    .unwrap()
+                    .is_none(),
                 "clean module {} must not be persisted",
                 m
             );
@@ -7220,10 +7691,18 @@ mod wave1_p0_regression_tests {
         server.mark_path_dirty("/oracle/price");
         assert_eq!(server.dirty_modules_snapshot(), vec!["oracle".to_string()]);
         server.persist_module_states_inner().await.unwrap();
-        assert!(crate::core::module_rows::load_module_snapshot(&state, "oracle").await.unwrap().is_some());
+        assert!(
+            crate::core::module_rows::load_module_snapshot(&state, "oracle")
+                .await
+                .unwrap()
+                .is_some()
+        );
         for m in ALL_PERSISTED_MODULES.iter().filter(|&&m| m != "oracle") {
             assert!(
-                crate::core::module_rows::load_module_snapshot(&state, m).await.unwrap().is_none(),
+                crate::core::module_rows::load_module_snapshot(&state, m)
+                    .await
+                    .unwrap()
+                    .is_none(),
                 "unmutated module {} must not be persisted",
                 m
             );
@@ -7237,9 +7716,24 @@ mod wave1_p0_regression_tests {
             vec!["dex".to_string(), "token".to_string()]
         );
         server.persist_module_states_inner().await.unwrap();
-        assert!(crate::core::module_rows::load_module_snapshot(&state, "dex").await.unwrap().is_some());
-        assert!(crate::core::module_rows::load_module_snapshot(&state, "token").await.unwrap().is_some());
-        assert!(crate::core::module_rows::load_module_snapshot(&state, "lending").await.unwrap().is_none());
+        assert!(
+            crate::core::module_rows::load_module_snapshot(&state, "dex")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            crate::core::module_rows::load_module_snapshot(&state, "token")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            crate::core::module_rows::load_module_snapshot(&state, "lending")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(server.dirty_modules_snapshot().is_empty());
     }
 
@@ -7259,7 +7753,9 @@ mod wave1_p0_regression_tests {
         ));
 
         let (src_state, src_server) = test_server();
-        src_state.create_account("0xSnapUser".to_string(), 77_000).await;
+        src_state
+            .create_account("0xSnapUser".to_string(), 77_000)
+            .await;
         src_server
             .token_registry
             .create_token(crate::rpc::token::CreateTokenRequest {
@@ -7298,7 +7794,10 @@ mod wave1_p0_regression_tests {
         // Tampered snapshot fails with BAD_REQUEST without mutating state.
         let mut tampered = snap.clone();
         tampered.module_state_hash_post = "0xbad".to_string();
-        let err = dst_server.import_state_snapshot_reply(&tampered).await.unwrap_err();
+        let err = dst_server
+            .import_state_snapshot_reply(&tampered)
+            .await
+            .unwrap_err();
         assert_eq!(err.0, warp::http::StatusCode::BAD_REQUEST);
     }
 }
@@ -7306,9 +7805,7 @@ mod wave1_p0_regression_tests {
 #[cfg(test)]
 mod eth_wallet_tests {
     use super::*;
-    use crate::core::nusa_tx::{
-        WALLET_FIXED_FEE_NATIVE, WALLET_GAS_PRICE_WEI, VERSION_SECP256K1,
-    };
+    use crate::core::nusa_tx::{VERSION_SECP256K1, WALLET_FIXED_FEE_NATIVE, WALLET_GAS_PRICE_WEI};
     use crate::core::TransactionExecutor;
 
     fn signed_raw(tx_type: u8, sequence: u64, amount_native: u128) -> (NusaTxV1, String) {
@@ -7318,10 +7815,8 @@ mod eth_wallet_tests {
         let mut tx = NusaTxV1 {
             version: VERSION_SECP256K1,
             from: String::new(),
-            to: NusaTxV1::eth_address_to_bech32(
-                "0x3535353535353535353535353535353535353535",
-            )
-            .unwrap(),
+            to: NusaTxV1::eth_address_to_bech32("0x3535353535353535353535353535353535353535")
+                .unwrap(),
             amount: amount_native,
             fee: WALLET_FIXED_FEE_NATIVE,
             sequence,
@@ -7333,7 +7828,11 @@ mod eth_wallet_tests {
             pq_signature: None,
             eth_tx_type: Some(tx_type),
             eth_gas_limit: Some(21_000),
-            eth_gas_price: if tx_type == 0 { Some(WALLET_GAS_PRICE_WEI) } else { None },
+            eth_gas_price: if tx_type == 0 {
+                Some(WALLET_GAS_PRICE_WEI)
+            } else {
+                None
+            },
             eth_max_priority_fee_per_gas: if tx_type == 2 {
                 Some(WALLET_GAS_PRICE_WEI)
             } else {
@@ -7351,9 +7850,7 @@ mod eth_wallet_tests {
             hash: String::new(),
         };
         let signing_hash = tx.eth_signing_hash().unwrap();
-        let (sig, recovery_id) = signing_key
-            .sign_prehash_recoverable(&signing_hash)
-            .unwrap();
+        let (sig, recovery_id) = signing_key.sign_prehash_recoverable(&signing_hash).unwrap();
         let mut signature = [0u8; 65];
         signature[..64].copy_from_slice(&sig.to_bytes());
         signature[64] = recovery_id.to_byte();
@@ -7364,7 +7861,12 @@ mod eth_wallet_tests {
         (tx, raw)
     }
 
-    async fn rpc(server: &RpcServer, state: &Arc<WorldState>, method: &str, params: serde_json::Value) -> JsonRpcResponse {
+    async fn rpc(
+        server: &RpcServer,
+        state: &Arc<WorldState>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> JsonRpcResponse {
         server
             .handle_request(
                 JsonRpcRequest {
@@ -7398,14 +7900,14 @@ mod eth_wallet_tests {
         let server = RpcServer::new_with_state(state.clone(), mempool.clone(), producer);
         let sender_eth = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
         let sender = NusaTxV1::eth_address_to_bech32(sender_eth).unwrap();
-        state.create_account(sender.clone(), 5_000_000_000_000).await;
+        state
+            .create_account(sender.clone(), 5_000_000_000_000)
+            .await;
 
         // Runtime: store calldata at slot 0, LOG1, return it.
         let runtime = [
-            0x60, 0, 0x35, 0x60, 0, 0x55,
-            0x60, 0, 0x54, 0x60, 0, 0x52,
-            0x60, 0xaa, 0x60, 32, 0x60, 0, 0xa1,
-            0x60, 32, 0x60, 0, 0xf3,
+            0x60, 0, 0x35, 0x60, 0, 0x55, 0x60, 0, 0x54, 0x60, 0, 0x52, 0x60, 0xaa, 0x60, 32, 0x60,
+            0, 0xa1, 0x60, 32, 0x60, 0, 0xf3,
         ];
         let initcode = deploy_initcode(&runtime);
         // Estimate deployment gas first (no `to`).
@@ -7434,7 +7936,10 @@ mod eth_wallet_tests {
             .insert_block(1, "0xblock1", &genesis.hash, 1_700_000_000, 1)
             .await
             .unwrap();
-        state.insert_transactions(1, &pending, &[receipt]).await.unwrap();
+        state
+            .insert_transactions(1, &pending, &[receipt])
+            .await
+            .unwrap();
 
         let resp = rpc(
             &server,
@@ -7464,13 +7969,18 @@ mod eth_wallet_tests {
         let resp = rpc(&server, &state, "eth_sendRawTransaction", json!([raw])).await;
         assert!(resp.error.is_none(), "{:?}", resp.error);
         let pending = mempool.get_transactions(10).await;
-        let receipt = executor.execute_at_timestamp(&pending[0], 2, 1_700_000_012).await;
+        let receipt = executor
+            .execute_at_timestamp(&pending[0], 2, 1_700_000_012)
+            .await;
         assert!(receipt.status, "{:?}", receipt.error);
         state
             .insert_block(2, "0xblock2", "0xblock1", 1_700_000_012, 1)
             .await
             .unwrap();
-        state.insert_transactions(2, &pending, &[receipt]).await.unwrap();
+        state
+            .insert_transactions(2, &pending, &[receipt])
+            .await
+            .unwrap();
 
         let resp = rpc(
             &server,
@@ -7492,7 +8002,10 @@ mod eth_wallet_tests {
         .await;
         assert_eq!(
             resp.result,
-            json!(format!("0x{}", hex::encode(U256::from_u64(42).to_be_bytes())))
+            json!(format!(
+                "0x{}",
+                hex::encode(U256::from_u64(42).to_be_bytes())
+            ))
         );
 
         let resp = rpc(
@@ -7504,7 +8017,10 @@ mod eth_wallet_tests {
         .await;
         assert_eq!(
             resp.result,
-            json!(format!("0x{}", hex::encode(U256::from_u64(7).to_be_bytes())))
+            json!(format!(
+                "0x{}",
+                hex::encode(U256::from_u64(7).to_be_bytes())
+            ))
         );
 
         // Batch 77: eth_createAccessList traces the same call.
@@ -7551,40 +8067,93 @@ mod eth_wallet_tests {
         let sender_eth = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
         let sender = NusaTxV1::eth_address_to_bech32(sender_eth).unwrap();
         // 2 ZRAX in native base units.
-        state.create_account(sender.clone(), 2_000_000_000_000).await;
+        state
+            .create_account(sender.clone(), 2_000_000_000_000)
+            .await;
 
         let resp = rpc(&server, &state, "eth_chainId", json!([])).await;
         assert_eq!(resp.result, json!("0x4e488a84"));
         let resp = rpc(&server, &state, "net_version", json!([])).await;
         assert_eq!(resp.result, json!("1313376900"));
         // Balance displays as 2 * 10^18 wei.
-        let resp = rpc(&server, &state, "eth_getBalance", json!([sender_eth, "latest"])).await;
-        assert_eq!(resp.result, json!(format!("0x{:x}", 2_000_000_000_000_000_000u128)));
-        let resp = rpc(&server, &state, "eth_getTransactionCount", json!([sender_eth, "latest"])).await;
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getBalance",
+            json!([sender_eth, "latest"]),
+        )
+        .await;
+        assert_eq!(
+            resp.result,
+            json!(format!("0x{:x}", 2_000_000_000_000_000_000u128))
+        );
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getTransactionCount",
+            json!([sender_eth, "latest"]),
+        )
+        .await;
         assert_eq!(resp.result, json!("0x0"));
         let resp = rpc(&server, &state, "eth_gasPrice", json!([])).await;
         assert_eq!(resp.result, json!(format!("0x{:x}", WALLET_GAS_PRICE_WEI)));
-        let resp = rpc(&server, &state, "eth_estimateGas", json!([{"to": sender_eth, "value": "0x0"}])).await;
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_estimateGas",
+            json!([{"to": sender_eth, "value": "0x0"}]),
+        )
+        .await;
         assert_eq!(resp.result, json!("0x5208"));
         // eth_call to an EOA succeeds with empty returndata.
-        let resp = rpc(&server, &state, "eth_call", json!([{"to": sender_eth, "data": "0x1234"}, "latest"])).await;
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_call",
+            json!([{"to": sender_eth, "data": "0x1234"}, "latest"]),
+        )
+        .await;
         assert_eq!(resp.result, json!("0x"));
 
         // Send 0.5 ZRAX via EIP-1559 raw tx.
         let (tx, raw) = signed_raw(2, 0, 500_000_000_000);
-        let resp = rpc(&server, &state, "eth_sendRawTransaction", json!([raw.clone()])).await;
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_sendRawTransaction",
+            json!([raw.clone()]),
+        )
+        .await;
         assert!(resp.error.is_none(), "{:?}", resp.error);
         assert_eq!(resp.result, json!(tx.hash));
         // Replay of the same raw tx is rejected (mempool dedupe).
         let resp = rpc(&server, &state, "eth_sendRawTransaction", json!([raw])).await;
         assert!(resp.error.is_some());
         // Pending nonce and pending tx lookup.
-        let resp = rpc(&server, &state, "eth_getTransactionCount", json!([sender_eth, "pending"])).await;
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getTransactionCount",
+            json!([sender_eth, "pending"]),
+        )
+        .await;
         assert_eq!(resp.result, json!("0x1"));
-        let resp = rpc(&server, &state, "eth_getTransactionByHash", json!([tx.hash.clone()])).await;
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getTransactionByHash",
+            json!([tx.hash.clone()]),
+        )
+        .await;
         assert_eq!(resp.result["from"], json!(sender_eth));
         assert_eq!(resp.result["blockNumber"], serde_json::Value::Null);
-        let resp = rpc(&server, &state, "eth_getTransactionReceipt", json!([tx.hash.clone()])).await;
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getTransactionReceipt",
+            json!([tx.hash.clone()]),
+        )
+        .await;
         assert_eq!(resp.result, serde_json::Value::Null);
 
         // Execute through the existing executor and record the block.
@@ -7612,23 +8181,42 @@ mod eth_wallet_tests {
         assert_eq!(state.get_sequence(&sender).await, Some(1));
 
         // Receipt and block lookups now resolve.
-        let resp = rpc(&server, &state, "eth_getTransactionReceipt", json!([tx.hash.clone()])).await;
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getTransactionReceipt",
+            json!([tx.hash.clone()]),
+        )
+        .await;
         assert_eq!(resp.result["status"], json!("0x1"));
         assert_eq!(resp.result["blockNumber"], json!("0x1"));
         assert_eq!(resp.result["blockHash"], json!("0xblock1"));
-        let resp = rpc(&server, &state, "eth_getBlockByNumber", json!(["0x1", false])).await;
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getBlockByNumber",
+            json!(["0x1", false]),
+        )
+        .await;
         assert_eq!(resp.result["transactions"], json!([tx.hash.clone()]));
-        let resp = rpc(&server, &state, "eth_getBlockByHash", json!(["0xblock1", true])).await;
-        assert_eq!(resp.result["transactions"][0]["hash"], json!(tx.hash.clone()));
+        let resp = rpc(
+            &server,
+            &state,
+            "eth_getBlockByHash",
+            json!(["0xblock1", true]),
+        )
+        .await;
+        assert_eq!(
+            resp.result["transactions"][0]["hash"],
+            json!(tx.hash.clone())
+        );
         let resp = rpc(&server, &state, "eth_blockNumber", json!([])).await;
         assert_eq!(resp.result, json!("0x1"));
 
         // Sequence replay after execution is rejected.
         let (_tx2, raw2) = signed_raw(0, 0, 1_000_000);
         let resp = rpc(&server, &state, "eth_sendRawTransaction", json!([raw2])).await;
-        assert!(resp
-            .error
-            .unwrap()["message"]
+        assert!(resp.error.unwrap()["message"]
             .as_str()
             .unwrap()
             .contains("Invalid sequence"));
@@ -7658,7 +8246,9 @@ mod wave1_surface_tests {
     /// unauthenticated -> 401, authenticated -> handler runs.
     #[tokio::test]
     async fn api_key_filter_rejects_unauthenticated_accepts_authenticated() {
-        fn gated(api_key: Option<String>) -> impl Filter<Extract = impl Reply, Error = warp::Rejection> + Clone {
+        fn gated(
+            api_key: Option<String>,
+        ) -> impl Filter<Extract = impl Reply, Error = warp::Rejection> + Clone {
             warp::path!("v1" / "control" / "produce_block")
                 .and(warp::post())
                 .and(require_api_key(api_key.clone()))
@@ -7694,7 +8284,11 @@ mod wave1_surface_tests {
             ("POST", "/v1/control/produce_block"),
             ("GET", "/state/snapshot/export"),
         ] {
-            let resp = warp::test::request().method(method).path(path).reply(&routes).await;
+            let resp = warp::test::request()
+                .method(method)
+                .path(path)
+                .reply(&routes)
+                .await;
             assert_eq!(resp.status(), 401, "{method} {path} without key");
             let resp = warp::test::request()
                 .method(method)
@@ -7809,13 +8403,8 @@ mod batch36_proof_tests {
         // Light-client check: value + proof verify against root.
         let proof: crate::core::merkle::InclusionProof =
             serde_json::from_value(body["proof"].clone()).unwrap();
-        let value = hex::decode(
-            body["value_hex"]
-                .as_str()
-                .unwrap()
-                .trim_start_matches("0x"),
-        )
-        .unwrap();
+        let value =
+            hex::decode(body["value_hex"].as_str().unwrap().trim_start_matches("0x")).unwrap();
         let root_bytes: [u8; 32] = hex::decode(root.trim_start_matches("0x"))
             .unwrap()
             .try_into()
@@ -7897,10 +8486,7 @@ mod batch36_proof_tests {
             .unwrap_err();
         assert_eq!(status, warp::http::StatusCode::TOO_MANY_REQUESTS);
         drop(held);
-        assert!(server
-            .state_proof_reply("account/nusa1alice")
-            .await
-            .is_ok());
+        assert!(server.state_proof_reply("account/nusa1alice").await.is_ok());
     }
 
     /// Batch 41: absent-vs-corrupt migration must preserve
@@ -7950,7 +8536,12 @@ mod batch36_proof_tests {
         assert_eq!(body["history"][0]["height"], json!(1500));
         assert_eq!(body["truncated"], json!(false));
         // Invalid pagination is 400, never silently clamped.
-        for (l, o) in [(Some("0"), None), (Some("201"), None), (Some("x"), None), (None, Some("-1"))] {
+        for (l, o) in [
+            (Some("0"), None),
+            (Some("201"), None),
+            (Some("x"), None),
+            (None, Some("-1")),
+        ] {
             let (status, _) = server.explorer_address_history("nusa1alice", l, o).await;
             assert_eq!(status, 400, "limit={l:?} offset={o:?}");
         }
@@ -8065,7 +8656,10 @@ mod batch36_proof_tests {
         // Batch 47 RPC env caps.
         assert_eq!(resolve_capped_u64(Some("999999"), 20, 1, 120), 120);
         assert_eq!(resolve_capped_u64(Some("0"), 20, 1, 120), 20);
-        assert_eq!(resolve_capped_usize_env(Some("999999999"), 256, 1, 4_096), 4_096);
+        assert_eq!(
+            resolve_capped_usize_env(Some("999999999"), 256, 1, 4_096),
+            4_096
+        );
         assert_eq!(resolve_capped_usize_env(None, 256, 1, 4_096), 256);
     }
 }
@@ -8083,9 +8677,7 @@ mod batch61_ws_http_tests {
         api_key: Option<String>,
         tip: Option<ws::TipEvent>,
     ) -> std::net::SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tip_tx, tip_rx) = tokio::sync::watch::channel(tip);
         let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
@@ -8144,10 +8736,7 @@ mod batch61_ws_http_tests {
         addr
     }
 
-    async fn raw_request(
-        addr: std::net::SocketAddr,
-        request: &str,
-    ) -> tokio::net::TcpStream {
+    async fn raw_request(addr: std::net::SocketAddr, request: &str) -> tokio::net::TcpStream {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream.write_all(request.as_bytes()).await.unwrap();
         stream
@@ -8155,9 +8744,7 @@ mod batch61_ws_http_tests {
 
     /// Read until the HTTP header block ends; returns
     /// (headers, leftover bytes already read past them).
-    async fn read_http_headers(
-        stream: &mut tokio::net::TcpStream,
-    ) -> (String, Vec<u8>) {
+    async fn read_http_headers(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 1024];
         loop {
@@ -8165,13 +8752,11 @@ mod batch61_ws_http_tests {
                 let headers = String::from_utf8_lossy(&buf[..pos]).into_owned();
                 return (headers, buf[pos + 4..].to_vec());
             }
-            let n = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                stream.read(&mut chunk),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert!(n > 0, "connection closed before headers: {:?}", buf);
             buf.extend_from_slice(&chunk[..n]);
         }
@@ -8181,12 +8766,7 @@ mod batch61_ws_http_tests {
         let mask = [1u8, 2, 3, 4];
         let mut out = vec![0x80 | opcode, 0x80 | payload.len() as u8];
         out.extend_from_slice(&mask);
-        out.extend(
-            payload
-                .iter()
-                .enumerate()
-                .map(|(i, b)| b ^ mask[i % 4]),
-        );
+        out.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
         out
     }
 
@@ -8199,13 +8779,11 @@ mod batch61_ws_http_tests {
     ) {
         while leftover.len() < need {
             let mut chunk = [0u8; 1024];
-            let n = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                stream.read(&mut chunk),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert!(n > 0, "connection closed mid-frame");
             leftover.extend_from_slice(&chunk[..n]);
         }
@@ -8259,8 +8837,7 @@ mod batch61_ws_http_tests {
 
         // Real upgrade -> 101 + RFC 6455 accept value, then the
         // initial tip frame, ping->pong, clean close echo.
-        let mut s =
-            raw_request(addr, &format!("{UPGRADE_REQ}\r\n")).await;
+        let mut s = raw_request(addr, &format!("{UPGRADE_REQ}\r\n")).await;
         let (headers, mut leftover) = read_http_headers(&mut s).await;
         assert!(headers.contains("101"), "headers: {headers}");
         assert!(
@@ -8302,26 +8879,17 @@ mod batch61_ws_http_tests {
         let addr = spawn_ws_server(Some("s3cret".to_string()), None).await;
 
         // No key -> 401, no upgrade.
-        let mut s =
-            raw_request(addr, &format!("{UPGRADE_REQ}\r\n")).await;
+        let mut s = raw_request(addr, &format!("{UPGRADE_REQ}\r\n")).await;
         let (headers, _) = read_http_headers(&mut s).await;
         assert!(headers.contains("401"), "headers: {headers}");
 
         // Wrong key -> 401.
-        let mut s = raw_request(
-            addr,
-            &format!("{UPGRADE_REQ}x-api-key: wrong\r\n\r\n"),
-        )
-        .await;
+        let mut s = raw_request(addr, &format!("{UPGRADE_REQ}x-api-key: wrong\r\n\r\n")).await;
         let (headers, _) = read_http_headers(&mut s).await;
         assert!(headers.contains("401"), "headers: {headers}");
 
         // Correct header key -> 101.
-        let mut s = raw_request(
-            addr,
-            &format!("{UPGRADE_REQ}x-api-key: s3cret\r\n\r\n"),
-        )
-        .await;
+        let mut s = raw_request(addr, &format!("{UPGRADE_REQ}x-api-key: s3cret\r\n\r\n")).await;
         let (headers, _) = read_http_headers(&mut s).await;
         assert!(headers.contains("101"), "headers: {headers}");
     }

@@ -23,7 +23,10 @@ pub struct MegaExecutor {
 
 impl MegaExecutor {
     pub fn new(state: Arc<WorldState>) -> Self {
-        Self { state, cache: Arc::new(UltraCache::new()) }
+        Self {
+            state,
+            cache: Arc::new(UltraCache::new()),
+        }
     }
 
     pub fn cache(&self) -> &Arc<UltraCache> {
@@ -109,12 +112,15 @@ impl MegaExecutor {
         // Refresh cache from committed state so it never serves stale
         // balances after this block.
         for addr in &addrs {
-            if let Some((Some(balance), sequence)) =
-                self.state.get_balance_and_sequence(addr).await
+            if let Some((Some(balance), sequence)) = self.state.get_balance_and_sequence(addr).await
             {
                 self.cache.insert(
                     addr.clone(),
-                    CachedAccount { balance, sequence, last_access: block_ts as u64 },
+                    CachedAccount {
+                        balance,
+                        sequence,
+                        last_access: block_ts as u64,
+                    },
                 );
             }
         }
@@ -139,7 +145,10 @@ mod tests {
         let mega = MegaExecutor::new(Arc::clone(&mega_state));
         let receipts = mega.execute_mega(f.txs.clone(), 1).await;
         assert_eq!(statuses(&receipts), statuses(&seq));
-        assert_eq!(snapshot(&mega_state, &f).await, snapshot(&seq_state, &f).await);
+        assert_eq!(
+            snapshot(&mega_state, &f).await,
+            snapshot(&seq_state, &f).await
+        );
         // Cache reflects committed balances, not pre-block ones.
         let alice_balance = mega_state.get_balance(&f.alice).await.unwrap();
         assert_eq!(mega.cache().get(&f.alice).unwrap().balance, alice_balance);

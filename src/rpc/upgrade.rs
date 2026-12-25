@@ -154,7 +154,10 @@ impl UpgradeService {
                 binary_version,
                 binary_schema_version,
                 ..
-            } => (200, enabled_status_json(manager, *binary_version, *binary_schema_version)),
+            } => (
+                200,
+                enabled_status_json(manager, *binary_version, *binary_schema_version),
+            ),
         }
     }
 
@@ -193,15 +196,18 @@ impl UpgradeService {
             Ok(s) => s,
             Err(msg) => return error_reply(400, &msg),
         };
-        let current_state = match parse_state_hex(req.current_state_hex.as_deref(), "current_state_hex") {
-            Ok(bytes) => bytes,
-            Err(msg) => return error_reply(400, &msg),
-        };
-        let migrated_state = match req.migrated_state_hex.as_deref() {
-            Some(_) => match parse_state_hex(req.migrated_state_hex.as_deref(), "migrated_state_hex") {
+        let current_state =
+            match parse_state_hex(req.current_state_hex.as_deref(), "current_state_hex") {
                 Ok(bytes) => bytes,
                 Err(msg) => return error_reply(400, &msg),
-            },
+            };
+        let migrated_state = match req.migrated_state_hex.as_deref() {
+            Some(_) => {
+                match parse_state_hex(req.migrated_state_hex.as_deref(), "migrated_state_hex") {
+                    Ok(bytes) => bytes,
+                    Err(msg) => return error_reply(400, &msg),
+                }
+            }
             // Identity migration: state bytes unchanged.
             None => current_state.clone(),
         };
@@ -270,9 +276,7 @@ impl UpgradeService {
 
     /// Warp routes for the three endpoints, grouped like the other
     /// module route groups in `rpc::server`.
-    pub fn routes(
-        &self,
-    ) -> impl Filter<Extract = (impl Reply,), Error = warp::Rejection> + Clone {
+    pub fn routes(&self) -> impl Filter<Extract = (impl Reply,), Error = warp::Rejection> + Clone {
         let status_service = self.clone();
         let status = warp::path!("upgrade" / "status")
             .and(warp::get())
@@ -381,9 +385,12 @@ fn upgrade_error_reply(err: &UpgradeError) -> (u16, Value) {
 
 fn parse_signature(raw: &str) -> Result<[u8; 64], String> {
     let bytes = parse_hex(raw, "signature")?;
-    bytes
-        .try_into()
-        .map_err(|b: Vec<u8>| format!("signature must be 64 bytes (128 hex chars), got {} bytes", b.len()))
+    bytes.try_into().map_err(|b: Vec<u8>| {
+        format!(
+            "signature must be 64 bytes (128 hex chars), got {} bytes",
+            b.len()
+        )
+    })
 }
 
 fn parse_state_hex(raw: Option<&str>, field: &str) -> Result<Vec<u8>, String> {
@@ -486,7 +493,13 @@ mod tests {
         assert_eq!(body["schema_version"], 3);
         assert_eq!(body["pending"], Value::Null);
 
-        let sig = propose_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 3, 0), 4, checksum);
+        let sig = propose_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            checksum,
+        );
         let (code, body) = svc.propose(propose_req(sig));
         assert_eq!(code, 200, "{body}");
         assert_eq!(body["status"]["pending"]["new_version"], "1.3.0");
@@ -541,12 +554,25 @@ mod tests {
         let migrated = b"schema4-state".to_vec();
         let post = state_checksum(&migrated);
 
-        let sig = propose_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 3, 0), 4, pre);
+        let sig = propose_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            pre,
+        );
         assert_eq!(svc.propose(propose_req(sig)).0, 200);
 
         // Wrong presented state (signed correctly for the intended
         // migration): checksum guard refuses, proposal kept.
-        let sig = execute_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 3, 0), 4, pre, post);
+        let sig = execute_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            pre,
+            post,
+        );
         let (code, body) = svc.execute(ExecuteRequest {
             signature: sig.clone(),
             current_state_hex: Some(hex::encode(b"moved-state")),
@@ -580,13 +606,25 @@ mod tests {
         let attacker = SigningKey::from_bytes(&[7u8; 32]);
 
         // Wrong key propose.
-        let sig = propose_sig(&attacker, Version::new(1, 2, 0), Version::new(1, 3, 0), 4, checksum);
+        let sig = propose_sig(
+            &attacker,
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            checksum,
+        );
         let (code, _) = svc.propose(propose_req(sig));
         assert_eq!(code, 403);
         assert_eq!(svc.status().1["pending"], Value::Null);
 
         // Admin signature, tampered target version.
-        let sig = propose_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 3, 0), 4, checksum);
+        let sig = propose_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            checksum,
+        );
         let (code, _) = svc.propose(ProposeRequest {
             new_version: "9.9.9".to_string(),
             ..propose_req(sig)
@@ -597,7 +635,13 @@ mod tests {
         // Malformed signature / version are 400, not 403/500.
         assert_eq!(svc.propose(propose_req("zz".to_string())).0, 400);
         assert_eq!(svc.propose(propose_req(hex::encode([0u8; 10]))).0, 400);
-        let sig = propose_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 3, 0), 4, checksum);
+        let sig = propose_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            checksum,
+        );
         assert_eq!(
             svc.propose(ProposeRequest {
                 new_version: "1.3".to_string(),
@@ -609,7 +653,14 @@ mod tests {
 
         // Valid propose, then wrong-key and tampered-migration execute.
         assert_eq!(svc.propose(propose_req(sig)).0, 200);
-        let sig = execute_sig(&attacker, Version::new(1, 2, 0), Version::new(1, 3, 0), 4, checksum, checksum);
+        let sig = execute_sig(
+            &attacker,
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            checksum,
+            checksum,
+        );
         let (code, _) = svc.execute(ExecuteRequest {
             signature: sig,
             current_state_hex: None,
@@ -619,7 +670,14 @@ mod tests {
 
         // Admin signed identity migration; swapping in other migrated
         // bytes invalidates the signature.
-        let sig = execute_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 3, 0), 4, checksum, checksum);
+        let sig = execute_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            checksum,
+            checksum,
+        );
         let (code, _) = svc.execute(ExecuteRequest {
             signature: sig,
             current_state_hex: None,
@@ -640,7 +698,14 @@ mod tests {
         let checksum = state_checksum(b"");
 
         // Execute with nothing pending.
-        let sig = execute_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 3, 0), 4, checksum, checksum);
+        let sig = execute_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            checksum,
+            checksum,
+        );
         assert_eq!(
             svc.execute(ExecuteRequest {
                 signature: sig,
@@ -652,7 +717,13 @@ mod tests {
         );
 
         // Non-monotonic even when admin-signed.
-        let sig = propose_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 2, 0), 4, checksum);
+        let sig = propose_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 2, 0),
+            4,
+            checksum,
+        );
         assert_eq!(
             svc.propose(ProposeRequest {
                 new_version: "1.2.0".to_string(),
@@ -663,9 +734,21 @@ mod tests {
         );
 
         // Second proposal while one is pending.
-        let sig = propose_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 3, 0), 4, checksum);
+        let sig = propose_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            checksum,
+        );
         assert_eq!(svc.propose(propose_req(sig)).0, 200);
-        let sig = propose_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 4, 0), 5, checksum);
+        let sig = propose_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 4, 0),
+            5,
+            checksum,
+        );
         assert_eq!(
             svc.propose(ProposeRequest {
                 new_version: "1.4.0".to_string(),
@@ -723,7 +806,13 @@ mod tests {
         let body: Value = serde_json::from_slice(resp.body()).unwrap();
         assert_eq!(body["current_version"], "1.2.0");
 
-        let sig = propose_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 3, 0), 4, checksum);
+        let sig = propose_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            checksum,
+        );
         let resp = warp::test::request()
             .method("POST")
             .path("/upgrade/propose")
@@ -734,11 +823,23 @@ mod tests {
             }))
             .reply(&routes)
             .await;
-        assert_eq!(resp.status(), 200, "{}", String::from_utf8_lossy(resp.body()));
+        assert_eq!(
+            resp.status(),
+            200,
+            "{}",
+            String::from_utf8_lossy(resp.body())
+        );
 
         // Unsigned/wrong-key execute over HTTP is 403.
         let attacker = SigningKey::from_bytes(&[7u8; 32]);
-        let sig = execute_sig(&attacker, Version::new(1, 2, 0), Version::new(1, 3, 0), 4, checksum, checksum);
+        let sig = execute_sig(
+            &attacker,
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            checksum,
+            checksum,
+        );
         let resp = warp::test::request()
             .method("POST")
             .path("/upgrade/execute")
@@ -747,14 +848,26 @@ mod tests {
             .await;
         assert_eq!(resp.status(), 403);
 
-        let sig = execute_sig(&admin(), Version::new(1, 2, 0), Version::new(1, 3, 0), 4, checksum, checksum);
+        let sig = execute_sig(
+            &admin(),
+            Version::new(1, 2, 0),
+            Version::new(1, 3, 0),
+            4,
+            checksum,
+            checksum,
+        );
         let resp = warp::test::request()
             .method("POST")
             .path("/upgrade/execute")
             .json(&json!({ "signature": sig }))
             .reply(&routes)
             .await;
-        assert_eq!(resp.status(), 200, "{}", String::from_utf8_lossy(resp.body()));
+        assert_eq!(
+            resp.status(),
+            200,
+            "{}",
+            String::from_utf8_lossy(resp.body())
+        );
         let body: Value = serde_json::from_slice(resp.body()).unwrap();
         assert_eq!(body["to_version"], "1.3.0");
         assert_eq!(body["persisted"], true);

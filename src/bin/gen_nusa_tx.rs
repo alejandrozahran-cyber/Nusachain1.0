@@ -1,10 +1,10 @@
-use rand_core::OsRng;
 use ed25519_dalek::SigningKey;
-use nusa_chain::core::{NusaTxV1, sign_nusa_tx};
 use nusa_chain::core::nusa_tx::sign_nusa_tx_pq;
 use nusa_chain::core::nusa_tx::NUSA_CHAIN_ID;
+use nusa_chain::core::{sign_nusa_tx, NusaTxV1};
 use pqcrypto_dilithium::dilithium2;
 use pqcrypto_traits::sign::{PublicKey as PqPublicKey, SecretKey as PqSecretKey};
+use rand_core::OsRng;
 
 fn parse_env_u128(key: &str, default: u128) -> u128 {
     std::env::var(key)
@@ -21,9 +21,9 @@ fn parse_env_u64(key: &str, default: u64) -> u64 {
 }
 
 fn parse_hex_env(key: &str) -> Option<Vec<u8>> {
-    std::env::var(key).ok().map(|v| {
-        hex::decode(v.trim_start_matches("0x")).expect("invalid hex")
-    })
+    std::env::var(key)
+        .ok()
+        .map(|v| hex::decode(v.trim_start_matches("0x")).expect("invalid hex"))
 }
 
 /// Private keys are never printed by default (audit v2, batch 5).
@@ -43,7 +43,10 @@ fn emit_private_keys(pairs: &[(&str, String)]) {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                 .expect("chmod 0600 NUSA_KEY_OUT");
         }
-        println!("Private key(s) written to {} (mode 0600), not printed.", path);
+        println!(
+            "Private key(s) written to {} (mode 0600), not printed.",
+            path
+        );
     } else if std::env::var("NUSA_PRINT_PRIVATE_KEY").as_deref() == Ok("true") {
         eprintln!("WARNING: printing private key(s) because NUSA_PRINT_PRIVATE_KEY=true. Anyone with this output controls the funds.");
         for (label, value) in pairs {
@@ -91,8 +94,10 @@ fn main() {
             let pq_privkey_env = parse_hex_env("NUSA_PQ_PRIVKEY");
             let (pq_pubkey, pq_secret) = match (pq_pubkey_env, pq_privkey_env) {
                 (Some(pk), Some(sk)) => {
-                    let pubkey = dilithium2::PublicKey::from_bytes(&pk).expect("invalid PQ public key");
-                    let privkey = dilithium2::SecretKey::from_bytes(&sk).expect("invalid PQ private key");
+                    let pubkey =
+                        dilithium2::PublicKey::from_bytes(&pk).expect("invalid PQ public key");
+                    let privkey =
+                        dilithium2::SecretKey::from_bytes(&sk).expect("invalid PQ private key");
                     (pubkey, privkey)
                 }
                 (None, None) => dilithium2::keypair(),

@@ -1,4 +1,4 @@
-name: Zarax CI
+name: ZaraX CI
 
 # Batch 26 hardening: least-privilege token for every job (CI only
 # reads the repo; nothing here pushes, releases, or comments).
@@ -188,17 +188,14 @@ jobs:
         run: python3 scripts/boot_test_postgres.py --pg-integration-tests
 
   lint-vuln-nonblocking:
-    # Batch 26: fmt/clippy/vuln visibility WITHOUT gating merges
-    # yet. continue-on-error is deliberate and honest: the tree is
-    # not fmt/clippy-clean today and cargo-audit findings have not
-    # been triaged, so a blocking job would be permanently red
-    # and ignored. Each step is individually non-blocking so one
-    # failure never hides the others. Promote to blocking only
-    # after a cleanup/triage batch makes it green.
-    name: Lint & vuln scan (non-blocking, batch 26)
+    # Batch 83: the tree is cargo-fmt clean, so fmt gates merges.
+    # Clippy (401 warnings at batch 83, mostly dead-code/style in
+    # gated/experimental modules) and cargo/pip audit findings are
+    # not triaged yet, so those steps stay individually
+    # non-blocking until a cleanup/triage batch makes them green.
+    name: Lint & vuln scan (fmt blocking, batch 83)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -210,8 +207,7 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: cargo fmt --check (non-blocking)
-        continue-on-error: true
+      - name: cargo fmt --check (blocking, batch 83)
         run: cargo fmt --all -- --check
       - name: cargo clippy workspace (non-blocking)
         continue-on-error: true

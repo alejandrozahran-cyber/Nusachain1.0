@@ -127,6 +127,14 @@ export function appendActivity(list, entry, max = ACTIVITY_MAX_ENTRIES) {
 }
 
 /** Parse an eth_chainId result (hex quantity, decimal string, or number). */
+/** Batch 83: pagination window over an already-fetched history list. */
+export function historyPage(items, shown, pageSize = 30) {
+  const list = Array.isArray(items) ? items : [];
+  const size = Math.max(1, Number(pageSize) || 30);
+  const count = Math.min(list.length, Math.max(size, Number(shown) || size));
+  return { visible: list.slice(0, count), shown: count, total: list.length, hasMore: count < list.length };
+}
+
 export function parseNodeChainId(result) {
   if (typeof result === "number" && Number.isSafeInteger(result) && result > 0) return result;
   if (typeof result === "string") {
@@ -889,6 +897,19 @@ function recordActivity(entry) {
   renderLocalActivity();
 }
 
+function copyHashButton(hash) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn-ghost-sm";
+  btn.textContent = "Copy hash";
+  btn.addEventListener("click", async () => {
+    await navigator.clipboard?.writeText(hash).catch(() => {});
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = "Copy hash"; }, 1500);
+  });
+  return btn;
+}
+
 function activityRow(item) {
   const li = document.createElement("li");
   li.className = "activity-item";
@@ -901,6 +922,7 @@ function activityRow(item) {
   meta.textContent = item.hash ? `${when} · ${shortAddr(item.hash)}` : when;
   main.append(label, meta);
   li.appendChild(main);
+  if (item.hash) li.appendChild(copyHashButton(item.hash));
   return li;
 }
 
@@ -949,7 +971,11 @@ async function refreshOnchainHistory() {
       return;
     }
     status.textContent = `${history.length} aktivitas tercatat di indexer${data.indexed_tip_height !== undefined ? ` (tip terindeks #${data.indexed_tip_height})` : ""}.`;
-    for (const item of history.slice(0, 30)) {
+    let shown = 30;
+    const renderRows = () => {
+      list.replaceChildren();
+      const page = historyPage(history, shown, 30);
+      for (const item of page.visible) {
       const li = document.createElement("li");
       li.className = "activity-item";
       const label = document.createElement("div");
@@ -961,10 +987,23 @@ async function refreshOnchainHistory() {
       label.textContent = `#${item.height ?? "—"} · ${kind}${amount}`;
       const meta = document.createElement("div");
       meta.className = "muted mono activity-meta";
-      meta.textContent = item.hash ? shortAddr(item.hash) : "";
-      li.append(label, meta);
-      list.appendChild(li);
-    }
+        meta.textContent = item.hash ? shortAddr(item.hash) : "";
+        li.append(label, meta);
+        if (item.hash) li.appendChild(copyHashButton(item.hash));
+        list.appendChild(li);
+      }
+      if (page.hasMore) {
+        const li = document.createElement("li");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-ghost-sm";
+        btn.textContent = `Tampilkan lebih banyak (${page.shown} dari ${page.total})`;
+        btn.addEventListener("click", () => { shown += 30; renderRows(); });
+        li.appendChild(btn);
+        list.appendChild(li);
+      }
+    };
+    renderRows();
   } catch (err) {
     status.textContent = `Riwayat on-chain gagal dimuat (${err.message}). Ini bukan berarti tidak ada transaksi — periksa URL API explorer di pengaturan.`;
   }

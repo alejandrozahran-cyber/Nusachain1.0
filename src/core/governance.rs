@@ -17,9 +17,15 @@
 pub enum TallyOutcome {
     Passed,
     /// Total cast weight below quorum.
-    QuorumNotMet { total: i64, required: i64 },
+    QuorumNotMet {
+        total: i64,
+        required: i64,
+    },
     /// Quorum met but no strict majority for.
-    MajorityNotMet { votes_for: i64, votes_against: i64 },
+    MajorityNotMet {
+        votes_for: i64,
+        votes_against: i64,
+    },
 }
 
 impl TallyOutcome {
@@ -35,7 +41,10 @@ impl TallyOutcome {
             TallyOutcome::QuorumNotMet { total, required } => {
                 Some(format!("quorum not met ({total} votes, need {required})"))
             }
-            TallyOutcome::MajorityNotMet { votes_for, votes_against } => Some(format!(
+            TallyOutcome::MajorityNotMet {
+                votes_for,
+                votes_against,
+            } => Some(format!(
                 "votes_for ({votes_for}) <= votes_against ({votes_against})"
             )),
         }
@@ -46,12 +55,18 @@ impl TallyOutcome {
 pub fn tally(votes_for: i64, votes_against: i64, quorum: i64) -> TallyOutcome {
     let total = votes_for + votes_against;
     if total < quorum {
-        return TallyOutcome::QuorumNotMet { total, required: quorum };
+        return TallyOutcome::QuorumNotMet {
+            total,
+            required: quorum,
+        };
     }
     if votes_for > votes_against {
         TallyOutcome::Passed
     } else {
-        TallyOutcome::MajorityNotMet { votes_for, votes_against }
+        TallyOutcome::MajorityNotMet {
+            votes_for,
+            votes_against,
+        }
     }
 }
 
@@ -65,19 +80,31 @@ mod tests {
         assert_eq!(tally(1, 0, 1), TallyOutcome::Passed);
         assert_eq!(
             tally(1, 1, 1),
-            TallyOutcome::MajorityNotMet { votes_for: 1, votes_against: 1 }
+            TallyOutcome::MajorityNotMet {
+                votes_for: 1,
+                votes_against: 1
+            }
         );
         assert_eq!(
             tally(0, 1, 1),
-            TallyOutcome::MajorityNotMet { votes_for: 0, votes_against: 1 }
+            TallyOutcome::MajorityNotMet {
+                votes_for: 0,
+                votes_against: 1
+            }
         );
         assert_eq!(
             tally(2, 0, 5),
-            TallyOutcome::QuorumNotMet { total: 2, required: 5 }
+            TallyOutcome::QuorumNotMet {
+                total: 2,
+                required: 5
+            }
         );
         assert_eq!(
             tally(0, 0, 1),
-            TallyOutcome::QuorumNotMet { total: 0, required: 1 }
+            TallyOutcome::QuorumNotMet {
+                total: 0,
+                required: 1
+            }
         );
         // Weighted votes use the same rule.
         assert_eq!(tally(1_000, 999, 100), TallyOutcome::Passed);

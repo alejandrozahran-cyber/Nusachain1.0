@@ -53,15 +53,28 @@ pub async fn run_in_memory_benchmark(tx_count: usize) -> Vec<BenchmarkResult> {
     const SENDERS: usize = 50;
     let per_sender = (tx_count / SENDERS).max(1);
     let total = per_sender * SENDERS;
-    let recipient =
-        NusaTxV1::address_from_pubkey(&SigningKey::from_bytes(&[32u8; 32]).verifying_key().to_bytes());
+    let recipient = NusaTxV1::address_from_pubkey(
+        &SigningKey::from_bytes(&[32u8; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
     let mut senders = Vec::new();
     let mut txs = Vec::with_capacity(total);
     for i in 0..SENDERS {
         let key = SigningKey::from_bytes(&[(i as u8).wrapping_add(1); 32]);
-        senders.push(NusaTxV1::address_from_pubkey(&key.verifying_key().to_bytes()));
+        senders.push(NusaTxV1::address_from_pubkey(
+            &key.verifying_key().to_bytes(),
+        ));
         for seq in 0..per_sender as u64 {
-            txs.push(sign_nusa_tx(&key, recipient.clone(), 1, 1, seq, vec![], 1_313_376_900));
+            txs.push(sign_nusa_tx(
+                &key,
+                recipient.clone(),
+                1,
+                1,
+                seq,
+                vec![],
+                1_313_376_900,
+            ));
         }
     }
 

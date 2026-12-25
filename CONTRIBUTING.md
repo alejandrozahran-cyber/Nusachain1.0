@@ -1,4 +1,4 @@
-# Contributing to Zarax
+# Contributing to ZaraX
 
 Thank you for contributing!  🎉
 
@@ -11,7 +11,7 @@ Thank you for contributing!  🎉
 
 ## Development Setup
 
-See [README.md](README. md#-quick-start) for setup instructions.
+See [README.md](README.md#quick-start-docker-compose) for setup instructions.
 
 ## Code Style
 

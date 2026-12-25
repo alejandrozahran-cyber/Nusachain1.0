@@ -35,10 +35,10 @@
 
 #[path = ".."]
 pub mod rpc {
-    #[path = "rpc/zkvm_real.rs"]
-    pub mod zkvm_real;
     #[path = "rpc/privacy.rs"]
     pub mod privacy;
+    #[path = "rpc/zkvm_real.rs"]
+    pub mod zkvm_real;
 }
 
 use rpc::privacy;
@@ -118,18 +118,25 @@ fn load_program(args: &Args) -> (Vec<Instruction>, u8) {
             .and_then(|v| v.as_array())
             .unwrap_or_else(|| fail("program file must be an array or {\"program\":[...]}".into()))
             .clone();
-        let version = value.get("version").and_then(|v| v.as_u64()).map(|v| v as u8);
+        let version = value
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u8);
         (arr, version)
     };
     let spec: Vec<InstructionJson> = serde_json::from_value(serde_json::Value::Array(program_json))
         .unwrap_or_else(|e| fail(format!("invalid program instructions: {}", e)));
-    let program = zkvm_real::parse_program(&spec)
-        .unwrap_or_else(|e| fail(format!("invalid program: {}", e)));
+    let program =
+        zkvm_real::parse_program(&spec).unwrap_or_else(|e| fail(format!("invalid program: {}", e)));
     let version = args
         .get("version")
         .map(|v| parse_u64(v, "version") as u8)
         .or(file_version)
-        .unwrap_or(if zkvm_real::uses_v2_opcodes(&program) { 2 } else { 1 });
+        .unwrap_or(if zkvm_real::uses_v2_opcodes(&program) {
+            2
+        } else {
+            1
+        });
     if version != 1 && version != 2 {
         fail(format!("version must be 1 or 2, got {}", version));
     }
@@ -245,8 +252,8 @@ fn cmd_prove(args: &Args, prove: bool) {
                 .unwrap()
             );
         } else {
-            let output = zkvm_real::execute(&program, initial_acc, inputs)
-                .unwrap_or_else(|e| fail(e));
+            let output =
+                zkvm_real::execute(&program, initial_acc, inputs).unwrap_or_else(|e| fail(e));
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -335,14 +342,16 @@ fn cmd_demo_fib(args: &Args) {
     ];
     let program: Vec<Instruction> = spec
         .iter()
-        .map(|(opcode, operand)| Instruction { opcode: *opcode, operand: *operand })
+        .map(|(opcode, operand)| Instruction {
+            opcode: *opcode,
+            operand: *operand,
+        })
         .collect();
     let mut mem = [0u64; MEM_CELLS];
     mem[1] = 1;
     mem[2] = iterations;
     let mask = [true; MEM_CELLS];
-    let outcome = prove_v2(&program, private, false, [0; 4], mem, mask)
-        .unwrap_or_else(|e| fail(e));
+    let outcome = prove_v2(&program, private, false, [0; 4], mem, mask).unwrap_or_else(|e| fail(e));
     eprintln!(
         "fib iterations={} output={} proof={}B prove={}ms",
         iterations,
@@ -375,10 +384,7 @@ fn cmd_shielded_deposit(args: &Args) {
             privacy::secret_from_hex(hex_str).unwrap_or_else(|e| fail(e)),
             false,
         ),
-        None => (
-            privacy::generate_secret().unwrap_or_else(|e| fail(e)),
-            true,
-        ),
+        None => (privacy::generate_secret().unwrap_or_else(|e| fail(e)), true),
     };
     if generated {
         eprintln!(
@@ -400,8 +406,7 @@ fn cmd_shielded_deposit(args: &Args) {
 }
 
 fn cmd_shielded_withdraw(args: &Args) {
-    let secret = privacy::secret_from_hex(args.require("secret-hex"))
-        .unwrap_or_else(|e| fail(e));
+    let secret = privacy::secret_from_hex(args.require("secret-hex")).unwrap_or_else(|e| fail(e));
     let recipient = args.require("recipient").to_string();
     let path_file = args.require("path");
     let text = std::fs::read_to_string(path_file)
@@ -441,9 +446,15 @@ fn cmd_shielded_withdraw(args: &Args) {
         .get("leaf_index")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
-    let path = privacy::MerklePath { leaf_index, siblings, dirs, root };
-    let proof = privacy::prove_withdraw(secret, &path, &recipient, privacy::denomination_from_env())
-        .unwrap_or_else(|e| fail(e));
+    let path = privacy::MerklePath {
+        leaf_index,
+        siblings,
+        dirs,
+        root,
+    };
+    let proof =
+        privacy::prove_withdraw(secret, &path, &recipient, privacy::denomination_from_env())
+            .unwrap_or_else(|e| fail(e));
     eprintln!(
         "shielded withdraw proof={}B prove={}ms (secret stayed local)",
         proof.proof_bytes.len(),

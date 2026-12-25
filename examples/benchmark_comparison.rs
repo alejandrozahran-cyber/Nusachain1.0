@@ -19,7 +19,10 @@ async fn main() {
     for r in run_in_memory_benchmark(count).await {
         println!(
             "{:<22} {:>6} ok / {} failed  {:>9.2} ms  {:>12.0} tx/s",
-            r.name, r.successful_transactions, r.failed_transactions, r.elapsed_ms,
+            r.name,
+            r.successful_transactions,
+            r.failed_transactions,
+            r.elapsed_ms,
             r.transactions_per_second
         );
     }

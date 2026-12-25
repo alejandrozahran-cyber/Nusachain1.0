@@ -82,8 +82,7 @@ impl MerkleTree {
             }
         });
         let keys: Vec<String> = sorted.iter().map(|(k, _)| k.clone()).collect();
-        let leaves: Vec<MerkleHash> =
-            sorted.iter().map(|(k, v)| leaf_hash(k, v)).collect();
+        let leaves: Vec<MerkleHash> = sorted.iter().map(|(k, v)| leaf_hash(k, v)).collect();
         let mut levels = vec![leaves];
         while levels.last().map(|l| l.len()).unwrap_or(0) > 1 {
             let prev = levels.last().unwrap();
@@ -228,7 +227,12 @@ impl IncrementalTree {
             }
             levels.push(next);
         }
-        Self { keys, values, value_bytes, levels }
+        Self {
+            keys,
+            values,
+            value_bytes,
+            levels,
+        }
     }
 
     pub fn root(&self) -> MerkleHash {
@@ -344,8 +348,7 @@ impl IncrementalTree {
         // duplicate run is the winner, as in `build`.
         let mut sorted: Vec<&(String, Vec<u8>)> = entries.iter().collect();
         sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let mut deduped: Vec<&(String, Vec<u8>)> =
-            Vec::with_capacity(sorted.len());
+        let mut deduped: Vec<&(String, Vec<u8>)> = Vec::with_capacity(sorted.len());
         for e in sorted {
             match deduped.last_mut() {
                 Some(last) if last.0 == e.0 => *last = e,
@@ -364,18 +367,12 @@ impl IncrementalTree {
                     i += 1;
                 }
                 std::cmp::Ordering::Greater => {
-                    updates.push((
-                        entry_key.clone(),
-                        Some(entry_value.clone()),
-                    ));
+                    updates.push((entry_key.clone(), Some(entry_value.clone())));
                     j += 1;
                 }
                 std::cmp::Ordering::Equal => {
                     if &*values[i] != entry_value.as_slice() {
-                        updates.push((
-                            entry_key.clone(),
-                            Some(entry_value.clone()),
-                        ));
+                        updates.push((entry_key.clone(), Some(entry_value.clone())));
                     }
                     i += 1;
                     j += 1;
@@ -387,19 +384,13 @@ impl IncrementalTree {
             i += 1;
         }
         while j < deduped.len() {
-            updates.push((
-                deduped[j].0.clone(),
-                Some(deduped[j].1.clone()),
-            ));
+            updates.push((deduped[j].0.clone(), Some(deduped[j].1.clone())));
             j += 1;
         }
         Some(updates)
     }
 
-    pub fn apply_updates(
-        &mut self,
-        updates: Vec<(String, Option<Vec<u8>>)>,
-    ) -> IncrementalStats {
+    pub fn apply_updates(&mut self, updates: Vec<(String, Option<Vec<u8>>)>) -> IncrementalStats {
         let mut stats = IncrementalStats::default();
         if updates.is_empty() {
             return stats;
@@ -407,8 +398,7 @@ impl IncrementalTree {
         // Sort by key bytes, last duplicate wins.
         let mut updates = updates;
         updates.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let mut deduped: Vec<(String, Option<Vec<u8>>)> =
-            Vec::with_capacity(updates.len());
+        let mut deduped: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(updates.len());
         for u in updates {
             match deduped.last_mut() {
                 Some(last) if last.0 == u.0 => *last = u,
@@ -479,8 +469,7 @@ impl IncrementalTree {
             dirty.sort_unstable();
             dirty.dedup();
             for level in 1..self.levels.len() {
-                let mut parents: Vec<usize> =
-                    dirty.iter().map(|i| i / 2).collect();
+                let mut parents: Vec<usize> = dirty.iter().map(|i| i / 2).collect();
                 parents.sort_unstable();
                 parents.dedup();
                 // Split borrow: read level-1, write level.
@@ -509,8 +498,7 @@ impl IncrementalTree {
         // of that index cover only unchanged leaves at the
         // same positions and stay valid.
         let mut first_affected = usize::MAX;
-        let mut deleted: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
+        let mut deleted: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut updated: std::collections::HashMap<usize, (MerkleHash, Option<Vec<u8>>)> =
             std::collections::HashMap::new();
         let mut inserts: Vec<(String, MerkleHash, Option<Vec<u8>>)> = Vec::new();
@@ -539,12 +527,11 @@ impl IncrementalTree {
         let old_keys = std::mem::take(&mut self.keys);
         let old_values = self.values.take();
         let old_leaves = std::mem::take(&mut self.levels[0]);
-        let mut keys: Vec<std::sync::Arc<str>> =
-            Vec::with_capacity(old_keys.len() + inserts.len());
-        let mut values: Option<Vec<std::sync::Arc<[u8]>>> =
-            old_values.as_ref().map(|_| Vec::with_capacity(old_keys.len() + inserts.len()));
-        let mut leaves: Vec<MerkleHash> =
-            Vec::with_capacity(old_keys.len() + inserts.len());
+        let mut keys: Vec<std::sync::Arc<str>> = Vec::with_capacity(old_keys.len() + inserts.len());
+        let mut values: Option<Vec<std::sync::Arc<[u8]>>> = old_values
+            .as_ref()
+            .map(|_| Vec::with_capacity(old_keys.len() + inserts.len()));
+        let mut leaves: Vec<MerkleHash> = Vec::with_capacity(old_keys.len() + inserts.len());
         let mut ins = inserts.into_iter().peekable();
         for (idx, key) in old_keys.into_iter().enumerate() {
             // Inserts sorting before this key land first.
@@ -566,12 +553,7 @@ impl IncrementalTree {
                 self.value_bytes = self
                     .value_bytes
                     .saturating_sub(key.len())
-                    .saturating_sub(
-                        old_values
-                            .as_ref()
-                            .map(|vals| vals[idx].len())
-                            .unwrap_or(0),
-                    );
+                    .saturating_sub(old_values.as_ref().map(|vals| vals[idx].len()).unwrap_or(0));
                 continue;
             }
             match updated.remove(&idx) {
@@ -580,16 +562,11 @@ impl IncrementalTree {
                         self.value_bytes = self
                             .value_bytes
                             .saturating_sub(
-                                old_values
-                                    .as_ref()
-                                    .map(|ov| ov[idx].len())
-                                    .unwrap_or(0),
+                                old_values.as_ref().map(|ov| ov[idx].len()).unwrap_or(0),
                             )
                             .saturating_add(v.len());
                         vals.push(std::sync::Arc::from(v.into_boxed_slice()));
-                    } else if let (Some(vals), Some(ov)) =
-                        (&mut values, &old_values)
-                    {
+                    } else if let (Some(vals), Some(ov)) = (&mut values, &old_values) {
                         vals.push(ov[idx].clone());
                     }
                     keys.push(key);
@@ -662,12 +639,7 @@ impl IncrementalTree {
 
 /// Verify an inclusion proof for `key`/`value` against `root`.
 /// Any malformed step (bad hex, wrong length) fails closed.
-pub fn verify_proof(
-    root: &MerkleHash,
-    key: &str,
-    value: &[u8],
-    proof: &InclusionProof,
-) -> bool {
+pub fn verify_proof(root: &MerkleHash, key: &str, value: &[u8], proof: &InclusionProof) -> bool {
     if proof.key != key || proof.leaf_count == 0 || proof.leaf_index >= proof.leaf_count {
         return false;
     }
@@ -713,7 +685,12 @@ mod tests {
 
     fn entries(n: usize) -> Vec<(String, Vec<u8>)> {
         (0..n)
-            .map(|i| (format!("acct/{:04}", i), format!("bal={}", i * 7).into_bytes()))
+            .map(|i| {
+                (
+                    format!("acct/{:04}", i),
+                    format!("bal={}", i * 7).into_bytes(),
+                )
+            })
             .collect()
     }
 
@@ -802,8 +779,7 @@ mod tests {
                         updates.push((key, None));
                     }
                     _ => {
-                        let value = format!("bal={}-{}", round, next() % 1000)
-                            .into_bytes();
+                        let value = format!("bal={}-{}", round, next() % 1000).into_bytes();
                         model.insert(key.clone(), value.clone());
                         updates.push((key, Some(value)));
                     }
@@ -864,10 +840,7 @@ mod tests {
         model[4095].1 = b"bal=new2".to_vec();
         assert_eq!(tree.root(), MerkleTree::build(&model).root());
         // Append insert: suffix rebuild only (tail nodes).
-        let stats = tree.apply_updates(vec![(
-            "acct/9999".to_string(),
-            Some(b"bal=tail".to_vec()),
-        )]);
+        let stats = tree.apply_updates(vec![("acct/9999".to_string(), Some(b"bal=tail".to_vec()))]);
         assert!(stats.keyset_changed);
         assert!(
             stats.nodes_recomputed <= 16,

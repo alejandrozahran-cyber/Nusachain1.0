@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
-use sha2::{Sha256, Digest};
-use chrono::Utc;
 use super::nusa_tx::NusaTxV1;
+use chrono::Utc;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone)]
 pub struct Block {
@@ -13,7 +13,7 @@ pub struct Block {
     pub hash: String,
     pub state_root: String,
     pub validator: String,
-    pub nonce: u64, // For Proof-of-Work mining
+    pub nonce: u64,      // For Proof-of-Work mining
     pub difficulty: u32, // Mining difficulty (leading zero bits)
     /// Phase 4: ids of module ops (signed module log entries) included
     /// in this block, in execution order. Committed in the block hash
@@ -38,7 +38,7 @@ impl Block {
             hash: String::new(),
             state_root: String::from("0x0"),
             validator,
-            nonce: 0, // Mining nonce
+            nonce: 0,      // Mining nonce
             difficulty: 0, // Set by the miner; 0 for validator-produced blocks
             module_op_ids: vec![],
             module_state_hash_prev: String::new(),
@@ -89,7 +89,11 @@ impl Block {
     /// bits, so a mined block's stored hash is exactly this value and
     /// `verify()` holds for mined and validator blocks alike.
     pub fn calculate_hash(&self) -> String {
-        let tx_hashes: Vec<&str> = self.transactions.iter().map(|tx| tx.hash.as_str()).collect();
+        let tx_hashes: Vec<&str> = self
+            .transactions
+            .iter()
+            .map(|tx| tx.hash.as_str())
+            .collect();
         Self::compute_hash_from_parts(
             self.number,
             self.timestamp,

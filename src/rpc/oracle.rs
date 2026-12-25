@@ -166,7 +166,9 @@ pub fn max_deviation_pct() -> f64 {
 /// are accepted unjudged.
 pub fn deviation_min_observations() -> usize {
     resolve_deviation_min_observations(
-        std::env::var("ORACLE_DEVIATION_MIN_OBSERVATIONS").ok().as_deref(),
+        std::env::var("ORACLE_DEVIATION_MIN_OBSERVATIONS")
+            .ok()
+            .as_deref(),
     )
 }
 
@@ -227,7 +229,9 @@ pub fn normalize_asset(asset: &str) -> Result<String, String> {
     }
     if a.is_empty()
         || a.len() > 16
-        || !a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        || !a
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         return Err(format!("invalid oracle asset symbol {:?}", asset));
     }
@@ -292,13 +296,7 @@ pub struct OracleSlashEvidence {
     pub judged_at: i64,
 }
 
-fn slash_evidence_id(
-    oracle: &str,
-    asset: &str,
-    price: f64,
-    median: f64,
-    timestamp: i64,
-) -> String {
+fn slash_evidence_id(oracle: &str, asset: &str, price: f64, median: f64, timestamp: i64) -> String {
     use sha2::{Digest, Sha256};
     // f64 bits, not decimal formatting: identical on every node.
     let material = format!(
@@ -465,7 +463,10 @@ impl OracleService {
             let mut map = HashMap::new();
             for (oracle, obs) in per_oracle {
                 if oracle.trim().is_empty() || oracle.starts_with("system:") || oracle.len() > 128 {
-                    return Err(format!("oracle snapshot invalid oracle address {:?}", oracle));
+                    return Err(format!(
+                        "oracle snapshot invalid oracle address {:?}",
+                        oracle
+                    ));
                 }
                 let price = obs
                     .get("price_usd")
@@ -477,7 +478,13 @@ impl OracleService {
                     .and_then(|x| x.as_i64())
                     .filter(|t| *t >= 0)
                     .ok_or("oracle snapshot observation missing/invalid timestamp")?;
-                map.insert(oracle.clone(), Observation { price_usd: price, timestamp });
+                map.insert(
+                    oracle.clone(),
+                    Observation {
+                        price_usd: price,
+                        timestamp,
+                    },
+                );
             }
             parsed.insert(asset_norm, map);
         }
@@ -490,9 +497,8 @@ impl OracleService {
         // Phase 7 pending deviations (absent in phase <=6 snapshots).
         let pending: HashMap<String, HashMap<String, PendingDeviation>> =
             match obj.get("pending_deviations") {
-                Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                    format!("oracle snapshot pending_deviations invalid: {}", e)
-                })?,
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("oracle snapshot pending_deviations invalid: {}", e))?,
                 None => HashMap::new(),
             };
         if deviations.len() > MAX_DEVIATIONS {
@@ -503,16 +509,25 @@ impl OracleService {
             for d in &deviations {
                 let asset_norm = normalize_asset(&d.asset)?;
                 validate_price_for(&asset_norm, d.submitted_price_usd)?;
-                if !d.median_price_usd.is_finite() || d.median_price_usd <= 0.0
-                    || !d.deviation_pct.is_finite() || d.deviation_pct < 0.0
-                    || d.oracle.trim().is_empty() || d.evidence_id.trim().is_empty()
+                if !d.median_price_usd.is_finite()
+                    || d.median_price_usd <= 0.0
+                    || !d.deviation_pct.is_finite()
+                    || d.deviation_pct < 0.0
+                    || d.oracle.trim().is_empty()
+                    || d.evidence_id.trim().is_empty()
                 {
                     return Err("oracle snapshot deviation record invalid".to_string());
                 }
                 // Evidence id is a deterministic hash of the
                 // record; a forged id breaks slash dedupe binding.
                 if d.evidence_id
-                    != slash_evidence_id(&d.oracle, &asset_norm, d.submitted_price_usd, d.median_price_usd, d.timestamp)
+                    != slash_evidence_id(
+                        &d.oracle,
+                        &asset_norm,
+                        d.submitted_price_usd,
+                        d.median_price_usd,
+                        d.timestamp,
+                    )
                 {
                     return Err("oracle snapshot deviation evidence_id mismatch".to_string());
                 }
@@ -548,10 +563,7 @@ impl OracleService {
     /// Record one oracle observation. Role membership is re-checked
     /// here so replicated execution rejects non-oracle submissions on
     /// every node even if a proposer included them.
-    pub async fn submit_price(
-        &self,
-        req: SubmitPriceRequest,
-    ) -> Result<serde_json::Value, String> {
+    pub async fn submit_price(&self, req: SubmitPriceRequest) -> Result<serde_json::Value, String> {
         let oracle = auth::require_oracle(Some(&req.oracle))?;
         let asset = normalize_asset(&req.asset)?;
         let price = match &req.price_usd {
@@ -618,8 +630,7 @@ impl OracleService {
                     let corroborators: Vec<PendingDeviation> = pending_for_asset
                         .iter()
                         .filter(|entry| {
-                            entry.oracle != oracle
-                                && deviation_pct(entry.price_usd, price) <= band
+                            entry.oracle != oracle && deviation_pct(entry.price_usd, price) <= band
                         })
                         .cloned()
                         .collect();
@@ -637,9 +648,7 @@ impl OracleService {
                         // Lone / uncorroborated deviant: rejected,
                         // held pending, slash evidence recorded.
                         let evidence = OracleSlashEvidence {
-                            evidence_id: slash_evidence_id(
-                                &oracle, &asset, price, med, timestamp,
-                            ),
+                            evidence_id: slash_evidence_id(&oracle, &asset, price, med, timestamp),
                             oracle: oracle.clone(),
                             asset: asset.clone(),
                             submitted_price_usd: price,
@@ -657,16 +666,21 @@ impl OracleService {
                                 deviations.push(evidence);
                             }
                         }
-                        self.pending.write().await.entry(asset.clone()).or_default().insert(
-                            oracle.clone(),
-                            PendingDeviation {
-                                oracle: oracle.clone(),
-                                asset: asset.clone(),
-                                price_usd: price,
-                                timestamp,
-                                evidence_id: evidence_id.clone(),
-                            },
-                        );
+                        self.pending
+                            .write()
+                            .await
+                            .entry(asset.clone())
+                            .or_default()
+                            .insert(
+                                oracle.clone(),
+                                PendingDeviation {
+                                    oracle: oracle.clone(),
+                                    asset: asset.clone(),
+                                    price_usd: price,
+                                    timestamp,
+                                    evidence_id: evidence_id.clone(),
+                                },
+                            );
                         return Err(format!(
                             "oracle submission rejected: {} price {} deviates {:.2}% from fresh median {} (max {}%); held pending market-move corroboration ({}/{} quorum), slash evidence {} recorded",
                             asset,
@@ -692,12 +706,18 @@ impl OracleService {
             for entry in &market_move_corroborators {
                 per_oracle.insert(
                     entry.oracle.clone(),
-                    Observation { price_usd: entry.price_usd, timestamp: entry.timestamp },
+                    Observation {
+                        price_usd: entry.price_usd,
+                        timestamp: entry.timestamp,
+                    },
                 );
             }
             per_oracle.insert(
                 oracle.clone(),
-                Observation { price_usd: price, timestamp },
+                Observation {
+                    price_usd: price,
+                    timestamp,
+                },
             );
         }
         {
@@ -748,8 +768,7 @@ impl OracleService {
                 per_oracle
                     .iter()
                     .map(|(oracle, obs)| {
-                        let fresh =
-                            (now as i128 - obs.timestamp as i128).abs() <= window as i128;
+                        let fresh = (now as i128 - obs.timestamp as i128).abs() <= window as i128;
                         (oracle.clone(), obs.price_usd, obs.timestamp, fresh)
                     })
                     .collect()
@@ -1159,26 +1178,34 @@ mod tests {
         let one = OracleService::new();
         one.restore(json!({"v":1,"submissions":{"ZRAX":{
             "nusa1a":{"price_usd":1.0,"timestamp":now}
-        }}})).await.unwrap();
+        }}}))
+        .await
+        .unwrap();
         let err = one.nusa_price_usd().await.unwrap_err();
         assert!(err.contains("quorum"), "unexpected: {}", err);
         assert!(one.price_view().await["price_usd"].is_null());
         assert_eq!(one.price_view().await["quorum_met"], false);
 
         let two_fresh_one_stale = OracleService::new();
-        two_fresh_one_stale.restore(json!({"v":1,"submissions":{"ZRAX":{
-            "nusa1a":{"price_usd":1.0,"timestamp":now},
-            "nusa1b":{"price_usd":1.1,"timestamp":now},
-            "nusa1c":{"price_usd":1.2,"timestamp":now-100_000}
-        }}})).await.unwrap();
+        two_fresh_one_stale
+            .restore(json!({"v":1,"submissions":{"ZRAX":{
+                "nusa1a":{"price_usd":1.0,"timestamp":now},
+                "nusa1b":{"price_usd":1.1,"timestamp":now},
+                "nusa1c":{"price_usd":1.2,"timestamp":now-100_000}
+            }}}))
+            .await
+            .unwrap();
         assert!(two_fresh_one_stale.nusa_price_usd().await.is_err());
 
         let three = OracleService::new();
-        three.restore(json!({"v":1,"submissions":{"ZRAX":{
-            "nusa1a":{"price_usd":1.0,"timestamp":now},
-            "nusa1b":{"price_usd":3.0,"timestamp":now},
-            "nusa1c":{"price_usd":2.0,"timestamp":now}
-        }}})).await.unwrap();
+        three
+            .restore(json!({"v":1,"submissions":{"ZRAX":{
+                "nusa1a":{"price_usd":1.0,"timestamp":now},
+                "nusa1b":{"price_usd":3.0,"timestamp":now},
+                "nusa1c":{"price_usd":2.0,"timestamp":now}
+            }}}))
+            .await
+            .unwrap();
         assert_eq!(three.nusa_price_usd().await.unwrap().0, 2.0);
         assert_eq!(three.price_view().await["quorum_met"], true);
         assert_eq!(three.price_view().await["min_submitters"], 3);

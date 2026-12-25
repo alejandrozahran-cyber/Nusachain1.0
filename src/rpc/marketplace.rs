@@ -462,14 +462,16 @@ impl NFTMarketplace {
         // someone else's NFT), never both at once, royalty
         // in bounds, auction bid state coherent.
         for nft in new_nfts.values() {
-            royalty_bps(nft.royalty_percentage).map_err(|e| {
-                format!("marketplace snapshot nft {}: {}", nft.token_id, e)
-            })?;
+            royalty_bps(nft.royalty_percentage)
+                .map_err(|e| format!("marketplace snapshot nft {}: {}", nft.token_id, e))?;
         }
         for listing in new_listings.values() {
             if listing.active {
                 let nft = new_nfts.get(&listing.nft_id).ok_or_else(|| {
-                    format!("marketplace snapshot active listing for unknown nft {}", listing.nft_id)
+                    format!(
+                        "marketplace snapshot active listing for unknown nft {}",
+                        listing.nft_id
+                    )
                 })?;
                 if nft.owner != listing.seller {
                     return Err(format!(
@@ -483,7 +485,11 @@ impl NFTMarketplace {
                         listing.nft_id
                     ));
                 }
-                if new_auctions.get(&listing.nft_id).map(|a| a.active).unwrap_or(false) {
+                if new_auctions
+                    .get(&listing.nft_id)
+                    .map(|a| a.active)
+                    .unwrap_or(false)
+                {
                     return Err(format!(
                         "marketplace snapshot nft {} has both active listing and auction",
                         listing.nft_id
@@ -494,7 +500,10 @@ impl NFTMarketplace {
         for auction in new_auctions.values() {
             if auction.active {
                 let nft = new_nfts.get(&auction.nft_id).ok_or_else(|| {
-                    format!("marketplace snapshot active auction for unknown nft {}", auction.nft_id)
+                    format!(
+                        "marketplace snapshot active auction for unknown nft {}",
+                        auction.nft_id
+                    )
                 })?;
                 if nft.owner != auction.seller {
                     return Err(format!(
@@ -725,11 +734,7 @@ impl NFTMarketplace {
         // Fast-path funds check so the common insufficient-balance case
         // fails before any leg moves. transfer_balance re-checks
         // atomically, so a race here cannot overdraw.
-        let buyer_balance = self
-            .state
-            .try_get_balance(&req.buyer)
-            .await?
-            .unwrap_or(0);
+        let buyer_balance = self.state.try_get_balance(&req.buyer).await?.unwrap_or(0);
         if buyer_balance < price {
             return Err(format!(
                 "Insufficient balance: has {}, needs {}",
@@ -758,7 +763,10 @@ impl NFTMarketplace {
         self.transfer(&req.buyer, &seller, seller_amount).await?;
         if let Err(e) = self.transfer(&req.buyer, &creator, royalty).await {
             let _ = self.transfer(&seller, &req.buyer, seller_amount).await;
-            return Err(format!("Royalty transfer failed, purchase rolled back: {}", e));
+            return Err(format!(
+                "Royalty transfer failed, purchase rolled back: {}",
+                e
+            ));
         }
         if let Err(e) = self
             .transfer(&req.buyer, MARKETPLACE_FEE_ACCOUNT, fee)
@@ -830,9 +838,7 @@ impl NFTMarketplace {
         if req.starting_bid == 0 {
             return Err("Starting bid must be positive".to_string());
         }
-        if req.duration < MIN_AUCTION_DURATION_SECS
-            || req.duration > MAX_AUCTION_DURATION_SECS
-        {
+        if req.duration < MIN_AUCTION_DURATION_SECS || req.duration > MAX_AUCTION_DURATION_SECS {
             return Err(format!(
                 "Auction duration must be between {} and {} seconds",
                 MIN_AUCTION_DURATION_SECS, MAX_AUCTION_DURATION_SECS
@@ -1143,9 +1149,7 @@ impl NFTMarketplace {
         if !bidder.is_empty() {
             let now = crate::core::module_log::deterministic_now_secs().max(0) as u128;
             if now >= auction.end_time {
-                return Err(
-                    "Auction has ended with bids; settle via end_auction".to_string()
-                );
+                return Err("Auction has ended with bids; settle via end_auction".to_string());
             }
             // Refund escrow before deactivating; on failure the
             // auction is unchanged and the bid stays escrowed.
@@ -1349,7 +1353,10 @@ mod tests {
             .await
             .unwrap();
         // 10% royalty = 1 ZRAX to creator, 2.5% fee, seller rest.
-        assert_eq!(res["breakdown"]["royalty_to_creator"], json!(ZRAX.to_string()));
+        assert_eq!(
+            res["breakdown"]["royalty_to_creator"],
+            json!(ZRAX.to_string())
+        );
         assert_eq!(
             balance(&state, "creator").await,
             creator_after_primary + ZRAX
@@ -1524,7 +1531,10 @@ mod tests {
         snap["auctions"][&nft_id]["end_time"] = json!("1");
         market.restore(snap).await.unwrap();
         let fee = 3 * ZRAX * 25 / 1000;
-        market.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
+        market
+            .end_auction(nft_id.clone(), Some("seller"))
+            .await
+            .unwrap();
         assert_eq!(balance(&state, "seller").await, 3 * ZRAX - fee);
         assert_eq!(balance(&state, MARKETPLACE_FEE_ACCOUNT).await, fee);
         assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 0);
@@ -1547,7 +1557,10 @@ mod tests {
         let mut snap = market.snapshot().await;
         snap["auctions"][&nft_id]["end_time"] = json!("1");
         market.restore(snap).await.unwrap();
-        let res = market.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
+        let res = market
+            .end_auction(nft_id.clone(), Some("seller"))
+            .await
+            .unwrap();
         assert_eq!(res["winner"], json!(null));
         assert_eq!(
             market.get_nft(nft_id).await.unwrap()["owner"],
@@ -1617,7 +1630,10 @@ mod tests {
         let mut snap = market2.snapshot().await;
         snap["auctions"][&nft_id]["end_time"] = json!("1");
         market2.restore(snap).await.unwrap();
-        market2.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
+        market2
+            .end_auction(nft_id.clone(), Some("seller"))
+            .await
+            .unwrap();
         assert_eq!(
             market2.get_nft(nft_id).await.unwrap()["owner"],
             json!("alice")
@@ -1675,8 +1691,14 @@ mod tests {
             .await
             .is_err());
         assert!(market.end_auction(nft_id.clone(), None).await.is_err());
-        market.end_auction(nft_id.clone(), Some("alice")).await.unwrap();
-        assert_eq!(market.get_nft(nft_id).await.unwrap()["owner"], json!("alice"));
+        market
+            .end_auction(nft_id.clone(), Some("alice"))
+            .await
+            .unwrap();
+        assert_eq!(
+            market.get_nft(nft_id).await.unwrap()["owner"],
+            json!("alice")
+        );
     }
 
     #[tokio::test]
@@ -1707,67 +1729,129 @@ mod tests {
         let (state, market, nft_id) = setup().await;
         state.set_balance("bidder", 10 * ZRAX).await;
         // Zero price / zero starting bid / duration out of bounds.
-        assert!(market.list_nft(ListNFTRequest {
-            nft_id: nft_id.clone(), seller: "seller".into(),
-            price: 0, currency: "ZRAX".into(),
-        }).await.is_err());
+        assert!(market
+            .list_nft(ListNFTRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                price: 0,
+                currency: "ZRAX".into(),
+            })
+            .await
+            .is_err());
         for bad_duration in [0u128, 59, MAX_AUCTION_DURATION_SECS + 1, u128::MAX] {
-            assert!(market.create_auction(CreateAuctionRequest {
-                nft_id: nft_id.clone(), seller: "seller".into(),
-                starting_bid: ZRAX, duration: bad_duration,
-            }).await.is_err(), "duration {bad_duration} must reject");
+            assert!(
+                market
+                    .create_auction(CreateAuctionRequest {
+                        nft_id: nft_id.clone(),
+                        seller: "seller".into(),
+                        starting_bid: ZRAX,
+                        duration: bad_duration,
+                    })
+                    .await
+                    .is_err(),
+                "duration {bad_duration} must reject"
+            );
         }
-        assert!(market.create_auction(CreateAuctionRequest {
-            nft_id: nft_id.clone(), seller: "seller".into(),
-            starting_bid: 0, duration: 3600,
-        }).await.is_err());
+        assert!(market
+            .create_auction(CreateAuctionRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                starting_bid: 0,
+                duration: 3600,
+            })
+            .await
+            .is_err());
         // List, stranger cannot cancel, seller can; then auction.
-        market.list_nft(ListNFTRequest {
-            nft_id: nft_id.clone(), seller: "seller".into(),
-            price: 4 * ZRAX, currency: "ZRAX".into(),
-        }).await.unwrap();
-        assert!(market.cancel_listing(CancelMarketplaceRequest {
-            nft_id: nft_id.clone(), seller: "mallory".into(),
-        }).await.is_err());
-        market.cancel_listing(CancelMarketplaceRequest {
-            nft_id: nft_id.clone(), seller: "seller".into(),
-        }).await.unwrap();
+        market
+            .list_nft(ListNFTRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                price: 4 * ZRAX,
+                currency: "ZRAX".into(),
+            })
+            .await
+            .unwrap();
+        assert!(market
+            .cancel_listing(CancelMarketplaceRequest {
+                nft_id: nft_id.clone(),
+                seller: "mallory".into(),
+            })
+            .await
+            .is_err());
+        market
+            .cancel_listing(CancelMarketplaceRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+            })
+            .await
+            .unwrap();
         // Auction with a bid: cancel refunds escrow in full.
-        market.create_auction(CreateAuctionRequest {
-            nft_id: nft_id.clone(), seller: "seller".into(),
-            starting_bid: ZRAX, duration: 3600,
-        }).await.unwrap();
-        market.place_bid(PlaceBidRequest {
-            nft_id: nft_id.clone(), bidder: "bidder".into(),
-            bid_amount: 2 * ZRAX,
-        }).await.unwrap();
+        market
+            .create_auction(CreateAuctionRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                starting_bid: ZRAX,
+                duration: 3600,
+            })
+            .await
+            .unwrap();
+        market
+            .place_bid(PlaceBidRequest {
+                nft_id: nft_id.clone(),
+                bidder: "bidder".into(),
+                bid_amount: 2 * ZRAX,
+            })
+            .await
+            .unwrap();
         assert_eq!(balance(&state, "bidder").await, 8 * ZRAX);
-        assert!(market.cancel_auction(CancelMarketplaceRequest {
-            nft_id: nft_id.clone(), seller: "mallory".into(),
-        }).await.is_err());
-        let res = market.cancel_auction(CancelMarketplaceRequest {
-            nft_id: nft_id.clone(), seller: "seller".into(),
-        }).await.unwrap();
+        assert!(market
+            .cancel_auction(CancelMarketplaceRequest {
+                nft_id: nft_id.clone(),
+                seller: "mallory".into(),
+            })
+            .await
+            .is_err());
+        let res = market
+            .cancel_auction(CancelMarketplaceRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+            })
+            .await
+            .unwrap();
         assert_eq!(res["refunded_amount"], json!((2 * ZRAX).to_string()));
         assert_eq!(balance(&state, "bidder").await, 10 * ZRAX);
         assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 0);
         // Double cancel rejected; NFT can be listed again.
-        assert!(market.cancel_auction(CancelMarketplaceRequest {
-            nft_id: nft_id.clone(), seller: "seller".into(),
-        }).await.is_err());
-        market.list_nft(ListNFTRequest {
-            nft_id: nft_id.clone(), seller: "seller".into(),
-            price: ZRAX, currency: "ZRAX".into(),
-        }).await.unwrap();
+        assert!(market
+            .cancel_auction(CancelMarketplaceRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+            })
+            .await
+            .is_err());
+        market
+            .list_nft(ListNFTRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                price: ZRAX,
+                currency: "ZRAX".into(),
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn batch59_restore_invariants_and_counter_repair() {
         let (_state, market, nft_id) = setup().await;
-        market.list_nft(ListNFTRequest {
-            nft_id: nft_id.clone(), seller: "seller".into(),
-            price: ZRAX, currency: "ZRAX".into(),
-        }).await.unwrap();
+        market
+            .list_nft(ListNFTRequest {
+                nft_id: nft_id.clone(),
+                seller: "seller".into(),
+                price: ZRAX,
+                currency: "ZRAX".into(),
+            })
+            .await
+            .unwrap();
         let snap = market.snapshot().await;
         // Listing seller no longer owner.
         let mut bad = snap.clone();
@@ -1785,11 +1869,17 @@ mod tests {
         let mut reset = snap.clone();
         reset["mint_counter"] = serde_json::Value::from(0);
         market.restore(reset).await.unwrap();
-        let minted = market.mint_marketplace_nft(MintNFTRequest {
-            collection: "art".into(), name: "Second".into(),
-            description: "d".into(), image_uri: "ipfs://y".into(),
-            creator: "seller".into(), royalty_percentage: 0.0,
-        }).await.unwrap();
+        let minted = market
+            .mint_marketplace_nft(MintNFTRequest {
+                collection: "art".into(),
+                name: "Second".into(),
+                description: "d".into(),
+                image_uri: "ipfs://y".into(),
+                creator: "seller".into(),
+                royalty_percentage: 0.0,
+            })
+            .await
+            .unwrap();
         assert_ne!(minted["token_id"].as_str().unwrap(), nft_id);
     }
 
@@ -1834,13 +1924,21 @@ mod tests {
         assert_eq!(market.snapshot().await, snap);
         // Escrow funded again: valid snapshot restores and the
         // auction still settles out of escrow.
-        state.set_balance(MARKETPLACE_ESCROW_ACCOUNT, 2 * ZRAX).await;
+        state
+            .set_balance(MARKETPLACE_ESCROW_ACCOUNT, 2 * ZRAX)
+            .await;
         let mut expired = snap.clone();
         expired["auctions"][&nft_id]["end_time"] = json!("1");
         market.restore(expired).await.unwrap();
-        market.end_auction(nft_id.clone(), Some("seller")).await.unwrap();
+        market
+            .end_auction(nft_id.clone(), Some("seller"))
+            .await
+            .unwrap();
         assert_eq!(balance(&state, MARKETPLACE_ESCROW_ACCOUNT).await, 0);
-        assert_eq!(market.get_nft(nft_id).await.unwrap()["owner"], json!("alice"));
+        assert_eq!(
+            market.get_nft(nft_id).await.unwrap()["owner"],
+            json!("alice")
+        );
         // A listing-only snapshot carries no escrow obligation
         // and restores with an empty escrow account.
         let (_s2, market2, nft2) = setup().await;

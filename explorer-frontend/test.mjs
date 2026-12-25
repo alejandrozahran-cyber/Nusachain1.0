@@ -24,6 +24,9 @@ import {
   buildHashRoute,
   airdropStatusFromSupply,
   airdropEligibilityVerdict,
+  buildShareUrl,
+  pageWindow,
+  filterValidators,
   TOKEN_ALLOCATION,
   MAX_SUPPLY_NUSA,
   HALVING_INTERVAL,
@@ -348,4 +351,45 @@ test("airdrop eligibility verdict never promises eligibility or an amount", () =
   assert.equal(withFacts.eligible, null);
   assert.match(withFacts.message, /5 ZRAX/);
   assert.match(withFacts.message, /3 aktivitas/);
+});
+
+test("batch83 buildShareUrl only honours http(s) origins and known routes", () => {
+  assert.equal(
+    buildShareUrl("https://scan.example", "/index.html", "#/block/42"),
+    "https://scan.example/index.html#/block/42"
+  );
+  assert.equal(buildShareUrl("javascript:alert(1)", "/", "#/tx/0xabc"), "#/tx/0xabc");
+  assert.equal(buildShareUrl("https://scan.example", "/", "#/evil/x"), null);
+  assert.equal(buildShareUrl("", "", ""), null);
+});
+
+test("batch83 pageWindow paginates without inventing rows", () => {
+  const items = Array.from({ length: 95 }, (_, i) => i);
+  const first = pageWindow(items, 40, 40);
+  assert.equal(first.visible.length, 40);
+  assert.equal(first.hasMore, true);
+  const all = pageWindow(items, 999, 40);
+  assert.equal(all.visible.length, 95);
+  assert.equal(all.hasMore, false);
+  assert.deepEqual(pageWindow(null, 40, 40), { visible: [], shown: 0, total: 0, hasMore: false });
+});
+
+test("batch83 filterValidators matches address and status, empty query = all", () => {
+  const vals = [
+    { address: "nusa1aaa", status: "active" },
+    { address: "nusa1bbb", status: "suspended", jailed: true },
+  ];
+  assert.equal(filterValidators(vals, "").length, 2);
+  assert.deepEqual(filterValidators(vals, "BBB").map((v) => v.address), ["nusa1bbb"]);
+  assert.deepEqual(filterValidators(vals, "jailed").map((v) => v.address), ["nusa1bbb"]);
+  assert.equal(filterValidators(vals, "zzz").length, 0);
+});
+
+test("batch83 explorer exposes share/filter/WZRAX UI wired to real data", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const js = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  assert.match(html, /id="drawerShareBtn"/);
+  assert.match(html, /id="validatorFilterInput"/);
+  assert.match(js, /0xTOKEN_WZRAX/);
+  assert.match(js, /buildShareUrl\(window\.location\.origin/);
 });

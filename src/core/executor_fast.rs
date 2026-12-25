@@ -45,31 +45,28 @@ impl FastExecutor {
         let mut receipts = Vec::with_capacity(transactions.len());
         for chunk in transactions.chunks(100) {
             for tx in chunk {
-                receipts.push(match super::evm_state::apply_tx_full(
-                    &self.state,
-                    tx,
-                    block_number,
-                    block_ts,
-                )
-                    .await
-                {
-                    Ok(outcome) => NusaTxReceipt {
-                        tx_hash: tx.hash.clone(),
-                        height: block_number as u128,
-                        status: outcome.success,
-                        error: outcome.error,
-                        ts: block_ts,
-                        fee_charged: true,
+                receipts.push(
+                    match super::evm_state::apply_tx_full(&self.state, tx, block_number, block_ts)
+                        .await
+                    {
+                        Ok(outcome) => NusaTxReceipt {
+                            tx_hash: tx.hash.clone(),
+                            height: block_number as u128,
+                            status: outcome.success,
+                            error: outcome.error,
+                            ts: block_ts,
+                            fee_charged: true,
+                        },
+                        Err(e) => NusaTxReceipt {
+                            tx_hash: tx.hash.clone(),
+                            height: block_number as u128,
+                            status: false,
+                            error: Some(format!("Execution failed: {e}")),
+                            ts: block_ts,
+                            fee_charged: false,
+                        },
                     },
-                    Err(e) => NusaTxReceipt {
-                        tx_hash: tx.hash.clone(),
-                        height: block_number as u128,
-                        status: false,
-                        error: Some(format!("Execution failed: {e}")),
-                        ts: block_ts,
-                        fee_charged: false,
-                    },
-                });
+                );
             }
         }
         receipts
@@ -147,7 +144,10 @@ mod tests {
             .execute_batch_fast(f.txs.clone(), 1)
             .await;
         assert_eq!(statuses(&fast), statuses(&seq));
-        assert_eq!(snapshot(&fast_state, &f).await, snapshot(&seq_state, &f).await);
+        assert_eq!(
+            snapshot(&fast_state, &f).await,
+            snapshot(&seq_state, &f).await
+        );
     }
 
     #[tokio::test]
@@ -158,7 +158,10 @@ mod tests {
         let receipts = FastExecutor::new(Arc::clone(&state))
             .execute_dry_run(f.txs.clone(), 1)
             .await;
-        assert_eq!(statuses(&receipts), vec![true, true, false, true, false, true]);
+        assert_eq!(
+            statuses(&receipts),
+            vec![true, true, false, true, false, true]
+        );
         assert_eq!(snapshot(&state, &f).await, before);
     }
 }

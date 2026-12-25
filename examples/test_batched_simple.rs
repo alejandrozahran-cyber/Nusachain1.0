@@ -3,11 +3,11 @@
 //!
 //! Run: cargo run --example test_batched_simple
 
+use ed25519_dalek::SigningKey;
 use nusa_chain::core::executor::TransactionExecutor;
 use nusa_chain::core::executor_batched::BatchedExecutor;
 use nusa_chain::core::state::WorldState;
 use nusa_chain::core::{sign_nusa_tx, NusaTxV1};
-use ed25519_dalek::SigningKey;
 use std::sync::Arc;
 
 #[tokio::main]
@@ -36,9 +36,18 @@ async fn main() {
         seq.iter().map(|r| r.status).collect::<Vec<_>>(),
         bat.iter().map(|r| r.status).collect::<Vec<_>>()
     );
-    assert_eq!(seq_state.get_balance(&alice).await, bat_state.get_balance(&alice).await);
-    assert_eq!(seq_state.get_balance(&bob).await, bat_state.get_balance(&bob).await);
-    assert_eq!(seq_state.get_sequence(&alice).await, bat_state.get_sequence(&alice).await);
+    assert_eq!(
+        seq_state.get_balance(&alice).await,
+        bat_state.get_balance(&alice).await
+    );
+    assert_eq!(
+        seq_state.get_balance(&bob).await,
+        bat_state.get_balance(&bob).await
+    );
+    assert_eq!(
+        seq_state.get_sequence(&alice).await,
+        bat_state.get_sequence(&alice).await
+    );
     println!(
         "OK: {} txs, sequential == batched (receipts, balances, sequences)",
         seq.len()

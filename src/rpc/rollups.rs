@@ -102,10 +102,9 @@ pub const MAX_HISTORY_RETAINED_BATCHES: u64 = 10_000_000;
 /// challenge window, and down to the ceiling above.
 pub fn resolve_rollup_history_retention_secs(raw: Option<&str>) -> u64 {
     match raw.and_then(|v| v.trim().parse::<i64>().ok()) {
-        Some(v) if v > 0 => (v as u64).clamp(
-            MIN_HISTORY_RETENTION_SECS,
-            MAX_HISTORY_RETENTION_SECS,
-        ),
+        Some(v) if v > 0 => {
+            (v as u64).clamp(MIN_HISTORY_RETENTION_SECS, MAX_HISTORY_RETENTION_SECS)
+        }
         _ => 0,
     }
 }
@@ -538,9 +537,9 @@ impl RollupService {
         for (rollup_id, per_addr) in snap.deposits {
             let mut parsed = BTreeMap::new();
             for (addr, amount) in per_addr {
-                let amount: u128 = amount.parse().map_err(|_| {
-                    format!("Invalid deposit amount for {} in {}", addr, rollup_id)
-                })?;
+                let amount: u128 = amount
+                    .parse()
+                    .map_err(|_| format!("Invalid deposit amount for {} in {}", addr, rollup_id))?;
                 parsed.insert(addr, amount);
             }
             deposits.insert(rollup_id, parsed);
@@ -664,7 +663,10 @@ impl RollupService {
                     ));
                 }
                 deposit_total = deposit_total.checked_add(*amount).ok_or_else(|| {
-                    format!("Invalid rollup snapshot: deposit total overflow in {}", rollup_id)
+                    format!(
+                        "Invalid rollup snapshot: deposit total overflow in {}",
+                        rollup_id
+                    )
                 })?;
             }
             let l2_total: u128 = l2_states
@@ -692,9 +694,7 @@ impl RollupService {
             }
         }
         for (rollup_id, st) in &l2_states {
-            if !deposits.contains_key(rollup_id)
-                && st.balances.values().any(|amt| *amt > 0)
-            {
+            if !deposits.contains_key(rollup_id) && st.balances.values().any(|amt| *amt > 0) {
                 return Err(format!(
                     "Invalid rollup snapshot: L2 balances without deposits in {}",
                     rollup_id
@@ -729,8 +729,12 @@ impl RollupService {
             .map(|b| b.batch_id)
             .min()
             .unwrap_or(u128::MAX);
-        rollup.deposit_log.retain(|ev| ev.after_batch_id >= threshold);
-        rollup.withdraw_log.retain(|ev| ev.after_batch_id >= threshold);
+        rollup
+            .deposit_log
+            .retain(|ev| ev.after_batch_id >= threshold);
+        rollup
+            .withdraw_log
+            .retain(|ev| ev.after_batch_id >= threshold);
     }
 
     /// Highest batch id ever assigned in this rollup (0 = none),
@@ -794,11 +798,7 @@ impl RollupService {
     /// execution clock, never on reads or restore, and the config
     /// is bound into `config_hash`: every validator prunes
     /// identically or fails the handshake. Returns batches pruned.
-    fn prune_history(
-        rollup: &mut Rollup,
-        cfg: RollupHistoryRetention,
-        now: u128,
-    ) -> usize {
+    fn prune_history(rollup: &mut Rollup, cfg: RollupHistoryRetention, now: u128) -> usize {
         if !cfg.enabled() || rollup.batches.is_empty() {
             return 0;
         }
@@ -915,7 +915,8 @@ impl RollupService {
         if !rollup.active {
             return Err("Rollup not active".to_string());
         }
-        if from.is_empty() || to.is_empty()
+        if from.is_empty()
+            || to.is_empty()
             || from.len() > MAX_L2_ADDRESS_LEN
             || to.len() > MAX_L2_ADDRESS_LEN
             || is_system_address(&from)
@@ -949,7 +950,11 @@ impl RollupService {
                 .copied()
                 .unwrap_or(0);
             let mut pending_outgoing = 0u128;
-            for pending in rollup.transactions.iter().filter(|t| t.batch_id == 0 && t.from == from) {
+            for pending in rollup
+                .transactions
+                .iter()
+                .filter(|t| t.batch_id == 0 && t.from == from)
+            {
                 pending_outgoing = pending_outgoing
                     .checked_add(pending.value)
                     .ok_or("Pending outgoing L2 value overflow")?;
@@ -1195,7 +1200,10 @@ impl RollupService {
         };
 
         if fraud_detected {
-            println!("🚨 FRAUD DETECTED! Cascade-reverting batches >= {}", batch_id);
+            println!(
+                "🚨 FRAUD DETECTED! Cascade-reverting batches >= {}",
+                batch_id
+            );
             let mut l2_states = self.l2_states.lock().unwrap();
             rollup.batches[batch_idx].proof = Some(fraud_proof);
             for b in rollup.batches.iter_mut() {
@@ -1221,7 +1229,11 @@ impl RollupService {
             // post-batch depositor L2 balances are preserved across state rollback.
             for ev in &rollup.deposit_log {
                 if ev.after_batch_id >= batch_id {
-                    let cur = working_restore.balances.get(&ev.address).copied().unwrap_or(0);
+                    let cur = working_restore
+                        .balances
+                        .get(&ev.address)
+                        .copied()
+                        .unwrap_or(0);
                     working_restore
                         .balances
                         .insert(ev.address.clone(), cur.saturating_add(ev.amount));
@@ -1232,7 +1244,11 @@ impl RollupService {
             // not resurrect in the restored L2 balance.
             for ev in &rollup.withdraw_log {
                 if ev.after_batch_id >= batch_id {
-                    let cur = working_restore.balances.get(&ev.address).copied().unwrap_or(0);
+                    let cur = working_restore
+                        .balances
+                        .get(&ev.address)
+                        .copied()
+                        .unwrap_or(0);
                     let next = cur.saturating_sub(ev.amount);
                     if next == 0 {
                         working_restore.balances.remove(&ev.address);
@@ -1242,11 +1258,7 @@ impl RollupService {
                 }
             }
             Self::prune_replay_logs(rollup);
-            Self::prune_history(
-                rollup,
-                self.history_retention,
-                Self::current_timestamp(),
-            );
+            Self::prune_history(rollup, self.history_retention, Self::current_timestamp());
             rollup.state_root = prev_state_root;
             l2_states.insert(rollup_id, working_restore);
             Ok("Fraud proven, batch reverted".to_string())
@@ -1336,11 +1348,7 @@ impl RollupService {
                 }
 
                 println!("✅ Validity proof verified: Batch {} finalized", batch_id);
-                Self::prune_history(
-                    rollup,
-                    self.history_retention,
-                    Self::current_timestamp(),
-                );
+                Self::prune_history(rollup, self.history_retention, Self::current_timestamp());
 
                 Ok("Batch finalized instantly".to_string())
             }
@@ -1464,7 +1472,9 @@ impl RollupService {
             // Overflow pre-check only; the credited balance is recomputed
             // at mutation time (see below), never inserted from this
             // snapshot.
-            current_l2.checked_add(amount).ok_or("L2 balance overflow")?;
+            current_l2
+                .checked_add(amount)
+                .ok_or("L2 balance overflow")?;
 
             (rollup.name.clone(), new_total)
         };
@@ -1733,12 +1743,8 @@ impl RollupService {
         // Batch 63: total_batches is the lifetime count (retained
         // + pruned, identical to the old retained count when
         // retention is off); retained/pruned split out explicitly.
-        let retained_batches: u128 =
-            rollups.values().map(|r| r.batches.len() as u128).sum();
-        let pruned_batches: u128 = rollups
-            .values()
-            .map(|r| r.pruned_through_batch_id)
-            .sum();
+        let retained_batches: u128 = rollups.values().map(|r| r.batches.len() as u128).sum();
+        let pruned_batches: u128 = rollups.values().map(|r| r.pruned_through_batch_id).sum();
         let total_batches = retained_batches + pruned_batches;
         let total_deposits: u128 = deposits
             .values()
@@ -1827,8 +1833,7 @@ impl RollupService {
         let program = zk_batch_transition_program();
         let inputs = batch_zk_public_inputs(batch);
         let expected_output = zkvm_real::execute(&program, 0, inputs)?;
-        zkvm_real::verify_proof(&program, None, Some(0), inputs, expected_output, proof)
-            .map(|_| ())
+        zkvm_real::verify_proof(&program, None, Some(0), inputs, expected_output, proof).map(|_| ())
     }
 
     fn current_timestamp() -> u128 {
@@ -2136,7 +2141,10 @@ async fn handle_bridge_deposit(
     req: BridgeRequest,
     service: Arc<RollupService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.bridge_deposit(req.rollup_id, req.address, req.amount).await {
+    match service
+        .bridge_deposit(req.rollup_id, req.address, req.amount)
+        .await
+    {
         Ok(tx_hash) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(tx_hash),
@@ -2154,7 +2162,10 @@ async fn handle_bridge_withdraw(
     req: BridgeRequest,
     service: Arc<RollupService>,
 ) -> Result<impl Reply, Rejection> {
-    match service.bridge_withdraw(req.rollup_id, req.address, req.amount).await {
+    match service
+        .bridge_withdraw(req.rollup_id, req.address, req.amount)
+        .await
+    {
         Ok(tx_hash) => Ok(warp::reply::json(&ApiResponse {
             success: true,
             data: Some(tx_hash),
@@ -2408,8 +2419,11 @@ mod tests {
             vec![1, 2, 3],
         )
         .unwrap();
-        let batch_id = svc.create_batch(rid.clone(), 1, String::new(), Some("op")).unwrap();
-        svc.finalize_batch(rid.clone(), batch_id, Some("op")).unwrap();
+        let batch_id = svc
+            .create_batch(rid.clone(), 1, String::new(), Some("op"))
+            .unwrap();
+        svc.finalize_batch(rid.clone(), batch_id, Some("op"))
+            .unwrap();
         let expected_root = svc.get_rollup(rid.clone()).unwrap().state_root;
 
         let snap = svc.snapshot();
@@ -2422,7 +2436,11 @@ mod tests {
         let other_state = Arc::new(WorldState::new_in_memory());
         let restored = RollupService::new(other_state.clone());
         let other_rid = restored
-            .deploy_rollup("other".to_string(), RollupType::Optimistic, "op".to_string())
+            .deploy_rollup(
+                "other".to_string(),
+                RollupType::Optimistic,
+                "op".to_string(),
+            )
             .unwrap();
         restored.restore(snap).unwrap();
         assert_eq!(other_rid, rid);
@@ -2486,7 +2504,9 @@ mod tests {
             .await
             .is_err());
 
-        let batch_id = svc.create_batch(rid.clone(), 1, String::new(), Some("operator1")).unwrap();
+        let batch_id = svc
+            .create_batch(rid.clone(), 1, String::new(), Some("operator1"))
+            .unwrap();
         assert_eq!(batch_id, 1);
 
         let rollup = svc.get_rollup(rid.clone()).unwrap();
@@ -2522,7 +2542,8 @@ mod tests {
             .await
             .is_err());
 
-        svc.finalize_batch(rid.clone(), batch_id, Some("operator1")).unwrap();
+        svc.finalize_batch(rid.clone(), batch_id, Some("operator1"))
+            .unwrap();
 
         svc.bridge_withdraw(rid.clone(), "alice".to_string(), 750)
             .await
@@ -2566,7 +2587,12 @@ mod tests {
 
         // Operator submits a fraudulent state root.
         let bad_batch = svc
-            .create_batch(rid.clone(), 1, "fake_fraudulent_root".to_string(), Some("seq"))
+            .create_batch(
+                rid.clone(),
+                1,
+                "fake_fraudulent_root".to_string(),
+                Some("seq"),
+            )
             .unwrap();
         assert_eq!(svc.get_l2_balance(&rid, "bob"), 200);
 
@@ -2592,7 +2618,9 @@ mod tests {
             WASM_RETURN_42.to_vec(),
         )
         .unwrap();
-        let good_batch = svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
+        let good_batch = svc
+            .create_batch(rid.clone(), 0, String::new(), Some("seq"))
+            .unwrap();
         assert!(svc
             .submit_fraud_proof(rid.clone(), good_batch, b"false-challenge".to_vec())
             .is_err());
@@ -2605,7 +2633,11 @@ mod tests {
         let svc = RollupService::new(state.clone()).with_experimental_zk(true);
 
         let rid = svc
-            .deploy_rollup("zk-l2".to_string(), RollupType::ZkRollup, "prover".to_string())
+            .deploy_rollup(
+                "zk-l2".to_string(),
+                RollupType::ZkRollup,
+                "prover".to_string(),
+            )
             .unwrap();
         svc.bridge_deposit(rid.clone(), "alice".to_string(), 600)
             .await
@@ -2618,7 +2650,9 @@ mod tests {
             WASM_RETURN_42.to_vec(),
         )
         .unwrap();
-        let batch_id = svc.create_batch(rid.clone(), 1, String::new(), Some("prover")).unwrap();
+        let batch_id = svc
+            .create_batch(rid.clone(), 1, String::new(), Some("prover"))
+            .unwrap();
 
         // Placeholder/fake proof must be rejected by real STARK verifier.
         assert!(svc
@@ -2692,8 +2726,13 @@ mod tests {
         // C3-16: non-operator cannot finalize; sequential finalization forbids finalizing b2 while b1 is pending;
         // withdraw blocked while unfinalized non-reverted batches exist.
         assert!(svc.finalize_batch(rid.clone(), b2, Some("seq")).is_err());
-        assert!(svc.finalize_batch(rid.clone(), b1, Some("attacker")).is_err());
-        assert!(svc.bridge_withdraw(rid.clone(), "carol".into(), 300).await.is_err());
+        assert!(svc
+            .finalize_batch(rid.clone(), b1, Some("attacker"))
+            .is_err());
+        assert!(svc
+            .bridge_withdraw(rid.clone(), "carol".into(), 300)
+            .await
+            .is_err());
 
         // Fraud proof against b1 cascade-reverts BOTH b1 AND b2, clears Bob's fraudulent L2 balance,
         // AND replays Carol's post-batch L1 deposit so Carol keeps her 300 L2 balance!
@@ -2739,7 +2778,9 @@ mod tests {
         let (_state, svc, rid) = gate3_setup().await;
         svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
             .unwrap();
-        let batch = svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
+        let batch = svc
+            .create_batch(rid.clone(), 1, String::new(), Some("seq"))
+            .unwrap();
         let honest_root = svc.get_rollup(rid.clone()).unwrap().state_root;
 
         // Every single-byte mutation of a plausible proof, plus payloads
@@ -2820,7 +2861,9 @@ mod tests {
             .unwrap();
         svc.submit_transaction(sov.clone(), "alice".into(), "bob".into(), 0, vec![])
             .unwrap();
-        let sov_batch = svc.create_batch(sov.clone(), 0, String::new(), Some("seq")).unwrap();
+        let sov_batch = svc
+            .create_batch(sov.clone(), 0, String::new(), Some("seq"))
+            .unwrap();
         let err = svc
             .submit_fraud_proof(sov, sov_batch, b"proof".to_vec())
             .unwrap_err();
@@ -2836,7 +2879,9 @@ mod tests {
             .create_batch(rid.clone(), 1, "fake_root".into(), Some("seq"))
             .unwrap();
         let proof = b"the-one-true-proof".to_vec();
-        assert!(svc.submit_fraud_proof(rid.clone(), bad, proof.clone()).is_ok());
+        assert!(svc
+            .submit_fraud_proof(rid.clone(), bad, proof.clone())
+            .is_ok());
         // Exact replay against the same batch: already reverted.
         let err = svc
             .submit_fraud_proof(rid.clone(), bad, proof.clone())
@@ -2848,10 +2893,14 @@ mod tests {
         let rid2 = svc
             .deploy_rollup("other".into(), RollupType::Optimistic, "seq".into())
             .unwrap();
-        svc.bridge_deposit(rid2.clone(), "alice".into(), 500).await.unwrap();
+        svc.bridge_deposit(rid2.clone(), "alice".into(), 500)
+            .await
+            .unwrap();
         svc.submit_transaction(rid2.clone(), "alice".into(), "bob".into(), 50, vec![])
             .unwrap();
-        let honest = svc.create_batch(rid2.clone(), 1, String::new(), Some("seq")).unwrap();
+        let honest = svc
+            .create_batch(rid2.clone(), 1, String::new(), Some("seq"))
+            .unwrap();
         assert!(svc
             .submit_fraud_proof(rid2.clone(), honest, proof.clone())
             .is_err());
@@ -2906,7 +2955,9 @@ mod tests {
         }
 
         // Re-batched under an honest root, no challenger can revert it.
-        let good = svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
+        let good = svc
+            .create_batch(rid.clone(), 0, String::new(), Some("seq"))
+            .unwrap();
         assert!(svc
             .submit_fraud_proof(rid.clone(), good, b"self-challenge".to_vec())
             .is_err());
@@ -2934,15 +2985,21 @@ mod tests {
         // 1-tx honest batch stands; 1-tx fake batch is caught.
         svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 1, vec![])
             .unwrap();
-        let one = svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
-        assert!(svc.submit_fraud_proof(rid.clone(), one, b"proof".to_vec()).is_err());
+        let one = svc
+            .create_batch(rid.clone(), 1, String::new(), Some("seq"))
+            .unwrap();
+        assert!(svc
+            .submit_fraud_proof(rid.clone(), one, b"proof".to_vec())
+            .is_err());
 
         // MAX boundary: tx_count=0 ("all") is capped, remainder stays pending.
         for _ in 0..(MAX_BATCH_TXS + 5) {
             svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 0, vec![])
                 .unwrap();
         }
-        let max_batch = svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
+        let max_batch = svc
+            .create_batch(rid.clone(), 0, String::new(), Some("seq"))
+            .unwrap();
         assert_eq!(
             svc.get_batch(rid.clone(), max_batch).unwrap().tx_count,
             MAX_BATCH_TXS
@@ -3088,7 +3145,9 @@ mod tests {
         let (_state, svc, rid) = gate3_setup().await;
         svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
             .unwrap();
-        let honest = svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
+        let honest = svc
+            .create_batch(rid.clone(), 1, String::new(), Some("seq"))
+            .unwrap();
         let mut snap = svc.snapshot();
         snap["rollups"][&rid]["batches"][0]["state_root"] = serde_json::json!("tampered_root");
         svc.restore(snap).unwrap();
@@ -3116,14 +3175,11 @@ mod tests {
         let svc = Arc::new(svc);
         let s1 = svc.clone();
         let r1 = rid.clone();
-        let deposit = tokio::spawn(async move {
-            s1.bridge_deposit(r1, "bob".into(), 10).await
-        });
+        let deposit = tokio::spawn(async move { s1.bridge_deposit(r1, "bob".into(), 10).await });
         let s2 = svc.clone();
         let r2 = rid.clone();
-        let challenge = tokio::spawn(async move {
-            s2.submit_fraud_proof(r2, bad, b"proof".to_vec())
-        });
+        let challenge =
+            tokio::spawn(async move { s2.submit_fraud_proof(r2, bad, b"proof".to_vec()) });
         deposit.await.unwrap().unwrap();
         challenge.await.unwrap().unwrap();
         assert_eq!(svc.get_l2_balance(&rid, "alice"), 1_000);
@@ -3134,22 +3190,33 @@ mod tests {
     #[tokio::test]
     async fn gate3_reverted_pending_encumbers_sender_not_other_exits() {
         let (_state, svc, rid) = gate3_setup().await;
-        svc.bridge_deposit(rid.clone(), "carol".into(), 300).await.unwrap();
+        svc.bridge_deposit(rid.clone(), "carol".into(), 300)
+            .await
+            .unwrap();
         svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 200, vec![])
             .unwrap();
         let bad = svc
             .create_batch(rid.clone(), 1, "fake_root".into(), Some("seq"))
             .unwrap();
-        svc.submit_fraud_proof(rid.clone(), bad, b"proof".to_vec()).unwrap();
+        svc.submit_fraud_proof(rid.clone(), bad, b"proof".to_vec())
+            .unwrap();
 
         // Carol (uninvolved) exits in full despite the re-pended tx.
-        svc.bridge_withdraw(rid.clone(), "carol".into(), 300).await.unwrap();
+        svc.bridge_withdraw(rid.clone(), "carol".into(), 300)
+            .await
+            .unwrap();
         // Alice cannot withdraw the 200 encumbered by her re-pended tx...
-        assert!(svc.bridge_withdraw(rid.clone(), "alice".into(), 801).await.is_err());
+        assert!(svc
+            .bridge_withdraw(rid.clone(), "alice".into(), 801)
+            .await
+            .is_err());
         // ...but can withdraw the unencumbered remainder.
-        svc.bridge_withdraw(rid.clone(), "alice".into(), 800).await.unwrap();
+        svc.bridge_withdraw(rid.clone(), "alice".into(), 800)
+            .await
+            .unwrap();
         // The re-pended tx still executes on re-batch.
-        svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
+        svc.create_batch(rid.clone(), 0, String::new(), Some("seq"))
+            .unwrap();
         assert_eq!(svc.get_l2_balance(&rid, "alice"), 0);
         assert_eq!(svc.get_l2_balance(&rid, "bob"), 200);
     }
@@ -3159,13 +3226,28 @@ mod tests {
     #[test]
     fn batch63_retention_resolvers_default_off_clamp_and_fail_closed() {
         // Default OFF: unset/empty/invalid/negative/zero never prune.
-        for raw in [None, Some(""), Some("  "), Some("abc"), Some("-5"), Some("0"), Some("1.5")] {
+        for raw in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("abc"),
+            Some("-5"),
+            Some("0"),
+            Some("1.5"),
+        ] {
             assert_eq!(resolve_rollup_history_retention_secs(raw), 0, "{raw:?}");
-            assert_eq!(resolve_rollup_history_max_retained_batches(raw), 0, "{raw:?}");
+            assert_eq!(
+                resolve_rollup_history_max_retained_batches(raw),
+                0,
+                "{raw:?}"
+            );
         }
         // Positive retention clamps UP to the 7-day floor (never
         // into the challenge window) and down to the ceiling.
-        assert_eq!(resolve_rollup_history_retention_secs(Some("1")), MIN_HISTORY_RETENTION_SECS);
+        assert_eq!(
+            resolve_rollup_history_retention_secs(Some("1")),
+            MIN_HISTORY_RETENTION_SECS
+        );
         assert_eq!(
             resolve_rollup_history_retention_secs(Some("2592000")),
             2_592_000
@@ -3174,7 +3256,10 @@ mod tests {
             resolve_rollup_history_retention_secs(Some("999999999999")),
             MAX_HISTORY_RETENTION_SECS
         );
-        assert_eq!(resolve_rollup_history_max_retained_batches(Some("1000")), 1000);
+        assert_eq!(
+            resolve_rollup_history_max_retained_batches(Some("1000")),
+            1000
+        );
         assert_eq!(
             resolve_rollup_history_max_retained_batches(Some("999999999999")),
             MAX_HISTORY_RETAINED_BATCHES
@@ -3212,7 +3297,12 @@ mod tests {
         }
     }
 
-    fn batch63_batch(id: u128, finalized: bool, reverted: bool, challenge_end: u128) -> RollupBatch {
+    fn batch63_batch(
+        id: u128,
+        finalized: bool,
+        reverted: bool,
+        challenge_end: u128,
+    ) -> RollupBatch {
         RollupBatch {
             batch_id: id,
             tx_count: 1,
@@ -3264,7 +3354,10 @@ mod tests {
         );
         assert_eq!(r.state_root, root_before, "prune must not move the root");
         assert!(r.transactions.iter().any(|t| t.tx_hash == "tx_pending"));
-        assert!(!r.transactions.iter().any(|t| t.batch_id == 1 || t.batch_id == 2));
+        assert!(!r
+            .transactions
+            .iter()
+            .any(|t| t.batch_id == 1 || t.batch_id == 2));
         assert!(r.transactions.iter().any(|t| t.batch_id == 3));
 
         // Inside challenge window / inside retention age: nothing.
@@ -3288,11 +3381,18 @@ mod tests {
         anchored.transactions[1].reverted_pending = true;
         assert_eq!(RollupService::prune_history(&mut anchored, cfg, now), 2);
         assert_eq!(
-            anchored.batches.iter().map(|b| b.batch_id).collect::<Vec<_>>(),
+            anchored
+                .batches
+                .iter()
+                .map(|b| b.batch_id)
+                .collect::<Vec<_>>(),
             vec![3],
             "newest-finalized anchor retained"
         );
-        assert!(anchored.transactions.iter().any(|t| t.tx_hash == "tx_b2" && t.batch_id == 0));
+        assert!(anchored
+            .transactions
+            .iter()
+            .any(|t| t.tx_hash == "tx_b2" && t.batch_id == 0));
 
         // Retention OFF: never prunes, however old.
         let mut off = batch63_rollup(vec![
@@ -3303,7 +3403,10 @@ mod tests {
         assert_eq!(
             RollupService::prune_history(
                 &mut off,
-                RollupHistoryRetention { retention_secs: 0, max_retained_batches: 0 },
+                RollupHistoryRetention {
+                    retention_secs: 0,
+                    max_retained_batches: 0
+                },
                 now
             ),
             0
@@ -3315,7 +3418,10 @@ mod tests {
     fn batch63_count_cap_prunes_aged_excess_never_young_or_challengeable() {
         let now = 10_000_000u128;
         let aged_end = now - MIN_HISTORY_RETENTION_SECS as u128;
-        let cap = RollupHistoryRetention { retention_secs: 0, max_retained_batches: 2 };
+        let cap = RollupHistoryRetention {
+            retention_secs: 0,
+            max_retained_batches: 2,
+        };
         let mut r = batch63_rollup(vec![
             batch63_batch(1, true, false, aged_end),
             batch63_batch(2, true, false, aged_end),
@@ -3348,14 +3454,21 @@ mod tests {
         // Batch 1 honest, finalized after challenge, Bob exits.
         svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
             .unwrap();
-        let b1 = svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
+        let b1 = svc
+            .create_batch(rid.clone(), 1, String::new(), Some("seq"))
+            .unwrap();
         let mut snap = svc.snapshot();
         snap["rollups"][&rid]["batches"][0]["challenge_period_end"] = serde_json::json!(0);
         svc.restore(snap).unwrap();
         svc.finalize_batch(rid.clone(), b1, Some("seq")).unwrap();
         // b1 is the newest-finalized anchor: not pruned by its own finalize.
-        assert_eq!(svc.get_rollup(rid.clone()).unwrap().pruned_through_batch_id, 0);
-        svc.bridge_withdraw(rid.clone(), "bob".into(), 100).await.unwrap();
+        assert_eq!(
+            svc.get_rollup(rid.clone()).unwrap().pruned_through_batch_id,
+            0
+        );
+        svc.bridge_withdraw(rid.clone(), "bob".into(), 100)
+            .await
+            .unwrap();
         assert_eq!(svc.get_l2_balance(&rid, "alice"), 900);
         assert_eq!(svc.get_l2_balance(&rid, "bob"), 0);
 
@@ -3363,7 +3476,9 @@ mod tests {
         // b1 prunable (b2 becomes the anchor) and prunes b1.
         svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 50, vec![])
             .unwrap();
-        let b2 = svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
+        let b2 = svc
+            .create_batch(rid.clone(), 1, String::new(), Some("seq"))
+            .unwrap();
         let mut snap = svc.snapshot();
         snap["rollups"][&rid]["batches"][1]["challenge_period_end"] = serde_json::json!(0);
         svc.restore(snap).unwrap();
@@ -3375,8 +3490,14 @@ mod tests {
         assert_eq!(svc.get_l2_balance(&rid, "alice"), 850);
         assert_eq!(svc.get_l2_balance(&rid, "bob"), 50);
         // Pruned vs never-existing are distinguished.
-        assert!(svc.get_batch(rid.clone(), 1).unwrap_err().starts_with("410:"));
-        assert_eq!(svc.get_batch(rid.clone(), 99).unwrap_err(), "Batch not found");
+        assert!(svc
+            .get_batch(rid.clone(), 1)
+            .unwrap_err()
+            .starts_with("410:"));
+        assert_eq!(
+            svc.get_batch(rid.clone(), 99).unwrap_err(),
+            "Batch not found"
+        );
         assert!(svc
             .submit_fraud_proof(rid.clone(), 1, b"late".to_vec())
             .unwrap_err()
@@ -3389,8 +3510,17 @@ mod tests {
         // counter survive a restart into a fresh service).
         let restored = RollupService::new(state.clone());
         restored.restore(svc.snapshot()).unwrap();
-        assert_eq!(restored.get_rollup(rid.clone()).unwrap().pruned_through_batch_id, 1);
-        assert!(restored.get_batch(rid.clone(), 1).unwrap_err().starts_with("410:"));
+        assert_eq!(
+            restored
+                .get_rollup(rid.clone())
+                .unwrap()
+                .pruned_through_batch_id,
+            1
+        );
+        assert!(restored
+            .get_batch(rid.clone(), 1)
+            .unwrap_err()
+            .starts_with("410:"));
 
         // Batch 3 fake root; fraud-revert still exact after b1 was
         // pruned, and Bob's already-paid b1-era withdrawal (100)
@@ -3398,20 +3528,38 @@ mod tests {
         let root_before_b3 = svc.get_rollup(rid.clone()).unwrap().state_root;
         svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 25, vec![])
             .unwrap();
-        let b3 = svc.create_batch(rid.clone(), 1, "fake_root".into(), Some("seq")).unwrap();
+        let b3 = svc
+            .create_batch(rid.clone(), 1, "fake_root".into(), Some("seq"))
+            .unwrap();
         assert_eq!(b3, 3);
-        svc.submit_fraud_proof(rid.clone(), b3, b"proof".to_vec()).unwrap();
-        assert_eq!(svc.get_rollup(rid.clone()).unwrap().state_root, root_before_b3);
+        svc.submit_fraud_proof(rid.clone(), b3, b"proof".to_vec())
+            .unwrap();
+        assert_eq!(
+            svc.get_rollup(rid.clone()).unwrap().state_root,
+            root_before_b3
+        );
         assert_eq!(svc.get_l2_balance(&rid, "alice"), 850);
         assert_eq!(svc.get_l2_balance(&rid, "bob"), 50);
-        assert!(svc.bridge_withdraw(rid.clone(), "bob".into(), 51).await.is_err());
-        svc.bridge_withdraw(rid.clone(), "bob".into(), 50).await.unwrap();
+        assert!(svc
+            .bridge_withdraw(rid.clone(), "bob".into(), 51)
+            .await
+            .is_err());
+        svc.bridge_withdraw(rid.clone(), "bob".into(), 50)
+            .await
+            .unwrap();
         // Alice's re-pended 25 encumbers her: 825 exits, 826 cannot.
-        assert!(svc.bridge_withdraw(rid.clone(), "alice".into(), 826).await.is_err());
-        svc.bridge_withdraw(rid.clone(), "alice".into(), 825).await.unwrap();
+        assert!(svc
+            .bridge_withdraw(rid.clone(), "alice".into(), 826)
+            .await
+            .is_err());
+        svc.bridge_withdraw(rid.clone(), "alice".into(), 825)
+            .await
+            .unwrap();
 
         // Next batch id continues at 4, never reusing pruned 1.
-        let b4 = svc.create_batch(rid.clone(), 0, String::new(), Some("seq")).unwrap();
+        let b4 = svc
+            .create_batch(rid.clone(), 0, String::new(), Some("seq"))
+            .unwrap();
         assert_eq!(b4, 4);
         assert_eq!(svc.get_l2_balance(&rid, "bob"), 25);
     }
@@ -3421,13 +3569,17 @@ mod tests {
         let (_state, svc, rid) = gate3_setup().await;
         svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 10, vec![])
             .unwrap();
-        svc.create_batch(rid.clone(), 1, String::new(), Some("seq")).unwrap();
+        svc.create_batch(rid.clone(), 1, String::new(), Some("seq"))
+            .unwrap();
         let good = svc.snapshot();
 
         // Legacy snapshot without the batch-63 counters: derives
         // next_batch_id, next batch continues at 2.
         let mut legacy = good.clone();
-        legacy["rollups"][&rid].as_object_mut().unwrap().remove("next_batch_id");
+        legacy["rollups"][&rid]
+            .as_object_mut()
+            .unwrap()
+            .remove("next_batch_id");
         legacy["rollups"][&rid]
             .as_object_mut()
             .unwrap()

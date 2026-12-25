@@ -1,4 +1,4 @@
-// Zarax wallet primitives — zero dependencies (Node >= 18 built-ins).
+// ZaraX wallet primitives — zero dependencies (Node >= 18 built-ins).
 //
 // Address derivation and tx encoding mirror src/core/nusa_tx.rs exactly:
 //   address  = bech32("nusa", blake3(pubkey)[0..20])        (BIP-173 bech32)
@@ -432,7 +432,7 @@ export function encryptKeyfile(keypair, password, params = KEYFILE_SCRYPT_DEFAUL
     const ciphertext = Buffer.concat([cipher.update(keypair.seed), cipher.final()]);
     return {
       version: 2,
-      warning: "Encrypted Zarax keyfile (scrypt + AES-256-GCM). " +
+      warning: "Encrypted ZaraX keyfile (scrypt + AES-256-GCM). " +
         "Anyone with this file AND the password controls the funds. " +
         "Never commit or share it; there is no password recovery.",
       address: keypair.address,
@@ -710,7 +710,7 @@ export function stringifyWithBigInt(value) {
 //      data=0x00 || parent key || index+2^31 big-endian).
 //      Path: m/44'/1313376900'/account'/0'
 //        44'          BIP44 purpose
-//        1313376900'  coin type = Zarax chain_id. This is a private,
+//        1313376900'  coin type = ZaraX chain_id. This is a private,
 //                     UNREGISTERED SLIP-44 coin type (chosen because
 //                     it cannot collide with sequentially-registered
 //                     types in practice); other wallets will not

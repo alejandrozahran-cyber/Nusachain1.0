@@ -1,7 +1,7 @@
-# Zarax - Token & NFT API Documentation
+# ZaraX - Token & NFT API Documentation
 
 ## Overview
-Zarax supports **ERC-20-like tokens** and **ERC-721-like NFTs** via REST module routes. Mutating routes require signed `v2` `x-nusa-*` requests (actor-bound, replay-protected nonces) and are replicated through the module log; the unsigned `curl`/`fetch` examples below are illustrative payloads only. Pre-mainnet: no live network, public testnet OFF, no external audit yet (see `../README.md`).
+ZaraX supports **ERC-20-like tokens** and **ERC-721-like NFTs** via REST module routes. Mutating routes require signed `v2` `x-nusa-*` requests (actor-bound, replay-protected nonces) and are replicated through the module log; the unsigned `curl`/`fetch` examples below are illustrative payloads only. Pre-mainnet: no live network, public testnet OFF, no external audit yet (see `../README.md`).
 
 ## Base URL
 ```
@@ -391,7 +391,7 @@ print(response.json())
 
 ```
 ┌─────────────────────────────────────────────────┐
-│           Zarax Token System               │
+│           ZaraX Token System               │
 ├─────────────────────────────────────────────────┤
 │                                                 │
 │  ┌──────────────┐         ┌──────────────┐    │

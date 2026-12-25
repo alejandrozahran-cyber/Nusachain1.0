@@ -412,6 +412,40 @@ export function buildHashRoute(kind, value) {
 }
 
 /**
+ * Batch 83: shareable deep link for the current drawer/tab route.
+ * Only http(s) origins are honoured; anything else falls back to a
+ * bare hash route so a share link can never smuggle a scheme.
+ */
+export function buildShareUrl(origin, pathname, hashRoute) {
+  const route = String(hashRoute || "");
+  if (!/^#\/(block|tx|address|tab)\//.test(route)) return null;
+  const base = String(origin || "");
+  if (!/^https?:\/\/[^\s/]+$/.test(base)) return route;
+  const path = String(pathname || "/").startsWith("/") ? String(pathname) : "/";
+  return `${base}${path}${route}`;
+}
+
+/** Batch 83: client pagination window over an already-fetched list. */
+export function pageWindow(items, shown, pageSize) {
+  const list = Array.isArray(items) ? items : [];
+  const size = Math.max(1, Number(pageSize) || 1);
+  const count = Math.min(list.length, Math.max(size, Number(shown) || size));
+  return { visible: list.slice(0, count), shown: count, total: list.length, hasMore: count < list.length };
+}
+
+/** Batch 83: validator table filter (address substring / status). */
+export function filterValidators(validators, query) {
+  const list = Array.isArray(validators) ? validators : [];
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return list;
+  return list.filter((v) =>
+    [v?.address, v?.status, v?.jailed ? "jailed" : "active"]
+      .filter(Boolean)
+      .some((field) => String(field).toLowerCase().includes(q))
+  );
+}
+
+/**
  * Community airdrop bucket status from the node /supply payload.
  * The 2M allocation and the 6+24-month vesting schedule are
  * protocol constants; every live figure stays null (unknown) when
@@ -493,6 +527,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     activeTab: "overview",
     blocksLimit: 20,
     txFilter: "all",
+    txShown: 60,
+    validatorQuery: "",
     blocks: [],
     blockDetailsCache: new Map(), // height -> block detail JSON
     recentTxs: [],
@@ -1192,7 +1228,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       );
       return;
     }
-    for (const tx of filtered.slice(0, 60)) {
+    const txPage = pageWindow(filtered, state.txShown, 60);
+    for (const tx of txPage.visible) {
       const badge = classifyTxBadge(tx);
       const isOp = tx.kind === "module_op";
       const txStatus = honestTxStatus(tx.status);
@@ -1217,6 +1254,16 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           el("td", {}, makePill(txStatus, txStatus === "failed" ? "danger" : txStatus === "success" ? "emerald" : "chrome")),
         ])
       );
+    }
+    if (txPage.hasMore) {
+      tbody.appendChild(el("tr", {}, el("td", { colspan: "6", className: "table-empty" }, [
+        el("button", {
+          type: "button",
+          className: "btn-ghost-sm",
+          textContent: `Show more (${txPage.shown} of ${txPage.total})`,
+          onClick: () => { state.txShown += 60; renderTransactionsTable(); },
+        }),
+      ])));
     }
   }
 
@@ -1273,7 +1320,18 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       return wb > wa ? 1 : wb < wa ? -1 : a.localeCompare(b);
     });
 
-    union.forEach((addr, idx) => {
+    const visibleUnion = filterValidators(
+      union.map((addr) => ({
+        address: addr,
+        status: suspended.has(addr) ? "suspended" : active.includes(addr) ? "active" : "standby",
+      })),
+      state.validatorQuery
+    ).map((v) => v.address);
+    if (visibleUnion.length === 0) {
+      tbody.appendChild(el("tr", {}, el("td", { colspan: "5", className: "table-empty", textContent: "No validators match the filter." })));
+    }
+    visibleUnion.forEach((addr) => {
+      const idx = union.indexOf(addr);
       const wBig = BigInt(weights[addr] || "0");
       // Unknown total weight => unknown share; never invent equal weights.
       const pct = totalWeightBig > 0n ? Number((wBig * 10000n) / totalWeightBig) / 100 : null;
@@ -1779,11 +1837,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     const body = $("drawerBody");
     try {
       const enc = encodeURIComponent(addr);
-      const [acct, historyResp, nusdResp, usdcResp, ubiResp] = await Promise.all([
+      const [acct, historyResp, nusdResp, usdcResp, wzraxResp, ubiResp] = await Promise.all([
         fetchJsonStrict(`${state.apiBase}/api/address/${enc}`),
         fetchJsonStrict(`${state.apiBase}/api/address/${enc}/history`).catch(() => ({ history: [] })),
         fetchWithRpcFallback(`/api/token/balance/0xTOKEN_ZRAXD/${enc}`, `/token/balance/0xTOKEN_ZRAXD/${enc}`).catch(() => null),
         fetchWithRpcFallback(`/api/token/balance/0xTOKEN_USDC/${enc}`, `/token/balance/0xTOKEN_USDC/${enc}`).catch(() => null),
+        fetchWithRpcFallback(`/api/token/balance/0xTOKEN_WZRAX/${enc}`, `/token/balance/0xTOKEN_WZRAX/${enc}`).catch(() => null),
         fetchWithRpcFallback(`/api/ubi/status/${enc}`, `/ubi/status/${enc}`).catch(() => null),
       ]);
 
@@ -1806,6 +1865,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const nusaBal = acct.balance !== undefined && acct.balance !== null ? formatNusaUnits(acct.balance, NUSA_DECIMALS, 4) : UNKNOWN_LABEL;
       const nusdBal = nusdResp && nusdResp.balance !== undefined ? formatNusaUnits(nusdResp.balance, 12, 4) : UNKNOWN_LABEL;
       const usdcBal = usdcResp && usdcResp.balance !== undefined ? formatNusaUnits(usdcResp.balance, 6, 2) : UNKNOWN_LABEL;
+      const wzraxBal = wzraxResp && wzraxResp.balance !== undefined ? formatNusaUnits(wzraxResp.balance, 12, 4) : UNKNOWN_LABEL;
 
       const balancesGrid = el("div", { className: "balance-cards" }, [
         el("div", { className: "balance-tile" }, [
@@ -1829,6 +1889,13 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           ]),
           el("strong", { className: "mono", textContent: `${usdcBal} USDC` }),
         ]),
+        el("div", { className: "balance-tile" }, [
+          el("div", { className: "balance-asset-row" }, [
+            el("span", { className: "coin-badge coin-badge-zrax", textContent: "W", title: "WZRAX" }),
+            el("span", { textContent: "WZRAX Wrapped" }),
+          ]),
+          el("strong", { className: "mono", textContent: `${wzraxBal} WZRAX` }),
+        ]),
       ]);
       body.appendChild(el("section", { className: "detail-section" }, [el("h3", { textContent: "Token Balances" }), balancesGrid]));
 
@@ -1841,7 +1908,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         histSection.appendChild(el("p", { className: "section-sub", textContent: "No transactions or module ops recorded for this address yet." }));
       } else {
         const tbody = el("tbody");
-        for (const item of history.slice(0, 80)) {
+        let histShown = 40;
+        const renderHistoryRows = () => {
+          clearNode(tbody);
+          const page = pageWindow(history, histShown, 40);
+          for (const item of page.visible) {
           const isOp = item.kind === "module_op";
           const badge = classifyTxBadge(item);
           const dirVariant = item.direction === "in" ? "emerald" : item.direction === "out" ? "rose" : "chrome";
@@ -1868,6 +1939,18 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
             ])
           );
         }
+          if (page.hasMore) {
+            tbody.appendChild(el("tr", {}, el("td", { colspan: "5", className: "table-empty" }, [
+              el("button", {
+                type: "button",
+                className: "btn-ghost-sm",
+                textContent: `Show more (${page.shown} of ${page.total})`,
+                onClick: () => { histShown += 40; renderHistoryRows(); },
+              }),
+            ])));
+          }
+        };
+        renderHistoryRows();
         histSection.appendChild(
           el(
             "div",
@@ -2019,6 +2102,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     document.querySelectorAll("[data-tx-filter]").forEach((chip) => {
       chip.addEventListener("click", () => {
         state.txFilter = chip.dataset.txFilter || "all";
+        state.txShown = 60;
         document.querySelectorAll("[data-tx-filter]").forEach((c) => {
           c.classList.toggle("is-active", c === chip);
         });
@@ -2030,6 +2114,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     $("closeDrawerBtn").addEventListener("click", closeDrawer);
     $("drawerBackdrop").addEventListener("click", closeDrawer);
     $("drawerCopyBtn").addEventListener("click", (e) => copyText(state.drawerCopyValue, e.currentTarget));
+    $("drawerShareBtn")?.addEventListener("click", (e) => {
+      const url = buildShareUrl(window.location.origin, window.location.pathname, window.location.hash);
+      if (url) copyText(url, e.currentTarget);
+    });
+    $("validatorFilterInput")?.addEventListener("input", (e) => {
+      state.validatorQuery = e.target.value;
+      renderValidatorsTab();
+    });
 
     // Settings Modal
     const openModal = () => {

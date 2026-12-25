@@ -64,7 +64,10 @@ impl fmt::Display for AesError {
             AesError::EmptyPassword => write!(f, "empty password"),
             AesError::MalformedBlob(msg) => write!(f, "malformed ciphertext blob: {msg}"),
             AesError::AuthenticationFailed => {
-                write!(f, "AES-256-GCM authentication failed (wrong key/password or tampered data)")
+                write!(
+                    f,
+                    "AES-256-GCM authentication failed (wrong key/password or tampered data)"
+                )
             }
             AesError::KdfFailed(msg) => write!(f, "scrypt key derivation failed: {msg}"),
         }
@@ -151,7 +154,10 @@ impl AES256 {
         let ciphertext = cipher
             .encrypt(
                 Nonce::from_slice(&nonce_bytes),
-                Payload { msg: data, aad: &full_aad },
+                Payload {
+                    msg: data,
+                    aad: &full_aad,
+                },
             )
             .map_err(|_| AesError::AuthenticationFailed)?;
         blob.extend_from_slice(&ciphertext);
@@ -192,7 +198,10 @@ impl AES256 {
         cipher
             .decrypt(
                 Nonce::from_slice(nonce_bytes),
-                Payload { msg: &blob[HEADER_LEN..], aad: &full_aad },
+                Payload {
+                    msg: &blob[HEADER_LEN..],
+                    aad: &full_aad,
+                },
             )
             .map_err(|_| AesError::AuthenticationFailed)
     }

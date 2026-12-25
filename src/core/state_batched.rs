@@ -28,7 +28,11 @@ pub struct BatchedStateManager {
 
 impl BatchedStateManager {
     pub fn new(state: Arc<WorldState>) -> Self {
-        Self { state, cache: HashMap::new(), modified: HashMap::new() }
+        Self {
+            state,
+            cache: HashMap::new(),
+            modified: HashMap::new(),
+        }
     }
 
     /// Load real account state for `addresses`. Missing accounts stay
@@ -85,16 +89,21 @@ impl BatchedStateManager {
         }
         self.update(
             tx.from.clone(),
-            AccountState { balance: sender.balance - total_cost, sequence: sender.sequence + 1 },
+            AccountState {
+                balance: sender.balance - total_cost,
+                sequence: sender.sequence + 1,
+            },
         );
-        let recipient = self
-            .cache
-            .get(&tx.to)
-            .cloned()
-            .unwrap_or(AccountState { balance: 0, sequence: 0 });
+        let recipient = self.cache.get(&tx.to).cloned().unwrap_or(AccountState {
+            balance: 0,
+            sequence: 0,
+        });
         self.update(
             tx.to.clone(),
-            AccountState { balance: recipient.balance + tx.amount, sequence: recipient.sequence },
+            AccountState {
+                balance: recipient.balance + tx.amount,
+                sequence: recipient.sequence,
+            },
         );
         Ok(())
     }
@@ -130,11 +139,18 @@ mod tests {
         state.create_account("alice".to_string(), 777).await;
         state.set_sequence("alice", 3).await;
         let mut mgr = BatchedStateManager::new(Arc::clone(&state));
-        mgr.batch_load(vec!["alice".to_string(), "ghost".to_string()]).await;
+        mgr.batch_load(vec!["alice".to_string(), "ghost".to_string()])
+            .await;
         assert_eq!(mgr.get("alice").unwrap().balance, 777);
         assert_eq!(mgr.get("alice").unwrap().sequence, 3);
         assert!(mgr.get("ghost").is_none());
-        mgr.update("alice".to_string(), AccountState { balance: 500, sequence: 4 });
+        mgr.update(
+            "alice".to_string(),
+            AccountState {
+                balance: 500,
+                sequence: 4,
+            },
+        );
         assert_eq!(mgr.batch_commit().await, 1);
         assert_eq!(state.get_balance("alice").await, Some(500));
         assert_eq!(state.get_sequence("alice").await, Some(4));
@@ -148,11 +164,41 @@ mod tests {
         state.create_account(alice.clone(), 100).await;
         let mut mgr = BatchedStateManager::new(Arc::clone(&state));
         mgr.batch_load(vec![alice.clone(), "bob".to_string()]).await;
-        let bad_seq = sign_nusa_tx(&alice_key, "bob".to_string(), 10, 1, 5, vec![], 1_313_376_900);
-        assert!(mgr.apply_tx(&bad_seq).unwrap_err().contains("Invalid sequence"));
-        let too_big = sign_nusa_tx(&alice_key, "bob".to_string(), 100, 1, 0, vec![], 1_313_376_900);
-        assert!(mgr.apply_tx(&too_big).unwrap_err().contains("Insufficient balance"));
-        let good = sign_nusa_tx(&alice_key, "bob".to_string(), 40, 2, 0, vec![], 1_313_376_900);
+        let bad_seq = sign_nusa_tx(
+            &alice_key,
+            "bob".to_string(),
+            10,
+            1,
+            5,
+            vec![],
+            1_313_376_900,
+        );
+        assert!(mgr
+            .apply_tx(&bad_seq)
+            .unwrap_err()
+            .contains("Invalid sequence"));
+        let too_big = sign_nusa_tx(
+            &alice_key,
+            "bob".to_string(),
+            100,
+            1,
+            0,
+            vec![],
+            1_313_376_900,
+        );
+        assert!(mgr
+            .apply_tx(&too_big)
+            .unwrap_err()
+            .contains("Insufficient balance"));
+        let good = sign_nusa_tx(
+            &alice_key,
+            "bob".to_string(),
+            40,
+            2,
+            0,
+            vec![],
+            1_313_376_900,
+        );
         mgr.apply_tx(&good).unwrap();
         assert_eq!(mgr.get(&alice).unwrap().balance, 58);
         assert_eq!(mgr.get(&alice).unwrap().sequence, 1);

@@ -1,9 +1,9 @@
 #![allow(dead_code)]
 
+use crate::core::{Block, Mempool, TransactionExecutor, WorldState};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
-use crate::core::{Block, Mempool, TransactionExecutor, WorldState};
 
 // Mining difficulty and reward.
 // Difficulty is measured in leading zero *bits* of the block hash.
@@ -34,16 +34,12 @@ pub const POW_MINING_DISABLED_MSG: &str = "PoW mining is disabled (batch 71, Fou
 /// truthy values are refused in EVERY environment (not just
 /// production), so a stale env file can never resurrect the
 /// miner mint path on dev, testnet or mainnet.
-pub fn reject_mining_env(
-    get: &impl Fn(&str) -> Option<String>,
-) -> Result<(), String> {
+pub fn reject_mining_env(get: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
     for key in ["MINING_MODE", "MINING_POOL_ENABLED"] {
         if let Some(v) = get(key) {
             let v = v.trim();
             if v.eq_ignore_ascii_case("true") || v == "1" {
-                return Err(format!(
-                    "{key}={v} refused: {POW_MINING_DISABLED_MSG}"
-                ));
+                return Err(format!("{key}={v} refused: {POW_MINING_DISABLED_MSG}"));
             }
         }
     }
@@ -154,11 +150,7 @@ pub struct Miner {
 }
 
 impl Miner {
-    pub fn new(
-        miner_address: String,
-        mempool: Arc<Mempool>,
-        state: Arc<WorldState>,
-    ) -> Self {
+    pub fn new(miner_address: String, mempool: Arc<Mempool>, state: Arc<WorldState>) -> Self {
         Miner {
             miner_address,
             mempool,
@@ -212,33 +204,31 @@ impl Miner {
         return Err(POW_MINING_DISABLED_MSG.to_string());
         #[allow(unreachable_code)]
         {
-        // Serialize with BFT apply/speculation and local mutations:
-        // the ambient transaction is process-global.
-        let _guard = crate::core::module_log::execution_guard().await;
-        self.state.begin_ambient_tx().await.map_err(|e| {
-            format!("miner cannot start block transaction: {}", e)
-        })?;
-        match self.mine_block_in_tx(fail_at).await {
-            Ok(block) => {
-                self.state.commit_ambient_tx().await.map_err(|e| {
-                    format!(
-                        "miner block #{} commit failed (ambiguous; check tip before retry): {}",
-                        block.number, e
-                    )
-                })?;
-                *self.blocks_mined.write().await += 1;
-                Ok(block)
-            }
-            Err(e) => {
-                if let Err(re) = self.state.rollback_ambient_tx().await {
-                    return Err(format!(
-                        "{} (ambient rollback also failed: {})",
-                        e, re
-                    ));
+            // Serialize with BFT apply/speculation and local mutations:
+            // the ambient transaction is process-global.
+            let _guard = crate::core::module_log::execution_guard().await;
+            self.state
+                .begin_ambient_tx()
+                .await
+                .map_err(|e| format!("miner cannot start block transaction: {}", e))?;
+            match self.mine_block_in_tx(fail_at).await {
+                Ok(block) => {
+                    self.state.commit_ambient_tx().await.map_err(|e| {
+                        format!(
+                            "miner block #{} commit failed (ambiguous; check tip before retry): {}",
+                            block.number, e
+                        )
+                    })?;
+                    *self.blocks_mined.write().await += 1;
+                    Ok(block)
                 }
-                Err(e)
+                Err(e) => {
+                    if let Err(re) = self.state.rollback_ambient_tx().await {
+                        return Err(format!("{} (ambient rollback also failed: {})", e, re));
+                    }
+                    Err(e)
+                }
             }
-        }
         }
     }
 
@@ -346,7 +336,10 @@ impl Miner {
             .insert_transactions(block.number, &transactions, &receipts)
             .await
             .map_err(|e| {
-                format!("Failed to insert mined block #{} transactions: {}", block.number, e)
+                format!(
+                    "Failed to insert mined block #{} transactions: {}",
+                    block.number, e
+                )
             })?;
 
         let ops = self.reward_ops(block.number);
@@ -455,7 +448,9 @@ impl Miner {
         tok.total_minted = tok.total_minted.saturating_add(credited);
         tok.total_block_rewards = tok.total_block_rewards.saturating_add(credited);
         tok.total_ubi_funded = tok.total_ubi_funded.saturating_add(ubi_amount);
-        tok.last_reward_height = tok.last_reward_height.max(crate::core::state::height_u64(ops.block_number).unwrap_or(u64::MAX));
+        tok.last_reward_height = tok
+            .last_reward_height
+            .max(crate::core::state::height_u64(ops.block_number).unwrap_or(u64::MAX));
         self.state.save_tokenomics_state(&tok).await?;
         Ok(())
     }
@@ -676,7 +671,10 @@ impl MiningPool {
         let mut shares = self.shares.write().await;
         let count = shares.entry(miner_address.clone()).or_insert(0);
         *count += difficulty as u64;
-        println!("📊 Share submitted by: {} (difficulty: {})", miner_address, difficulty);
+        println!(
+            "📊 Share submitted by: {} (difficulty: {})",
+            miner_address, difficulty
+        );
     }
 
     /// NOTE (gate 4): standalone distribution credits balances
@@ -705,7 +703,10 @@ impl MiningPool {
         #[allow(unreachable_code)]
         let _guard = crate::core::module_log::execution_guard().await;
         state.begin_ambient_tx().await?;
-        match self.distribute_reward_in_tx(total_reward, Arc::clone(&state)).await {
+        match self
+            .distribute_reward_in_tx(total_reward, Arc::clone(&state))
+            .await
+        {
             Ok(_credited) => state.commit_ambient_tx().await,
             Err(e) => {
                 let _ = state.rollback_ambient_tx().await;
@@ -754,22 +755,24 @@ impl MiningPool {
         let distributable = total_reward - pool_fee;
         // Whole-ZRAX display only (native asset is 12 decimals by
         // definition; amounts themselves stay in base units).
-        let whole = |base: u128| {
-            base / 10u128.pow(crate::rpc::token::NATIVE_DECIMALS as u32)
-        };
+        let whole = |base: u128| base / 10u128.pow(crate::rpc::token::NATIVE_DECIMALS as u32);
         println!("💰 Distributing pool reward:");
         println!("   Total: {} ZRAX", whole(total_reward));
-        println!("   Pool fee ({}%): {} ZRAX", self.fee_percent, whole(pool_fee));
+        println!(
+            "   Pool fee ({}%): {} ZRAX",
+            self.fee_percent,
+            whole(pool_fee)
+        );
         println!("   Distributable: {} ZRAX", whole(distributable));
 
         let result = async {
             let mut credited: u128 = 0;
             for (miner, miner_shares) in &shares_snapshot {
-                let miner_reward =
-                    (distributable * *miner_shares as u128) / total_shares as u128;
-                state.add_balance(miner, miner_reward).await.map_err(|e| {
-                    format!("Failed to pay {}: {}", miner, e)
-                })?;
+                let miner_reward = (distributable * *miner_shares as u128) / total_shares as u128;
+                state
+                    .add_balance(miner, miner_reward)
+                    .await
+                    .map_err(|e| format!("Failed to pay {}: {}", miner, e))?;
                 credited += miner_reward;
                 println!("   💸 {} ZRAX → {}", whole(miner_reward), miner);
             }

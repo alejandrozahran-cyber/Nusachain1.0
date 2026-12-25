@@ -214,7 +214,9 @@ impl U256 {
         Self(r)
     }
     pub fn shl(&self, shift: &Self) -> Self {
-        let Some(n) = shift.as_usize() else { return Self::ZERO };
+        let Some(n) = shift.as_usize() else {
+            return Self::ZERO;
+        };
         if n >= 256 {
             return Self::ZERO;
         }
@@ -227,7 +229,9 @@ impl U256 {
         r
     }
     pub fn shr(&self, shift: &Self) -> Self {
-        let Some(n) = shift.as_usize() else { return Self::ZERO };
+        let Some(n) = shift.as_usize() else {
+            return Self::ZERO;
+        };
         if n >= 256 {
             return Self::ZERO;
         }
@@ -694,13 +698,21 @@ impl Shared {
     /// Charge EIP-2929 account access: 100 warm / 2600 cold.
     fn account_access_cost(&mut self, addr: [u8; 20]) -> u64 {
         self.traced_accounts.insert(addr);
-        if self.accessed_accounts.insert(addr) { 2_600 } else { 100 }
+        if self.accessed_accounts.insert(addr) {
+            2_600
+        } else {
+            100
+        }
     }
     /// Charge EIP-2929 slot access: 100 warm / 2100 cold.
     fn slot_access_cost(&mut self, addr: [u8; 20], slot: [u8; 32]) -> u64 {
         self.traced_accounts.insert(addr);
         self.traced_slots.insert((addr, slot));
-        if self.accessed_slots.insert((addr, slot)) { 2_100 } else { 100 }
+        if self.accessed_slots.insert((addr, slot)) {
+            2_100
+        } else {
+            100
+        }
     }
     /// Batch 77: traced access list for eth_createAccessList,
     /// sorted (BTree), sender and precompiles 0x01..=0x09
@@ -709,10 +721,18 @@ impl Shared {
     fn traced_access_list(&self, sender: [u8; 20]) -> AccessList {
         let mut out: AccessList = Vec::new();
         for addr in &self.traced_accounts {
-            if *addr == sender { continue; }
-            if addr[..19] == [0u8; 19] && (1..=9).contains(&addr[19]) { continue; }
-            let keys: Vec<[u8; 32]> = self.traced_slots.iter()
-                .filter(|(a, _)| a == addr).map(|(_, k)| *k).collect();
+            if *addr == sender {
+                continue;
+            }
+            if addr[..19] == [0u8; 19] && (1..=9).contains(&addr[19]) {
+                continue;
+            }
+            let keys: Vec<[u8; 32]> = self
+                .traced_slots
+                .iter()
+                .filter(|(a, _)| a == addr)
+                .map(|(_, k)| *k)
+                .collect();
             out.push((*addr, keys));
         }
         out
@@ -720,9 +740,12 @@ impl Shared {
     fn prewarm(&mut self, tx: &TxContext, sender: [u8; 20], target: Option<[u8; 20]>) {
         self.accessed_accounts.insert(sender);
         self.accessed_accounts.insert(tx.coinbase);
-        if let Some(t) = target { self.accessed_accounts.insert(t); }
+        if let Some(t) = target {
+            self.accessed_accounts.insert(t);
+        }
         for i in 1..=9u8 {
-            let mut a = [0u8; 20]; a[19] = i;
+            let mut a = [0u8; 20];
+            a[19] = i;
             self.accessed_accounts.insert(a);
         }
     }
@@ -751,7 +774,11 @@ pub fn intrinsic_gas(data: &[u8], create: bool) -> u64 {
 
 /// Intrinsic gas including EIP-2930 access-list charges:
 /// 2400 per address + 1900 per storage key (batch 76).
-pub fn intrinsic_gas_with_access_list(data: &[u8], create: bool, access_list: &[([u8; 20], Vec<[u8; 32]>)]) -> u64 {
+pub fn intrinsic_gas_with_access_list(
+    data: &[u8],
+    create: bool,
+    access_list: &[([u8; 20], Vec<[u8; 32]>)],
+) -> u64 {
     let calldata: u64 = data.iter().map(|b| if *b == 0 { 4 } else { 16 }).sum();
     let mut total = 21_000 + calldata;
     if create {
@@ -794,21 +821,39 @@ fn opcode_cost(op: u8) -> u64 {
         // CODESIZE GASPRICE RETURNDATASIZE COINBASE TIMESTAMP
         // NUMBER PREVRANDAO GASLIMIT CHAINID SELFBALANCE
         // BASEFEE PC MSIZE GAS
-        0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x41..=0x48 | 0x58 | 0x59
+        0x30
+        | 0x32
+        | 0x33
+        | 0x34
+        | 0x36
+        | 0x38
+        | 0x3a
+        | 0x3d
+        | 0x41..=0x48
+        | 0x58
+        | 0x59
         | 0x5a => 2,
-        0x01 | 0x03 | 0x10..=0x1d | 0x35 | 0x37 | 0x39 | 0x3e | 0x51..=0x53 | 0x5e
+        0x01
+        | 0x03
+        | 0x10..=0x1d
+        | 0x35
+        | 0x37
+        | 0x39
+        | 0x3e
+        | 0x51..=0x53
+        | 0x5e
         | 0x60..=0x9f => 3,
         0x02 | 0x04..=0x07 | 0x0b => 5, // MUL DIV SDIV MOD SMOD SIGNEXTEND
         0x08 | 0x09 | 0x56 => 8,        // ADDMOD MULMOD JUMP
         0x0a | 0x57 => 10,              // EXP base, JUMPI
         0x40 => 20,                     // BLOCKHASH
         0x20 => 30,                     // SHA3 base
-        0x5c | 0x5d => 100, // TLOAD TSTORE (fixed, EIP-1153)
+        0x5c | 0x5d => 100,             // TLOAD TSTORE (fixed, EIP-1153)
         // BALANCE EXTCODESIZE EXTCODECOPY EXTCODEHASH SLOAD
         // CALL CALLCODE DELEGATECALL STATICCALL: EIP-2929
         // dynamic access charge in the arm.
         0x31 | 0x3b | 0x3c | 0x3f | 0x54 | 0xf1 | 0xf2 | 0xf4 | 0xfa => 0,
-        0xa0..=0xa4 => 375,   // LOG base
+        0xa0..=0xa4 => 375,    // LOG base
         0xf0 | 0xf5 => 32_000, // CREATE CREATE2
         0xff => 5_000,         // SELFDESTRUCT base
         _ => 0,                // invalid/unsupported: halt consumes frame gas
@@ -857,7 +902,12 @@ impl<'a> Machine<'a> {
         }
         Ok(())
     }
-    fn mem_slice(&mut self, gas: &mut u64, offset: &U256, len: &U256) -> Result<Vec<u8>, EvmStatus> {
+    fn mem_slice(
+        &mut self,
+        gas: &mut u64,
+        offset: &U256,
+        len: &U256,
+    ) -> Result<Vec<u8>, EvmStatus> {
         let (Some(off), Some(n)) = (offset.as_usize(), len.as_usize()) else {
             return Err(EvmStatus::MemoryLimit);
         };
@@ -1103,11 +1153,7 @@ fn do_create(
         return Err(new_address);
     }
     // Creator nonce increments even if creation then fails.
-    world
-        .accounts
-        .entry(frame.address)
-        .or_default()
-        .nonce = creator_nonce + 1;
+    world.accounts.entry(frame.address).or_default().nonce = creator_nonce + 1;
 
     let collision = world
         .accounts
@@ -1212,12 +1258,7 @@ fn run_frame(
 }
 
 impl<'a> Machine<'a> {
-    fn execute(
-        &mut self,
-        world: &mut EvmWorld,
-        shared: &mut Shared,
-        gas: &mut u64,
-    ) -> FrameResult {
+    fn execute(&mut self, world: &mut EvmWorld, shared: &mut Shared, gas: &mut u64) -> FrameResult {
         macro_rules! halt {
             ($s:expr) => {
                 return FrameResult::Halt($s)
@@ -1251,44 +1292,162 @@ impl<'a> Machine<'a> {
             charge!(opcode_cost(op));
             match op {
                 0x00 => return FrameResult::Success(Vec::new()),
-                0x01 => { let a = pop!(); let b = pop!(); push!(a.wrapping_add(&b)); }
-                0x02 => { let a = pop!(); let b = pop!(); push!(a.wrapping_mul(&b)); }
-                0x03 => { let a = pop!(); let b = pop!(); push!(a.wrapping_sub(&b)); }
-                0x04 => { let a = pop!(); let b = pop!(); push!(a.div_mod(&b).0); }
-                0x05 => { let a = pop!(); let b = pop!(); push!(a.sdiv(&b)); }
-                0x06 => { let a = pop!(); let b = pop!(); push!(a.div_mod(&b).1); }
-                0x07 => { let a = pop!(); let b = pop!(); push!(a.smod(&b)); }
-                0x08 => { let a = pop!(); let b = pop!(); let m = pop!(); push!(a.add_mod(&b, &m)); }
-                0x09 => { let a = pop!(); let b = pop!(); let m = pop!(); push!(a.mul_mod(&b, &m)); }
+                0x01 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(a.wrapping_add(&b));
+                }
+                0x02 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(a.wrapping_mul(&b));
+                }
+                0x03 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(a.wrapping_sub(&b));
+                }
+                0x04 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(a.div_mod(&b).0);
+                }
+                0x05 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(a.sdiv(&b));
+                }
+                0x06 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(a.div_mod(&b).1);
+                }
+                0x07 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(a.smod(&b));
+                }
+                0x08 => {
+                    let a = pop!();
+                    let b = pop!();
+                    let m = pop!();
+                    push!(a.add_mod(&b, &m));
+                }
+                0x09 => {
+                    let a = pop!();
+                    let b = pop!();
+                    let m = pop!();
+                    push!(a.mul_mod(&b, &m));
+                }
                 0x0a => {
-                    let a = pop!(); let b = pop!();
+                    let a = pop!();
+                    let b = pop!();
                     charge!(50 * b.byte_len() as u64);
                     push!(a.exp(&b));
                 }
-                0x0b => { let idx = pop!(); let v = pop!(); push!(v.sign_extend(&idx)); }
-                0x10 => { let a = pop!(); let b = pop!(); push!(U256::from_u64((a.cmp_limbs(&b) == std::cmp::Ordering::Less) as u64)); }
-                0x11 => { let a = pop!(); let b = pop!(); push!(U256::from_u64((a.cmp_limbs(&b) == std::cmp::Ordering::Greater) as u64)); }
-                0x12 => { let a = pop!(); let b = pop!(); push!(U256::from_u64((a.signed_cmp(&b) == std::cmp::Ordering::Less) as u64)); }
-                0x13 => { let a = pop!(); let b = pop!(); push!(U256::from_u64((a.signed_cmp(&b) == std::cmp::Ordering::Greater) as u64)); }
-                0x14 => { let a = pop!(); let b = pop!(); push!(U256::from_u64((a == b) as u64)); }
-                0x15 => { let a = pop!(); push!(U256::from_u64(a.is_zero() as u64)); }
-                0x16 => { let a = pop!(); let b = pop!(); push!(U256([a.0[0]&b.0[0],a.0[1]&b.0[1],a.0[2]&b.0[2],a.0[3]&b.0[3]])); }
-                0x17 => { let a = pop!(); let b = pop!(); push!(U256([a.0[0]|b.0[0],a.0[1]|b.0[1],a.0[2]|b.0[2],a.0[3]|b.0[3]])); }
-                0x18 => { let a = pop!(); let b = pop!(); push!(U256([a.0[0]^b.0[0],a.0[1]^b.0[1],a.0[2]^b.0[2],a.0[3]^b.0[3]])); }
-                0x19 => { let a = pop!(); push!(U256([!a.0[0],!a.0[1],!a.0[2],!a.0[3]])); }
+                0x0b => {
+                    let idx = pop!();
+                    let v = pop!();
+                    push!(v.sign_extend(&idx));
+                }
+                0x10 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(U256::from_u64(
+                        (a.cmp_limbs(&b) == std::cmp::Ordering::Less) as u64
+                    ));
+                }
+                0x11 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(U256::from_u64(
+                        (a.cmp_limbs(&b) == std::cmp::Ordering::Greater) as u64
+                    ));
+                }
+                0x12 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(U256::from_u64(
+                        (a.signed_cmp(&b) == std::cmp::Ordering::Less) as u64
+                    ));
+                }
+                0x13 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(U256::from_u64(
+                        (a.signed_cmp(&b) == std::cmp::Ordering::Greater) as u64
+                    ));
+                }
+                0x14 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(U256::from_u64((a == b) as u64));
+                }
+                0x15 => {
+                    let a = pop!();
+                    push!(U256::from_u64(a.is_zero() as u64));
+                }
+                0x16 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(U256([
+                        a.0[0] & b.0[0],
+                        a.0[1] & b.0[1],
+                        a.0[2] & b.0[2],
+                        a.0[3] & b.0[3]
+                    ]));
+                }
+                0x17 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(U256([
+                        a.0[0] | b.0[0],
+                        a.0[1] | b.0[1],
+                        a.0[2] | b.0[2],
+                        a.0[3] | b.0[3]
+                    ]));
+                }
+                0x18 => {
+                    let a = pop!();
+                    let b = pop!();
+                    push!(U256([
+                        a.0[0] ^ b.0[0],
+                        a.0[1] ^ b.0[1],
+                        a.0[2] ^ b.0[2],
+                        a.0[3] ^ b.0[3]
+                    ]));
+                }
+                0x19 => {
+                    let a = pop!();
+                    push!(U256([!a.0[0], !a.0[1], !a.0[2], !a.0[3]]));
+                }
                 0x1a => {
-                    let i = pop!(); let w = pop!();
+                    let i = pop!();
+                    let w = pop!();
                     let v = match i.as_usize() {
                         Some(n) if n < 32 => w.to_be_bytes()[n] as u64,
                         _ => 0,
                     };
                     push!(U256::from_u64(v));
                 }
-                0x1b => { let s = pop!(); let v = pop!(); push!(v.shl(&s)); }
-                0x1c => { let s = pop!(); let v = pop!(); push!(v.shr(&s)); }
-                0x1d => { let s = pop!(); let v = pop!(); push!(v.sar(&s)); }
+                0x1b => {
+                    let s = pop!();
+                    let v = pop!();
+                    push!(v.shl(&s));
+                }
+                0x1c => {
+                    let s = pop!();
+                    let v = pop!();
+                    push!(v.shr(&s));
+                }
+                0x1d => {
+                    let s = pop!();
+                    let v = pop!();
+                    push!(v.sar(&s));
+                }
                 0x20 => {
-                    let off = pop!(); let len = pop!();
+                    let off = pop!();
+                    let len = pop!();
                     let data = match self.mem_slice(gas, &off, &len) {
                         Ok(d) => d,
                         Err(s) => halt!(s),
@@ -1307,7 +1466,10 @@ impl<'a> Machine<'a> {
                 }
                 0x32 => push!(U256::from_address(&self.tx.origin)),
                 0x33 => push!(U256::from_address(&self.frame.caller)),
-                0x34 => { let v = self.frame.value; push!(v); }
+                0x34 => {
+                    let v = self.frame.value;
+                    push!(v);
+                }
                 0x35 => {
                     let off = pop!();
                     let mut buf = [0u8; 32];
@@ -1320,7 +1482,10 @@ impl<'a> Machine<'a> {
                     }
                     push!(U256::from_be_bytes(&buf));
                 }
-                0x36 => { let n = self.frame.calldata.len() as u64; push!(U256::from_u64(n)); }
+                0x36 => {
+                    let n = self.frame.calldata.len() as u64;
+                    push!(U256::from_u64(n));
+                }
                 0x37 | 0x39 | 0x3c | 0x3e => {
                     // CALLDATACOPY / CODECOPY / EXTCODECOPY / RETURNDATACOPY
                     let (dest, off, len, source): (U256, U256, U256, Vec<u8>) = if op == 0x3c {
@@ -1329,10 +1494,14 @@ impl<'a> Machine<'a> {
                         if !world.known(&addr) {
                             return FrameResult::NeedAccount(addr);
                         }
-                        let dest = pop!(); let off = pop!(); let len = pop!();
+                        let dest = pop!();
+                        let off = pop!();
+                        let len = pop!();
                         (dest, off, len, world.code(&addr).to_vec())
                     } else {
-                        let dest = pop!(); let off = pop!(); let len = pop!();
+                        let dest = pop!();
+                        let off = pop!();
+                        let len = pop!();
                         let source = match op {
                             0x37 => self.frame.calldata.clone(),
                             0x39 => self.code.to_vec(),
@@ -1345,7 +1514,11 @@ impl<'a> Machine<'a> {
                     else {
                         halt!(EvmStatus::MemoryLimit)
                     };
-                    if op == 0x3e && o.checked_add(n).map(|end| end > source.len()).unwrap_or(true) {
+                    if op == 0x3e
+                        && o.checked_add(n)
+                            .map(|end| end > source.len())
+                            .unwrap_or(true)
+                    {
                         halt!(EvmStatus::ReturnDataOutOfBounds);
                     }
                     charge!(words_cost(n, 3));
@@ -1356,8 +1529,14 @@ impl<'a> Machine<'a> {
                         self.memory[d + i] = source.get(o + i).copied().unwrap_or(0);
                     }
                 }
-                0x38 => { let n = self.code.len() as u64; push!(U256::from_u64(n)); }
-                0x3a => { let v = self.tx.gas_price; push!(v); }
+                0x38 => {
+                    let n = self.code.len() as u64;
+                    push!(U256::from_u64(n));
+                }
+                0x3a => {
+                    let v = self.tx.gas_price;
+                    push!(v);
+                }
                 0x3b => {
                     let addr = pop!().to_address();
                     charge!(shared.account_access_cost(addr));
@@ -1367,7 +1546,10 @@ impl<'a> Machine<'a> {
                     let n = world.code(&addr).len() as u64;
                     push!(U256::from_u64(n));
                 }
-                0x3d => { let n = self.returndata.len() as u64; push!(U256::from_u64(n)); }
+                0x3d => {
+                    let n = self.returndata.len() as u64;
+                    push!(U256::from_u64(n));
+                }
                 0x3f => {
                     let addr = pop!().to_address();
                     charge!(shared.account_access_cost(addr));
@@ -1398,20 +1580,38 @@ impl<'a> Machine<'a> {
                     push!(U256::from_be_bytes(&hash));
                 }
                 0x41 => push!(U256::from_address(&self.tx.coinbase)),
-                0x42 => { let v = self.tx.timestamp; push!(U256::from_u64(v)); }
-                0x43 => { let v = self.tx.block_number; push!(U256::from_u64(v)); }
-                0x44 => { let v = self.tx.prevrandao; push!(v); }
-                0x45 => { let v = self.tx.block_gas_limit; push!(U256::from_u64(v)); }
-                0x46 => { let v = self.tx.chain_id; push!(U256::from_u64(v)); }
-                0x47 => {
-                    match world.balance_wei(&self.frame.address) {
-                        Some(balance) => push!(balance),
-                        None => return FrameResult::NeedAccount(self.frame.address),
-                    }
+                0x42 => {
+                    let v = self.tx.timestamp;
+                    push!(U256::from_u64(v));
                 }
-                0x48 => { let v = self.tx.base_fee; push!(v); }
+                0x43 => {
+                    let v = self.tx.block_number;
+                    push!(U256::from_u64(v));
+                }
+                0x44 => {
+                    let v = self.tx.prevrandao;
+                    push!(v);
+                }
+                0x45 => {
+                    let v = self.tx.block_gas_limit;
+                    push!(U256::from_u64(v));
+                }
+                0x46 => {
+                    let v = self.tx.chain_id;
+                    push!(U256::from_u64(v));
+                }
+                0x47 => match world.balance_wei(&self.frame.address) {
+                    Some(balance) => push!(balance),
+                    None => return FrameResult::NeedAccount(self.frame.address),
+                },
+                0x48 => {
+                    let v = self.tx.base_fee;
+                    push!(v);
+                }
                 0x49 | 0x4a => halt!(EvmStatus::UnsupportedOpcode(op)), // BLOBHASH/BLOBBASEFEE: no blob txs
-                0x50 => { pop!(); }
+                0x50 => {
+                    pop!();
+                }
                 0x51 => {
                     let off = pop!();
                     let data = match self.mem_slice(gas, &off, &U256::from_u64(32)) {
@@ -1421,13 +1621,15 @@ impl<'a> Machine<'a> {
                     push!(U256::from_be_bytes(&data));
                 }
                 0x52 => {
-                    let off = pop!(); let val = pop!();
+                    let off = pop!();
+                    let val = pop!();
                     if let Err(s) = self.mem_write(gas, &off, &val.to_be_bytes()) {
                         halt!(s);
                     }
                 }
                 0x53 => {
-                    let off = pop!(); let val = pop!();
+                    let off = pop!();
+                    let val = pop!();
                     if let Err(s) = self.mem_write(gas, &off, &[(val.0[0] & 0xff) as u8]) {
                         halt!(s);
                     }
@@ -1446,7 +1648,8 @@ impl<'a> Machine<'a> {
                     if self.frame.static_ {
                         halt!(EvmStatus::StaticViolation);
                     }
-                    let key = pop!(); let value = pop!();
+                    let key = pop!();
+                    let value = pop!();
                     // EIP-2200 sentry: SSTORE with <= 2300 gas
                     // remaining is an exceptional halt.
                     if *gas <= 2_300 {
@@ -1467,37 +1670,38 @@ impl<'a> Machine<'a> {
                     // slot adds the EIP-2929 2100 surcharge.
                     shared.traced_accounts.insert(self.frame.address);
                     shared.traced_slots.insert((self.frame.address, slot));
-                    let cold_surcharge =
-                        if shared.accessed_slots.insert((self.frame.address, slot)) {
-                            2_100
-                        } else {
-                            0
-                        };
-                    let cost = cold_surcharge + if value == current {
-                        100
-                    } else if original == current {
-                        if original.is_zero() {
-                            20_000
-                        } else {
-                            if value.is_zero() {
-                                shared.refund += 4_800;
-                            }
-                            2_900
-                        }
+                    let cold_surcharge = if shared.accessed_slots.insert((self.frame.address, slot))
+                    {
+                        2_100
                     } else {
-                        if !original.is_zero() {
-                            if current.is_zero() {
-                                shared.refund = shared.refund.saturating_sub(4_800);
-                            }
-                            if value.is_zero() {
-                                shared.refund += 4_800;
-                            }
-                        }
-                        if value == original {
-                            shared.refund += if original.is_zero() { 19_900 } else { 2_800 };
-                        }
-                        100
+                        0
                     };
+                    let cost = cold_surcharge
+                        + if value == current {
+                            100
+                        } else if original == current {
+                            if original.is_zero() {
+                                20_000
+                            } else {
+                                if value.is_zero() {
+                                    shared.refund += 4_800;
+                                }
+                                2_900
+                            }
+                        } else {
+                            if !original.is_zero() {
+                                if current.is_zero() {
+                                    shared.refund = shared.refund.saturating_sub(4_800);
+                                }
+                                if value.is_zero() {
+                                    shared.refund += 4_800;
+                                }
+                            }
+                            if value == original {
+                                shared.refund += if original.is_zero() { 19_900 } else { 2_800 };
+                            }
+                            100
+                        };
                     charge!(cost);
                     let account = world.accounts.entry(self.frame.address).or_default();
                     if value.is_zero() {
@@ -1508,25 +1712,39 @@ impl<'a> Machine<'a> {
                 }
                 0x56 => {
                     let dest = pop!();
-                    let Some(d) = dest.as_usize() else { halt!(EvmStatus::InvalidJump) };
+                    let Some(d) = dest.as_usize() else {
+                        halt!(EvmStatus::InvalidJump)
+                    };
                     if !self.jumpdests.contains(&d) {
                         halt!(EvmStatus::InvalidJump);
                     }
                     self.pc = d;
                 }
                 0x57 => {
-                    let dest = pop!(); let cond = pop!();
+                    let dest = pop!();
+                    let cond = pop!();
                     if !cond.is_zero() {
-                        let Some(d) = dest.as_usize() else { halt!(EvmStatus::InvalidJump) };
+                        let Some(d) = dest.as_usize() else {
+                            halt!(EvmStatus::InvalidJump)
+                        };
                         if !self.jumpdests.contains(&d) {
                             halt!(EvmStatus::InvalidJump);
                         }
                         self.pc = d;
                     }
                 }
-                0x58 => { let pc = (self.pc - 1) as u64; push!(U256::from_u64(pc)); }
-                0x59 => { let n = self.memory.len() as u64; push!(U256::from_u64(n)); }
-                0x5a => { let g = *gas; push!(U256::from_u64(g)); }
+                0x58 => {
+                    let pc = (self.pc - 1) as u64;
+                    push!(U256::from_u64(pc));
+                }
+                0x59 => {
+                    let n = self.memory.len() as u64;
+                    push!(U256::from_u64(n));
+                }
+                0x5a => {
+                    let g = *gas;
+                    push!(U256::from_u64(g));
+                }
                 0x5b => {}
                 0x5c => {
                     let key = pop!();
@@ -1541,9 +1759,12 @@ impl<'a> Machine<'a> {
                     if self.frame.static_ {
                         halt!(EvmStatus::StaticViolation);
                     }
-                    let key = pop!(); let value = pop!();
+                    let key = pop!();
+                    let value = pop!();
                     if value.is_zero() {
-                        shared.transient.remove(&(self.frame.address, key.to_be_bytes()));
+                        shared
+                            .transient
+                            .remove(&(self.frame.address, key.to_be_bytes()));
                     } else {
                         shared
                             .transient
@@ -1552,7 +1773,9 @@ impl<'a> Machine<'a> {
                 }
                 0x5e => {
                     // MCOPY dest, offset, len
-                    let dest = pop!(); let off = pop!(); let len = pop!();
+                    let dest = pop!();
+                    let off = pop!();
+                    let len = pop!();
                     let (Some(d), Some(o), Some(n)) =
                         (dest.as_usize(), off.as_usize(), len.as_usize())
                     else {
@@ -1597,7 +1820,8 @@ impl<'a> Machine<'a> {
                     if self.frame.static_ {
                         halt!(EvmStatus::StaticViolation);
                     }
-                    let off = pop!(); let len = pop!();
+                    let off = pop!();
+                    let len = pop!();
                     let mut topics = Vec::new();
                     for _ in 0..(op - 0xa0) {
                         topics.push(pop!());
@@ -1618,7 +1842,8 @@ impl<'a> Machine<'a> {
                         halt!(EvmStatus::StaticViolation);
                     }
                     let value = pop!();
-                    let off = pop!(); let len = pop!();
+                    let off = pop!();
+                    let len = pop!();
                     let salt = if op == 0xf5 { Some(pop!()) } else { None };
                     let initcode = match self.mem_slice(gas, &off, &len) {
                         Ok(d) => d,
@@ -1661,8 +1886,10 @@ impl<'a> Machine<'a> {
                         halt!(EvmStatus::StaticViolation);
                     }
                     charge!(shared.account_access_cost(target));
-                    let args_off = pop!(); let args_len = pop!();
-                    let ret_off = pop!(); let ret_len = pop!();
+                    let args_off = pop!();
+                    let args_len = pop!();
+                    let ret_off = pop!();
+                    let ret_len = pop!();
                     let calldata = match self.mem_slice(gas, &args_off, &args_len) {
                         Ok(d) => d,
                         Err(s) => halt!(s),
@@ -1690,8 +1917,16 @@ impl<'a> Machine<'a> {
                     let gas_requested = gas_req.as_usize().map(|g| g as u64).unwrap_or(u64::MAX);
                     let frame = self.frame.clone();
                     match do_call(
-                        world, self.tx, shared, &frame, kind, gas, gas_requested, target,
-                        value, calldata,
+                        world,
+                        self.tx,
+                        shared,
+                        &frame,
+                        kind,
+                        gas,
+                        gas_requested,
+                        target,
+                        value,
+                        calldata,
                     ) {
                         Ok((success, returndata)) => {
                             let copy_len = returndata.len().min(r_len);
@@ -1706,7 +1941,8 @@ impl<'a> Machine<'a> {
                     }
                 }
                 0xf3 => {
-                    let off = pop!(); let len = pop!();
+                    let off = pop!();
+                    let len = pop!();
                     let data = match self.mem_slice(gas, &off, &len) {
                         Ok(d) => d,
                         Err(s) => halt!(s),
@@ -1714,7 +1950,8 @@ impl<'a> Machine<'a> {
                     return FrameResult::Success(data);
                 }
                 0xfd => {
-                    let off = pop!(); let len = pop!();
+                    let off = pop!();
+                    let len = pop!();
                     let data = match self.mem_slice(gas, &off, &len) {
                         Ok(d) => d,
                         Err(s) => halt!(s),
@@ -1810,7 +2047,15 @@ pub fn execute_top_level(
     gas_limit: u64,
 ) -> TopOutcome {
     execute_top_level_with_access_list(
-        world, tx, sender, sender_sequence, kind, value_native, data, gas_limit, &[],
+        world,
+        tx,
+        sender,
+        sender_sequence,
+        kind,
+        value_native,
+        data,
+        gas_limit,
+        &[],
     )
 }
 
@@ -1849,8 +2094,7 @@ pub fn execute_top_level_with_access_list(
         };
     }
     gas -= intrinsic;
-    let value_wei =
-        U256::from_u128(value_native).wrapping_mul(&U256::from_u128(WEI_PER_NATIVE));
+    let value_wei = U256::from_u128(value_native).wrapping_mul(&U256::from_u128(WEI_PER_NATIVE));
     let finish = |world: &mut EvmWorld,
                   shared: Shared,
                   status: EvmStatus,
@@ -1882,7 +2126,14 @@ pub fn execute_top_level_with_access_list(
     match kind {
         TopKind::Call { to } => {
             if world.balance_native_known(&sender).is_none() {
-                return finish(world, shared, EvmStatus::NeedAccount(sender), vec![], None, gas);
+                return finish(
+                    world,
+                    shared,
+                    EvmStatus::NeedAccount(sender),
+                    vec![],
+                    None,
+                    gas,
+                );
             }
             if value_native > 0 && world.balance_native_known(&to).is_none() {
                 return finish(world, shared, EvmStatus::NeedAccount(to), vec![], None, gas);
@@ -1932,9 +2183,14 @@ pub fn execute_top_level_with_access_list(
                     finish(world, shared, EvmStatus::Reverted, data, None, gas)
                 }
                 FrameResult::Halt(status) => finish(world, shared, status, vec![], None, 0),
-                FrameResult::NeedAccount(addr) => {
-                    finish(world, shared, EvmStatus::NeedAccount(addr), vec![], None, gas)
-                }
+                FrameResult::NeedAccount(addr) => finish(
+                    world,
+                    shared,
+                    EvmStatus::NeedAccount(addr),
+                    vec![],
+                    None,
+                    gas,
+                ),
             }
         }
         TopKind::Create => {
@@ -1943,11 +2199,16 @@ pub fn execute_top_level_with_access_list(
             }
             let new_address = create_address(&sender, sender_sequence);
             if world.balance_native_known(&sender).is_none() {
-                return finish(world, shared, EvmStatus::NeedAccount(sender), vec![], None, gas);
+                return finish(
+                    world,
+                    shared,
+                    EvmStatus::NeedAccount(sender),
+                    vec![],
+                    None,
+                    gas,
+                );
             }
-            if world.balance_native_known(&new_address).is_none()
-                || !world.known(&new_address)
-            {
+            if world.balance_native_known(&new_address).is_none() || !world.known(&new_address) {
                 return finish(
                     world,
                     shared,
@@ -1999,15 +2260,27 @@ pub fn execute_top_level_with_access_list(
                     }
                     gas -= deposit_cost;
                     world.accounts.entry(new_address).or_default().code = runtime;
-                    finish(world, shared, EvmStatus::Success, vec![], Some(new_address), gas)
+                    finish(
+                        world,
+                        shared,
+                        EvmStatus::Success,
+                        vec![],
+                        Some(new_address),
+                        gas,
+                    )
                 }
                 FrameResult::Reverted(data) => {
                     finish(world, shared, EvmStatus::Reverted, data, None, gas)
                 }
                 FrameResult::Halt(status) => finish(world, shared, status, vec![], None, 0),
-                FrameResult::NeedAccount(addr) => {
-                    finish(world, shared, EvmStatus::NeedAccount(addr), vec![], None, gas)
-                }
+                FrameResult::NeedAccount(addr) => finish(
+                    world,
+                    shared,
+                    EvmStatus::NeedAccount(addr),
+                    vec![],
+                    None,
+                    gas,
+                ),
             }
         }
     }
@@ -2090,7 +2363,11 @@ pub fn execute(code: &[u8], env: &EvmEnv, storage: &mut MemoryStorage) -> EvmOut
     let mut world = EvmWorld::default();
     world.accounts.insert(
         env.address,
-        EvmAccount { nonce: 1, code: code.to_vec(), storage: storage.0.clone() },
+        EvmAccount {
+            nonce: 1,
+            code: code.to_vec(),
+            storage: storage.0.clone(),
+        },
     );
     world.balances_native.insert(env.address, u128::MAX / 2);
     world.balances_native.insert(env.caller, u128::MAX / 2);
@@ -2151,7 +2428,11 @@ mod tests {
     use super::*;
 
     fn env() -> EvmEnv {
-        EvmEnv { gas_limit: 1_000_000, chain_id: 1313376900, ..Default::default() }
+        EvmEnv {
+            gas_limit: 1_000_000,
+            chain_id: 1313376900,
+            ..Default::default()
+        }
     }
     fn run(code: &[u8]) -> (EvmOutcome, MemoryStorage) {
         let mut st = MemoryStorage::default();
@@ -2171,7 +2452,9 @@ mod tests {
 
     #[test]
     fn batch72_evm_arithmetic_and_return() {
-        let (out, _) = run(&[0x60, 2, 0x60, 3, 0x01, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3]);
+        let (out, _) = run(&[
+            0x60, 2, 0x60, 3, 0x01, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
+        ]);
         assert_eq!(out.status, EvmStatus::Success);
         assert_eq!(ret_u64(&out), 5);
         assert!(out.gas_used > 0);
@@ -2179,7 +2462,9 @@ mod tests {
 
     #[test]
     fn batch72_evm_storage_round_trip() {
-        let (out, st) = run(&[0x60, 42, 0x60, 7, 0x55, 0x60, 7, 0x54, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3]);
+        let (out, st) = run(&[
+            0x60, 42, 0x60, 7, 0x55, 0x60, 7, 0x54, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
+        ]);
         assert_eq!(out.status, EvmStatus::Success);
         assert_eq!(ret_u64(&out), 42);
         assert_eq!(st.load(&U256::from_u64(7)), U256::from_u64(42));
@@ -2209,9 +2494,15 @@ mod tests {
         let mut st = MemoryStorage::default();
         let mut e = env();
         e.calldata = U256::from_u64(777).to_be_bytes().to_vec();
-        let out = execute(&[0x60, 0, 0x35, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3], &e, &mut st);
+        let out = execute(
+            &[0x60, 0, 0x35, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3],
+            &e,
+            &mut st,
+        );
         assert_eq!(ret_u64(&out), 777);
-        let (out, _) = run(&[0x60, 0, 0x60, 0, 0x20, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3]);
+        let (out, _) = run(&[
+            0x60, 0, 0x60, 0, 0x20, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
+        ]);
         assert_eq!(
             hex::encode(&out.return_data),
             "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
@@ -2225,7 +2516,10 @@ mod tests {
         let (q, r) = U256::from_u64(100).div_mod(&U256::from_u64(7));
         assert_eq!((q.0[0], r.0[0]), (14, 2));
         assert_eq!(U256::from_u64(2).exp(&U256::from_u64(10)).0[0], 1024);
-        assert_eq!(U256::ZERO.wrapping_sub(&U256::ONE).to_be_bytes(), [0xff; 32]);
+        assert_eq!(
+            U256::ZERO.wrapping_sub(&U256::ONE).to_be_bytes(),
+            [0xff; 32]
+        );
     }
 
     #[test]
@@ -2236,13 +2530,15 @@ mod tests {
         assert_eq!(opcode_cost(0x5f), 2); // PUSH0
         assert_eq!(opcode_cost(0x30), 2); // ADDRESS
         assert_eq!(opcode_cost(0x40), 20); // BLOCKHASH
-        // Batch 75: access ops charge EIP-2929 dynamically.
+                                           // Batch 75: access ops charge EIP-2929 dynamically.
         assert_eq!(opcode_cost(0x3c), 0); // EXTCODECOPY + access
         assert_eq!(opcode_cost(0x54), 0); // SLOAD + slot access
         assert_eq!(opcode_cost(0x5e), 3); // MCOPY base
-        // PUSH1 2 PUSH1 3 ADD PUSH1 0 MSTORE PUSH1 32 PUSH1 0
-        // RETURN = 3*7 + 3 (one-word memory expansion) = 24.
-        let (out, _) = run(&[0x60, 2, 0x60, 3, 0x01, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3]);
+                                          // PUSH1 2 PUSH1 3 ADD PUSH1 0 MSTORE PUSH1 32 PUSH1 0
+                                          // RETURN = 3*7 + 3 (one-word memory expansion) = 24.
+        let (out, _) = run(&[
+            0x60, 2, 0x60, 3, 0x01, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
+        ]);
         assert_eq!(out.gas_used, 24);
         // PUSH0 STOP = 2; ADDRESS POP STOP = 4.
         let (out, _) = run(&[0x5f, 0x00]);
@@ -2312,7 +2608,10 @@ mod tests {
     fn batch73_signed_arithmetic() {
         // SDIV: -6 / 2 = -3 ; stack order: push divisor, push dividend
         let (out, _) = run(&ret_code(&[0x60, 2, 0x60, 6, 0x60, 0, 0x03, 0x05]));
-        assert_eq!(U256::from_be_bytes(&out.return_data), U256::from_u64(3).neg());
+        assert_eq!(
+            U256::from_be_bytes(&out.return_data),
+            U256::from_u64(3).neg()
+        );
         // SMOD: -7 mod 3 = -1
         let (out, _) = run(&ret_code(&[0x60, 3, 0x60, 7, 0x60, 0, 0x03, 0x07]));
         assert_eq!(U256::from_be_bytes(&out.return_data), U256::ONE.neg());
@@ -2326,7 +2625,10 @@ mod tests {
         assert_eq!(ret_u64(&out), 1);
         // SAR: -16 >> 2 = -4 ; stack: push value, push shift
         let (out, _) = run(&ret_code(&[0x60, 16, 0x60, 0, 0x03, 0x60, 2, 0x1d]));
-        assert_eq!(U256::from_be_bytes(&out.return_data), U256::from_u64(4).neg());
+        assert_eq!(
+            U256::from_be_bytes(&out.return_data),
+            U256::from_u64(4).neg()
+        );
         // SIGNEXTEND byte 0 of 0xff = -1
         let (out, _) = run(&ret_code(&[0x60, 0xff, 0x60, 0, 0x0b]));
         assert_eq!(U256::from_be_bytes(&out.return_data), U256::ONE.neg());
@@ -2334,7 +2636,10 @@ mod tests {
         // (2^255 * 2) mod 7. 2^255 mod 7 = 1 (2^3=1 mod7, 255=3*85)
         let big = U256([0, 0, 0, 1 << 63]);
         assert_eq!(big.add_mod(&big, &U256::from_u64(7)), U256::from_u64(2));
-        assert_eq!(big.mul_mod(&U256::from_u64(2), &U256::from_u64(7)), U256::from_u64(2));
+        assert_eq!(
+            big.mul_mod(&U256::from_u64(2), &U256::from_u64(7)),
+            U256::from_u64(2)
+        );
         assert_eq!(big.add_mod(&big, &U256::ZERO), U256::ZERO);
     }
 
@@ -2360,8 +2665,18 @@ mod tests {
         // PUSH1 len, PUSH1 offset(12), PUSH1 0, CODECOPY,
         // PUSH1 len, PUSH1 0, RETURN, <runtime>
         let mut code = vec![
-            0x60, runtime.len() as u8, 0x60, 12, 0x60, 0, 0x39,
-            0x60, runtime.len() as u8, 0x60, 0, 0xf3,
+            0x60,
+            runtime.len() as u8,
+            0x60,
+            12,
+            0x60,
+            0,
+            0x39,
+            0x60,
+            runtime.len() as u8,
+            0x60,
+            0,
+            0xf3,
         ];
         assert_eq!(code.len(), 12);
         code.extend_from_slice(runtime);
@@ -2375,12 +2690,21 @@ mod tests {
         // Runtime: store calldata word at slot 0, return it.
         // PUSH1 0 CALLDATALOAD PUSH1 0 SSTORE PUSH1 0 SLOAD
         // PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
-        let runtime = [0x60, 0, 0x35, 0x60, 0, 0x55, 0x60, 0, 0x54, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3];
+        let runtime = [
+            0x60, 0, 0x35, 0x60, 0, 0x55, 0x60, 0, 0x54, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
+        ];
         let initcode = deploy_initcode(&runtime);
         let expected_addr = create_address(&sender, 0);
         world.absent.insert(expected_addr);
         let out = execute_top_level(
-            &mut world, &tx, sender, 0, TopKind::Create, 1_000_000, initcode, 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            0,
+            TopKind::Create,
+            1_000_000,
+            initcode,
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Success, "{:?}", out.status);
         assert_eq!(out.contract_address, Some(expected_addr));
@@ -2389,8 +2713,14 @@ mod tests {
         // Call it with 42 and 2 native units of value.
         let calldata = U256::from_u64(42).to_be_bytes().to_vec();
         let out = execute_top_level(
-            &mut world, &tx, sender, 1, TopKind::Call { to: expected_addr }, 2_000_000,
-            calldata, 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            1,
+            TopKind::Call { to: expected_addr },
+            2_000_000,
+            calldata,
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Success);
         assert_eq!(U256::from_be_bytes(&out.return_data).0[0], 42);
@@ -2427,10 +2757,26 @@ mod tests {
         let initcode = deploy_initcode(&parent);
         let addr = create_address(&sender, 0);
         world.absent.insert(addr);
-        let out = execute_top_level(&mut world, &tx, sender, 0, TopKind::Create, 0, initcode, 1_000_000);
+        let out = execute_top_level(
+            &mut world,
+            &tx,
+            sender,
+            0,
+            TopKind::Create,
+            0,
+            initcode,
+            1_000_000,
+        );
         assert_eq!(out.status, EvmStatus::Success, "{:?}", out.status);
         let out = execute_top_level(
-            &mut world, &tx, sender, 1, TopKind::Call { to: addr }, 0, vec![], 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            1,
+            TopKind::Call { to: addr },
+            0,
+            vec![],
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Success);
         assert_eq!(U256::from_be_bytes(&out.return_data).0[0], 1); // CALL succeeded
@@ -2448,11 +2794,27 @@ mod tests {
         let initcode = deploy_initcode(&reverting);
         let addr2 = create_address(&sender, 2);
         world.absent.insert(addr2);
-        let out = execute_top_level(&mut world, &tx, sender, 2, TopKind::Create, 0, initcode, 1_000_000);
+        let out = execute_top_level(
+            &mut world,
+            &tx,
+            sender,
+            2,
+            TopKind::Create,
+            0,
+            initcode,
+            1_000_000,
+        );
         assert_eq!(out.status, EvmStatus::Success);
         let sender_before = world.balances_native[&sender];
         let out = execute_top_level(
-            &mut world, &tx, sender, 3, TopKind::Call { to: addr2 }, 5_000_000, vec![], 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            3,
+            TopKind::Call { to: addr2 },
+            5_000_000,
+            vec![],
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Reverted);
         assert_eq!(world.balances_native[&sender], sender_before);
@@ -2471,17 +2833,40 @@ mod tests {
         let initcode = deploy_initcode(&runtime);
         let addr = create_address(&sender, 0);
         world.absent.insert(addr);
-        let out = execute_top_level(&mut world, &tx, sender, 0, TopKind::Create, 0, initcode, 1_000_000);
+        let out = execute_top_level(
+            &mut world,
+            &tx,
+            sender,
+            0,
+            TopKind::Create,
+            0,
+            initcode,
+            1_000_000,
+        );
         assert_eq!(out.status, EvmStatus::Success);
         let out = execute_top_level(
-            &mut world, &tx, sender, 1, TopKind::Call { to: addr }, 0, vec![], 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            1,
+            TopKind::Call { to: addr },
+            0,
+            vec![],
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::NeedAccount([0x12; 20]));
         // Load it and re-execute: balance 5 native = 5_000_000 wei.
         world.balances_native.insert([0x12; 20], 5);
         world.sequences.insert([0x12; 20], 0);
         let out = execute_top_level(
-            &mut world, &tx, sender, 1, TopKind::Call { to: addr }, 0, vec![], 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            1,
+            TopKind::Call { to: addr },
+            0,
+            vec![],
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Success);
         assert_eq!(U256::from_be_bytes(&out.return_data).0[0], 5_000_000);
@@ -2496,29 +2881,69 @@ mod tests {
         let child_initcode = deploy_initcode(&child_runtime);
         // Parent: CODECOPY child initcode to mem 0, CREATE, return address word.
         let mut parent = vec![
-            0x60, child_initcode.len() as u8, 0x60, 0, 0x60, 0, 0x39, // CODECOPY (offset patched)
-            0x60, child_initcode.len() as u8, 0x60, 0, 0x60, 0, 0xf0, // CREATE
-            0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
+            0x60,
+            child_initcode.len() as u8,
+            0x60,
+            0,
+            0x60,
+            0,
+            0x39, // CODECOPY (offset patched)
+            0x60,
+            child_initcode.len() as u8,
+            0x60,
+            0,
+            0x60,
+            0,
+            0xf0, // CREATE
+            0x60,
+            0,
+            0x52,
+            0x60,
+            32,
+            0x60,
+            0,
+            0xf3,
         ];
         parent[3] = parent.len() as u8; // child initcode offset
         parent.extend_from_slice(&child_initcode);
         let factory = create_address(&sender, 0);
         world.absent.insert(factory);
         let out = execute_top_level(
-            &mut world, &tx, sender, 0, TopKind::Create, 0, deploy_initcode(&parent), 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            0,
+            TopKind::Create,
+            0,
+            deploy_initcode(&parent),
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Success, "{:?}", out.status);
         // Bridge would load this on NeedAccount retry; pre-load here.
         world.absent.insert(create_address(&factory, 1));
         let out = execute_top_level(
-            &mut world, &tx, sender, 1, TopKind::Call { to: factory }, 0, vec![], 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            1,
+            TopKind::Call { to: factory },
+            0,
+            vec![],
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Success);
         let child = U256::from_be_bytes(&out.return_data).to_address();
         assert_ne!(child, [0u8; 20]);
         assert_eq!(world.code(&child), &child_runtime);
         let out = execute_top_level(
-            &mut world, &tx, sender, 2, TopKind::Call { to: child }, 0, vec![], 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            2,
+            TopKind::Call { to: child },
+            0,
+            vec![],
+            1_000_000,
         );
         assert_eq!(U256::from_be_bytes(&out.return_data).0[0], 7);
 
@@ -2527,20 +2952,43 @@ mod tests {
         let lib = create_address(&sender, 3);
         world.absent.insert(lib);
         let out = execute_top_level(
-            &mut world, &tx, sender, 3, TopKind::Create, 0, deploy_initcode(&lib_runtime), 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            3,
+            TopKind::Create,
+            0,
+            deploy_initcode(&lib_runtime),
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Success);
         let mut proxy = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
         proxy.extend_from_slice(&lib);
-        proxy.extend_from_slice(&[0x62, 0x01, 0x86, 0xa0, 0xf4, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3]);
+        proxy.extend_from_slice(&[
+            0x62, 0x01, 0x86, 0xa0, 0xf4, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
+        ]);
         let proxy_addr = create_address(&sender, 4);
         world.absent.insert(proxy_addr);
         let out = execute_top_level(
-            &mut world, &tx, sender, 4, TopKind::Create, 0, deploy_initcode(&proxy), 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            4,
+            TopKind::Create,
+            0,
+            deploy_initcode(&proxy),
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Success, "{:?}", out.status);
         let out = execute_top_level(
-            &mut world, &tx, sender, 5, TopKind::Call { to: proxy_addr }, 0, vec![], 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            5,
+            TopKind::Call { to: proxy_addr },
+            0,
+            vec![],
+            1_000_000,
         );
         assert_eq!(U256::from_be_bytes(&out.return_data).0[0], 1);
         assert_eq!(
@@ -2553,17 +3001,37 @@ mod tests {
         // --- STATICCALL into SSTORE contract fails the inner call.
         let mut static_caller = vec![0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x73];
         static_caller.extend_from_slice(&lib);
-        static_caller.extend_from_slice(&[0x62, 0x01, 0x86, 0xa0, 0xfa, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3]);
+        static_caller.extend_from_slice(&[
+            0x62, 0x01, 0x86, 0xa0, 0xfa, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
+        ]);
         let static_addr = create_address(&sender, 6);
         world.absent.insert(static_addr);
         let out = execute_top_level(
-            &mut world, &tx, sender, 6, TopKind::Create, 0, deploy_initcode(&static_caller), 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            6,
+            TopKind::Create,
+            0,
+            deploy_initcode(&static_caller),
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Success);
         let out = execute_top_level(
-            &mut world, &tx, sender, 7, TopKind::Call { to: static_addr }, 0, vec![], 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            7,
+            TopKind::Call { to: static_addr },
+            0,
+            vec![],
+            1_000_000,
         );
-        assert_eq!(U256::from_be_bytes(&out.return_data).0[0], 0, "static SSTORE must fail");
+        assert_eq!(
+            U256::from_be_bytes(&out.return_data).0[0],
+            0,
+            "static SSTORE must fail"
+        );
 
         // --- SELFDESTRUCT in a later tx: balance moves, code stays (Cancun).
         let beneficiary = [0xbb; 20];
@@ -2574,17 +3042,34 @@ mod tests {
         let destruct_addr = create_address(&sender, 8);
         world.absent.insert(destruct_addr);
         let out = execute_top_level(
-            &mut world, &tx, sender, 8, TopKind::Create, 3_000_000,
-            deploy_initcode(&destruct), 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            8,
+            TopKind::Create,
+            3_000_000,
+            deploy_initcode(&destruct),
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Success);
         let out = execute_top_level(
-            &mut world, &tx, sender, 9, TopKind::Call { to: destruct_addr }, 0, vec![], 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            9,
+            TopKind::Call { to: destruct_addr },
+            0,
+            vec![],
+            1_000_000,
         );
         assert_eq!(out.status, EvmStatus::Success);
         assert_eq!(world.balances_native[&beneficiary], 3_000_000);
         assert_eq!(world.balances_native[&destruct_addr], 0);
-        assert_eq!(world.code(&destruct_addr), destruct.as_slice(), "Cancun: code remains");
+        assert_eq!(
+            world.code(&destruct_addr),
+            destruct.as_slice(),
+            "Cancun: code remains"
+        );
     }
 
     #[test]
@@ -2592,14 +3077,23 @@ mod tests {
         // Intrinsic: 21000 + calldata 4/16; create adds 32000
         // + 2/initcode word.
         assert_eq!(intrinsic_gas(&[], false), 21_000);
-        assert_eq!(intrinsic_gas(&[0, 1, 0, 2], false), 21_000 + 4 + 16 + 4 + 16);
-        assert_eq!(intrinsic_gas(&[0u8; 33], true), 21_000 + 33 * 4 + 32_000 + 4);
+        assert_eq!(
+            intrinsic_gas(&[0, 1, 0, 2], false),
+            21_000 + 4 + 16 + 4 + 16
+        );
+        assert_eq!(
+            intrinsic_gas(&[0u8; 33], true),
+            21_000 + 33 * 4 + 32_000 + 4
+        );
 
         // SLOAD same slot twice: cold 2100 then warm 100.
         // PUSH1 0 SLOAD POP PUSH1 0 SLOAD POP STOP
         // costs: push3+2100+pop2+push3+100+pop2 = 2210.
         let code = [0x60, 0, 0x54, 0x50, 0x60, 0, 0x54, 0x50, 0x00];
-        let env = EvmEnv { gas_limit: 1_000_000, ..Default::default() };
+        let env = EvmEnv {
+            gas_limit: 1_000_000,
+            ..Default::default()
+        };
         let out = execute(&code, &env, &mut MemoryStorage::default());
         assert_eq!(out.status, EvmStatus::Success);
         assert_eq!(out.gas_used, 2_210);
@@ -2626,15 +3120,32 @@ mod tests {
         let mut world = EvmWorld::default();
         world.balances_native.insert(sender, 1_000_000);
         world.absent.insert(to);
-        let tx = TxContext { origin: sender, ..Default::default() };
+        let tx = TxContext {
+            origin: sender,
+            ..Default::default()
+        };
         let out = execute_top_level(
-            &mut world, &tx, sender, 0, TopKind::Call { to }, 5, vec![], 21_000,
+            &mut world,
+            &tx,
+            sender,
+            0,
+            TopKind::Call { to },
+            5,
+            vec![],
+            21_000,
         );
         assert_eq!(out.status, EvmStatus::Success);
         assert_eq!(out.gas_used, 21_000);
         // Below intrinsic: out of gas, whole limit consumed.
         let out = execute_top_level(
-            &mut world, &tx, sender, 1, TopKind::Call { to }, 5, vec![1], 21_000,
+            &mut world,
+            &tx,
+            sender,
+            1,
+            TopKind::Call { to },
+            5,
+            vec![1],
+            21_000,
         );
         assert_eq!(out.status, EvmStatus::OutOfGas);
         assert_eq!(out.gas_used, 21_000);
@@ -2646,7 +3157,10 @@ mod tests {
         let slot0 = [0u8; 32];
         let al: AccessList = vec![(contract, vec![slot0])];
         // Intrinsic: 21000 + 2400/address + 1900/key.
-        assert_eq!(intrinsic_gas_with_access_list(&[], false, &al), 21_000 + 2_400 + 1_900);
+        assert_eq!(
+            intrinsic_gas_with_access_list(&[], false, &al),
+            21_000 + 2_400 + 1_900
+        );
         assert_eq!(
             intrinsic_gas_with_access_list(&[1], true, &al),
             21_000 + 16 + 32_000 + 2 + 2_400 + 1_900
@@ -2657,14 +3171,21 @@ mod tests {
         // Pre-warmed by access list: 3 + 100 + 2 = 105.
         let code = vec![0x60, 0, 0x54, 0x50, 0x00];
         let sender = [0x11; 20];
-        let tx = TxContext { origin: sender, ..Default::default() };
+        let tx = TxContext {
+            origin: sender,
+            ..Default::default()
+        };
         let run = |access_list: &[([u8; 20], Vec<[u8; 32]>)]| {
             let mut world = EvmWorld::default();
             world.balances_native.insert(sender, 1_000_000);
             world.balances_native.insert(contract, 0);
             world.accounts.insert(
                 contract,
-                EvmAccount { nonce: 1, code: code.clone(), storage: BTreeMap::new() },
+                EvmAccount {
+                    nonce: 1,
+                    code: code.clone(),
+                    storage: BTreeMap::new(),
+                },
             );
             world.known_accounts.insert(contract);
             execute_top_level_with_access_list(
@@ -2697,7 +3218,11 @@ mod tests {
             world.balances_native.insert(contract, 0);
             world.accounts.insert(
                 contract,
-                EvmAccount { nonce: 1, code: code2.clone(), storage: BTreeMap::new() },
+                EvmAccount {
+                    nonce: 1,
+                    code: code2.clone(),
+                    storage: BTreeMap::new(),
+                },
             );
             world.known_accounts.insert(contract);
             execute_top_level_with_access_list(
@@ -2744,10 +3269,17 @@ mod tests {
         // sender (excluded); BALANCE precompile 0x01
         // (excluded); STOP.
         let mut code = vec![0x60, 0, 0x54, 0x50, 0x60, 1, 0x60, 1, 0x55];
-        code.push(0x73); code.extend_from_slice(&other); code.extend([0x31, 0x50]);
-        code.push(0x73); code.extend_from_slice(&sender); code.extend([0x31, 0x50]);
+        code.push(0x73);
+        code.extend_from_slice(&other);
+        code.extend([0x31, 0x50]);
+        code.push(0x73);
+        code.extend_from_slice(&sender);
+        code.extend([0x31, 0x50]);
         code.extend([0x60, 1, 0x31, 0x50, 0x00]);
-        let tx = TxContext { origin: sender, ..Default::default() };
+        let tx = TxContext {
+            origin: sender,
+            ..Default::default()
+        };
         let run = |code: Vec<u8>| {
             let mut world = EvmWorld::default();
             world.balances_native.insert(sender, 1_000_000);
@@ -2755,22 +3287,34 @@ mod tests {
             world.balances_native.insert(other, 5);
             world.accounts.insert(
                 contract,
-                EvmAccount { nonce: 1, code, storage: BTreeMap::new() },
+                EvmAccount {
+                    nonce: 1,
+                    code,
+                    storage: BTreeMap::new(),
+                },
             );
             world.known_accounts.insert(contract);
             world.known_accounts.insert(other);
-            let mut precompile = [0u8; 20]; precompile[19] = 1;
+            let mut precompile = [0u8; 20];
+            precompile[19] = 1;
             world.balances_native.insert(precompile, 0);
             world.known_accounts.insert(precompile);
             execute_top_level(
-                &mut world, &tx, sender, 0,
-                TopKind::Call { to: contract }, 0, vec![], 1_000_000,
+                &mut world,
+                &tx,
+                sender,
+                0,
+                TopKind::Call { to: contract },
+                0,
+                vec![],
+                1_000_000,
             )
         };
         let out = run(code);
         assert_eq!(out.status, EvmStatus::Success);
         let mut slot0 = [0u8; 32];
-        let mut slot1 = [0u8; 32]; slot1[31] = 1;
+        let mut slot1 = [0u8; 32];
+        slot1[31] = 1;
         assert_eq!(slot0, [0u8; 32]);
         assert_eq!(
             out.access_list,
@@ -2788,12 +3332,22 @@ mod tests {
         world.balances_native.insert(contract, 0);
         world.accounts.insert(
             contract,
-            EvmAccount { nonce: 1, code: vec![0x60, 0, 0x54, 0x50, 0x00], storage: BTreeMap::new() },
+            EvmAccount {
+                nonce: 1,
+                code: vec![0x60, 0, 0x54, 0x50, 0x00],
+                storage: BTreeMap::new(),
+            },
         );
         world.known_accounts.insert(contract);
         let out = execute_top_level_with_access_list(
-            &mut world, &tx, sender, 0,
-            TopKind::Call { to: contract }, 0, vec![], 1_000_000,
+            &mut world,
+            &tx,
+            sender,
+            0,
+            TopKind::Call { to: contract },
+            0,
+            vec![],
+            1_000_000,
             &[(contract, vec![[0u8; 32]])],
         );
         assert_eq!(out.gas_used, 21_000 + 4_300 + 105);

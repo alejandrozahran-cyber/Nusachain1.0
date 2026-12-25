@@ -70,10 +70,13 @@ impl ExtremeExecutor {
             .collect();
         let mut warm = Vec::new();
         for addr in &addrs {
-            if let Some((Some(balance), sequence)) =
-                self.state.get_balance_and_sequence(addr).await
+            if let Some((Some(balance), sequence)) = self.state.get_balance_and_sequence(addr).await
             {
-                warm.push(CachedAccount { address: addr.clone(), balance, sequence });
+                warm.push(CachedAccount {
+                    address: addr.clone(),
+                    balance,
+                    sequence,
+                });
             }
         }
         self.cache.warm(warm);
@@ -94,32 +97,32 @@ impl ExtremeExecutor {
                 });
                 continue;
             }
-            receipts.push(match super::evm_state::apply_tx_full(&self.state, tx, block_number, block_ts)
-                .await
-            {
-                Ok(outcome) => NusaTxReceipt {
-                    tx_hash: tx.hash.clone(),
-                    height: block_number as u128,
-                    status: outcome.success,
-                    error: outcome.error,
-                    ts: block_ts,
-                    fee_charged: true,
+            receipts.push(
+                match super::evm_state::apply_tx_full(&self.state, tx, block_number, block_ts).await
+                {
+                    Ok(outcome) => NusaTxReceipt {
+                        tx_hash: tx.hash.clone(),
+                        height: block_number as u128,
+                        status: outcome.success,
+                        error: outcome.error,
+                        ts: block_ts,
+                        fee_charged: true,
+                    },
+                    Err(e) => NusaTxReceipt {
+                        tx_hash: tx.hash.clone(),
+                        height: block_number as u128,
+                        status: false,
+                        error: Some(format!("Execution failed: {e}")),
+                        ts: block_ts,
+                        fee_charged: false,
+                    },
                 },
-                Err(e) => NusaTxReceipt {
-                    tx_hash: tx.hash.clone(),
-                    height: block_number as u128,
-                    status: false,
-                    error: Some(format!("Execution failed: {e}")),
-                    ts: block_ts,
-                    fee_charged: false,
-                },
-            });
+            );
         }
 
         // Phase 4: refresh cache from committed state.
         for addr in &addrs {
-            if let Some((Some(balance), sequence)) =
-                self.state.get_balance_and_sequence(addr).await
+            if let Some((Some(balance), sequence)) = self.state.get_balance_and_sequence(addr).await
             {
                 self.cache.set_account(CachedAccount {
                     address: addr.clone(),
@@ -150,7 +153,10 @@ mod tests {
         let extreme = ExtremeExecutor::new(Arc::clone(&ext_state));
         let receipts = extreme.execute_extreme(f.txs.clone(), 1).await;
         assert_eq!(statuses(&receipts), statuses(&seq));
-        assert_eq!(snapshot(&ext_state, &f).await, snapshot(&seq_state, &f).await);
+        assert_eq!(
+            snapshot(&ext_state, &f).await,
+            snapshot(&seq_state, &f).await
+        );
         let alice_balance = ext_state.get_balance(&f.alice).await.unwrap();
         assert_eq!(extreme.cache().get_balance(&f.alice), Some(alice_balance));
     }

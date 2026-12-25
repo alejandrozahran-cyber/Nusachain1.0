@@ -2,7 +2,7 @@
 
 ## Overview
 
-Zarax DEX adalah **Automated Market Maker (AMM)** dengan constant product formula (x × y = k), serupa dengan Uniswap V2. Mendukung liquidity pools multi-token dengan LP tokens dan fee 0.3% untuk liquidity providers.
+ZaraX DEX adalah **Automated Market Maker (AMM)** dengan constant product formula (x × y = k), serupa dengan Uniswap V2. Mendukung liquidity pools multi-token dengan LP tokens dan fee 0.3% untuk liquidity providers.
 
 **Key Features:**
 - ✅ Constant product AMM (x × y = k)
@@ -818,7 +818,7 @@ try {
 
 ## Comparison with Other DEXes
 
-| Feature | Zarax DEX | Uniswap V2 | PancakeSwap |
+| Feature | ZaraX DEX | Uniswap V2 | PancakeSwap |
 |---------|----------|------------|-------------|
 | Formula | x × y = k | x × y = k | x × y = k |
 | Trading Fee | 0.3% | 0.3% | 0.25% |
@@ -830,7 +830,7 @@ try {
 
 **Advantages:**
 - Native REST API (tidak perlu Web3.js)
-- Integrated dengan Zarax ecosystem
+- Integrated dengan ZaraX ecosystem
 - Lower gas fees (PoS consensus)
 - Built-in dengan Token/NFT/Marketplace
 

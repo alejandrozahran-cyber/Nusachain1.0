@@ -124,9 +124,21 @@ pub struct CanonicalAsset {
 
 /// Registry of verified cross-chain assets.
 pub const CANONICAL_ASSETS: [CanonicalAsset; 3] = [
-    CanonicalAsset { symbol: "USDC", name: "USD Coin (bridged)", decimals: 6 },
-    CanonicalAsset { symbol: "USDT", name: "Tether USD (bridged)", decimals: 6 },
-    CanonicalAsset { symbol: "WETH", name: "Wrapped Ether (bridged)", decimals: 18 },
+    CanonicalAsset {
+        symbol: "USDC",
+        name: "USD Coin (bridged)",
+        decimals: 6,
+    },
+    CanonicalAsset {
+        symbol: "USDT",
+        name: "Tether USD (bridged)",
+        decimals: 6,
+    },
+    CanonicalAsset {
+        symbol: "WETH",
+        name: "Wrapped Ether (bridged)",
+        decimals: 18,
+    },
 ];
 
 /// Look up a canonical asset by symbol (case-insensitive; also accepts
@@ -385,7 +397,10 @@ pub fn external_events_root(chain_id: &str, events: &[ExternalLockEvent]) -> Str
     if events.is_empty() {
         return sha256_hex("nusa-ext-empty:v1");
     }
-    let mut level: Vec<String> = events.iter().map(|e| external_event_leaf(chain_id, e)).collect();
+    let mut level: Vec<String> = events
+        .iter()
+        .map(|e| external_event_leaf(chain_id, e))
+        .collect();
     while level.len() > 1 {
         let mut next = Vec::new();
         let mut i = 0;
@@ -413,14 +428,23 @@ pub fn external_merkle_proof(
     if index >= events.len() {
         return Err("merkle proof index out of range".to_string());
     }
-    let mut level: Vec<String> = events.iter().map(|e| external_event_leaf(chain_id, e)).collect();
+    let mut level: Vec<String> = events
+        .iter()
+        .map(|e| external_event_leaf(chain_id, e))
+        .collect();
     let mut idx = index;
     let mut proof = Vec::new();
     while level.len() > 1 {
         if idx % 2 == 1 {
-            proof.push(MerkleStep { hash: level[idx - 1].clone(), side: "left".to_string() });
+            proof.push(MerkleStep {
+                hash: level[idx - 1].clone(),
+                side: "left".to_string(),
+            });
         } else if idx + 1 < level.len() {
-            proof.push(MerkleStep { hash: level[idx + 1].clone(), side: "right".to_string() });
+            proof.push(MerkleStep {
+                hash: level[idx + 1].clone(),
+                side: "right".to_string(),
+            });
         }
         // else: unpaired, promoted — no proof step at this level.
         let mut next = Vec::new();
@@ -475,7 +499,10 @@ pub fn sign_external_header(
     let message = format!("nusa-ext-header-sig:v1:{}:{}", chain_id, hash);
     ExternalSignature {
         pubkey: format!("0x{}", hex::encode(signing_key.verifying_key().to_bytes())),
-        signature: format!("0x{}", hex::encode(signing_key.sign(message.as_bytes()).to_bytes())),
+        signature: format!(
+            "0x{}",
+            hex::encode(signing_key.sign(message.as_bytes()).to_bytes())
+        ),
     }
 }
 
@@ -563,12 +590,18 @@ fn build_test_chain_inner(
             events_root: external_events_root(chain_id, events),
             timestamp: start_timestamp + i as i64,
             state_root: if evm {
-                Some(sha256_hex(&format!("evm-state-root:{}:{}", chain_id, height)))
+                Some(sha256_hex(&format!(
+                    "evm-state-root:{}:{}",
+                    chain_id, height
+                )))
             } else {
                 None
             },
             receipts_root: if evm {
-                Some(sha256_hex(&format!("evm-receipts-root:{}:{}", chain_id, height)))
+                Some(sha256_hex(&format!(
+                    "evm-receipts-root:{}:{}",
+                    chain_id, height
+                )))
             } else {
                 None
             },
@@ -589,8 +622,15 @@ impl ExternalCheckpoint {
     /// and not required (legacy threshold-only mint). Partial config
     /// or `BRIDGE_REQUIRE_LIGHT_CLIENT=1` without full config errors.
     pub fn from_env() -> Result<Option<Self>, String> {
-        let get = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let required = get("BRIDGE_REQUIRE_LIGHT_CLIENT").map(|v| v == "1").unwrap_or(false);
+        let get = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let required = get("BRIDGE_REQUIRE_LIGHT_CLIENT")
+            .map(|v| v == "1")
+            .unwrap_or(false);
         let chain_id = get("BRIDGE_EXTERNAL_CHAIN_ID");
         let height = get("BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT");
         let hash = get("BRIDGE_EXTERNAL_CHECKPOINT_HASH");
@@ -619,7 +659,11 @@ impl ExternalCheckpoint {
                 .parse()
                 .map_err(|_| "BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT is not a number".to_string())?,
             hash,
-            validators: validators.split(',').map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect(),
+            validators: validators
+                .split(',')
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .collect(),
             threshold: get("BRIDGE_EXTERNAL_THRESHOLD")
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|n| *n > 0)
@@ -686,7 +730,11 @@ impl ExternalCheckpoint {
                 MAX_MERKLE_PROOF_STEPS
             ));
         }
-        let last_height = proof.headers.last().map(|h| h.height).unwrap_or(self.height);
+        let last_height = proof
+            .headers
+            .last()
+            .map(|h| h.height)
+            .unwrap_or(self.height);
         if last_height.saturating_sub(self.height) > max_age {
             return Err(format!(
                 "checkpoint too old: proof reaches height {} but checkpoint {} is more than \
@@ -697,8 +745,7 @@ impl ExternalCheckpoint {
         // Continuity from checkpoint.
         let first = &proof.headers[0];
         let first_hash = external_header_hash(&self.chain_id, first);
-        let starts_at_checkpoint =
-            first.height == self.height && first_hash == self.hash;
+        let starts_at_checkpoint = first.height == self.height && first_hash == self.hash;
         let starts_after_checkpoint =
             Some(first.height) == self.height.checked_add(1) && first.prev_hash == self.hash;
         if !starts_at_checkpoint && !starts_after_checkpoint {
@@ -737,7 +784,9 @@ impl ExternalCheckpoint {
             }
             let hash = external_header_hash(&self.chain_id, header);
             if let Some((prev_height, prev_hash)) = &prev {
-                if Some(header.height) != prev_height.checked_add(1) || header.prev_hash != *prev_hash {
+                if Some(header.height) != prev_height.checked_add(1)
+                    || header.prev_hash != *prev_hash
+                {
                     return Err(format!(
                         "header chain discontinuity at height {} (prev height {} hash {})",
                         header.height, prev_height, prev_hash
@@ -770,7 +819,10 @@ impl ExternalCheckpoint {
                 verifying
                     .verify_strict(message.as_bytes(), &Signature::from_bytes(&sig_bytes))
                     .map_err(|_| {
-                        format!("invalid external header signature at height {}", header.height)
+                        format!(
+                            "invalid external header signature at height {}",
+                            header.height
+                        )
                     })?;
                 seen.push(sig.pubkey.clone());
             }
@@ -1148,10 +1200,7 @@ impl BridgeService {
     /// Phase 6: bridge with an explicit external checkpoint
     /// (overrides env). `None` forces the legacy threshold-only path.
     #[allow(dead_code)]
-    pub fn with_checkpoint(
-        state: Arc<WorldState>,
-        checkpoint: Option<ExternalCheckpoint>,
-    ) -> Self {
+    pub fn with_checkpoint(state: Arc<WorldState>, checkpoint: Option<ExternalCheckpoint>) -> Self {
         let svc = Self::new(state);
         *svc.checkpoint.lock().unwrap() = Some(checkpoint);
         svc
@@ -1206,8 +1255,7 @@ impl BridgeService {
     /// lock/unlock (those hold the write lock across the balance transfer).
     pub async fn snapshot(&self) -> serde_json::Value {
         let data = self.data.read().await;
-        let mut processed_claims: Vec<String> =
-            data.processed_claims.iter().cloned().collect();
+        let mut processed_claims: Vec<String> = data.processed_claims.iter().cloned().collect();
         processed_claims.sort();
         let snap = BridgeSnapshot {
             v: 1,
@@ -1228,7 +1276,10 @@ impl BridgeService {
                 .map(|(k, w)| {
                     (
                         k.clone(),
-                        OutflowEntry { day: w.day, amount: w.amount.to_string() },
+                        OutflowEntry {
+                            day: w.day,
+                            amount: w.amount.to_string(),
+                        },
                     )
                 })
                 .collect(),
@@ -1290,7 +1341,13 @@ impl BridgeService {
                 .amount
                 .parse()
                 .map_err(|_| format!("Invalid outflow amount for asset {}", asset))?;
-            outflow.insert(asset.clone(), OutflowWindow { day: entry.day, amount });
+            outflow.insert(
+                asset.clone(),
+                OutflowWindow {
+                    day: entry.day,
+                    amount,
+                },
+            );
         }
 
         // Committee sanity (authorization itself comes from env
@@ -1420,10 +1477,7 @@ impl BridgeService {
                 || w.destination_chain.is_empty()
                 || w.status != "pending"
             {
-                return Err(format!(
-                    "bridge snapshot withdrawal {} incoherent",
-                    id
-                ));
+                return Err(format!("bridge snapshot withdrawal {} incoherent", id));
             }
         }
 
@@ -1451,10 +1505,7 @@ impl BridgeService {
             withdrawals: snap.withdrawals.clone(),
         };
         let backing = Self::wrapped_backing(&candidate)?;
-        match self
-            .wrapped_token_supply(WRAPPED_NATIVE_SYMBOL)
-            .await?
-        {
+        match self.wrapped_token_supply(WRAPPED_NATIVE_SYMBOL).await? {
             Some((decimals, supply)) => {
                 if decimals != NATIVE_DECIMALS || supply != wrapped_native_cap() {
                     return Err(format!(
@@ -1494,9 +1545,11 @@ impl BridgeService {
                 {
                     let amount: u128 = tx.amount.parse().unwrap_or(0);
                     net = net
-                        .checked_add(i128::try_from(amount).map_err(|_| {
-                            "bridge snapshot deposit amount overflow".to_string()
-                        })?)
+                        .checked_add(
+                            i128::try_from(amount).map_err(|_| {
+                                "bridge snapshot deposit amount overflow".to_string()
+                            })?,
+                        )
                         .ok_or("bridge snapshot net deposit overflow")?;
                 }
             }
@@ -1559,10 +1612,7 @@ impl BridgeService {
 
     /// `(decimals, total_supply)` of a wrapped token in the shared
     /// registry, or `None` when it has not been created yet.
-    async fn wrapped_token_supply(
-        &self,
-        symbol: &str,
-    ) -> Result<Option<(u8, u128)>, String> {
+    async fn wrapped_token_supply(&self, symbol: &str) -> Result<Option<(u8, u128)>, String> {
         if self.tokens.resolve_erc20(symbol).await.is_err() {
             return Ok(None);
         }
@@ -1570,17 +1620,12 @@ impl BridgeService {
         let listed = self.tokens.list_erc20_tokens().await?;
         let supply = listed["tokens"]
             .as_array()
-            .and_then(|tokens| {
-                tokens
-                    .iter()
-                    .find(|t| t["symbol"].as_str() == Some(symbol))
-            })
+            .and_then(|tokens| tokens.iter().find(|t| t["symbol"].as_str() == Some(symbol)))
             .and_then(|t| t["total_supply"].as_str())
             .and_then(|s| s.parse::<u128>().ok())
             .ok_or_else(|| format!("wrapped token {} supply not found", symbol))?;
         Ok(Some((decimals, supply)))
     }
-
 
     fn chain_name(chain: &Chain) -> &'static str {
         match chain {
@@ -1622,11 +1667,9 @@ impl BridgeService {
             match entry {
                 ClaimSignatureInput::Signed(sig) => signed.push(sig.clone()),
                 ClaimSignatureInput::Legacy(_) => {
-                    return Err(
-                        "legacy string signatures are not accepted: provide \
+                    return Err("legacy string signatures are not accepted: provide \
                          {signer,pubkey,signature} Ed25519 co-signatures"
-                            .to_string(),
-                    )
+                        .to_string())
                 }
             }
         }
@@ -1719,7 +1762,12 @@ impl BridgeService {
     /// reserved-symbol list, so supply is verified here).
     async fn ensure_wrapped_native_token(&self) -> Result<(), String> {
         let cap = wrapped_native_cap();
-        if self.tokens.resolve_erc20(WRAPPED_NATIVE_SYMBOL).await.is_ok() {
+        if self
+            .tokens
+            .resolve_erc20(WRAPPED_NATIVE_SYMBOL)
+            .await
+            .is_ok()
+        {
             let dec = self.tokens.token_decimals(WRAPPED_NATIVE_SYMBOL).await?;
             if dec != NATIVE_DECIMALS {
                 return Err(format!(
@@ -1731,9 +1779,9 @@ impl BridgeService {
             let supply = listed["tokens"]
                 .as_array()
                 .and_then(|tokens| {
-                    tokens.iter().find(|t| {
-                        t["symbol"].as_str() == Some(WRAPPED_NATIVE_SYMBOL)
-                    })
+                    tokens
+                        .iter()
+                        .find(|t| t["symbol"].as_str() == Some(WRAPPED_NATIVE_SYMBOL))
                 })
                 .and_then(|t| t["total_supply"].as_str())
                 .and_then(|s| s.parse::<u128>().ok())
@@ -1763,7 +1811,12 @@ impl BridgeService {
     /// WZRAX outstanding = cap - reserve balance (0 if the token
     /// has not been created yet).
     async fn wrapped_native_outstanding(&self) -> Result<u128, String> {
-        if self.tokens.resolve_erc20(WRAPPED_NATIVE_SYMBOL).await.is_err() {
+        if self
+            .tokens
+            .resolve_erc20(WRAPPED_NATIVE_SYMBOL)
+            .await
+            .is_err()
+        {
             return Ok(0);
         }
         let reserve = self
@@ -1798,10 +1851,7 @@ impl BridgeService {
 
     /// Supply invariant: WZRAX outstanding must equal locked
     /// backing. Returns (outstanding, backing).
-    async fn verify_wrapped_invariant(
-        &self,
-        data: &BridgeData,
-    ) -> Result<(u128, u128), String> {
+    async fn verify_wrapped_invariant(&self, data: &BridgeData) -> Result<(u128, u128), String> {
         let outstanding = self.wrapped_native_outstanding().await?;
         let backing = Self::wrapped_backing(data)?;
         if outstanding != backing {
@@ -2055,7 +2105,10 @@ impl BridgeService {
             let created = self.tokens.resolve_erc20(a.symbol).await.is_ok();
             let reserve_balance = if created {
                 self.tokens
-                    .erc20_balance_amount(&format!("0xTOKEN_{}", a.symbol), &wrapped_reserve_account(a.symbol))
+                    .erc20_balance_amount(
+                        &format!("0xTOKEN_{}", a.symbol),
+                        &wrapped_reserve_account(a.symbol),
+                    )
                     .await
                     .unwrap_or(0)
             } else {
@@ -2100,8 +2153,7 @@ impl BridgeService {
         let mut data = self.data.write().await;
 
         // Validate amount
-        let amount: u128 = req.amount.parse()
-            .map_err(|_| "Invalid amount")?;
+        let amount: u128 = req.amount.parse().map_err(|_| "Invalid amount")?;
 
         if amount == 0 {
             return Err("Amount must be greater than zero".to_string());
@@ -2182,11 +2234,16 @@ impl BridgeService {
     // and after the credit; bookkeeping is mutated only after the
     // credit succeeds, and a post-credit invariant failure credits
     // the reserve back.
-    pub async fn mint_wrapped(&self, req: MintWrappedRequest) -> Result<MintWrappedResponse, String> {
+    pub async fn mint_wrapped(
+        &self,
+        req: MintWrappedRequest,
+    ) -> Result<MintWrappedResponse, String> {
         auth::require_operator(req.operator.as_deref())?;
         let mut data = self.data.write().await;
 
-        let tx = data.transactions.get(&req.tx_id)
+        let tx = data
+            .transactions
+            .get(&req.tx_id)
             .ok_or("Transaction not found")?;
         let status = tx.status.clone();
         let from_chain = Self::chain_name(&tx.from_chain).to_string();
@@ -2205,8 +2262,7 @@ impl BridgeService {
             return Err("Invalid to_address".to_string());
         }
 
-        let amount: u128 = req.amount.parse()
-            .map_err(|_| "Invalid amount")?;
+        let amount: u128 = req.amount.parse().map_err(|_| "Invalid amount")?;
         let locked = data
             .locked_assets
             .get(&req.tx_id)
@@ -2251,7 +2307,8 @@ impl BridgeService {
         // Bookkeeping last; if the post-mint invariant somehow fails,
         // credit the reserve back and leave the tx Locked/unclaimed.
         let wrapped_token_id = format!("w{:?}-{}", req.to_chain, req.tx_id);
-        data.wrapped_tokens.insert(req.tx_id.clone(), wrapped_token_id.clone());
+        data.wrapped_tokens
+            .insert(req.tx_id.clone(), wrapped_token_id.clone());
         let invariant = self.verify_wrapped_invariant(&data).await;
         let (outstanding, backing) = match invariant {
             Ok(pair) => pair,
@@ -2269,7 +2326,9 @@ impl BridgeService {
         };
         data.processed_claims.insert(claim_id);
 
-        let tx = data.transactions.get_mut(&req.tx_id)
+        let tx = data
+            .transactions
+            .get_mut(&req.tx_id)
             .ok_or("Transaction not found")?;
         tx.status = BridgeStatus::Minted;
         tx.validators = signers.clone();
@@ -2312,7 +2371,10 @@ impl BridgeService {
     // moves; if the native leg fails after the burn, the wrapped
     // leg is credited back. Bookkeeping is mutated only after both
     // legs succeed.
-    pub async fn burn_and_unlock(&self, req: BurnUnlockRequest) -> Result<BurnUnlockResponse, String> {
+    pub async fn burn_and_unlock(
+        &self,
+        req: BurnUnlockRequest,
+    ) -> Result<BurnUnlockResponse, String> {
         auth::require_operator(req.operator.as_deref())?;
         let mut data = self.data.write().await;
 
@@ -2331,8 +2393,7 @@ impl BridgeService {
         }
 
         // Parse amount and cap it by the locked bookkeeping.
-        let amount: u128 = req.amount.parse()
-            .map_err(|_| "Invalid amount")?;
+        let amount: u128 = req.amount.parse().map_err(|_| "Invalid amount")?;
         if amount == 0 {
             return Err("Amount must be greater than zero".to_string());
         }
@@ -2401,7 +2462,12 @@ impl BridgeService {
                 &req.from_address,
             )
             .await
-            .map_err(|e| format!("wrapped {} balance unavailable: {}", WRAPPED_NATIVE_SYMBOL, e))?;
+            .map_err(|e| {
+                format!(
+                    "wrapped {} balance unavailable: {}",
+                    WRAPPED_NATIVE_SYMBOL, e
+                )
+            })?;
         if holder_balance < amount {
             return Err(format!(
                 "insufficient wrapped {} balance to burn: holder {} has {}, needs {}",
@@ -2481,8 +2547,9 @@ impl BridgeService {
     // Get bridge transaction by ID
     pub async fn get_transaction(&self, tx_id: &str) -> Result<BridgeTransaction, String> {
         let data = self.data.read().await;
-        
-        data.transactions.get(tx_id)
+
+        data.transactions
+            .get(tx_id)
             .cloned()
             .ok_or("Transaction not found".to_string())
     }
@@ -2497,7 +2564,8 @@ impl BridgeService {
     pub async fn get_stats(&self) -> BridgeStats {
         let data = self.data.read().await;
 
-        let locked_assets: HashMap<String, String> = data.locked_assets
+        let locked_assets: HashMap<String, String> = data
+            .locked_assets
             .iter()
             .map(|(k, v)| (k.clone(), v.to_string()))
             .collect();
@@ -2528,11 +2596,16 @@ impl BridgeService {
     }
 
     // Estimate bridge fee
-    pub async fn estimate_fee(&self, amount: String, from_chain: Chain, to_chain: Chain) -> Result<FeeEstimate, String> {
-        let amount_u128: u128 = amount.parse()
-            .map_err(|_| "Invalid amount")?;
+    pub async fn estimate_fee(
+        &self,
+        amount: String,
+        from_chain: Chain,
+        to_chain: Chain,
+    ) -> Result<FeeEstimate, String> {
+        let amount_u128: u128 = amount.parse().map_err(|_| "Invalid amount")?;
 
-        let (base_fee, percentage_fee, total_fee) = self.calculate_fee_breakdown(amount_u128, &from_chain, &to_chain);
+        let (base_fee, percentage_fee, total_fee) =
+            self.calculate_fee_breakdown(amount_u128, &from_chain, &to_chain);
 
         Ok(FeeEstimate {
             from_chain,
@@ -2550,7 +2623,12 @@ impl BridgeService {
         total_fee
     }
 
-    fn calculate_fee_breakdown(&self, amount: u128, from_chain: &Chain, to_chain: &Chain) -> (u128, u128, u128) {
+    fn calculate_fee_breakdown(
+        &self,
+        amount: u128,
+        from_chain: &Chain,
+        to_chain: &Chain,
+    ) -> (u128, u128, u128) {
         let base_fee = 1000u128; // Base fee in smallest unit
 
         // Dynamic multiplier based on chain
@@ -2583,10 +2661,7 @@ mod tests {
     }
     /// Operators = seeds 11+12 (also the claim co-signers).
     fn setup_env() {
-        std::env::set_var(
-            "OPERATOR_ADDRESSES",
-            format!("{},{}", addr(11), addr(12)),
-        );
+        std::env::set_var("OPERATOR_ADDRESSES", format!("{},{}", addr(11), addr(12)));
         std::env::set_var("BRIDGE_THRESHOLD", "2");
     }
     fn claim_sigs(
@@ -2612,7 +2687,13 @@ mod tests {
         source: &str,
     ) -> Vec<ClaimSignatureInput> {
         let msg = auth::bridge_claim_message(
-            action, tx_id, claim_id, recipient, from_address, amount, source,
+            action,
+            tx_id,
+            claim_id,
+            recipient,
+            from_address,
+            amount,
+            source,
         );
         [11u8, 12]
             .iter()
@@ -2621,10 +2702,7 @@ mod tests {
                 ClaimSignatureInput::Signed(ClaimSignature {
                     signer: addr(*seed),
                     pubkey: format!("0x{}", hex::encode(k.verifying_key().to_bytes())),
-                    signature: format!(
-                        "0x{}",
-                        hex::encode(k.sign(msg.as_bytes()).to_bytes())
-                    ),
+                    signature: format!("0x{}", hex::encode(k.sign(msg.as_bytes()).to_bytes())),
                 })
             })
             .collect()
@@ -2649,7 +2727,10 @@ mod tests {
         state.set_balance("alice", 1_000).await;
         let bridge = BridgeService::new(state.clone());
 
-        bridge.lock_assets(lock_req("tx1", "alice", 400)).await.unwrap();
+        bridge
+            .lock_assets(lock_req("tx1", "alice", 400))
+            .await
+            .unwrap();
         assert_eq!(state.get_balance("alice").await, Some(600));
         assert_eq!(state.get_balance(BRIDGE_ESCROW).await, Some(400));
 
@@ -2725,7 +2806,11 @@ mod tests {
         assert_eq!(minted.total_wrapped_outstanding, "400");
         assert_eq!(minted.total_backing, "400");
         assert_eq!(
-            bridge.tokens.erc20_balance_amount("0xTOKEN_WZRAX", "0xdest").await.unwrap(),
+            bridge
+                .tokens
+                .erc20_balance_amount("0xTOKEN_WZRAX", "0xdest")
+                .await
+                .unwrap(),
             400
         );
 
@@ -2740,7 +2825,14 @@ mod tests {
                 operator: Some(addr(11)),
                 claim_id: Some("claim-unlock-big".to_string()),
                 source_chain: Some("Ethereum".to_string()),
-                signatures: claim_sigs("unlock", "tx1", "claim-unlock-big", "alice", 401, "Ethereum"),
+                signatures: claim_sigs(
+                    "unlock",
+                    "tx1",
+                    "claim-unlock-big",
+                    "alice",
+                    401,
+                    "Ethereum"
+                ),
                 light_client: None,
             })
             .await
@@ -2767,7 +2859,11 @@ mod tests {
         assert_eq!(state.get_balance("alice").await, Some(750));
         // Burn debited WZRAX: 400 - 150 = 250 outstanding == backing.
         assert_eq!(
-            bridge.tokens.erc20_balance_amount("0xTOKEN_WZRAX", "0xdest").await.unwrap(),
+            bridge
+                .tokens
+                .erc20_balance_amount("0xTOKEN_WZRAX", "0xdest")
+                .await
+                .unwrap(),
             250
         );
         let stats = bridge.get_stats().await;
@@ -2788,7 +2884,11 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(replay.contains("already processed"), "unexpected: {}", replay);
+        assert!(
+            replay.contains("already processed"),
+            "unexpected: {}",
+            replay
+        );
         assert_eq!(state.get_balance("alice").await, Some(750));
 
         let done = bridge
@@ -2813,7 +2913,11 @@ mod tests {
         assert_eq!(state.get_balance("alice").await, Some(1_000));
         assert_eq!(state.get_balance(BRIDGE_ESCROW).await, Some(0));
         assert_eq!(
-            bridge.tokens.erc20_balance_amount("0xTOKEN_WZRAX", "0xdest").await.unwrap(),
+            bridge
+                .tokens
+                .erc20_balance_amount("0xTOKEN_WZRAX", "0xdest")
+                .await
+                .unwrap(),
             0
         );
     }
@@ -2829,7 +2933,10 @@ mod tests {
         let state = Arc::new(WorldState::new_in_memory());
         state.set_balance("alice", 1_000).await;
         let bridge = BridgeService::new(state.clone());
-        bridge.lock_assets(lock_req("txswap", "alice", 400)).await.unwrap();
+        bridge
+            .lock_assets(lock_req("txswap", "alice", 400))
+            .await
+            .unwrap();
         let minted = bridge
             .mint_wrapped(mint_req("txswap", "claim-swap-mint", "0xdest", 400))
             .await
@@ -2846,7 +2953,13 @@ mod tests {
         // Committee signs unlock of 200 from 0xdest to alice;
         // operator swaps the holder to victim.
         let sigs = claim_sigs_from(
-            "unlock", "txswap", "claim-swap-unlock", "alice", "0xdest", 200, "Ethereum",
+            "unlock",
+            "txswap",
+            "claim-swap-unlock",
+            "alice",
+            "0xdest",
+            200,
+            "Ethereum",
         );
         let err = bridge
             .burn_and_unlock(BurnUnlockRequest {
@@ -2863,7 +2976,10 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(err.contains("signature"), "swap must fail signature check: {err}");
+        assert!(
+            err.contains("signature"),
+            "swap must fail signature check: {err}"
+        );
         // Nothing moved: victim WZRAX, escrow and alice intact.
         assert_eq!(wnusa(&bridge, "victim").await, 200);
         assert_eq!(wnusa(&bridge, "0xdest").await, 200);
@@ -2920,7 +3036,10 @@ mod tests {
         let state = Arc::new(WorldState::new_in_memory());
         state.set_balance("alice", 1_000).await;
         let bridge = BridgeService::new(state.clone());
-        bridge.lock_assets(lock_req("txw", "alice", 400)).await.unwrap();
+        bridge
+            .lock_assets(lock_req("txw", "alice", 400))
+            .await
+            .unwrap();
         assert_eq!(wnusa(&bridge, "0xdest").await, 0);
 
         // Unauthorized: non-operator submitter, and single-signature
@@ -2937,7 +3056,10 @@ mod tests {
         assert_eq!(stats.total_backing, "0");
 
         // Authorized mint credits WZRAX; outstanding == backing.
-        let minted = bridge.mint_wrapped(mint_req("txw", "claim-w1", "0xdest", 400)).await.unwrap();
+        let minted = bridge
+            .mint_wrapped(mint_req("txw", "claim-w1", "0xdest", 400))
+            .await
+            .unwrap();
         assert_eq!(wnusa(&bridge, "0xdest").await, 400);
         assert_eq!(minted.total_wrapped_outstanding, minted.total_backing);
         assert_eq!(
@@ -2970,7 +3092,13 @@ mod tests {
                 claim_id: Some("claim-w-unlock-mallory".to_string()),
                 source_chain: Some("Ethereum".to_string()),
                 signatures: claim_sigs_from(
-                    "unlock", "txw", "claim-w-unlock-mallory", "alice", "mallory", 400, "Ethereum",
+                    "unlock",
+                    "txw",
+                    "claim-w-unlock-mallory",
+                    "alice",
+                    "mallory",
+                    400,
+                    "Ethereum",
                 ),
                 light_client: None,
             })
@@ -3039,7 +3167,10 @@ mod tests {
             })
             .await
             .unwrap();
-        bridge.lock_assets(lock_req("txfake", "alice", 400)).await.unwrap();
+        bridge
+            .lock_assets(lock_req("txfake", "alice", 400))
+            .await
+            .unwrap();
         let err = bridge
             .mint_wrapped(mint_req("txfake", "claim-fake", "0xdest", 400))
             .await
@@ -3059,7 +3190,10 @@ mod tests {
         state.set_balance("bob", 10).await;
         let bridge = BridgeService::new(state.clone());
 
-        assert!(bridge.lock_assets(lock_req("tx-broke", "bob", 11)).await.is_err());
+        assert!(bridge
+            .lock_assets(lock_req("tx-broke", "bob", 11))
+            .await
+            .is_err());
         assert_eq!(state.get_balance("bob").await, Some(10));
         assert_eq!(state.get_balance(BRIDGE_ESCROW).await, None);
         let stats = bridge.get_stats().await;
@@ -3074,7 +3208,10 @@ mod tests {
         let state = Arc::new(WorldState::new_in_memory());
         state.set_balance("alice", 1_000).await;
         let bridge = BridgeService::new(state.clone());
-        bridge.lock_assets(lock_req("tx1", "alice", 400)).await.unwrap();
+        bridge
+            .lock_assets(lock_req("tx1", "alice", 400))
+            .await
+            .unwrap();
         bridge
             .mint_wrapped(MintWrappedRequest {
                 tx_id: "tx1".to_string(),
@@ -3102,22 +3239,24 @@ mod tests {
         // taken against (as boot/rollback restore order
         // guarantees), not a fresh mismatched one.
         state.set_balance("carol", 50).await;
-        let restored =
-            BridgeService::with_deps(state.clone(), bridge.tokens.clone(), None);
-        restored.lock_assets(lock_req("tx-other", "carol", 50)).await.unwrap();
+        let restored = BridgeService::with_deps(state.clone(), bridge.tokens.clone(), None);
+        restored
+            .lock_assets(lock_req("tx-other", "carol", 50))
+            .await
+            .unwrap();
         restored.restore(snap).await.unwrap();
 
         let stats = restored.get_stats().await;
         assert_eq!(stats.total_transactions, 1);
         assert_eq!(stats.total_volume, "400");
-        assert_eq!(stats.locked_assets.get("tx1").map(|s| s.as_str()), Some("400"));
+        assert_eq!(
+            stats.locked_assets.get("tx1").map(|s| s.as_str()),
+            Some("400")
+        );
         assert!(restored.get_transaction("tx-other").await.is_err());
         assert!(restored.get_transaction("tx1").await.is_ok());
 
-        assert!(restored
-            .restore(serde_json::json!({"v": 2}))
-            .await
-            .is_err());
+        assert!(restored.restore(serde_json::json!({"v": 2})).await.is_err());
         assert_eq!(restored.get_stats().await.total_transactions, 1);
     }
 
@@ -3134,7 +3273,10 @@ mod tests {
         let state = Arc::new(WorldState::new_in_memory());
         state.set_balance("alice", 1_000).await;
         let bridge = BridgeService::new(state.clone());
-        bridge.lock_assets(lock_req("tx1", "alice", 400)).await.unwrap();
+        bridge
+            .lock_assets(lock_req("tx1", "alice", 400))
+            .await
+            .unwrap();
         bridge
             .mint_wrapped(MintWrappedRequest {
                 tx_id: "tx1".to_string(),
@@ -3197,7 +3339,10 @@ mod tests {
         // Valid snapshot restores; restored ids/claims still
         // collide-proof (re-lock same tx id and claim replay fail).
         bridge.restore(snap).await.unwrap();
-        assert!(bridge.lock_assets(lock_req("tx1", "alice", 1)).await.is_err());
+        assert!(bridge
+            .lock_assets(lock_req("tx1", "alice", 1))
+            .await
+            .is_err());
         assert_eq!(bridge.get_stats().await.locked_assets["tx1"], "400");
     }
 
@@ -3234,7 +3379,11 @@ mod tests {
             &checkpoint_hash,
             &ext_keys,
             2,
-            &[vec![], vec![other_event.clone()], vec![other_event.clone(), event.clone()]],
+            &[
+                vec![],
+                vec![other_event.clone()],
+                vec![other_event.clone(), event.clone()],
+            ],
             1_700_000_000,
         );
         let proof = LightClientProof {
@@ -3268,7 +3417,10 @@ mod tests {
             &[vec![], vec![], vec![other_event.clone(), event.clone()]],
             1_700_000_000,
         );
-        let fork = LightClientProof { headers: fork_headers, ..proof.clone() };
+        let fork = LightClientProof {
+            headers: fork_headers,
+            ..proof.clone()
+        };
         let err = checkpoint.verify_proof(&fork).unwrap_err();
         assert!(err.contains("checkpoint"), "unexpected: {}", err);
         // Below-threshold header signatures rejected.
@@ -3278,7 +3430,10 @@ mod tests {
 
         // Mint flow with checkpoint configured.
         let bridge = BridgeService::with_checkpoint(state.clone(), Some(checkpoint.clone()));
-        bridge.lock_assets(lock_req("tx-lc", "alice", 400)).await.unwrap();
+        bridge
+            .lock_assets(lock_req("tx-lc", "alice", 400))
+            .await
+            .unwrap();
         let mint_req = |light_client: Option<LightClientProof>| MintWrappedRequest {
             tx_id: "tx-lc".to_string(),
             to_chain: Chain::Ethereum,
@@ -3324,7 +3479,10 @@ mod tests {
         };
         let bridge_unlock =
             BridgeService::with_deps(state.clone(), bridge.tokens.clone(), Some(cp2));
-        bridge_unlock.restore(bridge.snapshot().await).await.unwrap();
+        bridge_unlock
+            .restore(bridge.snapshot().await)
+            .await
+            .unwrap();
 
         // Cross-action signature ("mint" instead of "unlock") must fail.
         let cross_err = bridge_unlock
@@ -3337,7 +3495,14 @@ mod tests {
                 operator: Some(addr(11)),
                 claim_id: Some("claim-lc-unlock".to_string()),
                 source_chain: Some("Ethereum".to_string()),
-                signatures: claim_sigs("mint", "tx-lc", "claim-lc-unlock", "alice", 400, "Ethereum"),
+                signatures: claim_sigs(
+                    "mint",
+                    "tx-lc",
+                    "claim-lc-unlock",
+                    "alice",
+                    400,
+                    "Ethereum",
+                ),
                 light_client: Some(unlock_proof.clone()),
             })
             .await
@@ -3355,7 +3520,14 @@ mod tests {
                 operator: Some(addr(11)),
                 claim_id: Some("claim-lc-unlock".to_string()),
                 source_chain: Some("Ethereum".to_string()),
-                signatures: claim_sigs("unlock", "tx-lc", "claim-lc-unlock", "alice", 400, "Ethereum"),
+                signatures: claim_sigs(
+                    "unlock",
+                    "tx-lc",
+                    "claim-lc-unlock",
+                    "alice",
+                    400,
+                    "Ethereum",
+                ),
                 light_client: None,
             })
             .await
@@ -3373,7 +3545,14 @@ mod tests {
                 operator: Some(addr(11)),
                 claim_id: Some("claim-lc-unlock".to_string()),
                 source_chain: Some("Ethereum".to_string()),
-                signatures: claim_sigs("unlock", "tx-lc", "claim-lc-unlock", "alice", 400, "Ethereum"),
+                signatures: claim_sigs(
+                    "unlock",
+                    "tx-lc",
+                    "claim-lc-unlock",
+                    "alice",
+                    400,
+                    "Ethereum",
+                ),
                 light_client: Some(unlock_proof),
             })
             .await
@@ -3463,7 +3642,11 @@ mod tests {
         // 3. MAX_CHECKPOINT_AGE_BLOCKS enforcement: max_age_blocks = 1 rejects height 102 (age 2).
         cp.max_age_blocks = 1;
         let age_err = cp.verify_proof(&proof).unwrap_err();
-        assert!(age_err.contains("checkpoint too old"), "unexpected: {}", age_err);
+        assert!(
+            age_err.contains("checkpoint too old"),
+            "unexpected: {}",
+            age_err
+        );
         cp.max_age_blocks = 10;
         assert_eq!(cp.verify_proof(&proof).unwrap(), 101);
 
@@ -3521,7 +3704,11 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(replay_err.contains("already processed"), "unexpected: {}", replay_err);
+        assert!(
+            replay_err.contains("already processed"),
+            "unexpected: {}",
+            replay_err
+        );
 
         // 6. Asset mismatch (using USDC event proof to mint USDT) is rejected.
         assert!(bridge
@@ -3567,8 +3754,7 @@ mod tests {
             merkle_proof: Vec::new(),
             event_height: Some(201),
         };
-        let arb_bridge =
-            BridgeService::with_deps(state.clone(), tokens.clone(), Some(arb_cp));
+        let arb_bridge = BridgeService::with_deps(state.clone(), tokens.clone(), Some(arb_cp));
         arb_bridge.restore(bridge.snapshot().await).await.unwrap();
         let arb_resp = arb_bridge
             .deposit_external(ExternalDepositRequest {
@@ -3737,16 +3923,26 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(cap_err.contains("daily bridge outflow limit"), "unexpected: {}", cap_err);
+        assert!(
+            cap_err.contains("daily bridge outflow limit"),
+            "unexpected: {}",
+            cap_err
+        );
         assert_eq!(
-            tokens.erc20_balance_amount("0xTOKEN_USDC", "nusa1bob").await.unwrap(),
+            tokens
+                .erc20_balance_amount("0xTOKEN_USDC", "nusa1bob")
+                .await
+                .unwrap(),
             500 * usdc_unit
         );
         assert_eq!(bridge.list_withdrawals().await.len(), 2);
 
         // Snapshot preserves outflow & withdrawals; rolling window into previous UTC day resets capacity.
         let mut snap = bridge.snapshot().await;
-        let prev_day = snap["outflow"]["USDC"]["day"].as_u64().unwrap().saturating_sub(1);
+        let prev_day = snap["outflow"]["USDC"]["day"]
+            .as_u64()
+            .unwrap()
+            .saturating_sub(1);
         snap["outflow"]["USDC"]["day"] = serde_json::json!(prev_day);
         let bridge2 = BridgeService::with_deps(state.clone(), tokens.clone(), None);
         bridge2.set_daily_outflow_limit_whole(Some(500));

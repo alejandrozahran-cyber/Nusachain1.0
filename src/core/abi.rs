@@ -170,7 +170,9 @@ impl AbiValue {
                         .map(AbiValue::U64)
                         .map_err(|_| mismatch("not a valid u64 decimal string"))
                 } else {
-                    Err(mismatch("expected a non-negative integer or decimal string"))
+                    Err(mismatch(
+                        "expected a non-negative integer or decimal string",
+                    ))
                 }
             }
             AbiType::I64 => {
@@ -238,7 +240,10 @@ impl AbiValue {
 }
 
 fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
-    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let stripped = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     if stripped.len() % 2 != 0 {
         return Err("hex string must have an even number of digits".to_string());
     }
@@ -254,7 +259,10 @@ pub struct AbiParam {
 
 impl AbiParam {
     pub fn new(name: &str, ty: AbiType) -> AbiParam {
-        AbiParam { name: name.to_string(), ty }
+        AbiParam {
+            name: name.to_string(),
+            ty,
+        }
     }
 }
 
@@ -271,7 +279,11 @@ pub struct MethodAbi {
 
 impl MethodAbi {
     pub fn new(name: &str, params: Vec<AbiParam>, returns: Option<AbiType>) -> MethodAbi {
-        MethodAbi { name: name.to_string(), params, returns }
+        MethodAbi {
+            name: name.to_string(),
+            params,
+            returns,
+        }
     }
 
     pub fn param_types(&self) -> Vec<AbiType> {
@@ -313,7 +325,9 @@ impl ContractAbi {
         }
         for (i, method) in self.methods.iter().enumerate() {
             if method.name.is_empty() || method.name.len() > u16::MAX as usize {
-                return Err(AbiError::InvalidAbi("method name is empty or too long".into()));
+                return Err(AbiError::InvalidAbi(
+                    "method name is empty or too long".into(),
+                ));
             }
             if self.methods[..i].iter().any(|m| m.name == method.name) {
                 return Err(AbiError::InvalidAbi(format!(
@@ -354,7 +368,11 @@ pub enum AbiError {
     /// Method is not registered in the contract's ABI.
     UnknownMethod(String),
     /// Wrong number of arguments for the method.
-    ArgCount { method: String, expected: usize, got: usize },
+    ArgCount {
+        method: String,
+        expected: usize,
+        got: usize,
+    },
     /// A value does not fit its declared type.
     TypeMismatch { expected: AbiType, detail: String },
     /// A calldata/return blob does not decode as declared.
@@ -366,10 +384,20 @@ impl fmt::Display for AbiError {
         match self {
             AbiError::InvalidAbi(msg) => write!(f, "invalid contract ABI: {msg}"),
             AbiError::UnknownMethod(name) => {
-                write!(f, "unknown ABI method {name:?} (not registered at deploy time)")
+                write!(
+                    f,
+                    "unknown ABI method {name:?} (not registered at deploy time)"
+                )
             }
-            AbiError::ArgCount { method, expected, got } => {
-                write!(f, "method {method:?} expects {expected} argument(s), got {got}")
+            AbiError::ArgCount {
+                method,
+                expected,
+                got,
+            } => {
+                write!(
+                    f,
+                    "method {method:?} expects {expected} argument(s), got {got}"
+                )
             }
             AbiError::TypeMismatch { expected, detail } => {
                 write!(f, "ABI type mismatch: expected {expected}, {detail}")
@@ -469,11 +497,15 @@ impl<'a> Reader<'a> {
     }
 
     fn u16(&mut self) -> Result<u16, AbiError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("2 bytes")))
+        Ok(u16::from_le_bytes(
+            self.take(2)?.try_into().expect("2 bytes"),
+        ))
     }
 
     fn u32(&mut self) -> Result<u32, AbiError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+        Ok(u32::from_le_bytes(
+            self.take(4)?.try_into().expect("4 bytes"),
+        ))
     }
 
     fn finish(&self) -> Result<(), AbiError> {
@@ -556,7 +588,10 @@ pub fn decode_call<'a>(
             "calldata exceeds {MAX_CALLDATA_BYTES} bytes"
         )));
     }
-    let mut reader = Reader { bytes: calldata, pos: 0 };
+    let mut reader = Reader {
+        bytes: calldata,
+        pos: 0,
+    };
     let version = reader.u8()?;
     if version != ABI_FORMAT_VERSION {
         return Err(AbiError::Malformed(format!(
@@ -616,14 +651,14 @@ pub fn encode_return(
 /// method's declared return type. A void method may return an
 /// empty blob or the explicit void blob; anything else (including
 /// the legacy `ok` / `ok:N` bytes) is rejected rather than guessed.
-pub fn decode_return(
-    declared: Option<AbiType>,
-    blob: &[u8],
-) -> Result<Option<AbiValue>, AbiError> {
+pub fn decode_return(declared: Option<AbiType>, blob: &[u8]) -> Result<Option<AbiValue>, AbiError> {
     if declared.is_none() && blob.is_empty() {
         return Ok(None);
     }
-    let mut reader = Reader { bytes: blob, pos: 0 };
+    let mut reader = Reader {
+        bytes: blob,
+        pos: 0,
+    };
     let version = reader.u8()?;
     if version != ABI_FORMAT_VERSION {
         return Err(AbiError::Malformed(format!(
@@ -717,12 +752,19 @@ mod tests {
         ];
         assert!(matches!(
             encode_call(method, &args),
-            Err(AbiError::TypeMismatch { expected: AbiType::U64, .. })
+            Err(AbiError::TypeMismatch {
+                expected: AbiType::U64,
+                ..
+            })
         ));
         args.truncate(2);
         assert_eq!(
             encode_call(method, &args),
-            Err(AbiError::ArgCount { method: "configure".into(), expected: 6, got: 2 })
+            Err(AbiError::ArgCount {
+                method: "configure".into(),
+                expected: 6,
+                got: 2
+            })
         );
         // JSON side: negative / float / wrong kind for u64, short address.
         assert!(AbiValue::from_json(AbiType::U64, &serde_json::json!(-1)).is_err());
@@ -752,7 +794,10 @@ mod tests {
         let ping = abi.method("ping").unwrap();
         let mut blob = encode_call(ping, &[]).unwrap();
         blob.push(0);
-        assert!(matches!(decode_call(&abi, &blob), Err(AbiError::Malformed(_))));
+        assert!(matches!(
+            decode_call(&abi, &blob),
+            Err(AbiError::Malformed(_))
+        ));
         assert!(matches!(
             decode_return(Some(AbiType::U64), b"ok:7"),
             Err(AbiError::Malformed(_))
@@ -762,8 +807,14 @@ mod tests {
             Err(AbiError::Malformed(_))
         ));
         assert!(matches!(
-            decode_return(Some(AbiType::U64), &[ABI_FORMAT_VERSION, 0x02, 0, 0, 0, 0, 0, 0, 0, 0]),
-            Err(AbiError::TypeMismatch { expected: AbiType::U64, .. })
+            decode_return(
+                Some(AbiType::U64),
+                &[ABI_FORMAT_VERSION, 0x02, 0, 0, 0, 0, 0, 0, 0, 0]
+            ),
+            Err(AbiError::TypeMismatch {
+                expected: AbiType::U64,
+                ..
+            })
         ));
     }
 

@@ -45,7 +45,9 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--from" => from = it.next().ok_or("--from needs a value")?,
             "--to" => to = it.next().ok_or("--to needs a value")?,
-            "--kv-path" => kv_path = Some(PathBuf::from(it.next().ok_or("--kv-path needs a value")?)),
+            "--kv-path" => {
+                kv_path = Some(PathBuf::from(it.next().ok_or("--kv-path needs a value")?))
+            }
             "--snapshot" => {
                 snapshot = Some(PathBuf::from(it.next().ok_or("--snapshot needs a value")?))
             }
@@ -121,7 +123,11 @@ async fn main() -> ExitCode {
         println!(
             "📤 Export dari {} (tip height {:?})...",
             src.storage_backend_name(),
-            src.try_latest_block().await.ok().flatten().map(|b| b.height)
+            src.try_latest_block()
+                .await
+                .ok()
+                .flatten()
+                .map(|b| b.height)
         );
         match src.export_state_snapshot(Vec::new()).await {
             Ok(snap) => snap,
@@ -219,7 +225,11 @@ async fn main() -> ExitCode {
             );
             println!(
                 "   Langkah berikutnya: set NUSA_STORAGE={} lalu start node.",
-                if args.to == "kv" { "rocksdb" } else { "postgres" }
+                if args.to == "kv" {
+                    "rocksdb"
+                } else {
+                    "postgres"
+                }
             );
             ExitCode::SUCCESS
         }

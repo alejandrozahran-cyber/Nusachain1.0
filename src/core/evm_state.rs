@@ -49,8 +49,7 @@ use super::nusa_tx::{MAINNET_CHAIN_ID, WALLET_FIXED_FEE_NATIVE};
 use super::state::{WorldState, EVM_STATE_KEY};
 use crate::vm::evm::{
     execute_top_level_with_access_list, simulate_call_with_access_list, EvmAccount, EvmLog,
-    EvmStatus, EvmWorld, TopKind,
-    TopOutcome, TxContext, U256,
+    EvmStatus, EvmWorld, TopKind, TopOutcome, TxContext, U256,
 };
 
 pub const MAX_EVM_RECEIPTS: usize = 10_000;
@@ -215,7 +214,11 @@ fn parse_account_entry(entry: &Value) -> Result<EvmAccount, String> {
         }
         storage.insert(key, U256::from_be_bytes(&value_bytes));
     }
-    Ok(EvmAccount { nonce, code, storage })
+    Ok(EvmAccount {
+        nonce,
+        code,
+        storage,
+    })
 }
 
 fn parse_receipt_entry(entry: &Value) -> Result<(String, EvmReceiptRecord), String> {
@@ -256,7 +259,10 @@ fn parse_receipt_entry(entry: &Value) -> Result<(String, EvmReceiptRecord), Stri
         .unwrap_or_default();
     let record = EvmReceiptRecord {
         height: entry.get("height").and_then(|v| v.as_u64()).unwrap_or(0),
-        status: entry.get("status").and_then(|v| v.as_bool()).unwrap_or(false),
+        status: entry
+            .get("status")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         gas_used: entry.get("gas_used").and_then(|v| v.as_u64()).unwrap_or(0),
         contract_address: entry
             .get("contract_address")
@@ -267,7 +273,10 @@ fn parse_receipt_entry(entry: &Value) -> Result<(String, EvmReceiptRecord), Stri
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
-        to: entry.get("to").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        to: entry
+            .get("to")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
         logs,
     };
     Ok((hash, record))
@@ -351,11 +360,7 @@ impl EvmStateData {
     /// marking it changed only if it actually differs. In row
     /// mode an uncached account (e.g. a freshly created
     /// contract) is conservatively marked changed.
-    pub fn set_account(
-        &mut self,
-        addr: [u8; 20],
-        value: Option<EvmAccount>,
-    ) -> Result<(), String> {
+    pub fn set_account(&mut self, addr: [u8; 20], value: Option<EvmAccount>) -> Result<(), String> {
         let differs = if self.row_backed && !self.accounts.contains_key(&addr) {
             value.is_some()
         } else {
@@ -385,7 +390,9 @@ impl EvmStateData {
         let parsed = match state.load_module_state(&evm_account_row_key(addr)).await? {
             Some(entry) => {
                 let entry_addr = parse_addr(
-                    entry.get("address").and_then(|v| v.as_str())
+                    entry
+                        .get("address")
+                        .and_then(|v| v.as_str())
                         .ok_or("evm state: account row missing address")?,
                 )?;
                 if entry_addr != *addr {
@@ -417,20 +424,33 @@ impl EvmStateData {
         }
         if self.row_backed {
             if let Some(value) = state.load_module_state(EVM_RECEIPT_ORDER_KEY).await? {
-                let order = value.get("order").and_then(|v| v.as_array())
+                let order = value
+                    .get("order")
+                    .and_then(|v| v.as_array())
                     .ok_or("evm state: receipt order row missing order")?;
                 for entry in order {
-                    let hash = entry.as_str().ok_or("evm state: bad receipt order entry")?.to_string();
-                    if self.receipts.contains_key(&hash) { continue; }
-                    let row = state.load_module_state(&evm_receipt_row_key(&hash)).await?
+                    let hash = entry
+                        .as_str()
+                        .ok_or("evm state: bad receipt order entry")?
+                        .to_string();
+                    if self.receipts.contains_key(&hash) {
+                        continue;
+                    }
+                    let row = state
+                        .load_module_state(&evm_receipt_row_key(&hash))
+                        .await?
                         .ok_or("evm state: receipt row missing for ordered hash")?;
                     let (row_hash, record) = parse_receipt_entry(&row)?;
-                    if row_hash != hash { return Err("evm state: receipt row hash mismatch".to_string()); }
+                    if row_hash != hash {
+                        return Err("evm state: receipt row hash mismatch".to_string());
+                    }
                     self.receipts.insert(hash.clone(), record);
                     self.receipt_order.push(hash);
                 }
             } else if let Some(value) = state.load_module_state(EVM_RECEIPTS_KEY).await? {
-                let receipts = value.get("receipts").and_then(|v| v.as_array())
+                let receipts = value
+                    .get("receipts")
+                    .and_then(|v| v.as_array())
                     .ok_or("evm state: receipts row missing receipts")?;
                 for entry in receipts {
                     let (hash, record) = parse_receipt_entry(entry)?;
@@ -524,7 +544,6 @@ impl EvmStateData {
         }
         Ok(None)
     }
-
 }
 
 pub async fn load_evm_state(state: &WorldState) -> Result<EvmStateData, String> {
@@ -533,12 +552,22 @@ pub async fn load_evm_state(state: &WorldState) -> Result<EvmStateData, String> 
     // resurrect the stale blob). No marker + legacy blob =
     // legacy mode until the first EVM save migrates it. No
     // marker + no blob = fresh state, row format from birth.
-    if state.load_module_state(EVM_FORMAT_MARKER_KEY).await?.is_some() {
-        return Ok(EvmStateData { row_backed: true, ..Default::default() });
+    if state
+        .load_module_state(EVM_FORMAT_MARKER_KEY)
+        .await?
+        .is_some()
+    {
+        return Ok(EvmStateData {
+            row_backed: true,
+            ..Default::default()
+        });
     }
     match state.load_module_state(EVM_STATE_KEY).await? {
         Some(value) => EvmStateData::from_json(value),
-        None => Ok(EvmStateData { row_backed: true, ..Default::default() }),
+        None => Ok(EvmStateData {
+            row_backed: true,
+            ..Default::default()
+        }),
     }
 }
 
@@ -569,7 +598,10 @@ async fn save_evm_state(state: &WorldState, data: &mut EvmStateData) -> Result<(
             // batch-78 combined row (migrated: ensure_receipts
             // loaded it, so rewrite its receipts as rows once).
             let had_combined = state.load_module_state(EVM_RECEIPTS_KEY).await?.is_some()
-                && state.load_module_state(EVM_RECEIPT_ORDER_KEY).await?.is_none();
+                && state
+                    .load_module_state(EVM_RECEIPT_ORDER_KEY)
+                    .await?
+                    .is_none();
             if had_combined {
                 for h in &data.receipt_order {
                     if let Some(r) = data.receipts.get(h) {
@@ -659,10 +691,7 @@ type LoadedAccounts = BTreeMap<[u8; 20], Option<(u128, u64)>>;
 /// state (batch 74). Execution that touches another account
 /// aborts with NeedAccount; the bridge loads it and retries,
 /// so the result equals a fully preloaded world.
-fn seed_world(
-    data: &mut EvmStateData,
-    loaded: &LoadedAccounts,
-) -> Result<EvmWorld, String> {
+fn seed_world(data: &mut EvmStateData, loaded: &LoadedAccounts) -> Result<EvmWorld, String> {
     let mut world = EvmWorld {
         accounts_complete: false,
         ..Default::default()
@@ -769,7 +798,10 @@ pub async fn apply_tx_full(
         state
             .apply_nusa_tx(&tx.from, &tx.to, tx.sequence, tx.amount, tx.fee)
             .await?;
-        return Ok(TxApplyOutcome { success: true, error: None });
+        return Ok(TxApplyOutcome {
+            success: true,
+            error: None,
+        });
     }
 
     let sender = NusaTxV1::address_to_bytes(&tx.from)?;
@@ -800,10 +832,7 @@ pub async fn apply_tx_full(
         None => load_evm_state(state).await?,
     };
     let ctx = block_context(state, sender, tx.chain_id, block_number, block_ts).await;
-    let gas_limit = tx
-        .eth_gas_limit
-        .unwrap_or(21_000)
-        .min(u64::MAX as u128) as u64;
+    let gas_limit = tx.eth_gas_limit.unwrap_or(21_000).min(u64::MAX as u128) as u64;
     let mut loaded: LoadedAccounts = BTreeMap::new();
     data.ensure_account(state, &sender).await?;
     loaded.insert(sender, Some((sender_balance, sender_sequence)));
@@ -865,7 +894,11 @@ pub async fn apply_tx_full(
             gas_used: outcome.gas_used,
             contract_address: outcome.contract_address.map(|a| hex_addr(&a)),
             from: hex_addr(&sender),
-            to: if tx.eth_create { None } else { Some(hex_addr(&to)) },
+            to: if tx.eth_create {
+                None
+            } else {
+                Some(hex_addr(&to))
+            },
             logs: outcome
                 .logs
                 .iter()
@@ -1105,20 +1138,27 @@ pub(crate) fn signed_evm_tx(
 #[cfg(test)]
 pub(crate) fn deploy_initcode(runtime: &[u8]) -> Vec<u8> {
     let mut code = vec![
-        0x60, runtime.len() as u8, 0x60, 12, 0x60, 0, 0x39,
-        0x60, runtime.len() as u8, 0x60, 0, 0xf3,
+        0x60,
+        runtime.len() as u8,
+        0x60,
+        12,
+        0x60,
+        0,
+        0x39,
+        0x60,
+        runtime.len() as u8,
+        0x60,
+        0,
+        0xf3,
     ];
     code.extend_from_slice(runtime);
     code
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::nusa_tx::{
-        MAINNET_CHAIN_ID, VERSION_SECP256K1, WALLET_FIXED_FEE_NATIVE, WALLET_GAS_PRICE_WEI,
-    };
+    use crate::core::nusa_tx::{MAINNET_CHAIN_ID, WALLET_FIXED_FEE_NATIVE};
     use std::sync::Arc;
 
     #[tokio::test]
@@ -1126,7 +1166,9 @@ mod tests {
         let state = Arc::new(WorldState::new_in_memory());
         let sender_eth = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
         let sender = NusaTxV1::eth_address_to_bech32(sender_eth).unwrap();
-        state.create_account(sender.clone(), 5_000_000_000_000).await;
+        state
+            .create_account(sender.clone(), 5_000_000_000_000)
+            .await;
         let hash_before = state.module_state_hash().await.unwrap();
 
         // Runtime: SSTORE calldata at slot 0, LOG1 it, return it.
@@ -1137,9 +1179,14 @@ mod tests {
             0x60, 32, 0x60, 0, 0xf3,
         ];
         let deploy = signed_evm_tx(0, true, [0u8; 20], 0, deploy_initcode(&runtime));
-        let outcome = apply_tx_full(&state, &deploy, 1, 1_700_000_000).await.unwrap();
+        let outcome = apply_tx_full(&state, &deploy, 1, 1_700_000_000)
+            .await
+            .unwrap();
         assert!(outcome.success, "{:?}", outcome.error);
-        let receipt = evm_get_receipt(&state, &deploy.hash).await.unwrap().unwrap();
+        let receipt = evm_get_receipt(&state, &deploy.hash)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(receipt.status);
         let contract = receipt.contract_address.clone().unwrap();
         let contract_bytes = NusaTxV1::eth_address_to_account_bytes(&contract).unwrap();
@@ -1154,10 +1201,14 @@ mod tests {
             1_000_000,
             U256::from_u64(42).to_be_bytes().to_vec(),
         );
-        let outcome = apply_tx_full(&state, &call, 2, 1_700_000_012).await.unwrap();
+        let outcome = apply_tx_full(&state, &call, 2, 1_700_000_012)
+            .await
+            .unwrap();
         assert!(outcome.success, "{:?}", outcome.error);
         assert_eq!(
-            evm_get_storage(&state, contract_bytes, U256::ZERO).await.unwrap(),
+            evm_get_storage(&state, contract_bytes, U256::ZERO)
+                .await
+                .unwrap(),
             U256::from_u64(42)
         );
         let receipt = evm_get_receipt(&state, &call.hash).await.unwrap().unwrap();
@@ -1193,7 +1244,9 @@ mod tests {
         assert_eq!(sim.status, EvmStatus::Success);
         assert_eq!(U256::from_be_bytes(&sim.return_data).0[0], 7);
         assert_eq!(
-            evm_get_storage(&state, contract_bytes, U256::ZERO).await.unwrap(),
+            evm_get_storage(&state, contract_bytes, U256::ZERO)
+                .await
+                .unwrap(),
             U256::from_u64(42),
             "eth_call must not persist"
         );
@@ -1229,7 +1282,11 @@ mod tests {
         data.set_account([0x22; 20], None).unwrap();
         data.set_account(
             [0x44; 20],
-            Some(EvmAccount { nonce: 1, code: vec![0x60, 0x02], storage: BTreeMap::new() }),
+            Some(EvmAccount {
+                nonce: 1,
+                code: vec![0x60, 0x02],
+                storage: BTreeMap::new(),
+            }),
         )
         .unwrap();
         data.record_receipt(
@@ -1249,7 +1306,10 @@ mod tests {
         // the blob. Untouched 0x3333 migrates byte-identical,
         // deleted 0x2222 has no row, added 0x4444 has a row.
         let state = WorldState::new_in_memory();
-        state.save_module_state(EVM_STATE_KEY, &source).await.unwrap();
+        state
+            .save_module_state(EVM_STATE_KEY, &source)
+            .await
+            .unwrap();
         let mut data = load_evm_state(&state).await.unwrap();
         assert!(!data.row_backed, "legacy blob loads in legacy mode");
         let mut a = data.account(&[0x11; 20]).unwrap().unwrap();
@@ -1258,7 +1318,11 @@ mod tests {
         data.set_account([0x22; 20], None).unwrap();
         data.set_account(
             [0x44; 20],
-            Some(EvmAccount { nonce: 1, code: vec![0x60, 0x02], storage: BTreeMap::new() }),
+            Some(EvmAccount {
+                nonce: 1,
+                code: vec![0x60, 0x02],
+                storage: BTreeMap::new(),
+            }),
         )
         .unwrap();
         data.record_receipt(
@@ -1275,20 +1339,64 @@ mod tests {
         );
         save_evm_state(&state, &mut data).await.unwrap();
         assert!(data.row_backed);
-        assert_eq!(state.load_module_state(EVM_STATE_KEY).await.unwrap(), None, "blob deleted");
-        assert!(state.load_module_state(EVM_FORMAT_MARKER_KEY).await.unwrap().is_some());
-        let row11 = state.load_module_state(&evm_account_row_key(&[0x11; 20])).await.unwrap().unwrap();
+        assert_eq!(
+            state.load_module_state(EVM_STATE_KEY).await.unwrap(),
+            None,
+            "blob deleted"
+        );
+        assert!(state
+            .load_module_state(EVM_FORMAT_MARKER_KEY)
+            .await
+            .unwrap()
+            .is_some());
+        let row11 = state
+            .load_module_state(&evm_account_row_key(&[0x11; 20]))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row11["storage"][0][1], format!("0x{:064x}", 43));
-        assert_eq!(state.load_module_state(&evm_account_row_key(&[0x22; 20])).await.unwrap(), None);
-        let row33 = state.load_module_state(&evm_account_row_key(&[0x33; 20])).await.unwrap().unwrap();
+        assert_eq!(
+            state
+                .load_module_state(&evm_account_row_key(&[0x22; 20]))
+                .await
+                .unwrap(),
+            None
+        );
+        let row33 = state
+            .load_module_state(&evm_account_row_key(&[0x33; 20]))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(row33["code"], "0x6001", "untouched account migrated intact");
-        assert!(state.load_module_state(&evm_account_row_key(&[0x44; 20])).await.unwrap().is_some());
-        assert_eq!(state.load_module_state(EVM_RECEIPTS_KEY).await.unwrap(), None);
-        let order = state.load_module_state(EVM_RECEIPT_ORDER_KEY).await.unwrap().unwrap();
+        assert!(state
+            .load_module_state(&evm_account_row_key(&[0x44; 20]))
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            state.load_module_state(EVM_RECEIPTS_KEY).await.unwrap(),
+            None
+        );
+        let order = state
+            .load_module_state(EVM_RECEIPT_ORDER_KEY)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(order["order"].as_array().unwrap().len(), 2);
-        assert!(state.load_module_state(&evm_receipt_row_key("0xaaa")).await.unwrap().is_some());
-        assert!(state.load_module_state(&evm_receipt_row_key("0xbbb")).await.unwrap().is_some());
-        assert_eq!(evm_get_code(&state, [0x33; 20]).await.unwrap(), vec![0x60, 0x01]);
+        assert!(state
+            .load_module_state(&evm_receipt_row_key("0xaaa"))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(state
+            .load_module_state(&evm_receipt_row_key("0xbbb"))
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            evm_get_code(&state, [0x33; 20]).await.unwrap(),
+            vec![0x60, 0x01]
+        );
         assert!(evm_get_receipt(&state, "0xbbb").await.unwrap().is_some());
         let root_migrated = state.module_state_hash().await.unwrap();
         let fresh = WorldState::new_in_memory();
@@ -1313,14 +1421,22 @@ mod tests {
             })
             .collect();
         let seeded = json!({"version": 1, "accounts": dummy_accounts, "receipts": []});
-        state.save_module_state(EVM_STATE_KEY, &seeded).await.unwrap();
-
-        let sender = NusaTxV1::eth_address_to_bech32("0x7e5f4552091a69125d5dfcb7b8c2659029395bdf")
+        state
+            .save_module_state(EVM_STATE_KEY, &seeded)
+            .await
             .unwrap();
+
+        let sender =
+            NusaTxV1::eth_address_to_bech32("0x7e5f4552091a69125d5dfcb7b8c2659029395bdf").unwrap();
         state.create_account(sender, 1_000_000_000).await;
         let runtime = [0x60, 0, 0x35, 0x60, 0, 0x55, 0x00];
         let deploy = signed_evm_tx(0, true, [0u8; 20], 0, deploy_initcode(&runtime));
-        assert!(apply_tx_full(&state, &deploy, 1, 1_700_000_000).await.unwrap().success);
+        assert!(
+            apply_tx_full(&state, &deploy, 1, 1_700_000_000)
+                .await
+                .unwrap()
+                .success
+        );
 
         // Batch 78: the deploy migrated the seeded blob to
         // rows; every dummy account row is byte-identical to
@@ -1371,12 +1487,17 @@ mod tests {
     #[tokio::test]
     async fn batch73_revert_consumes_fee_and_sequence() {
         let state = Arc::new(WorldState::new_in_memory());
-        let sender = NusaTxV1::eth_address_to_bech32("0x7e5f4552091a69125d5dfcb7b8c2659029395bdf")
-            .unwrap();
+        let sender =
+            NusaTxV1::eth_address_to_bech32("0x7e5f4552091a69125d5dfcb7b8c2659029395bdf").unwrap();
         state.create_account(sender.clone(), 1_000_000_000).await;
         let runtime = [0x60, 0, 0x60, 0, 0xfd]; // REVERT
         let deploy = signed_evm_tx(0, true, [0u8; 20], 0, deploy_initcode(&runtime));
-        assert!(apply_tx_full(&state, &deploy, 1, 100).await.unwrap().success);
+        assert!(
+            apply_tx_full(&state, &deploy, 1, 100)
+                .await
+                .unwrap()
+                .success
+        );
         let contract = evm_get_receipt(&state, &deploy.hash)
             .await
             .unwrap()
@@ -1404,36 +1525,61 @@ mod tests {
         assert!(data.row_backed, "fresh state is row format from birth");
         data.set_account(
             [0x55; 20],
-            Some(EvmAccount { nonce: 1, code: vec![0x60, 0x00], storage: BTreeMap::new() }),
+            Some(EvmAccount {
+                nonce: 1,
+                code: vec![0x60, 0x00],
+                storage: BTreeMap::new(),
+            }),
         )
         .unwrap();
         data.record_receipt(
             "0xccc".to_string(),
             EvmReceiptRecord {
-                height: 1, status: true, gas_used: 1, contract_address: None,
+                height: 1,
+                status: true,
+                gas_used: 1,
+                contract_address: None,
                 from: "0x5555555555555555555555555555555555555555".to_string(),
-                to: None, logs: vec![],
+                to: None,
+                logs: vec![],
             },
         );
         save_evm_state(&state, &mut data).await.unwrap();
         assert_eq!(state.load_module_state(EVM_STATE_KEY).await.unwrap(), None);
-        assert!(state.load_module_state(&evm_account_row_key(&[0x55; 20])).await.unwrap().is_some());
+        assert!(state
+            .load_module_state(&evm_account_row_key(&[0x55; 20]))
+            .await
+            .unwrap()
+            .is_some());
         let mut data = load_evm_state(&state).await.unwrap();
         data.ensure_account(&state, &[0x55; 20]).await.unwrap();
         data.set_account([0x55; 20], None).unwrap();
         data.record_receipt(
             "0xddd".to_string(),
             EvmReceiptRecord {
-                height: 2, status: true, gas_used: 1, contract_address: None,
+                height: 2,
+                status: true,
+                gas_used: 1,
+                contract_address: None,
                 from: "0x5555555555555555555555555555555555555555".to_string(),
-                to: None, logs: vec![],
+                to: None,
+                logs: vec![],
             },
         );
         save_evm_state(&state, &mut data).await.unwrap();
-        assert_eq!(state.load_module_state(&evm_account_row_key(&[0x55; 20])).await.unwrap(), None);
+        assert_eq!(
+            state
+                .load_module_state(&evm_account_row_key(&[0x55; 20]))
+                .await
+                .unwrap(),
+            None
+        );
         assert!(evm_get_receipt(&state, "0xccc").await.unwrap().is_some());
         assert!(evm_get_receipt(&state, "0xddd").await.unwrap().is_some());
-        assert_eq!(evm_get_code(&state, [0x55; 20]).await.unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            evm_get_code(&state, [0x55; 20]).await.unwrap(),
+            Vec::<u8>::new()
+        );
     }
 
     #[tokio::test]
@@ -1449,7 +1595,12 @@ mod tests {
                 NusaTxV1::eth_address_to_bech32("0x7e5f4552091a69125d5dfcb7b8c2659029395bdf")
                     .unwrap();
             state.create_account(sender, 1_000_000_000).await;
-            assert!(apply_tx_full(&state, &deploy, 1, 1_700_000_000).await.unwrap().success);
+            assert!(
+                apply_tx_full(&state, &deploy, 1, 1_700_000_000)
+                    .await
+                    .unwrap()
+                    .success
+            );
             let contract = evm_get_receipt(&state, &deploy.hash)
                 .await
                 .unwrap()
@@ -1464,7 +1615,12 @@ mod tests {
                 0,
                 U256::from_u64(123).to_be_bytes().to_vec(),
             );
-            assert!(apply_tx_full(&state, &call, 2, 1_700_000_012).await.unwrap().success);
+            assert!(
+                apply_tx_full(&state, &call, 2, 1_700_000_012)
+                    .await
+                    .unwrap()
+                    .success
+            );
             hashes.push(state.module_state_hash().await.unwrap());
         }
         assert_eq!(hashes[0], hashes[1]);
@@ -1483,24 +1639,26 @@ pub async fn execute_batch_sequential(
 ) -> Vec<NusaTxReceipt> {
     let mut receipts = Vec::with_capacity(transactions.len());
     for tx in transactions {
-        receipts.push(match apply_tx_full(state, tx, block_number, block_ts).await {
-            Ok(outcome) => NusaTxReceipt {
-                tx_hash: tx.hash.clone(),
-                height: block_number as u128,
-                status: outcome.success,
-                error: outcome.error,
-                ts: block_ts,
-                fee_charged: true,
+        receipts.push(
+            match apply_tx_full(state, tx, block_number, block_ts).await {
+                Ok(outcome) => NusaTxReceipt {
+                    tx_hash: tx.hash.clone(),
+                    height: block_number as u128,
+                    status: outcome.success,
+                    error: outcome.error,
+                    ts: block_ts,
+                    fee_charged: true,
+                },
+                Err(e) => NusaTxReceipt {
+                    tx_hash: tx.hash.clone(),
+                    height: block_number as u128,
+                    status: false,
+                    error: Some(format!("Execution failed: {e}")),
+                    ts: block_ts,
+                    fee_charged: false,
+                },
             },
-            Err(e) => NusaTxReceipt {
-                tx_hash: tx.hash.clone(),
-                height: block_number as u128,
-                status: false,
-                error: Some(format!("Execution failed: {e}")),
-                ts: block_ts,
-                fee_charged: false,
-            },
-        });
+        );
     }
     receipts
 }

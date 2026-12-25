@@ -340,6 +340,7 @@
             <h2>Top-50 BFT Validator Set</h2>
             <p class="section-sub">Stake-weighted Tendermint/BFT quorum rotation with deterministic commit liveness tracking.</p>
           </div>
+          <input type="search" id="validatorFilterInput" class="text-input mono" placeholder="Filter address / status" aria-label="Filter validators" />
           <span class="pill pill-chrome mono" id="valMinStakeBadge">Min Stake: —</span>
         </div>
 
@@ -612,6 +613,7 @@
       </div>
       <div class="drawer-actions">
         <button type="button" class="btn-ghost-sm" id="drawerCopyBtn" title="Copy primary identifier">Copy</button>
+        <button type="button" class="btn-ghost-sm" id="drawerShareBtn" title="Copy shareable deep link">Share</button>
         <button type="button" class="icon-close" id="closeDrawerBtn" aria-label="Close detail view">✕</button>
       </div>
     </div>

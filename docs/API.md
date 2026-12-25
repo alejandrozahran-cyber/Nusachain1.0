@@ -1,6 +1,6 @@
 > **SUPERSEDED (20 Dec 2026, strengthened):** The claims below do not reflect the current code and must not be quoted as current state (this includes production-ready/mainnet, 50K TPS, TurboBFT, EVM/Move/Multi-VM, IPFS/IBC, and test pass-rate claims). Current honest state: see `README.md` and the project roadmap (`ROADMAP-IMPLEMENTASI-20DES.md`); CHANGES-*.md phase records win on engineering history. Note: a shielded pool now exists but is gated OFF by default (`NUSA_ENABLE_EXPERIMENTAL_ZK=true`); legacy `/privacy/*` endpoints were removed (batch 6; they 404), and `/zkvm/compress` is batch proof compression (2-5 v1 executions into one aggregate STARK, verified via `/zkvm/compress/verify`), not block compression. The zkVM is a custom Winterfell STARK VM, not RISC-V/EVM. Kept for history only.
 
-# Zarax API Documentation
+# ZaraX API Documentation
 
 ## L1 Node API (Port 8080)
 

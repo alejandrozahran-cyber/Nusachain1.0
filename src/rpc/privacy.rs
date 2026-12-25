@@ -20,7 +20,8 @@ pub fn resolve_experimental_zk(raw: Option<&str>) -> bool {
     raw.map(|v| {
         let norm = v.trim().to_ascii_lowercase();
         norm == "1" || norm == "true" || norm == "yes"
-    }).unwrap_or(false)
+    })
+    .unwrap_or(false)
 }
 pub fn experimental_zk_enabled() -> bool {
     resolve_experimental_zk(std::env::var("NUSA_ENABLE_EXPERIMENTAL_ZK").ok().as_deref())
@@ -139,7 +140,11 @@ pub fn resolve_denomination(raw: Option<&str>) -> u128 {
         .unwrap_or(DEFAULT_SHIELDED_DENOMINATION)
 }
 pub fn denomination_from_env() -> u128 {
-    resolve_denomination(std::env::var("SHIELDED_DENOMINATION_BASE_UNITS").ok().as_deref())
+    resolve_denomination(
+        std::env::var("SHIELDED_DENOMINATION_BASE_UNITS")
+            .ok()
+            .as_deref(),
+    )
 }
 
 /// Merkle node hash H(a,b) = ((a+C1)^2 + b)^2 + C2 (mod p).
@@ -327,7 +332,12 @@ pub fn withdraw_public_inputs(
     recipient: &str,
     leaf_index: usize,
 ) -> [u64; 4] {
-    [root, nullifier, recipient_field(recipient), leaf_index as u64]
+    [
+        root,
+        nullifier,
+        recipient_field(recipient),
+        leaf_index as u64,
+    ]
 }
 
 /// Expected guest output:
@@ -335,7 +345,10 @@ pub fn withdraw_public_inputs(
 pub fn withdraw_output(root: u64, nullifier: u64, recipient: &str, leaf_index: usize) -> u64 {
     zkvm_real::fe_add(
         zkvm_real::fe_add(
-            zkvm_real::fe_add(zkvm_real::fe_mul(nullifier, OUTPUT_K), recipient_field(recipient)),
+            zkvm_real::fe_add(
+                zkvm_real::fe_mul(nullifier, OUTPUT_K),
+                recipient_field(recipient),
+            ),
             root,
         ),
         zkvm_real::fe_mul(leaf_index as u64, OUTPUT_K_INDEX),
@@ -354,62 +367,62 @@ pub fn withdraw_output(root: u64, nullifier: u64, recipient: &str, leaf_index: u
 pub fn withdraw_program() -> Vec<Instruction> {
     use zkvm_real::*;
     let mut spec: Vec<(u8, u64)> = vec![
-        (OP_STORE, 3),              // save s0
-        (OP_ADDI, DC1),             // algebraic leaf
+        (OP_STORE, 3),  // save s0
+        (OP_ADDI, DC1), // algebraic leaf
         (OP_SQUARE, 0),
-        (OP_ADDM, 0),               // + s1
+        (OP_ADDM, 0), // + s1
         (OP_SQUARE, 0),
         (OP_ADDI, DC2),
-        (OP_STORE, 1),              // node = leaf
+        (OP_STORE, 1), // node = leaf
         (OP_LOADI, 0),
-        (OP_STORE, 2),              // counter = 0
+        (OP_STORE, 2), // counter = 0
         (OP_LOADI, 0),
-        (OP_STORE, 28),             // index = 0
+        (OP_STORE, 28), // index = 0
         (OP_LOADI, 1),
-        (OP_STORE, 29),             // pow2 = 1
+        (OP_STORE, 29), // pow2 = 1
     ];
     let loop_head = spec.len() as u64;
     spec.extend_from_slice(&[
-        (OP_LOAD, 2),               // loop head
+        (OP_LOAD, 2), // loop head
         (OP_ADDI, MODULUS - 10),
-        (OP_JZ, 0),                 // done after 10 levels (patched)
+        (OP_JZ, 0), // done after 10 levels (patched)
     ]);
     let jz_pos = spec.len() - 1;
     spec.extend_from_slice(&[
-        (OP_LOAD, 2),               // sibling = mem[8+counter]
+        (OP_LOAD, 2), // sibling = mem[8+counter]
         (OP_ADDI, 8),
         (OP_SETADDR, 0),
         (OP_LOADIND, 0),
         (OP_STORE, 6),
-        (OP_LOAD, 2),               // dir = mem[18+counter]
+        (OP_LOAD, 2), // dir = mem[18+counter]
         (OP_ADDI, 18),
         (OP_SETADDR, 0),
         (OP_LOADIND, 0),
         (OP_STORE, 7),
-        (OP_LOAD, 7),               // index += dir * pow2
+        (OP_LOAD, 7), // index += dir * pow2
         (OP_MULM, 29),
         (OP_ADDM, 28),
         (OP_STORE, 28),
-        (OP_LOAD, 29),              // pow2 *= 2
+        (OP_LOAD, 29), // pow2 *= 2
         (OP_ADDM, 29),
         (OP_STORE, 29),
-        (OP_LOAD, 6),               // left = node + dir*(sib-node)
+        (OP_LOAD, 6), // left = node + dir*(sib-node)
         (OP_SUBM, 1),
         (OP_MULM, 7),
         (OP_ADDM, 1),
         (OP_STORE, 4),
-        (OP_LOAD, 6),               // right = sib + node - left
+        (OP_LOAD, 6), // right = sib + node - left
         (OP_ADDM, 1),
         (OP_SUBM, 4),
         (OP_STORE, 5),
-        (OP_LOAD, 4),               // node = H(left, right)
+        (OP_LOAD, 4), // node = H(left, right)
         (OP_ADDI, H_C1),
         (OP_SQUARE, 0),
         (OP_ADDM, 5),
         (OP_SQUARE, 0),
         (OP_ADDI, H_C2),
         (OP_STORE, 1),
-        (OP_LOAD, 2),               // counter++
+        (OP_LOAD, 2), // counter++
         (OP_ADDI, 1),
         (OP_STORE, 2),
         (OP_JMP, loop_head),
@@ -417,28 +430,31 @@ pub fn withdraw_program() -> Vec<Instruction> {
     let done = spec.len() as u64;
     spec[jz_pos].1 = done;
     spec.extend_from_slice(&[
-        (OP_LOAD, 1),               // computed root
-        (OP_ASSERT_EQR, 0),         // == public root
-        (OP_LOAD, 28),              // accumulated index
-        (OP_ASSERT_EQR, 3),         // == public leaf_index
-        (OP_LOAD, 3),               // nullifier from s0, s1
+        (OP_LOAD, 1),       // computed root
+        (OP_ASSERT_EQR, 0), // == public root
+        (OP_LOAD, 28),      // accumulated index
+        (OP_ASSERT_EQR, 3), // == public leaf_index
+        (OP_LOAD, 3),       // nullifier from s0, s1
         (OP_ADDI, DN1),
         (OP_SQUARE, 0),
         (OP_ADDM, 0),
         (OP_SQUARE, 0),
         (OP_ADDI, DN2),
-        (OP_ASSERT_EQR, 1),         // == public nullifier
-        (OP_MULI, OUTPUT_K),        // output binding
-        (OP_ADDR, 2),               // + recipient_field
-        (OP_ADDR, 0),               // + root
+        (OP_ASSERT_EQR, 1),  // == public nullifier
+        (OP_MULI, OUTPUT_K), // output binding
+        (OP_ADDR, 2),        // + recipient_field
+        (OP_ADDR, 0),        // + root
         (OP_STORE, 30),
-        (OP_MOVR, 3),               // + leaf_index * K_INDEX
+        (OP_MOVR, 3), // + leaf_index * K_INDEX
         (OP_MULI, OUTPUT_K_INDEX),
         (OP_ADDM, 30),
         (OP_HALT, 0),
     ]);
     spec.iter()
-        .map(|(opcode, operand)| Instruction { opcode: *opcode, operand: *operand })
+        .map(|(opcode, operand)| Instruction {
+            opcode: *opcode,
+            operand: *operand,
+        })
         .collect()
 }
 
@@ -456,7 +472,11 @@ pub struct MerklePath {
 pub fn build_withdraw_witness(
     secret: [u64; 2],
     path: &MerklePath,
-) -> (u64, [u64; zkvm_real::MEM_CELLS], [bool; zkvm_real::MEM_CELLS]) {
+) -> (
+    u64,
+    [u64; zkvm_real::MEM_CELLS],
+    [bool; zkvm_real::MEM_CELLS],
+) {
     let mut mem = [0u64; zkvm_real::MEM_CELLS];
     let mut mask = [true; zkvm_real::MEM_CELLS];
     mem[0] = secret[1];
@@ -610,7 +630,10 @@ impl ShieldedPool {
 
     /// Current root (empty-tree root when no deposits).
     pub fn root(&self) -> u64 {
-        self.roots.last().copied().unwrap_or_else(|| Self::compute_root(&[]))
+        self.roots
+            .last()
+            .copied()
+            .unwrap_or_else(|| Self::compute_root(&[]))
     }
 
     fn compute_root(leaves: &[u64]) -> u64 {
@@ -808,16 +831,7 @@ impl ShieldedPool {
             },
         );
         // Private cells are masked out; mem values there are ignored.
-        zkvm_real::verify_proof_v2(
-            &program,
-            None,
-            None,
-            inputs,
-            output,
-            mem,
-            mask,
-            proof_bytes,
-        )
+        zkvm_real::verify_proof_v2(&program, None, None, inputs, output, mem, mask, proof_bytes)
     }
 
     /// Verify + mark nullifier used, atomically from the pool's
@@ -834,8 +848,14 @@ impl ShieldedPool {
         leaf_index: usize,
         auth_signature: &[u8; 64],
     ) -> Result<WithdrawReceipt, String> {
-        let verify_time_ms =
-            self.verify_withdraw(proof_bytes, root, nullifier, recipient, leaf_index, auth_signature)?;
+        let verify_time_ms = self.verify_withdraw(
+            proof_bytes,
+            root,
+            nullifier,
+            recipient,
+            leaf_index,
+            auth_signature,
+        )?;
         self.nullifiers.insert(nullifier);
         Ok(WithdrawReceipt {
             nullifier,
@@ -969,7 +989,9 @@ impl ShieldedPool {
             let mut seen_key = BTreeSet::new();
             for (hash, key) in hash_commitments.iter().zip(auth_pubkeys.iter()) {
                 if *hash == [0u8; 32] || !seen_hash.insert(*hash) {
-                    return Err("shielded snapshot hash commitment invalid or duplicate".to_string());
+                    return Err(
+                        "shielded snapshot hash commitment invalid or duplicate".to_string()
+                    );
                 }
                 if VerifyingKey::from_bytes(key).is_err() || !seen_key.insert(*key) {
                     return Err("shielded snapshot auth pubkey invalid or duplicate".to_string());
@@ -1059,7 +1081,11 @@ mod shielded_tests {
         )
     }
 
-    fn apply(pool: &mut ShieldedPool, proof: &WithdrawProof, recipient: &str) -> Result<WithdrawReceipt, String> {
+    fn apply(
+        pool: &mut ShieldedPool,
+        proof: &WithdrawProof,
+        recipient: &str,
+    ) -> Result<WithdrawReceipt, String> {
         pool.apply_withdraw(
             &proof.proof_bytes,
             proof.root,
@@ -1106,9 +1132,14 @@ mod shielded_tests {
             withdraw_output(path.root, nullifier(secrets[2]), "nusa1recipient", 2)
         );
         // Wrong leaf_index public input: guest index assertion fails.
-        let bad_inputs = withdraw_public_inputs(path.root, nullifier(secrets[2]), "nusa1recipient", 3);
+        let bad_inputs =
+            withdraw_public_inputs(path.root, nullifier(secrets[2]), "nusa1recipient", 3);
         assert!(zkvm_real::execute_v2(&program, acc, bad_inputs, mem).is_err());
-        println!("shielded guest: {} instr, {} steps", program.len(), exec.steps);
+        println!(
+            "shielded guest: {} instr, {} steps",
+            program.len(),
+            exec.steps
+        );
     }
 
     #[test]
@@ -1121,17 +1152,38 @@ mod shielded_tests {
         assert!(verify(&pool, &proof, "nusa1mallory").is_err());
         // Wrong root (unknown) and wrong nullifier rejected.
         assert!(pool
-            .verify_withdraw(&proof.proof_bytes, proof.root + 1, proof.nullifier, "nusa1alice", proof.leaf_index, &proof.auth_signature)
+            .verify_withdraw(
+                &proof.proof_bytes,
+                proof.root + 1,
+                proof.nullifier,
+                "nusa1alice",
+                proof.leaf_index,
+                &proof.auth_signature
+            )
             .is_err());
         assert!(pool
-            .verify_withdraw(&proof.proof_bytes, proof.root, proof.nullifier + 1, "nusa1alice", proof.leaf_index, &proof.auth_signature)
+            .verify_withdraw(
+                &proof.proof_bytes,
+                proof.root,
+                proof.nullifier + 1,
+                "nusa1alice",
+                proof.leaf_index,
+                &proof.auth_signature
+            )
             .is_err());
         // Tampered proof rejected (signature still valid).
         let mut tampered = proof.proof_bytes.clone();
         let mid = tampered.len() / 2;
         tampered[mid] ^= 0xff;
         assert!(pool
-            .verify_withdraw(&tampered, proof.root, proof.nullifier, "nusa1alice", proof.leaf_index, &proof.auth_signature)
+            .verify_withdraw(
+                &tampered,
+                proof.root,
+                proof.nullifier,
+                "nusa1alice",
+                proof.leaf_index,
+                &proof.auth_signature
+            )
             .is_err());
         // Happy path + double-spend.
         let receipt = apply(&mut pool, &proof, "nusa1alice").unwrap();
@@ -1233,9 +1285,16 @@ mod shielded_tests {
         );
         let forged = [attacker_s0, attacker_s1];
         assert_ne!(forged, victim);
-        assert_eq!(algebraic_leaf(forged), victim_leaf, "algebraic forgery matches leaf");
+        assert_eq!(
+            algebraic_leaf(forged),
+            victim_leaf,
+            "algebraic forgery matches leaf"
+        );
         // But the hash commitment / auth key do not match.
-        assert_ne!(hash_commitment(forged, denom), hash_commitment(victim, denom));
+        assert_ne!(
+            hash_commitment(forged, denom),
+            hash_commitment(victim, denom)
+        );
         assert_ne!(auth_pubkey(forged, denom), auth_pubkey(victim, denom));
 
         // Algebraic proof for the forged secret really does prove.
@@ -1279,8 +1338,14 @@ mod shielded_tests {
     fn hash_commitment_binds_secret_and_amount() {
         let secret = derive_secret(b"bind-me");
         let base = hash_commitment(secret, DEFAULT_SHIELDED_DENOMINATION);
-        assert_ne!(base, hash_commitment(secret, DEFAULT_SHIELDED_DENOMINATION * 2));
-        assert_ne!(base, hash_commitment(derive_secret(b"other"), DEFAULT_SHIELDED_DENOMINATION));
+        assert_ne!(
+            base,
+            hash_commitment(secret, DEFAULT_SHIELDED_DENOMINATION * 2)
+        );
+        assert_ne!(
+            base,
+            hash_commitment(derive_secret(b"other"), DEFAULT_SHIELDED_DENOMINATION)
+        );
         assert_eq!(base, hash_commitment(secret, DEFAULT_SHIELDED_DENOMINATION));
     }
 
@@ -1310,13 +1375,23 @@ mod shielded_tests {
         let err = ShieldedPool::new(1).restore(v1).unwrap_err();
         assert!(err.contains("v1 algebraic-only"), "{}", err);
         // Deposit validation.
-        assert!(pool.deposit(0, [1u8; 32], auth_pubkey(secrets[0], denom)).is_err());
+        assert!(pool
+            .deposit(0, [1u8; 32], auth_pubkey(secrets[0], denom))
+            .is_err());
         assert!(pool.deposit_secret(secrets[0]).is_err()); // duplicate record
         assert!(pool
-            .deposit(zkvm_real::MODULUS, [1u8; 32], auth_pubkey(secrets[0], denom))
+            .deposit(
+                zkvm_real::MODULUS,
+                [1u8; 32],
+                auth_pubkey(secrets[0], denom)
+            )
             .is_err());
         assert!(pool
-            .deposit(algebraic_leaf(derive_secret(b"fresh")), [0u8; 32], auth_pubkey(derive_secret(b"fresh"), denom))
+            .deposit(
+                algebraic_leaf(derive_secret(b"fresh")),
+                [0u8; 32],
+                auth_pubkey(derive_secret(b"fresh"), denom)
+            )
             .is_err()); // zero hash commitment
     }
 
@@ -1340,7 +1415,9 @@ mod shielded_tests {
             .is_err());
         // Exact coverage restores.
         let mut restored = ShieldedPool::new(1);
-        restored.restore_with_escrow_balance(snap.clone(), 5 * denom).unwrap();
+        restored
+            .restore_with_escrow_balance(snap.clone(), 5 * denom)
+            .unwrap();
         assert_eq!(restored.escrow_obligation(), 5 * denom);
         // More nullifiers than leaves can never be a real pool.
         let mut bad = snap.clone();
@@ -1348,8 +1425,7 @@ mod shielded_tests {
         assert!(ShieldedPool::new(1).restore(bad).is_err());
         // Denomination above supply cap rejected.
         let mut bad = snap;
-        bad["denomination"] =
-            serde_json::json!((19_000_000_000_000_000_000u128 + 1).to_string());
+        bad["denomination"] = serde_json::json!((19_000_000_000_000_000_000u128 + 1).to_string());
         assert!(ShieldedPool::new(1).restore(bad).is_err());
     }
 }

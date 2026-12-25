@@ -1,4 +1,4 @@
-# Zarax explorer backend (batch 10: real indexer)
+# ZaraX explorer backend (batch 10: real indexer)
 
 **Deployment status: not publicly deployed.** This backend and the
 static frontend in `../explorer-frontend/` run locally / on a dev

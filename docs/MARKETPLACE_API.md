@@ -1,4 +1,4 @@
-# Zarax - NFT Marketplace API Documentation
+# ZaraX - NFT Marketplace API Documentation
 
 ## Overview
 Full-featured NFT marketplace with buying, selling, auctions, royalties, and fee distribution.
@@ -538,4 +538,4 @@ Implemented features:
 
 ---
 
-**Built for the Zarax ecosystem** 🚀
+**Built for the ZaraX ecosystem** 🚀

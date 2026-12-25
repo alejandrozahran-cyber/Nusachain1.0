@@ -1,7 +1,7 @@
-use std::sync::Arc;
-use tokio::sync::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 
 use crate::core::state::WorldState;
 use crate::vm::wasm::{WasmVM, MAX_WASM_BYTECODE_BYTES, MAX_WASM_PARAMS_BYTES};
@@ -12,7 +12,7 @@ pub const WASM_RPC_REGISTRY_KEY: &str = crate::core::state::WASM_RPC_REGISTRY_ST
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployRequest {
-    pub code: String,  // Base64 or hex encoded WASM bytecode
+    pub code: String, // Base64 or hex encoded WASM bytecode
     #[serde(default)]
     pub fee: Option<String>,
     #[serde(default)]
@@ -23,7 +23,7 @@ pub struct DeployRequest {
 pub struct ExecuteRequest {
     pub contract_id: String,
     pub method: String,
-    pub params: Option<String>,  // Base64 or hex encoded params
+    pub params: Option<String>, // Base64 or hex encoded params
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,15 +83,13 @@ impl WasmRpc {
     /// of order.
     async fn persist_locked(&self, vm: &WasmVM) -> Result<(), String> {
         match &self.state {
-            Some(state) => {
-                crate::core::module_rows::save_module_snapshot(
-                    state,
-                    WASM_RPC_REGISTRY_KEY,
-                    &vm.registry_snapshot(),
-                )
-                .await
-                .map(|_| ())
-            }
+            Some(state) => crate::core::module_rows::save_module_snapshot(
+                state,
+                WASM_RPC_REGISTRY_KEY,
+                &vm.registry_snapshot(),
+            )
+            .await
+            .map(|_| ()),
             None => Ok(()),
         }
     }
@@ -102,11 +100,10 @@ impl WasmRpc {
     /// an invalid payload is rejected before any fee is charged
     /// and a duplicate is never charged twice.
     pub fn decode_deploy_code(code_hex: &str) -> Result<Vec<u8>, String> {
-        let code = hex::decode(code_hex)
-            .or_else(|_| {
-                base64::decode(code_hex)
-                    .map_err(|_| "Invalid code encoding (expected hex or base64)".to_string())
-            })?;
+        let code = hex::decode(code_hex).or_else(|_| {
+            base64::decode(code_hex)
+                .map_err(|_| "Invalid code encoding (expected hex or base64)".to_string())
+        })?;
         if code.len() < 4 {
             return Err("WASM code too small (minimum 4 bytes)".to_string());
         }
@@ -164,7 +161,8 @@ impl WasmRpc {
             }
         }
 
-        let commitment = vm.get_contract_commitment(&contract_id)
+        let commitment = vm
+            .get_contract_commitment(&contract_id)
             .map(hex::encode)
             .unwrap_or_else(|| "none".to_string());
 
@@ -195,8 +193,7 @@ impl WasmRpc {
         // not fall through to base64 (where "zz" is valid) and
         // execute with unintended calldata.
         let bytes = if let Some(hex_part) = trimmed.strip_prefix("0x") {
-            hex::decode(hex_part)
-                .map_err(|_| "Invalid params hex".to_string())?
+            hex::decode(hex_part).map_err(|_| "Invalid params hex".to_string())?
         } else {
             hex::decode(trimmed)
                 .or_else(|_| base64::decode(trimmed))
@@ -270,8 +267,7 @@ impl WasmRpc {
         }
 
         // Try to interpret result as string, otherwise return hex
-        let result_str = String::from_utf8(result.clone())
-            .unwrap_or_else(|_| hex::encode(&result));
+        let result_str = String::from_utf8(result.clone()).unwrap_or_else(|_| hex::encode(&result));
 
         Ok(json!({
             "success": true,
@@ -326,8 +322,7 @@ impl WasmRpc {
         })
         .await
         .map_err(|e| format!("wasm execution task failed: {e}"))??;
-        let result_str = String::from_utf8(result.clone())
-            .unwrap_or_else(|_| hex::encode(&result));
+        let result_str = String::from_utf8(result.clone()).unwrap_or_else(|_| hex::encode(&result));
         Ok(json!({
             "success": true,
             "contract_id": contract_id,
@@ -340,8 +335,9 @@ impl WasmRpc {
     /// Get contract information
     pub async fn get_contract(&self, contract_id: String) -> Result<serde_json::Value, String> {
         let vm = self.vm.read().await;
-        
-        let commitment = vm.get_contract_commitment(&contract_id)
+
+        let commitment = vm
+            .get_contract_commitment(&contract_id)
             .map(hex::encode)
             .unwrap_or_else(|| "none".to_string());
 
@@ -455,13 +451,13 @@ mod tests {
     #[tokio::test]
     async fn test_wasm_rpc_deploy() {
         let rpc = WasmRpc::new(1_000_000);
-        
+
         // WASM magic number in hex
         let code_hex = "0061736d01000000".to_string();
-        
+
         let result = rpc.deploy_contract(code_hex).await;
         assert!(result.is_ok());
-        
+
         let json = result.unwrap();
         assert_eq!(json["success"], true);
         assert!(json["contract_id"].as_str().unwrap().starts_with("wasm_"));
@@ -470,8 +466,14 @@ mod tests {
     #[test]
     fn batch53_params_invalid_is_error_not_empty() {
         assert_eq!(WasmRpc::decode_params(None).unwrap(), Vec::<u8>::new());
-        assert_eq!(WasmRpc::decode_params(Some("0x0102".into())).unwrap(), vec![1, 2]);
-        assert_eq!(WasmRpc::decode_params(Some("AQI=".into())).unwrap(), vec![1, 2]);
+        assert_eq!(
+            WasmRpc::decode_params(Some("0x0102".into())).unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            WasmRpc::decode_params(Some("AQI=".into())).unwrap(),
+            vec![1, 2]
+        );
         // Garbage must not silently become empty calldata.
         assert!(WasmRpc::decode_params(Some("not-hex!!".into())).is_err());
         assert!(WasmRpc::decode_params(Some("0xzz".into())).is_err());
@@ -484,10 +486,10 @@ mod tests {
     #[tokio::test]
     async fn test_wasm_rpc_list() {
         let rpc = WasmRpc::new(1_000_000);
-        
+
         let result = rpc.list_contracts().await;
         assert!(result.is_ok());
-        
+
         let json = result.unwrap();
         assert_eq!(json["success"], true);
     }
@@ -507,7 +509,16 @@ mod tests {
             base64::decode("AGFzbQEAAAA=").unwrap(),
             vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
         );
-        for bad in ["Zg", "Zg=", "Z===", "====", "Zm9v====", "Zm=v", "Zm9*", "Zm9v Yg=="] {
+        for bad in [
+            "Zg",
+            "Zg=",
+            "Z===",
+            "====",
+            "Zm9v====",
+            "Zm=v",
+            "Zm9*",
+            "Zm9v Yg==",
+        ] {
             assert!(base64::decode(bad).is_err(), "must reject {:?}", bad);
         }
     }
@@ -523,10 +534,10 @@ mod tests {
     #[tokio::test]
     async fn test_wasm_rpc_stats() {
         let rpc = WasmRpc::new(1_000_000);
-        
+
         let result = rpc.get_stats().await;
         assert!(result.is_ok());
-        
+
         let json = result.unwrap();
         assert_eq!(json["success"], true);
         assert_eq!(json["vm_status"], "operational");
@@ -611,7 +622,12 @@ mod tests {
 
     // ---- Batch 19: replicated deploy/execute convergence ----
 
-    fn signed_op(path: &str, body: String, seed: u8, nonce: u64) -> crate::core::module_log::ModuleOp {
+    fn signed_op(
+        path: &str,
+        body: String,
+        seed: u8,
+        nonce: u64,
+    ) -> crate::core::module_log::ModuleOp {
         use crate::core::{auth, module_log::ModuleOp};
         let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         let headers: std::collections::HashMap<String, String> =
@@ -639,14 +655,11 @@ mod tests {
         Arc::new(move |op, _ts| {
             let rpc = rpc.clone();
             Box::pin(async move {
-                let body: serde_json::Value =
-                    serde_json::from_str(&op.body).unwrap_or(json!({}));
+                let body: serde_json::Value = serde_json::from_str(&op.body).unwrap_or(json!({}));
                 let result = match op.path.as_str() {
                     "/wasm/deploy" => {
-                        rpc.deploy_contract(
-                            body["code"].as_str().unwrap_or_default().to_string(),
-                        )
-                        .await
+                        rpc.deploy_contract(body["code"].as_str().unwrap_or_default().to_string())
+                            .await
                     }
                     "/wasm/execute" => {
                         rpc.execute_contract(
@@ -671,12 +684,7 @@ mod tests {
         use crate::core::module_log::execute_module_ops;
         use crate::vm::wasm::test_support::*;
         let code_hex = hex::encode(storage_module(&set_body()));
-        let deploy = signed_op(
-            "/wasm/deploy",
-            json!({"code": code_hex}).to_string(),
-            42,
-            1,
-        );
+        let deploy = signed_op("/wasm/deploy", json!({"code": code_hex}).to_string(), 42, 1);
         // Two independent replicas, same log.
         let mut hashes = Vec::new();
         let mut registries = Vec::new();
