@@ -96,3 +96,12 @@ cloud computer's network restrictions; full workspace, PostgreSQL
 persistence, Docker and blocking audit verification therefore require CI.
 No audit exceptions are introduced, and the PR must remain unmerged
 until the required tests and audits pass.
+
+The first SQLx 0.9.1 CI run reduced cargo-audit findings from five to three
+but rejected dynamic SQL under the new `SqlSafeStr` API. The follow-up
+replaces hardcoded table-name formatting with literal statements, limits
+unused generic database helpers to static SQL, and uses a single typed
+savepoint builder (fixed enum-selected syntax + numeric counter only).
+No user data is interpolated into raw SQL; normal data remains bound.
+The new savepoint regression and existing PostgreSQL atomicity/restart
+suite must pass before this follow-up can be considered verified.
