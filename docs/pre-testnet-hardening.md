@@ -80,3 +80,19 @@ and `git diff --check` pass. Full execution/regression tests, PostgreSQL
 restart, Docker builds, and blocking dependency audits must still pass in
 CI before merge. The other cryptography and database dependency findings
 remain open; no advisory exceptions have been added.
+
+## H-01 dependency remediation candidate: SQLx and SQLite lockfile
+
+SQLx is pinned to 0.9.1 with PostgreSQL, Tokio runtime, JSON, BigDecimal,
+and derive support; unused default features are disabled. The regenerated
+lockfile removes `rsa` 0.9.10 and selects patched `libsqlite3-sys` 0.39.0.
+Those two packages were present in the prior lockfile even though the
+active PostgreSQL runtime did not resolve them in its target dependency
+tree. This change does not alter storage schema or tokenomics.
+
+Local formatting, manifest metadata and diff checks passed. The local
+compile could not download a required newly resolved crate under the
+cloud computer's network restrictions; full workspace, PostgreSQL
+persistence, Docker and blocking audit verification therefore require CI.
+No audit exceptions are introduced, and the PR must remain unmerged
+until the required tests and audits pass.

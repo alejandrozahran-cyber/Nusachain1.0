@@ -18,7 +18,7 @@ futures = "0.3"
 dotenvy = "0.15"
 bigdecimal = "0.4"
 num-traits = "0.2"
-sqlx = { version = "0.8.6", features = ["runtime-tokio", "postgres", "bigdecimal", "json"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "bigdecimal", "json", "derive"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 bech32 = "0.9"
 blake3 = "1"
