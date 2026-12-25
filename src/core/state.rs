@@ -12868,15 +12868,9 @@ mod phase5_state_tests {
         );
         let mut tampered = original.clone();
         tampered["meta"]["total_minted"] = serde_json::Value::String((MAX_SUPPLY + 1).to_string());
-        state
-            .save_module_state(&root_key, &tampered)
-            .await
-            .unwrap();
+        state.save_module_state(&root_key, &tampered).await.unwrap();
         let load_result = state.load_tokenomics_state().await;
-        state
-            .save_module_state(&root_key, &original)
-            .await
-            .unwrap();
+        state.save_module_state(&root_key, &original).await.unwrap();
         let err = load_result.expect_err("over-cap persisted total_minted must fail closed");
         assert!(err.contains("supply invariant"), "unexpected: {}", err);
         assert_eq!(state.load_tokenomics_state().await.unwrap(), tok1);
