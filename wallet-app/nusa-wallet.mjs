@@ -226,6 +226,7 @@ function optionalPqSigner(opts) {
   const pqPubHex = opts["pq-pubkey"] || process.env.NUSA_PQ_PUBKEY;
   const pqSignCmd = opts["pq-sign-cmd"] || process.env.NUSA_PQ_SIGN_CMD;
   if (!pqPubHex && !pqSignCmd) return null;
+  if ((opts["pq-scheme"] || process.env.NUSA_PQ_SCHEME) !== "ml-dsa-44") fail("set --pq-scheme ml-dsa-44 (legacy Dilithium retired)");
   if (!pqPubHex || !pqSignCmd) {
     fail("both --pq-pubkey (or NUSA_PQ_PUBKEY) and --pq-sign-cmd (or NUSA_PQ_SIGN_CMD) are required for hybrid PQ mode");
   }
@@ -249,12 +250,13 @@ function optionalPqSigner(opts) {
     }
     return Buffer.from(sigHex, "hex");
   };
-  return { publicKeyBytes, sign };
+  return { scheme: "ml-dsa-44", publicKeyBytes, sign };
 }
 
 function effectiveSignerAddress(kp, opts) {
   const pqPubHex = opts["pq-pubkey"] || process.env.NUSA_PQ_PUBKEY;
   if (!pqPubHex) return kp.address;
+  if ((opts["pq-scheme"] || process.env.NUSA_PQ_SCHEME) !== "ml-dsa-44") fail("set --pq-scheme ml-dsa-44");
   const cleanHex = String(pqPubHex).trim().replace(/^0x/i, "");
   if (!/^[0-9a-fA-F]+$/.test(cleanHex) || cleanHex.length % 2 !== 0) {
     fail("invalid PQ public key hex");
@@ -270,7 +272,7 @@ async function signedModulePost(kp, pathName, bodyObj, opts) {
   const timestamp = Math.floor(Date.now() / 1000);
   const pq = optionalPqSigner(opts);
   const headerOpts = pq
-    ? { chainId: CHAIN_ID, pqPubkey: pq.publicKeyBytes, pqSign: pq.sign }
+    ? { chainId: CHAIN_ID, pqPubkey: pq.publicKeyBytes, pqSign: pq.sign, pqScheme: pq.scheme }
     : { chainId: CHAIN_ID };
   const headers = signedModuleHeaders(kp, pathName, body, nonce.toString(), timestamp, headerOpts);
   if (RPC_API_KEY) headers["x-api-key"] = RPC_API_KEY;
@@ -505,6 +507,7 @@ async function main() {
       const id = loadIdentity(opts);
       const pqPubHex = opts["pq-pubkey"] || process.env.NUSA_PQ_PUBKEY;
       if (pqPubHex) {
+        if ((opts["pq-scheme"] || process.env.NUSA_PQ_SCHEME) !== "ml-dsa-44") fail("set --pq-scheme ml-dsa-44");
         const edBytes = Buffer.from(id.publicKeyHex.replace(/^0x/i, ""), "hex");
         const pqBytes = Buffer.from(String(pqPubHex).trim().replace(/^0x/i, ""), "hex");
         print({
@@ -513,7 +516,7 @@ async function main() {
           public_key: id.publicKeyHex,
           pq_public_key: "0x" + pqBytes.toString("hex"),
           encrypted: id.encrypted,
-          mode: "hybrid-pq-v2",
+          mode: "hybrid-pq-v4-mldsa44",
         });
       } else {
         print({ address: id.address, public_key: id.publicKeyHex, encrypted: id.encrypted });

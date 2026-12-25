@@ -54,9 +54,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use pqcrypto_dilithium::dilithium2;
-use pqcrypto_traits::sign::{DetachedSignature as PqDetachedSignature, PublicKey as PqPublicKey};
 use sha2::{Digest, Sha256};
+use zrax_pq_signatures::ml_dsa_44;
 
 use crate::core::nusa_tx::{active_chain_id, require_pq, NusaTxV1};
 
@@ -66,8 +65,8 @@ pub const HEADER_NONCE: &str = "x-nusa-nonce";
 pub const HEADER_TIMESTAMP: &str = "x-nusa-timestamp";
 pub const HEADER_SIGNATURE: &str = "x-nusa-signature";
 pub const HEADER_CHAIN_ID: &str = "x-nusa-chain-id";
-pub const HEADER_PQ_PUBKEY: &str = "x-nusa-pq-pubkey";
-pub const HEADER_PQ_SIGNATURE: &str = "x-nusa-pq-sig";
+pub const HEADER_PQ_PUBKEY: &str = "x-nusa-mldsa44-pubkey";
+pub const HEADER_PQ_SIGNATURE: &str = "x-nusa-mldsa44-sig";
 
 /// A signer whose signature, timestamp window and address/pubkey binding
 /// have been verified. Nonce replay and actor binding are still the
@@ -154,7 +153,7 @@ pub fn canonical_payload_with_chain_id(
     )
 }
 
-/// Canonical Dilithium2 request payload bound explicitly to `chain_id`
+/// Canonical ML-DSA-44 request payload bound explicitly to `chain_id`
 /// with a separate domain prefix from Ed25519.
 pub fn canonical_pq_payload_with_chain_id(
     chain_id: u32,
@@ -165,7 +164,7 @@ pub fn canonical_pq_payload_with_chain_id(
     timestamp: i64,
 ) -> Vec<u8> {
     canonical_payload_prefixed(
-        "nusa-signed-request-pq:v2",
+        "nusa-signed-request-pq:mldsa44:v4",
         chain_id,
         method,
         path,
@@ -248,19 +247,22 @@ pub fn sign_request_with_chain_id(
     ]
 }
 
-/// Sign one request using Hybrid Ed25519 + Dilithium2 keys bound to `chain_id`.
+/// Sign one request using Hybrid Ed25519 + ML-DSA-44 keys bound to `chain_id`.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_request_hybrid(
     signing_key: &SigningKey,
-    pq_pubkey: &dilithium2::PublicKey,
-    pq_secret: &dilithium2::SecretKey,
+    pq_pubkey: &ml_dsa_44::PublicKey,
+    pq_secret: &ml_dsa_44::SecretKey,
     chain_id: u32,
     method: &str,
     path: &str,
     body: &[u8],
     nonce: u64,
     timestamp: i64,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, String> {
+    if pq_secret.public_key().as_bytes() != pq_pubkey.as_bytes() {
+        return Err("ML-DSA public key does not match private seed".to_string());
+    }
     let pubkey = signing_key.verifying_key().to_bytes();
     let pq_pk_bytes = pq_pubkey.as_bytes();
     let address = NusaTxV1::address_from_hybrid_pubkeys(&pubkey, pq_pk_bytes);
@@ -268,8 +270,8 @@ pub fn sign_request_hybrid(
     let pq_payload =
         canonical_pq_payload_with_chain_id(chain_id, method, path, body, nonce, timestamp);
     let signature = signing_key.sign(&payload);
-    let pq_sig = dilithium2::detached_sign(&pq_payload, pq_secret);
-    vec![
+    let pq_sig = ml_dsa_44::detached_sign(&pq_payload, pq_secret).map_err(str::to_string)?;
+    Ok(vec![
         (HEADER_SIGNER.to_string(), address),
         (
             HEADER_PUBKEY.to_string(),
@@ -290,7 +292,7 @@ pub fn sign_request_hybrid(
             HEADER_PQ_SIGNATURE.to_string(),
             format!("0x{}", hex::encode(pq_sig.as_bytes())),
         ),
-    ]
+    ])
 }
 
 fn decode_hex(value: &str) -> Result<Vec<u8>, AuthError> {
@@ -384,6 +386,11 @@ pub fn verify_signed_request_with_options(
         .try_into()
         .map_err(|_| AuthError::unauthorized("signature must be 64 bytes"))?;
 
+    if opt("x-nusa-pq-pubkey").is_some() || opt("x-nusa-pq-sig").is_some() {
+        return Err(AuthError::unauthorized(
+            "legacy Dilithium authentication retired; use ML-DSA-44",
+        ));
+    }
     let pq_pubkey_opt = opt(HEADER_PQ_PUBKEY);
     let pq_sig_opt = opt(HEADER_PQ_SIGNATURE);
     if pq_pubkey_opt.is_some() != pq_sig_opt.is_some() {
@@ -1962,19 +1969,22 @@ mod tests {
     #[test]
     fn hybrid_pq_auth_verifies_and_enforces_require_pq() {
         let ed = key(7);
-        let (pq_pk, pq_sk) = dilithium2::keypair();
+        let (pq_pk, pq_sk) = ml_dsa_44::keypair().expect("secure ML-DSA key generation");
         let chain_id = crate::core::nusa_tx::NUSA_CHAIN_ID;
-        let headers = headers_map(sign_request_hybrid(
-            &ed,
-            &pq_pk,
-            &pq_sk,
-            chain_id,
-            "POST",
-            "/token/transfer",
-            br#"{"amount":5}"#,
-            10,
-            NOW,
-        ));
+        let headers = headers_map(
+            sign_request_hybrid(
+                &ed,
+                &pq_pk,
+                &pq_sk,
+                chain_id,
+                "POST",
+                "/token/transfer",
+                br#"{"amount":5}"#,
+                10,
+                NOW,
+            )
+            .expect("ML-DSA signing failed"),
+        );
 
         let verified = verify_signed_request_with_options(
             "POST",
@@ -1991,6 +2001,20 @@ mod tests {
             NusaTxV1::address_from_hybrid_pubkeys(&ed.verifying_key().to_bytes(), pq_pk.as_bytes());
         assert_eq!(verified.address, expected);
         assert_eq!(verified.nonce, 10);
+        let mut legacy_pq = headers.clone();
+        let value = legacy_pq.remove(HEADER_PQ_PUBKEY).unwrap();
+        legacy_pq.insert("x-nusa-pq-pubkey".into(), value);
+        assert!(verify_signed_request_with_options(
+            "POST",
+            "/token/transfer",
+            br#"{"amount":5}"#,
+            &legacy_pq,
+            NOW,
+            WINDOW,
+            chain_id,
+            false
+        )
+        .is_err());
 
         // Legacy Ed25519-only request must be rejected when require_pq=true.
         let legacy_headers = headers_map(sign_request_with_chain_id(
@@ -2017,7 +2041,7 @@ mod tests {
         assert!(err.message.contains("PQ signature required"));
 
         // Swapping PQ pubkey fails address/key binding (403).
-        let (other_pq_pk, _) = dilithium2::keypair();
+        let (other_pq_pk, _) = ml_dsa_44::keypair().expect("secure ML-DSA key generation");
         let mut swapped = headers.clone();
         swapped.insert(
             HEADER_PQ_PUBKEY.to_string(),

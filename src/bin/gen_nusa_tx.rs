@@ -2,10 +2,9 @@ use ed25519_dalek::SigningKey;
 use nusa_chain::core::nusa_tx::sign_nusa_tx_pq;
 use nusa_chain::core::nusa_tx::NUSA_CHAIN_ID;
 use nusa_chain::core::{sign_nusa_tx, NusaTxV1};
-use pqcrypto_dilithium::dilithium2;
-use pqcrypto_traits::sign::{PublicKey as PqPublicKey, SecretKey as PqSecretKey};
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
+use zrax_pq_signatures::ml_dsa_44;
 
 fn parse_env_u128(key: &str, default: u128) -> u128 {
     std::env::var(key)
@@ -93,18 +92,23 @@ fn main() {
         .unwrap_or_default();
 
     match sig_alg.as_str() {
-        "dilithium2" | "pq" | "hybrid" => {
+        "ml-dsa-44" | "pq" | "hybrid" => {
             let pq_pubkey_env = parse_hex_env("NUSA_PQ_PUBKEY");
             let pq_privkey_env = parse_hex_env("NUSA_PQ_PRIVKEY");
             let (pq_pubkey, pq_secret) = match (pq_pubkey_env, pq_privkey_env) {
                 (Some(pk), Some(sk)) => {
+                    assert_eq!(
+                        std::env::var("NUSA_PQ_SCHEME").as_deref(),
+                        Ok("ml-dsa-44"),
+                        "explicit ML-DSA scheme required"
+                    );
                     let pubkey =
-                        dilithium2::PublicKey::from_bytes(&pk).expect("invalid PQ public key");
+                        ml_dsa_44::PublicKey::from_bytes(&pk).expect("invalid PQ public key");
                     let privkey =
-                        dilithium2::SecretKey::from_bytes(&sk).expect("invalid PQ private key");
+                        ml_dsa_44::SecretKey::from_bytes(&sk).expect("invalid PQ private key");
                     (pubkey, privkey)
                 }
-                (None, None) => dilithium2::keypair(),
+                (None, None) => ml_dsa_44::keypair().expect("secure ML-DSA key generation"),
                 _ => panic!("set both NUSA_PQ_PUBKEY and NUSA_PQ_PRIVKEY"),
             };
             let to_addr = to_env.clone().unwrap_or_else(|| {
@@ -120,9 +124,10 @@ fn main() {
                 sequence,
                 memo,
                 chain_id,
-            );
+            )
+            .expect("ML-DSA signing failed");
             let raw = tx.encode_signed();
-            println!("Signature algorithm: dilithium2 + ed25519");
+            println!("Signature algorithm: ml-dsa-44 + ed25519");
             println!("From address: {}", tx.from);
             println!("To address: {}", tx.to);
             println!("Ed25519 public key: 0x{}", hex::encode(pubkey));
@@ -134,7 +139,7 @@ fn main() {
             println!("Raw tx hex:");
             println!("0x{}", hex::encode(raw));
         }
-        _ => {
+        "ed25519" => {
             let from_addr = NusaTxV1::address_from_pubkey(&pubkey);
             let to_addr = to_env.unwrap_or_else(|| from_addr.clone());
             let tx = sign_nusa_tx(
@@ -155,5 +160,6 @@ fn main() {
             println!("Raw tx hex:");
             println!("0x{}", hex::encode(raw));
         }
+        _ => panic!("unsupported signature scheme; use ed25519 or ml-dsa-44"),
     }
 }

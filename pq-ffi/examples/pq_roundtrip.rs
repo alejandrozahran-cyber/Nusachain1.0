@@ -1,5 +1,5 @@
 //! Real consumer of the pq-ffi C ABI: keypair -> sign -> verify for
-//! Dilithium2, SPHINCS+-SHA2-128f-simple and Ed25519, calling the
+//! ML-DSA-44, SPHINCS+-SHA2-128f-simple and Ed25519, calling the
 //! exported `extern "C"` functions exactly as a C/Flutter consumer
 //! would (caller-allocated buffers, `*_len` = capacity in, actual
 //! length out).
@@ -112,7 +112,7 @@ fn ed25519_roundtrip() {
 }
 
 fn main() {
-    pq_roundtrip("dilithium2");
+    pq_roundtrip("ml-dsa-44");
     pq_roundtrip("sphincs+-sha2-128f-simple");
     ed25519_roundtrip();
     println!("pq_roundtrip: all ok");

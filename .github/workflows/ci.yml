@@ -36,13 +36,13 @@ jobs:
       # Previously this ran `cargo test --locked` only, which silently
       # skipped the l2-vm and pq-ffi member test suites.
       - run: cargo test --workspace --locked
-      - name: Require portable Dilithium verifier features
+      - name: Require patched ML-DSA and no legacy Dilithium dependency
         run: |
           set -euo pipefail
-          cargo tree -e features -i pqcrypto-dilithium --workspace --locked | tee /tmp/dilithium-features.txt
-          grep -F 'pqcrypto-dilithium feature "std"' /tmp/dilithium-features.txt
-          if grep -Eq 'pqcrypto-dilithium feature "(avx2|neon|default)"' /tmp/dilithium-features.txt; then
-            echo "Unexpected optimized Dilithium backend"; exit 1
+          cargo tree --workspace --locked --prefix none | tee /tmp/pq-dependencies.txt
+          grep -F 'fips204 v0.5.2' /tmp/pq-dependencies.txt
+          if grep -Eq '^pqcrypto-dilithium v' /tmp/pq-dependencies.txt; then
+            echo "Retired legacy Dilithium dependency present"; exit 1
           fi
 
   go-modules:

@@ -42,12 +42,12 @@ generate_keys_with_cargo() {
   key_out="$(mktemp "${KEYS_DIR}/.keygen.XXXXXX")"
   chmod 600 "${key_out}"
   # Uses existing repo binary `gen_nusa_tx` to derive canonical hybrid
-  # Ed25519+Dilithium2 keys & nusa1 address. Private keys are written
+  # Ed25519+ML-DSA-44 keys & nusa1 address. Private keys are written
   # only to the 0600 NUSA_KEY_OUT temp file (never printed), parsed,
   # then the temp file is removed.
   if ! pq_sig_out="$(
     cd "${REPO_ROOT}" && \
-    NUSA_SIG_ALG=dilithium2 \
+    NUSA_SIG_ALG=ml-dsa-44 \
     NUSA_PRIVKEY="${ed_priv}" \
     NUSA_AMOUNT=0 \
     NUSA_FEE=0 \
@@ -64,9 +64,9 @@ generate_keys_with_cargo() {
   rm -f "${key_out}"
   ed_pub="$(printf '%s\n' "${pq_sig_out}" | awk -F': ' '/^Ed25519 public key:/ {print $2}' | sed 's/^0x//')"
 
-  # Batch 85: no placeholder identities. Dilithium2 public key is
-  # 1312 bytes and secret key 2560 bytes (pq-ffi/README.md).
-  if [[ ! "${addr}" =~ ^nusa1[0-9a-z]{20,}$ || ! "${ed_pub}" =~ ^[0-9a-fA-F]{64}$ || ${#pq_pub} -ne 2624 || ${#pq_priv} -ne 5120 ]]; then
+  # Batch 85: no placeholder identities. ML-DSA-44 public key is
+  # 1312 bytes and secret key 32-byte seed (pq-ffi/README.md).
+  if [[ ! "${addr}" =~ ^nusa1[0-9a-z]{20,}$ || ! "${ed_pub}" =~ ^[0-9a-fA-F]{64}$ || ${#pq_pub} -ne 2624 || ${#pq_priv} -ne 64 ]]; then
     return 1
   fi
 
@@ -74,11 +74,11 @@ generate_keys_with_cargo() {
   cat > "${out_file}" <<EOF
 {
   "address": "${addr}",
-  "scheme": "ed25519+dilithium2",
+  "scheme": "ed25519+ml-dsa-44",
   "ed25519_privkey_hex": "${ed_priv}",
   "ed25519_pubkey_hex": "${ed_pub}",
-  "dilithium2_pubkey_hex": "${pq_pub}",
-  "dilithium2_privkey_hex": "${pq_priv}"
+  "mldsa44_pubkey_hex": "${pq_pub}",
+  "mldsa44_seed_hex": "${pq_priv}"
 }
 EOF
   chmod 600 "${out_file}"
@@ -93,10 +93,13 @@ init_validator_files() {
   local key_file="${KEYS_DIR}/validator-key.json"
   if [[ -f "${key_file}" ]]; then
     log "Existing key file preserved: ${key_file}"
+    if ! grep -Eq '"scheme"[[:space:]]*:[[:space:]]*"ed25519\+ml-dsa-44"' "${key_file}"; then
+      fail "Legacy validator key preserved; back up and regenerate ML-DSA-44 with the original Ed25519 seed in a fresh operator kit"
+    fi
   else
-    log "Generating hybrid Ed25519 + Dilithium2 validator keys..."
+    log "Generating hybrid Ed25519 + ML-DSA-44 validator keys..."
     if generate_keys_with_cargo "${key_file}"; then
-      log "Generated hybrid Ed25519 + Dilithium2 keypair at ${key_file}"
+      log "Generated hybrid Ed25519 + ML-DSA-44 keypair at ${key_file}"
     else
       rm -f "${key_file}"
       fail "Hybrid key generation failed. Install the Rust toolchain and run from a full ZaraX checkout; placeholder validator keys are never written."
@@ -112,11 +115,11 @@ init_validator_files() {
   if command -v python3 >/dev/null 2>&1; then
     addr="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("address",""))' "${key_file}")"
     ed_priv="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ed25519_privkey_hex",""))' "${key_file}")"
-    pq_pub="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("dilithium2_pubkey_hex",""))' "${key_file}")"
+    pq_pub="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mldsa44_pubkey_hex",""))' "${key_file}")"
   else
     addr="$(sed -n 's/.*"address": *"\([^"]*\)".*/\1/p' "${key_file}")"
     ed_priv="$(sed -n 's/.*"ed25519_privkey_hex": *"\([^"]*\)".*/\1/p' "${key_file}")"
-    pq_pub="$(sed -n 's/.*"dilithium2_pubkey_hex": *"\([^"]*\)".*/\1/p' "${key_file}")"
+    pq_pub="$(sed -n 's/.*"mldsa44_pubkey_hex": *"\([^"]*\)".*/\1/p' "${key_file}")"
   fi
   pg_pass="$(rand_hex 24)"
   rpc_key="$(rand_hex 32)"
@@ -133,7 +136,7 @@ RPC_API_KEY=${rpc_key}
 FAUCET_ENABLED=false
 TRUSTED_RPC=false
 # PQ default OFF everywhere: L3/web wallet sign Ed25519-only today.
-# Set true only when every client can produce Dilithium2 signatures.
+# Set true only when every client can produce ML-DSA-44 signatures.
 NUSA_REQUIRE_PQ=false
 NUSA_CHAIN_ID=1313376900
 
@@ -243,7 +246,7 @@ validate_env_and_keys() {
     local pq_pub
     pq_pub="$(get_env_val VALIDATOR_PQ_PUBKEY)"
     if [[ -z "${pq_pub}" || "${pq_pub}" == *"REPLACE"* || "${pq_pub}" == *"GENERATE"* ]]; then
-      fail "NUSA_REQUIRE_PQ=true requires a valid Dilithium2 key in ${KEYS_DIR}/validator-key.json and VALIDATOR_PQ_PUBKEY"
+      fail "NUSA_REQUIRE_PQ=true requires a valid ML-DSA-44 key in ${KEYS_DIR}/validator-key.json and VALIDATOR_PQ_PUBKEY"
     fi
   fi
 
@@ -265,15 +268,16 @@ validate_env_and_keys() {
   json_val() {
     grep -E "\"$1\" *:" "${key_file}" | head -n 1 | sed -E 's/.*: *"([^"]*)".*/\1/'
   }
+  [[ "$(json_val scheme)" == "ed25519+ml-dsa-44" ]] || fail "Legacy validator key scheme; backup and regenerate ML-DSA-44"
   key_addr="$(json_val address)"
   key_ed_priv="$(json_val ed25519_privkey_hex)"
-  key_pq_pub="$(json_val dilithium2_pubkey_hex)"
-  key_pq_priv="$(json_val dilithium2_privkey_hex)"
+  key_pq_pub="$(json_val mldsa44_pubkey_hex)"
+  key_pq_priv="$(json_val mldsa44_seed_hex)"
   env_pq_pub="$(get_env_val VALIDATOR_PQ_PUBKEY)"
   [[ "${key_addr}" == "${node_id}" ]] || fail "validator-key.json address does not match NODE_ID in .env"
   [[ "${key_ed_priv}" == "${privkey}" ]] || fail "validator-key.json Ed25519 private key does not match VALIDATOR_PRIVKEY in .env"
-  [[ ${#key_pq_pub} -eq 2624 && "${key_pq_pub}" =~ ^[0-9a-fA-F]+$ ]] || fail "validator-key.json Dilithium2 public key must be 1312 bytes hex"
-  [[ ${#key_pq_priv} -eq 5120 && "${key_pq_priv}" =~ ^[0-9a-fA-F]+$ ]] || fail "validator-key.json Dilithium2 private key must be 2560 bytes hex"
+  [[ ${#key_pq_pub} -eq 2624 && "${key_pq_pub}" =~ ^[0-9a-fA-F]+$ ]] || fail "validator-key.json ML-DSA-44 public key must be 1312 bytes hex"
+  [[ ${#key_pq_priv} -eq 64 && "${key_pq_priv}" =~ ^[0-9a-fA-F]+$ ]] || fail "validator-key.json ML-DSA-44 private key must be 32-byte seed hex"
   if [[ -n "${env_pq_pub}" && "${env_pq_pub}" != "${key_pq_pub}" ]]; then
     fail "VALIDATOR_PQ_PUBKEY in .env does not match validator-key.json"
   fi

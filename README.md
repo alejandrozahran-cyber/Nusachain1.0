@@ -75,8 +75,8 @@ chain throughput — do not quote them.
 | Bridge | `bridge-relayer/` | One-way EVM→ZaraX committee-attested deposit relayer. **Not** a trustless light client; no withdraw relayer / Solidity vault yet |
 | Validator kit | `validator-kit/` | External operator compose + hybrid keygen (fail-closed, no placeholder keys); seed/validator values are operator-supplied, none live yet |
 
-Post-quantum coverage is limited: Dilithium2 applies to hybrid
-tx v2 and signed module requests only, is off by default
+Post-quantum coverage is limited: ML-DSA-44 applies to hybrid
+tx v4 and signed module requests only, is off by default
 (`NUSA_REQUIRE_PQ=false`), and does not cover consensus, L3, the
 bridge or the web wallet. This is not quantum-resistant end-to-end.
 

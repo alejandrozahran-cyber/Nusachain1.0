@@ -184,31 +184,14 @@ Keyfile v2 shape:
   plaintext copies yourself). The mnemonic is displayed on the
   terminal: anyone who can see/record the screen at create time has
   the wallet.
-- **No PQ (post-quantum) wallet signing — deliberately not faked.**
-  The node does have a hybrid tx version 2 (Ed25519 + Dilithium2 via
-  `pqcrypto-dilithium`, address derived from the PQ pubkey; module
-  signed-requests remain Ed25519-only), but as of phase 6 no
-  maintained JS/WASM library actually verifies against it. Checked
-  empirically against the node's own `gen_nusa_tx` (same
-  `sign_nusa_tx_pq` code path, pk/sk/sig = 1312/2560/2420 bytes):
-  `@noble/post-quantum` 0.8.0 `ml_dsa44` (maintained, low-dependency)
-  is FIPS 204 ML-DSA-44 — key sizes match and it can even sign with a
-  Rust-generated secret key, but a Rust Dilithium2 signature **fails**
-  noble verification (pre-standard Dilithium μ = H(tr‖M) vs FIPS 204
-  context-framed μ), so noble signatures would likewise be rejected
-  by the node's `verify_pq_signature`. `dilithium-crystals` 1.0.6
-  (WASM, unmaintained ~2–3 years) is Dilithium5-only
-  (2592/4864/4597 bytes — node rejects the pubkey length).
-  `dilithium-crystals-js` 1.1.3 implements old round-2 parameter sets
-  (no kind matches 1312/2560/2420). Current liboqs JS bindings are
-  ML-DSA, i.e. the same FIPS 204 incompatibility as noble. Real PQ
-  wallet support therefore needs a node-side decision first: migrate
-  the node to FIPS 204 ML-DSA-44 (then noble works and this becomes a
-  small wallet change), or vendor/audit a pre-standard Dilithium2
-  WASM build. Hand-rolling Dilithium in JS here would be unaudited
-  crypto, so it was not done. PQ accounts would also need a keyfile
-  format for the PQ secret (or deterministic PQ keygen from the seed)
-  and module-auth support for PQ addresses.
+- **Hybrid PQ signing via external signer**: the node's new v4
+  hybrid transaction and module auth use Ed25519 + FIPS 204 ML-DSA-44.
+  An external signer can be configured with `--pq-scheme ml-dsa-44`,
+  `--pq-pubkey` (1312-byte public key) and `--pq-sign-cmd` (receives
+  hex message on stdin, returns a 2420-byte signature as hex). The CLI
+  does not store or generate PQ secret material; use the Rust tool.
+  Legacy v2 hybrid keys/signatures and addresses need regeneration,
+  never automatic conversion. Ed25519-only wallets remain unchanged.
 - No fee estimation (flat default 1000 raw units, `--fee` to override).
 - Token amounts go through JSON numbers in module bodies (node-side
   convention), so very large token amounts (> 2^53) are not exact there;

@@ -2,7 +2,7 @@
 //
 // Mirrors src/core/nusa_tx.rs, src/core/auth.rs, and wallet-app/lib.mjs:
 //   - BLAKE3 unkeyed 256-bit hash -> Bech32 "nusa1..." address derivation
-//   - Domain-separated v2 Hybrid PQ address commitment ("nusa-addr:v2")
+//   - Domain-separated v4 ML-DSA Hybrid PQ address commitment ("nusa-addr:mldsa44:v4")
 //   - WebCrypto Ed25519 signing (PKCS#8/SPKI, non-extractable unlocked key)
 //   - WebCrypto PBKDF2 (SHA-256, 310k iterations) + AES-GCM-256 keystore
 //   - Binary NusaTxV1 (v1) encoding & v2 module request signing (x-nusa-*)
@@ -371,8 +371,8 @@ export function addressFromHybridPubkeys(ed25519PubkeyBytes, pqPubkeyBytes) {
     ? pqPubkeyBytes
     : new Uint8Array(pqPubkeyBytes);
   if (ed.length !== 32) throw new Error("Ed25519 pubkey must be 32 bytes");
-  if (pq.length === 0) throw new Error("PQ public key must be non-empty bytes");
-  const preimage = concatBytes(textEncoder.encode("nusa-addr:v2"), ed, pq);
+  if (pq.length !== 1312) throw new Error("ML-DSA-44 public key must be 1312 bytes");
+  const preimage = concatBytes(textEncoder.encode("nusa-addr:mldsa44:v4"), ed, pq);
   return bech32Encode("nusa", blake3(preimage).subarray(0, 20));
 }
 
@@ -668,7 +668,8 @@ export async function encryptKeystore(seedBytes, password, meta = {}) {
   webCrypto.getRandomValues(salt);
   webCrypto.getRandomValues(iv);
 
-  const aad = textEncoder.encode(`${kp.address}|${kp.publicKeyHex}`);
+  const pqAad = meta.pqPubkeyHex ? "|ml-dsa-44|0x" + bytesToHex(hexToBytes(meta.pqPubkeyHex, "pqPubkeyHex")) : "";
+  const aad = textEncoder.encode(`${kp.address}|${kp.publicKeyHex}${pqAad}`);
   const aesKey = await deriveAesKey(password, salt, ["encrypt"]);
   const cipherBuf = await webCrypto.subtle.encrypt(
     { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
@@ -689,7 +690,7 @@ export async function encryptKeystore(seedBytes, password, meta = {}) {
     format: "nusa-web-keystore-v1",
     address: kp.address,
     pubkey: kp.publicKeyHex,
-    ...(pqPubkeyHex ? { pq_pubkey: pqPubkeyHex, hybrid_address: hybridAddress } : {}),
+    ...(pqPubkeyHex ? { pq_scheme: "ml-dsa-44", pq_pubkey: pqPubkeyHex, hybrid_address: hybridAddress } : {}),
     kdf: {
       name: "PBKDF2",
       hash: "SHA-256",
@@ -749,7 +750,8 @@ export async function decryptKeystore(keystore, password) {
     throw new Error("Invalid salt or IV length in keystore");
   }
   const ciphertext = base64ToBytes(cipher.ciphertext, "cipher.ciphertext");
-  const aad = textEncoder.encode(`${keystore.address}|${String(keystore.pubkey || "").toLowerCase()}`);
+  const pqAad = keystore.pq_scheme === "ml-dsa-44" && keystore.pq_pubkey ? "|ml-dsa-44|" + String(keystore.pq_pubkey).toLowerCase() : "";
+  const aad = textEncoder.encode(`${keystore.address}|${String(keystore.pubkey || "").toLowerCase()}${pqAad}`);
   const aesKey = await deriveAesKey(password, salt, ["decrypt"], kdf.iterations, kdfHash);
 
   let plainSeed;
@@ -771,10 +773,11 @@ export async function decryptKeystore(keystore, password) {
     }
     let hybridAddress = "";
     let pqPubkeyHex = "";
-    if (keystore.pq_pubkey) {
+    if (keystore.pq_scheme === "ml-dsa-44" && keystore.pq_pubkey) {
       const pqBytes = hexToBytes(keystore.pq_pubkey, "pq_pubkey");
       pqPubkeyHex = "0x" + bytesToHex(pqBytes);
       hybridAddress = addressFromHybridPubkeys(kp.publicKeyBytes, pqBytes);
+      if (keystore.hybrid_address !== hybridAddress) throw new Error("ML-DSA hybrid address mismatch");
     }
     return {
       ...kp,

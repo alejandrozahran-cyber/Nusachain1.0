@@ -246,11 +246,11 @@ export function addressFromHybridPubkeys(ed25519PubkeyBytes, pqPubkeyBytes) {
   if (!Buffer.isBuffer(ed25519PubkeyBytes) || ed25519PubkeyBytes.length !== 32) {
     throw new Error("ed25519 public key must be 32 bytes");
   }
-  if (!Buffer.isBuffer(pqPubkeyBytes) || pqPubkeyBytes.length === 0) {
-    throw new Error("PQ public key must be non-empty bytes");
+  if (!Buffer.isBuffer(pqPubkeyBytes) || pqPubkeyBytes.length !== 1312) {
+    throw new Error("ML-DSA-44 public key must be 1312 bytes");
   }
   const preimage = Buffer.concat([
-    Buffer.from("nusa-addr:v2", "utf8"),
+    Buffer.from("nusa-addr:mldsa44:v4", "utf8"),
     ed25519PubkeyBytes,
     pqPubkeyBytes,
   ]);
@@ -269,7 +269,7 @@ export function signBytes(keypair, message) {
 // ---------------------------------------------------------------- tx
 export const DEFAULT_CHAIN_ID = 1313376900; // src/rpc/server.rs CHAIN_ID
 export const VERSION_ED25519 = 1;
-export const VERSION_PQ = 2;
+export const VERSION_PQ = 4;
 
 function u128be(value, label) {
   const v = BigInt(value);
@@ -314,7 +314,7 @@ function u16be(n, label) {
 }
 
 /**
- * Build a Hybrid Ed25519 + Dilithium2 (`VERSION_PQ = 2`) native transaction
+ * Build a Hybrid Ed25519 + ML-DSA-44 (`VERSION_PQ = 4`) native transaction
  * matching `src/core/nusa_tx.rs` (`encode_unsigned`, `hash_signing_ed25519`,
  * `hash_signing_pq`, `encode_signed`).
  *
@@ -325,14 +325,14 @@ export function buildHybridSignedTx(
   pqSigner,
   { to, amount, fee, sequence, memo = Buffer.alloc(0), chainId = DEFAULT_CHAIN_ID },
 ) {
-  if (!pqSigner || !Buffer.isBuffer(pqSigner.publicKeyBytes) || typeof pqSigner.sign !== "function") {
-    throw new Error("pqSigner must provide publicKeyBytes (Buffer) and sign(digest) function");
+  if (!pqSigner || pqSigner.scheme !== "ml-dsa-44" || !Buffer.isBuffer(pqSigner.publicKeyBytes) || typeof pqSigner.sign !== "function") {
+    throw new Error("pqSigner must explicitly provide scheme ml-dsa-44, publicKeyBytes and sign(digest)");
   }
   const memoBuf = Buffer.isBuffer(memo) ? memo : Buffer.from(String(memo), "utf8");
   if (memoBuf.length > 0xffff) throw new Error("memo too long (max 65535 bytes)");
   const pqPubkeyBytes = pqSigner.publicKeyBytes;
-  if (pqPubkeyBytes.length === 0 || pqPubkeyBytes.length > 0xffff) {
-    throw new Error("PQ public key length must be 1..=65535 bytes");
+  if (pqPubkeyBytes.length !== 1312) {
+    throw new Error("ML-DSA-44 public key must be 1312 bytes");
   }
   const head = Buffer.alloc(1 + 4 + 8);
   head[0] = VERSION_PQ;
@@ -350,12 +350,12 @@ export function buildHybridSignedTx(
     pqPubkeyBytes,
   ]);
   const txHash = blake3(unsigned);
-  const edDigest = blake3(Buffer.concat([Buffer.from("nusa-tx-ed25519:v2", "utf8"), unsigned]));
-  const pqDigest = blake3(Buffer.concat([Buffer.from("nusa-tx-pq:v2", "utf8"), unsigned]));
+  const edDigest = blake3(Buffer.concat([Buffer.from("nusa-tx-ed25519:mldsa44:v4", "utf8"), unsigned]));
+  const pqDigest = blake3(Buffer.concat([Buffer.from("nusa-tx-pq:mldsa44:v4", "utf8"), unsigned]));
   const edSignature = signBytes(keypair, edDigest);
   const pqSignature = Buffer.from(pqSigner.sign(pqDigest));
-  if (pqSignature.length === 0 || pqSignature.length > 0xffff) {
-    throw new Error("PQ signature length must be 1..=65535 bytes");
+  if (pqSignature.length !== 2420) {
+    throw new Error("ML-DSA-44 signature must be 2420 bytes");
   }
   const from = addressFromHybridPubkeys(keypair.publicKeyBytes, pqPubkeyBytes);
   return {
@@ -583,7 +583,7 @@ export function canonicalModulePqPayload(
   chainId = DEFAULT_CHAIN_ID,
 ) {
   const bodyHash = crypto.createHash("sha256").update(bodyString, "utf8").digest("hex");
-  return `nusa-signed-request-pq:v2\n${chainId >>> 0}\n${String(method).toUpperCase()}\n${path}\n${bodyHash}\n${nonce}\n${timestamp}`;
+  return `nusa-signed-request-pq:mldsa44:v4\n${chainId >>> 0}\n${String(method).toUpperCase()}\n${path}\n${bodyHash}\n${nonce}\n${timestamp}`;
 }
 
 // Signed module-request envelope headers (phase 3+, src/core/auth.rs).
@@ -594,12 +594,15 @@ export function signedModuleHeaders(keypair, path, bodyString, nonce, timestamp,
   const pqPubkey = opts.pqPubkey ?? keypair.pqPublicKeyBytes;
   const pqSign = opts.pqSign ?? keypair.pqSign;
 
+  if (Boolean(pqPubkey) !== Boolean(pqSign)) throw new Error("incomplete ML-DSA signer");
   if (pqPubkey && pqSign) {
+    if (opts.pqScheme !== "ml-dsa-44") throw new Error("explicit ML-DSA-44 scheme required");
     const pqPubkeyBuf = Buffer.isBuffer(pqPubkey)
       ? pqPubkey
       : Buffer.from(String(pqPubkey).replace(/^0x/i, ""), "hex");
     const pqPayload = canonicalModulePqPayload("POST", path, bodyString, nonce, timestamp, chainId);
     const pqSignature = Buffer.from(pqSign(Buffer.from(pqPayload, "utf8")));
+    if (pqSignature.length !== 2420) throw new Error("ML-DSA-44 signature must be 2420 bytes");
     return {
       "x-nusa-signer": addressFromHybridPubkeys(keypair.publicKeyBytes, pqPubkeyBuf),
       "x-nusa-pubkey": "0x" + keypair.publicKeyBytes.toString("hex"),
@@ -607,8 +610,8 @@ export function signedModuleHeaders(keypair, path, bodyString, nonce, timestamp,
       "x-nusa-timestamp": String(timestamp),
       "x-nusa-chain-id": String(chainId >>> 0),
       "x-nusa-signature": "0x" + signature.toString("hex"),
-      "x-nusa-pq-pubkey": "0x" + pqPubkeyBuf.toString("hex"),
-      "x-nusa-pq-sig": "0x" + pqSignature.toString("hex"),
+      "x-nusa-mldsa44-pubkey": "0x" + pqPubkeyBuf.toString("hex"),
+      "x-nusa-mldsa44-sig": "0x" + pqSignature.toString("hex"),
     };
   }
 

@@ -12,6 +12,7 @@ COPY Cargo.toml ./
 COPY Cargo.lock ./
 COPY l2-vm/ ./l2-vm/
 COPY pq-ffi/ ./pq-ffi/
+COPY pq-signatures/ ./pq-signatures/
 
 RUN cargo fetch --locked
 

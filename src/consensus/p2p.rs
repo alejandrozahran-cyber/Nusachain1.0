@@ -759,7 +759,7 @@ impl ConsensusConfig {
         // An optimized verifier with different malformed-signature behavior
         // must not mix with the portable backend in a consensus network.
         // This changes the handshake fingerprint, not the signature wire format.
-        material.push_str("pq_dilithium_verifier=pqclean-portable-v1\n");
+        material.push_str("pq_signature_scheme=mldsa44-fips204-v4\n");
         // Patched signature implementations must validate the same wire formats.
         // Mixed old/new verifier versions must not silently share a network.
         material.push_str("classical_signature_runtime=ed25519-dalek-3.0.0-k256-0.14.0-v1\n");
@@ -2645,7 +2645,7 @@ impl P2pNode {
             }
         }
         // Phase 4 + High-TPS: check timestamp bounds relative to proposal
-        // timestamp, then batch-verify all tx (Ed25519 + Dilithium2) and
+        // timestamp, then batch-verify all tx (Ed25519 + ML-DSA-44) and
         // module op signatures in parallel via rayon before execution.
         // Batch 80: the prev-state check runs under the
         // execution guard. The ambient block transaction is

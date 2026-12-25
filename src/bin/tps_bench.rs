@@ -6,7 +6,7 @@ use nusa_chain::core::module_log::execute_block_effects;
 use nusa_chain::core::nusa_tx::{sign_nusa_tx, sign_nusa_tx_pq, NUSA_CHAIN_ID};
 use nusa_chain::core::{NusaTxV1, WorldState};
 use nusa_vm::NusaVM;
-use pqcrypto_dilithium::dilithium2;
+use zrax_pq_signatures::ml_dsa_44;
 
 fn build_ed25519_batch(count: usize, seed: u8) -> (String, String, Vec<String>) {
     let sender = SigningKey::from_bytes(&[seed; 32]);
@@ -216,11 +216,11 @@ async fn main() {
         }
     }
 
-    // Hybrid PQ (Ed25519 + Dilithium2) parallel verification benchmark.
+    // Hybrid PQ (Ed25519 + ML-DSA-44) parallel verification benchmark.
     let pq_count = 250usize;
     let ed = SigningKey::from_bytes(&[99u8; 32]);
     let to = NusaTxV1::address_from_pubkey(&ed.verifying_key().to_bytes());
-    let (pq_pk, pq_sk) = dilithium2::keypair();
+    let (pq_pk, pq_sk) = ml_dsa_44::keypair().expect("secure ML-DSA key generation");
     let pq_raw: Vec<String> = (0..pq_count as u64)
         .map(|seq| {
             let tx = sign_nusa_tx_pq(
@@ -233,7 +233,8 @@ async fn main() {
                 seq,
                 Vec::new(),
                 NUSA_CHAIN_ID,
-            );
+            )
+            .expect("ML-DSA signing failed");
             format!("0x{}", hex::encode(tx.encode_signed()))
         })
         .collect();

@@ -18,14 +18,14 @@ def fixture(base, *, placeholder=False, seed=""):
     addr = "nusa1" + "a" * 38
     ed = "11" * 32
     pq_pub = "22" * 1312
-    pq_priv = "33" * 2560
+    pq_priv = "33" * 32
     key = {
         "address": addr,
-        "scheme": "ed25519+dilithium2",
+        "scheme": "ed25519+ml-dsa-44",
         "ed25519_privkey_hex": ed,
         "ed25519_pubkey_hex": "44" * 32,
-        "dilithium2_pubkey_hex": "REPLACE_WITH_DILITHIUM2_PUBKEY" if placeholder else pq_pub,
-        "dilithium2_privkey_hex": pq_priv,
+        "mldsa44_pubkey_hex": "REPLACE_WITH_MLDSA44_PUBKEY" if placeholder else pq_pub,
+        "mldsa44_seed_hex": pq_priv,
     }
     key_file = kit / "keys" / "validator-key.json"
     key_file.write_text(json.dumps(key, indent=2) + "\n")

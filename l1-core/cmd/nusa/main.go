@@ -40,13 +40,14 @@ const (
 
 // Batch 50 honesty: the Go sidecar implements NO post-quantum
 // signature scheme (see pkg/crypto: Ed25519 + Kyber512 KEM only).
-// Dilithium2 exists on the Rust side (hybrid tx v2, off by
+// ML-DSA-44 exists on the Rust side (hybrid tx v4, off by
 // default) and does not cover this sidecar, so /v1/crypto/schemes
 // reports schemes=[] and lists every Dilithium/SPHINCS+ variant
-// as not_implemented instead of claiming Dilithium2 as default.
+// as not_implemented instead of claiming ML-DSA-44 as default.
 var pqSchemes = []string{}
 
 var pqSchemesNotImplemented = []string{
+	"ML-DSA-44", "ML-DSA-65", "ML-DSA-87",
 	"Dilithium2", "Dilithium3", "Dilithium5",
 	"Dilithium2-AES", "Dilithium3-AES", "Dilithium5-AES",
 	"SPHINCS+-SHA2-128f-simple", "SPHINCS+-SHA2-128s-simple",
@@ -559,7 +560,7 @@ func handlePQSchemes(w http.ResponseWriter, _ *http.Request) {
 		"schemes":         pqSchemes,
 		"not_implemented": pqSchemesNotImplemented,
 		"implemented":     []string{"Ed25519 (not post-quantum)", "Kyber512 KEM (key encapsulation, not signatures)"},
-		"note":            "no PQ signature scheme in the Go sidecar; Rust-side Dilithium2 (hybrid tx v2, off by default) is separate",
+		"note":            "no PQ signature scheme in the Go sidecar; Rust-side ML-DSA-44 (hybrid tx v4, off by default) is separate",
 	})
 }
 

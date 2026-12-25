@@ -66,13 +66,16 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use warp::{Filter, Reply};
 
-/// PQ signature schemes actually implemented (hybrid Dilithium2 in
+/// PQ signature schemes actually implemented (hybrid ML-DSA-44 in
 /// signed-request auth). Everything else previously advertised here
 /// was not implemented; it is reported under `not_implemented` by
 /// `GET /v1/crypto/schemes` instead of being claimed as supported.
-const PQ_SCHEMES: [&str; 1] = ["Dilithium2"];
+const PQ_SCHEMES: [&str; 1] = ["ML-DSA-44"];
 
-const PQ_SCHEMES_NOT_IMPLEMENTED: [&str; 11] = [
+const PQ_SCHEMES_NOT_IMPLEMENTED: [&str; 14] = [
+    "Dilithium2",
+    "ML-DSA-65",
+    "ML-DSA-87",
     "Dilithium3",
     "Dilithium5",
     "Dilithium2-AES",
@@ -6901,7 +6904,7 @@ fn cors_preflight_response(
                 .header("access-control-allow-methods", "GET, POST, OPTIONS")
                 .header(
                     "access-control-allow-headers",
-                    "Content-Type, x-api-key, x-nusa-signer, x-nusa-pubkey, x-nusa-nonce, x-nusa-timestamp, x-nusa-chain-id, x-nusa-signature, x-nusa-pq-pubkey, x-nusa-pq-sig",
+                    "Content-Type, x-api-key, x-nusa-signer, x-nusa-pubkey, x-nusa-nonce, x-nusa-timestamp, x-nusa-chain-id, x-nusa-signature, x-nusa-mldsa44-pubkey, x-nusa-mldsa44-sig",
                 )
                 .header("access-control-max-age", "600");
         }
@@ -7096,11 +7099,11 @@ async fn handle_get_root() -> Result<impl warp::Reply, warp::Rejection> {
 }
 
 fn default_pq_scheme() -> String {
-    // Only Dilithium2 is implemented; an env value naming anything
+    // Only ML-DSA-44 is implemented; an env value naming anything
     // else must not make the API claim an unimplemented scheme.
     match std::env::var("NUSA_PQ_SCHEME") {
         Ok(v) if PQ_SCHEMES.contains(&v.trim()) => v.trim().to_string(),
-        _ => "Dilithium2".to_string(),
+        _ => "ML-DSA-44".to_string(),
     }
 }
 
@@ -8491,18 +8494,19 @@ mod wave1_surface_tests {
         assert_eq!(resp.status(), 401);
     }
 
-    /// GET /v1/crypto/schemes honesty: only Dilithium2 is claimed as
-    /// implemented/default; the other 11 are not_implemented.
+    /// GET /v1/crypto/schemes honesty: only ML-DSA-44 is claimed as
+    /// implemented/default; the other 14 are not_implemented.
     #[test]
-    fn pq_schemes_only_claims_dilithium2() {
+    fn pq_schemes_only_claims_ml_dsa_44() {
         let body = pq_schemes_body();
-        assert_eq!(body["schemes"], json!(["Dilithium2"]));
-        assert_eq!(body["default"], json!("Dilithium2"));
+        assert_eq!(body["schemes"], json!(["ML-DSA-44"]));
+        assert_eq!(body["default"], json!("ML-DSA-44"));
         let not_impl = body["not_implemented"].as_array().unwrap();
-        assert_eq!(not_impl.len(), 11);
+        assert_eq!(not_impl.len(), 14);
         assert!(not_impl.iter().any(|v| v == "Dilithium3"));
         assert!(not_impl.iter().any(|v| v == "SPHINCS+-SHA2-256s-simple"));
-        assert!(!not_impl.iter().any(|v| v == "Dilithium2"));
+        assert!(not_impl.iter().any(|v| v == "Dilithium2"));
+        assert!(!not_impl.iter().any(|v| v == "ML-DSA-44"));
     }
 }
 

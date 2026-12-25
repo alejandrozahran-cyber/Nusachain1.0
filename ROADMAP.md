@@ -54,7 +54,7 @@ external audit and independent validators.
   closed — recognised, not implemented.
 - Bridge is committee-attested and one-way (EVM→ZaraX); no
   trustless light client, no withdraw relayer/Solidity vault.
-- Dilithium2 PQ covers hybrid tx v2 + signed module requests
+- ML-DSA-44 PQ covers hybrid tx v4 + signed module requests
   only, off by default; not end-to-end quantum resistance.
 - Live Docker build/up on a deployment host and sustained
   multi-block capacity above 600 tx/block are unverified.

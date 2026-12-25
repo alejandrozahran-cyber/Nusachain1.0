@@ -2,7 +2,7 @@
 name = "nusa-pq-ffi"
 version = "0.1.0"
 edition = "2021"
-description = "C FFI for Ed25519, Dilithium and SPHINCS+ detached signatures (ZaraX 1.0)"
+description = "C FFI for Ed25519, ML-DSA and SPHINCS+ detached signatures (ZaraX 1.0)"
 license = "MIT OR Apache-2.0"
 
 [lib]
@@ -13,10 +13,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ed25519-dalek = "=3.0.0"
-# Pre-standard Dilithium / SPHINCS+ (PQClean via pqcrypto), NOT FIPS 204
-# ML-DSA / FIPS 205 SLH-DSA. See README.md.
-# Avoid the affected AVX2 verification backend; portable PQClean preserves the legacy wire format.
-pqcrypto-dilithium = { version = "0.5", default-features = false, features = ["std"] }
+zrax-pq-signatures = { path = "../pq-signatures" }
+# SPHINCS+ remains pre-standard, not FIPS 205.
 pqcrypto-sphincsplus = "0.7"
 pqcrypto-traits = "0.3"
 rand_core = { version = "0.6", features = ["getrandom"] }

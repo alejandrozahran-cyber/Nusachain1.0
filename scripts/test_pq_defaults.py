@@ -5,7 +5,7 @@ Policy: NUSA_REQUIRE_PQ defaults to OFF everywhere — node code,
 compose stacks, validator kit, and env examples. L3 and the web
 wallet sign Ed25519-only today; requiring PQ in the official stack
 would silently reject them. Enabling PQ is an explicit operator
-choice for when every client can produce Dilithium2 signatures.
+choice for when every client can produce ML-DSA-44 signatures.
 """
 import pathlib
 import re

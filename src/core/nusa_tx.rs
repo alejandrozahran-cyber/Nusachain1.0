@@ -3,18 +3,18 @@
 use bech32::{FromBase32, ToBase32, Variant};
 use blake3::Hasher as Blake3Hasher;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey, SIGNATURE_LENGTH};
-use pqcrypto_dilithium::dilithium2;
-use pqcrypto_traits::sign::{DetachedSignature as PqDetachedSignature, PublicKey as PqPublicKey};
 use rayon::prelude::*;
 use sha3::{Digest, Keccak256};
+use zrax_pq_signatures::ml_dsa_44;
 
 const HRP: &str = "nusa";
 pub const VERSION_ED25519: u8 = 1;
-pub const VERSION_PQ: u8 = 2;
+/// v2 legacy Dilithium is retired; v4 identifies FIPS 204 ML-DSA-44.
+pub const VERSION_PQ: u8 = 4;
 /// Additive wallet-compatibility transaction type: secp256k1 signature
 /// in Ethereum legacy (EIP-155) or EIP-1559 form, as produced by
 /// MetaMask / Trust Wallet / Rabby. Consensus, block format and the
-/// v1/v2 paths are unchanged; v3 executes through the same
+/// v1 paths are unchanged; v3 executes through the same
 /// mempool/executor/state sequence+balance rules.
 pub const VERSION_SECP256K1: u8 = 3;
 /// Native denomination already used across the codebase:
@@ -82,7 +82,7 @@ pub struct NusaTxV1 {
     pub signature: [u8; SIG_LEN],
     pub pq_pubkey: Option<Vec<u8>>,
     pub pq_signature: Option<Vec<u8>>,
-    // --- v3 (secp256k1 wallet) fields; all None for v1/v2 ---
+    // --- v3 (secp256k1 wallet) fields; all None for v1/v4 ---
     /// Ethereum tx type: 0 = legacy EIP-155, 2 = EIP-1559.
     pub eth_tx_type: Option<u8>,
     pub eth_gas_limit: Option<u128>,
@@ -96,7 +96,7 @@ pub struct NusaTxV1 {
     pub secp256k1_signature: Option<[u8; 65]>,
     /// Batch 73: EVM calldata (contract call) or initcode
     /// (deployment) for v3 txs; empty for plain transfers and
-    /// all v1/v2 txs. Bound into the Ethereum signing payload,
+    /// all v1/v4 txs. Bound into the Ethereum signing payload,
     /// so it cannot be swapped after signing.
     pub eth_data: Vec<u8>,
     /// Batch 73: v3 deployment (Ethereum `to` empty). `to`
@@ -104,7 +104,7 @@ pub struct NusaTxV1 {
     /// contract address derives from sender + sequence.
     pub eth_create: bool,
     /// Batch 76 (EIP-2930): access list for tx type 1 and
-    /// type 2; empty for legacy and all v1/v2 txs. Bound into
+    /// type 2; empty for legacy and all v1/v4 txs. Bound into
     /// the Ethereum signing payload and the native gossip
     /// encoding, so it cannot be swapped after signing.
     pub eth_access_list: EthAccessList,
@@ -146,13 +146,13 @@ impl NusaTxV1 {
         Ok(())
     }
 
-    /// Hybrid v2 address commitment binding both Ed25519 and PQ public keys.
+    /// Hybrid v4 ML-DSA address commitment binding both Ed25519 and PQ public keys.
     pub fn address_from_hybrid_pubkeys(
         ed25519_pubkey: &[u8; PUBKEY_LEN],
         pq_pubkey: &[u8],
     ) -> String {
         let mut hasher = Blake3Hasher::new();
-        hasher.update(b"nusa-addr:v2");
+        hasher.update(b"nusa-addr:mldsa44:v4");
         hasher.update(ed25519_pubkey);
         hasher.update(pq_pubkey);
         let hash = hasher.finalize();
@@ -164,7 +164,7 @@ impl NusaTxV1 {
     pub fn hash_signing_ed25519(version: u8, unsigned: &[u8]) -> [u8; 32] {
         if version == VERSION_PQ {
             let mut hasher = Blake3Hasher::new();
-            hasher.update(b"nusa-tx-ed25519:v2");
+            hasher.update(b"nusa-tx-ed25519:mldsa44:v4");
             hasher.update(unsigned);
             *hasher.finalize().as_bytes()
         } else {
@@ -174,17 +174,17 @@ impl NusaTxV1 {
 
     pub fn hash_signing_pq(unsigned: &[u8]) -> [u8; 32] {
         let mut hasher = Blake3Hasher::new();
-        hasher.update(b"nusa-tx-pq:v2");
+        hasher.update(b"nusa-tx-pq:mldsa44:v4");
         hasher.update(unsigned);
         *hasher.finalize().as_bytes()
     }
 
     pub fn verify_pq_detached(msg: &[u8], pq_pubkey: &[u8], pq_sig: &[u8]) -> Result<(), String> {
-        let pk = dilithium2::PublicKey::from_bytes(pq_pubkey)
+        let pk = ml_dsa_44::PublicKey::from_bytes(pq_pubkey)
             .map_err(|_| "Invalid PQ public key".to_string())?;
-        let sig = dilithium2::DetachedSignature::from_bytes(pq_sig)
+        let sig = ml_dsa_44::DetachedSignature::from_bytes(pq_sig)
             .map_err(|_| "Invalid PQ signature".to_string())?;
-        dilithium2::verify_detached_signature(&sig, msg, &pk)
+        ml_dsa_44::verify_detached_signature(&sig, msg, &pk)
             .map_err(|_| "Invalid PQ signature".to_string())
     }
 
@@ -722,9 +722,9 @@ impl NusaTxV1 {
             VERSION_SECP256K1 => {
                 // Explicit PQ exemption (owner decision, plan
                 // recommendation (a)): general EVM wallets cannot
-                // produce Dilithium signatures, so v3 is exempt from
+                // produce ML-DSA signatures, so v3 is exempt from
                 // NUSA_REQUIRE_PQ. v1 remains blocked when PQ is
-                // required; v2 carries PQ as before. This exemption
+                // required; v4 carries PQ. This exemption
                 // is stated here and in the wallet docs, not silent.
                 if !self.memo.is_empty() {
                     return Err("Wallet tx memo must be empty".to_string());
@@ -851,7 +851,7 @@ impl NusaTxV1 {
                     .map_err(|_| "Invalid pq pubkey length bytes".to_string())?,
             ) as usize;
             cursor += 2;
-            if raw.len() < cursor + pq_len + 2 {
+            if pq_len != ml_dsa_44::public_key_bytes() || raw.len() < cursor + pq_len + 2 {
                 return Err("Raw tx PQ pubkey length mismatch".to_string());
             }
             let pq_bytes = raw[cursor..cursor + pq_len].to_vec();
@@ -863,7 +863,7 @@ impl NusaTxV1 {
                     .map_err(|_| "Invalid pq signature length bytes".to_string())?,
             ) as usize;
             cursor += 2;
-            if raw.len() < cursor + sig_len + SIG_LEN {
+            if sig_len != ml_dsa_44::signature_bytes() || raw.len() < cursor + sig_len + SIG_LEN {
                 return Err("Raw tx PQ signature length mismatch".to_string());
             }
             let sig_bytes = raw[cursor..cursor + sig_len].to_vec();
@@ -1158,11 +1158,11 @@ impl NusaTxV1 {
             .pq_signature
             .as_ref()
             .ok_or_else(|| "Missing PQ signature".to_string())?;
-        let pk = dilithium2::PublicKey::from_bytes(pq_pubkey)
+        let pk = ml_dsa_44::PublicKey::from_bytes(pq_pubkey)
             .map_err(|_| "Invalid PQ public key".to_string())?;
-        let sig = dilithium2::DetachedSignature::from_bytes(pq_signature)
+        let sig = ml_dsa_44::DetachedSignature::from_bytes(pq_signature)
             .map_err(|_| "Invalid PQ signature".to_string())?;
-        dilithium2::verify_detached_signature(&sig, msg, &pk)
+        ml_dsa_44::verify_detached_signature(&sig, msg, &pk)
             .map_err(|_| "Invalid PQ signature".to_string())?;
         Ok(())
     }
@@ -1213,15 +1213,18 @@ pub fn sign_nusa_tx(
 
 pub fn sign_nusa_tx_pq(
     signing_key: &SigningKey,
-    pq_public_key: &dilithium2::PublicKey,
-    pq_secret_key: &dilithium2::SecretKey,
+    pq_public_key: &ml_dsa_44::PublicKey,
+    pq_secret_key: &ml_dsa_44::SecretKey,
     to: String,
     amount: u128,
     fee: u128,
     sequence: u64,
     memo: Vec<u8>,
     chain_id: u32,
-) -> NusaTxV1 {
+) -> Result<NusaTxV1, String> {
+    if pq_secret_key.public_key().as_bytes() != pq_public_key.as_bytes() {
+        return Err("ML-DSA public key does not match private seed".to_string());
+    }
     let pubkey = signing_key.verifying_key().to_bytes();
     let pq_pubkey_bytes = pq_public_key.as_bytes().to_vec();
     let from = NusaTxV1::address_from_hybrid_pubkeys(&pubkey, &pq_pubkey_bytes);
@@ -1252,12 +1255,12 @@ pub fn sign_nusa_tx_pq(
     let unsigned = tx.encode_unsigned();
     let ed_digest = NusaTxV1::hash_signing_ed25519(VERSION_PQ, &unsigned);
     let pq_digest = NusaTxV1::hash_signing_pq(&unsigned);
-    let pq_sig = dilithium2::detached_sign(&pq_digest, pq_secret_key);
+    let pq_sig = ml_dsa_44::detached_sign(&pq_digest, pq_secret_key).map_err(str::to_string)?;
     tx.pq_signature = Some(pq_sig.as_bytes().to_vec());
     let sig = signing_key.sign(&ed_digest);
     tx.signature = sig.to_bytes();
     tx.hash = tx.calculate_hash();
-    tx
+    Ok(tx)
 }
 
 pub fn resolve_require_pq(raw: Option<&str>) -> bool {
@@ -1427,7 +1430,7 @@ mod wallet_v3_tests {
 #[cfg(test)]
 mod parent_hybrid_tests {
     use super::*;
-    use pqcrypto_dilithium::dilithium2;
+    use zrax_pq_signatures::ml_dsa_44;
 
     #[test]
     fn decode_raw_rejects_trailing_bytes_ed25519_and_pq() {
@@ -1444,7 +1447,7 @@ mod parent_hybrid_tests {
         let err = NusaTxV1::decode_raw(&trailing_ed).unwrap_err();
         assert!(err.contains("trailing bytes"), "unexpected error: {err}");
 
-        let (pq_pk, pq_sk) = dilithium2::keypair();
+        let (pq_pk, pq_sk) = ml_dsa_44::keypair().expect("secure ML-DSA key generation");
         let tx_pq = sign_nusa_tx_pq(
             &sender,
             &pq_pk,
@@ -1455,10 +1458,14 @@ mod parent_hybrid_tests {
             1,
             b"pq".to_vec(),
             NUSA_CHAIN_ID,
-        );
+        )
+        .expect("ML-DSA signing failed");
         let raw_pq = tx_pq.encode_signed();
         assert!(NusaTxV1::decode_raw(&raw_pq).is_ok());
 
+        let mut legacy_pq = raw_pq.clone();
+        legacy_pq[0] = 2;
+        assert!(NusaTxV1::decode_raw(&legacy_pq).is_err());
         let mut trailing_pq = raw_pq.clone();
         trailing_pq.extend_from_slice(&[0x01, 0x02]);
         let err_pq = NusaTxV1::decode_raw(&trailing_pq).unwrap_err();
@@ -1472,8 +1479,8 @@ mod parent_hybrid_tests {
     fn hybrid_pq_address_binds_both_keys() {
         let ed1 = SigningKey::from_bytes(&[1u8; 32]);
         let ed2 = SigningKey::from_bytes(&[2u8; 32]);
-        let (pq_pk1, pq_sk1) = dilithium2::keypair();
-        let (pq_pk2, _pq_sk2) = dilithium2::keypair();
+        let (pq_pk1, pq_sk1) = ml_dsa_44::keypair().expect("secure ML-DSA key generation");
+        let (pq_pk2, _pq_sk2) = ml_dsa_44::keypair().expect("secure ML-DSA key generation");
 
         let ed1_bytes = ed1.verifying_key().to_bytes();
         let ed2_bytes = ed2.verifying_key().to_bytes();
@@ -1500,7 +1507,8 @@ mod parent_hybrid_tests {
             0,
             Vec::new(),
             NUSA_CHAIN_ID,
-        );
+        )
+        .expect("ML-DSA signing failed");
         assert_eq!(tx.from, addr11);
         assert!(tx.verify_signature().is_ok());
 
@@ -1522,7 +1530,7 @@ mod parent_hybrid_tests {
     fn hybrid_pq_signing_digests_are_domain_separated() {
         let sender = SigningKey::from_bytes(&[5u8; 32]);
         let recipient = SigningKey::from_bytes(&[6u8; 32]);
-        let (pq_pk, pq_sk) = dilithium2::keypair();
+        let (pq_pk, pq_sk) = ml_dsa_44::keypair().expect("secure ML-DSA key generation");
         let to = NusaTxV1::address_from_pubkey(&recipient.verifying_key().to_bytes());
         let mut tx = sign_nusa_tx_pq(
             &sender,
@@ -1534,7 +1542,8 @@ mod parent_hybrid_tests {
             3,
             b"pq-v2".to_vec(),
             NUSA_CHAIN_ID,
-        );
+        )
+        .expect("ML-DSA signing failed");
         let unsigned = tx.encode_unsigned();
 
         let raw_hash = NusaTxV1::hash_unsigned(&unsigned);
@@ -1547,7 +1556,7 @@ mod parent_hybrid_tests {
         assert!(tx.verify_signature().is_ok());
 
         // Signing PQ with Ed25519 digest (non-domain-separated collision test) must fail.
-        let wrong_pq_sig = dilithium2::detached_sign(&ed_digest, &pq_sk);
+        let wrong_pq_sig = ml_dsa_44::detached_sign(&ed_digest, &pq_sk).unwrap();
         tx.pq_signature = Some(wrong_pq_sig.as_bytes().to_vec());
         assert!(tx.verify_signature().is_err());
     }
@@ -1557,7 +1566,7 @@ mod parent_hybrid_tests {
         let ed1 = SigningKey::from_bytes(&[11u8; 32]);
         let ed2 = SigningKey::from_bytes(&[12u8; 32]);
         let to = NusaTxV1::address_from_pubkey(&ed2.verifying_key().to_bytes());
-        let (pq_pk, pq_sk) = dilithium2::keypair();
+        let (pq_pk, pq_sk) = ml_dsa_44::keypair().expect("secure ML-DSA key generation");
 
         let mut raw_batch = Vec::new();
         for seq in 0..8u64 {
@@ -1582,7 +1591,8 @@ mod parent_hybrid_tests {
             8,
             b"pq".to_vec(),
             NUSA_CHAIN_ID,
-        );
+        )
+        .expect("ML-DSA signing failed");
         raw_batch.push(format!("0x{}", hex::encode(pq_tx.encode_signed())));
 
         let decoded = NusaTxV1::decode_and_verify_batch(&raw_batch).unwrap();

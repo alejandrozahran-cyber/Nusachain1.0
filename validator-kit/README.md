@@ -20,7 +20,7 @@ chmod +x init-validator.sh
 ```
 
 This creates:
-- `validator-kit/keys/validator-key.json` (`0600`) with your hybrid **Ed25519 + Dilithium2** validator identity (`nusa1...`).
+- `validator-kit/keys/validator-key.json` (`0600`) with your hybrid **Ed25519 + ML-DSA-44** validator identity (`nusa1...`).
 - `validator-kit/.env` (`0600`) with randomized `POSTGRES_PASSWORD`, `RPC_API_KEY`, and `NUSA_SNAPSHOT_MAC_KEY`.
 
 Edit `validator-kit/.env` to set:

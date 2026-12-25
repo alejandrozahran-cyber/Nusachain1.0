@@ -48,7 +48,7 @@ import { qrMatrix, QR_MAX_PAYLOAD_BYTES } from "./qr.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
-  it("matches BLAKE3 digest, standard nusa1... address, and v2 hybrid PQ address byte-for-byte", async () => {
+  it("matches BLAKE3 digest, standard nusa1... address, and v4 ML-DSA hybrid PQ address byte-for-byte", async () => {
     // Empty and multi-chunk (>1024 bytes) BLAKE3 parity
     for (const input of [new Uint8Array(0), Buffer.from("nusa-chain-web-wallet"), Buffer.alloc(2500, 0x42)]) {
       const a = Buffer.from(webCryptoMod.blake3(input)).toString("hex");
@@ -133,7 +133,7 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
   });
 
   it("encrypts and decrypts browser keystore with PBKDF2 + AES-GCM and rejects tampering", async () => {
-    const pqHex = "0x" + "aa".repeat(64);
+    const pqHex = "0x" + "aa".repeat(1312);
     const { keystore, keypair } = await webCryptoMod.createEncryptedWallet("super-secret-pass", {
       pqPubkeyHex: pqHex,
     });
