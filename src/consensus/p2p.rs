@@ -1405,33 +1405,45 @@ impl P2pNode {
             .try_latest_block()
             .await?
             .ok_or_else(|| "no finalized tip block to snapshot".to_string())?;
-        let raw_payload = self.state.load_block_payload(tip.height).await?;
-        let precommits = match &raw_payload {
-            Some(payload) => payload
-                .get("precommits")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default(),
-            None => Vec::new(),
-        };
-        let mut snap = self.state.export_state_snapshot(precommits).await?;
-        if let Some(payload_val) = raw_payload {
-            if let Ok(bp) = serde_json::from_value::<BlockPayload>(payload_val) {
-                snap.proposer = bp.block_proposer.unwrap_or(bp.proposer);
-                snap.module_state_hash_prev = bp.module_state_hash_prev;
-                snap.module_op_ids = bp.module_ops.iter().map(|op| op.id()).collect();
-                snap.last_commit_signers = bp.last_commit_signers;
-                let mut tx_hashes = Vec::with_capacity(bp.txs.len());
-                for raw in &bp.txs {
-                    if let Ok(bytes) = hex::decode(raw.trim_start_matches("0x")) {
-                        if let Ok(tx) = NusaTxV1::decode_raw(&bytes) {
-                            tx_hashes.push(tx.hash);
-                        }
-                    }
-                }
-                snap.tx_hashes = tx_hashes;
-            }
+        let raw_payload = self
+            .state
+            .load_block_payload(tip.height)
+            .await?
+            .ok_or_else(|| "certified snapshot requires finalized block payload".to_string())?;
+        let bp: BlockPayload = serde_json::from_value(raw_payload)
+            .map_err(|e| format!("invalid finalized snapshot block payload: {}", e))?;
+        if bp.height as u128 != tip.height
+            || bp.hash != tip.hash
+            || bp.prev_hash != tip.prev_hash
+            || bp.timestamp != tip.ts
+            || bp.precommits.is_empty()
+        {
+            return Err("snapshot payload does not match finalized tip/certificate".to_string());
         }
+        let precommits = bp
+            .precommits
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("invalid snapshot precommit: {}", e))?;
+        let mut snap = self.state.export_state_snapshot(precommits).await?;
+        if bp.module_state_hash_post != snap.module_state_hash_post {
+            return Err("snapshot state root does not match finalized payload".to_string());
+        }
+        snap.proposer = bp.block_proposer.unwrap_or(bp.proposer);
+        snap.module_state_hash_prev = bp.module_state_hash_prev;
+        snap.module_op_ids = bp.module_ops.iter().map(|op| op.id()).collect();
+        snap.last_commit_signers = bp.last_commit_signers;
+        let mut tx_hashes = Vec::with_capacity(bp.txs.len());
+        for raw in &bp.txs {
+            let bytes = hex::decode(raw.trim_start_matches("0x"))
+                .map_err(|e| format!("invalid snapshot transaction hex: {}", e))?;
+            let tx = NusaTxV1::decode_raw(&bytes)
+                .map_err(|e| format!("invalid snapshot transaction: {}", e))?;
+            tx_hashes.push(tx.hash);
+        }
+        snap.tx_hashes = tx_hashes;
+        Self::verify_snapshot_header(&snap)?;
         // Header fields above changed the payload after
         // export_state_snapshot signed it; re-sign the final form
         // (production fails closed without NUSA_SNAPSHOT_MAC_KEY).
@@ -1462,28 +1474,7 @@ impl P2pNode {
             .map(|v| serde_json::from_value::<Vote>(v.clone()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("invalid precommit vote in snapshot: {}", e))?;
-        if !snap.proposer.is_empty() {
-            let tx_hash_refs: Vec<&str> = snap.tx_hashes.iter().map(|s| s.as_str()).collect();
-            let recomputed = Block::compute_hash_from_parts(
-                snap.height as u128,
-                snap.timestamp,
-                &snap.prev_hash,
-                &snap.proposer,
-                0,
-                0,
-                &tx_hash_refs,
-                &snap.module_op_ids,
-                &snap.module_state_hash_prev,
-                &snap.module_state_hash_post,
-                &snap.last_commit_signers,
-            );
-            if recomputed != snap.block_hash {
-                return Err(format!(
-                    "snapshot block_hash commitment mismatch: recomputed {} != {}",
-                    recomputed, snap.block_hash
-                ));
-            }
-        }
+        Self::verify_snapshot_header(snap)?;
         // Match apply_block_payload's lock order. Check the tip and
         // validator set only once both locks are held: a competing block
         // apply/import must not invalidate the certificate or height check.
@@ -1500,10 +1491,7 @@ impl P2pNode {
             }
         }
         let round = precommits[0].round;
-        let (active, weights, suspended) = self.active_set_and_weights(snap.height).await;
-        if active.is_empty() {
-            return Err("cannot certify snapshot against empty active validator set".to_string());
-        }
+        let (active, weights, suspended) = self.snapshot_validator_set(snap.height).await?;
         let tally = vote_tally_certified(
             &precommits,
             &active,
@@ -1542,6 +1530,104 @@ impl P2pNode {
         cs.proposed_in = None;
         cs.vote_tracker.prune_below_height(snap.height + 1);
         Ok(hash)
+    }
+
+    /// Certified snapshots must always bind the complete header, including
+    /// the state root. An omitted proposer is not a legacy bypass.
+    fn verify_snapshot_header(snap: &ExportedStateSnapshot) -> Result<(), String> {
+        if snap.height == 0
+            || snap.height >= i64::MAX as u64
+            || snap.proposer.trim().is_empty()
+            || snap.prev_hash.trim().is_empty()
+            || snap.module_state_hash_prev.trim().is_empty()
+            || snap.module_state_hash_post.trim().is_empty()
+            || snap.block_hash.trim().is_empty()
+        {
+            return Err("snapshot missing complete certified block header".to_string());
+        }
+        let tx_hash_refs: Vec<&str> = snap.tx_hashes.iter().map(|s| s.as_str()).collect();
+        let recomputed = Block::compute_hash_from_parts(
+            snap.height as u128,
+            snap.timestamp,
+            &snap.prev_hash,
+            &snap.proposer,
+            0,
+            0,
+            &tx_hash_refs,
+            &snap.module_op_ids,
+            &snap.module_state_hash_prev,
+            &snap.module_state_hash_post,
+            &snap.last_commit_signers,
+        );
+        if recomputed != snap.block_hash {
+            return Err(format!(
+                "snapshot block_hash commitment mismatch: recomputed {} != {}",
+                recomputed, snap.block_hash
+            ));
+        }
+        Ok(())
+    }
+
+    /// Use only a locally committed epoch record to authorize a snapshot.
+    /// Never derive a future validator set from current stakes, trust the
+    /// incoming snapshot's epoch rows, or fall back on a failed DB read.
+    async fn snapshot_validator_set(
+        &self,
+        height: u64,
+    ) -> Result<(Vec<String>, Option<ValidatorWeights>, HashSet<String>), String> {
+        let epoch_blocks = self.config.epoch_blocks.max(1);
+        let epoch = height / epoch_blocks;
+        let (active, weights, suspended) = if epoch == 0 {
+            (self.config.validators.clone(), None, HashSet::new())
+        } else {
+            let record = self
+                .state
+                .load_validator_epoch(epoch)
+                .await?
+                .ok_or_else(|| {
+                    format!(
+                        "snapshot epoch {} is not locally committed; sync blocks first",
+                        epoch
+                    )
+                })?;
+            let boundary = epoch * epoch_blocks;
+            if record.epoch != epoch || record.effective_height != boundary {
+                return Err("snapshot epoch effective height mismatch".to_string());
+            }
+            let tip = self
+                .state
+                .try_latest_block()
+                .await?
+                .ok_or_else(|| "snapshot epoch has no locally committed tip".to_string())?;
+            if tip.height < (boundary - 1) as u128 {
+                return Err("snapshot epoch boundary is not locally committed".to_string());
+            }
+            let suspended: HashSet<String> = record.suspended.into_iter().collect();
+            (record.validators, Some(record.weights), suspended)
+        };
+        let unique: HashSet<&String> = active.iter().collect();
+        if active.is_empty()
+            || unique.len() != active.len()
+            || active.iter().all(|v| suspended.contains(v))
+        {
+            return Err("snapshot epoch has invalid or empty validator set".to_string());
+        }
+        if let Some(ref weights) = weights {
+            // Incomplete, zero-weight or overflowed records must not
+            // trigger vote_tally's equal-weight fallback.
+            let mut total = 0u128;
+            for validator in active.iter().filter(|v| !suspended.contains(*v)) {
+                let weight = weights
+                    .get(validator)
+                    .copied()
+                    .filter(|w| *w > 0)
+                    .ok_or_else(|| "snapshot epoch missing positive validator weight".to_string())?;
+                total = total
+                    .checked_add(weight)
+                    .ok_or_else(|| "snapshot epoch weight overflow".to_string())?;
+            }
+        }
+        Ok((active, weights, suspended))
     }
 
     /// Phase 5: active validator set for `height`. Epoch 0 is the
@@ -5405,40 +5491,51 @@ mod wave2_p0_regression_tests {
             .await
             .unwrap();
         let tip = src_state.latest_block().await.unwrap();
+        let state_hash = src_state.module_state_hash().await.unwrap();
+        let mut block = Block::new(1, tip.hash.clone(), vals[0].clone());
+        block.timestamp = 1_700_000_001;
+        block.set_module_state_hashes(state_hash.clone(), state_hash.clone());
         src_state
-            .insert_block(1, "0xblk1", &tip.hash, 1_700_000_001, 0)
+            .insert_block(1, &block.hash, &tip.hash, block.timestamp, 0)
             .await
             .unwrap();
 
-        // Build valid +2/3 precommits (2 of 3) certifying (height=1, block_hash="0xblk1", state_hash).
-        let state_hash = src_state.module_state_hash().await.unwrap();
-        let v1 = serde_json::to_value(sign_vote_with_state_hash(
+        // The fixture now contains the full state-bound certified header.
+        let v1 = sign_vote_with_state_hash(
             &val_key(1),
             VotePhase::Precommit,
             1,
             0,
-            "0xblk1",
+            &block.hash,
             &state_hash,
-        ))
-        .unwrap();
-        let v2 = serde_json::to_value(sign_vote_with_state_hash(
+        );
+        let v2 = sign_vote_with_state_hash(
             &val_key(2),
             VotePhase::Precommit,
             1,
             0,
-            "0xblk1",
+            &block.hash,
             &state_hash,
-        ))
-        .unwrap();
+        );
+        let payload = BlockPayload {
+            height: 1,
+            hash: block.hash.clone(),
+            prev_hash: tip.hash,
+            timestamp: block.timestamp,
+            proposer: vals[0].clone(),
+            block_proposer: None,
+            round: 0,
+            txs: Vec::new(),
+            precommits: vec![v1.clone(), v2],
+            module_ops: Vec::new(),
+            module_state_hash_prev: state_hash.clone(),
+            module_state_hash: String::new(),
+            module_state_hash_post: state_hash.clone(),
+            last_commit_signers: Vec::new(),
+            last_commit_votes: Vec::new(),
+        };
         src_state
-            .save_block_payload(
-                1,
-                &serde_json::json!({
-                    "height": 1,
-                    "hash": "0xblk1",
-                    "precommits": [v1.clone(), v2.clone()],
-                }),
-            )
+            .save_block_payload(1, &serde_json::to_value(&payload).unwrap())
             .await
             .unwrap();
 
@@ -5502,7 +5599,8 @@ mod wave2_p0_regression_tests {
 
         // Insufficient quorum (1 of 3 precommits) MUST be rejected.
         let mut weak = reassembled.clone();
-        weak.precommits = vec![v1];
+        weak.precommits = vec![serde_json::to_value(v1).unwrap()];
+        weak.apply_snapshot_mac().unwrap();
         let dst_weak = mk_node(
             Arc::new(WorldState::new_in_memory()),
             vals.clone(),
@@ -5514,7 +5612,99 @@ mod wave2_p0_regression_tests {
         // Corrupted module_state_hash_post MUST be rejected even with +2/3 precommits.
         let mut bad_hash = reassembled.clone();
         bad_hash.module_state_hash_post = "0xdeadbeef".to_string();
+        bad_hash.apply_snapshot_mac().unwrap();
         assert!(dst_weak.import_certified_snapshot(&bad_hash).await.is_err());
+
+        // Even an authorized snapshot-MAC holder cannot omit the header
+        // or alter the timestamp while reusing the original certificate.
+        let mut missing_header = reassembled.clone();
+        missing_header.proposer.clear();
+        missing_header.apply_snapshot_mac().unwrap();
+        let err = dst_weak
+            .import_certified_snapshot(&missing_header)
+            .await
+            .unwrap_err();
+        assert!(err.contains("complete certified block header"));
+        let mut changed_header = reassembled.clone();
+        changed_header.timestamp += 1;
+        changed_header.apply_snapshot_mac().unwrap();
+        let err = dst_weak
+            .import_certified_snapshot(&changed_header)
+            .await
+            .unwrap_err();
+        assert!(err.contains("block_hash commitment mismatch"));
+
+        // A mathematically valid static-set certificate for a future
+        // epoch cannot bootstrap its own validator trust.
+        let mut future = reassembled.clone();
+        future.height = 100;
+        future.block_hash = Block::compute_hash_from_parts(
+            future.height as u128,
+            future.timestamp,
+            &future.prev_hash,
+            &future.proposer,
+            0,
+            0,
+            &[],
+            &[],
+            &future.module_state_hash_prev,
+            &future.module_state_hash_post,
+            &[],
+        );
+        future.precommits = [1u8, 2u8]
+            .iter()
+            .map(|&idx| {
+                serde_json::to_value(sign_vote_with_state_hash(
+                    &val_key(idx),
+                    VotePhase::Precommit,
+                    future.height,
+                    0,
+                    &future.block_hash,
+                    &future.module_state_hash_post,
+                ))
+                .unwrap()
+            })
+            .collect();
+        future.apply_snapshot_mac().unwrap();
+        let err = dst_weak
+            .import_certified_snapshot(&future)
+            .await
+            .unwrap_err();
+        assert!(err.contains("not locally committed"));
+        assert_eq!(dst_weak.state.latest_block().await.unwrap().height, 0);
+    }
+
+    #[tokio::test]
+    async fn snapshot_quorum_rejects_missing_or_invalid_local_epoch() {
+        let vals = vec![val_addr(1), val_addr(2), val_addr(3)];
+        let state = Arc::new(WorldState::new_in_memory());
+        let mut node = mk_node(state.clone(), vals.clone(), None, "snapshot-epoch-test");
+        node.config.epoch_blocks = 2;
+        assert!(node.snapshot_validator_set(1).await.is_ok());
+        let err = node.snapshot_validator_set(2).await.unwrap_err();
+        assert!(err.contains("not locally committed"));
+
+        // Legacy empty weights may not silently become equal votes.
+        state
+            .save_validator_epoch(1, &vals, &HashMap::new(), &[], 2)
+            .await
+            .unwrap();
+        let tip = state.latest_block().await.unwrap();
+        state
+            .insert_block(1, "0xepoch-boundary", &tip.hash, 1_700_000_001, 0)
+            .await
+            .unwrap();
+        assert!(node.snapshot_validator_set(2).await.is_err());
+
+        let weights: ValidatorWeights = vals.iter().map(|v| (v.clone(), 10u128)).collect();
+        state
+            .save_validator_epoch(1, &vals, &weights, &[], 2)
+            .await
+            .unwrap();
+        let (active, saved_weights, suspended) = node.snapshot_validator_set(2).await.unwrap();
+        assert_eq!(active, vals);
+        assert_eq!(saved_weights, Some(weights));
+        assert!(suspended.is_empty());
     }
 
     #[test]
