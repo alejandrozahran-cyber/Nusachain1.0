@@ -36,6 +36,14 @@ jobs:
       # Previously this ran `cargo test --locked` only, which silently
       # skipped the l2-vm and pq-ffi member test suites.
       - run: cargo test --workspace --locked
+      - name: Require portable Dilithium verifier features
+        run: |
+          set -euo pipefail
+          cargo tree -e features -i pqcrypto-dilithium --workspace --locked | tee /tmp/dilithium-features.txt
+          grep -F 'pqcrypto-dilithium feature "std"' /tmp/dilithium-features.txt
+          if grep -Eq 'pqcrypto-dilithium feature "(avx2|neon|default)"' /tmp/dilithium-features.txt; then
+            echo "Unexpected optimized Dilithium backend"; exit 1
+          fi
 
   go-modules:
     name: Go ${{ matrix.module }} (go test ./...)
@@ -255,3 +263,5 @@ jobs:
         run: python3 -m unittest scripts.test_validator_kit -v
       - name: Testnet mesh verification unit tests
         run: python3 -m unittest scripts.test_verify_testnet_mesh -v
+      - name: Verify PQ default is explicit opt-in
+        run: python3 scripts/test_pq_defaults.py

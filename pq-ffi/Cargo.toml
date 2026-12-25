@@ -15,7 +15,8 @@ crate-type = ["cdylib", "rlib"]
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 # Pre-standard Dilithium / SPHINCS+ (PQClean via pqcrypto), NOT FIPS 204
 # ML-DSA / FIPS 205 SLH-DSA. See README.md.
-pqcrypto-dilithium = "0.5"
+# Avoid the affected AVX2 verification backend; portable PQClean preserves the legacy wire format.
+pqcrypto-dilithium = { version = "0.5", default-features = false, features = ["std"] }
 pqcrypto-sphincsplus = "0.7"
 pqcrypto-traits = "0.3"
 rand_core = { version = "0.6", features = ["getrandom"] }

@@ -1272,6 +1272,15 @@ pub fn require_pq() -> bool {
 mod wallet_v3_tests {
     use super::*;
 
+    #[test]
+    fn pq_requirement_defaults_off_and_requires_explicit_true() {
+        for value in [None, Some(""), Some("false"), Some("1"), Some("yes")] {
+            assert!(!resolve_require_pq(value));
+        }
+        assert!(resolve_require_pq(Some("true")));
+        assert!(resolve_require_pq(Some(" TRUE ")));
+    }
+
     fn signed_v3(tx_type: u8, chain_id: u32, sequence: u64) -> NusaTxV1 {
         let mut key = [0u8; 32];
         key[31] = 1;

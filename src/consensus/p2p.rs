@@ -756,6 +756,10 @@ impl ConsensusConfig {
             "require_pq={}\n",
             crate::core::nusa_tx::resolve_require_pq(get("NUSA_REQUIRE_PQ").as_deref())
         ));
+        // An optimized verifier with different malformed-signature behavior
+        // must not mix with the portable backend in a consensus network.
+        // This changes the handshake fingerprint, not the signature wire format.
+        material.push_str("pq_dilithium_verifier=pqclean-portable-v1\n");
         material.push_str(&format!(
             "experimental_zk={}\n",
             crate::rpc::privacy::resolve_experimental_zk(

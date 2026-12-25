@@ -24,7 +24,8 @@ bech32 = "0.9"
 blake3 = "1"
 rand_core = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-pqcrypto-dilithium = "0.5"
+# Avoid the affected AVX2 verification backend; portable PQClean preserves the legacy wire format.
+pqcrypto-dilithium = { version = "0.5", default-features = false, features = ["std"] }
 pqcrypto-traits = "0.3"
 # Keep L1 and L2 on the same patched runtime; omit unused WASI/component/async features.
 wasmtime = { version = "=36.0.25", default-features = false, features = ["cranelift", "runtime", "std"] }

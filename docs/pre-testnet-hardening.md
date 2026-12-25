@@ -120,3 +120,20 @@ are deliberately unchanged. Historical archives and legal attribution are
 not rewritten. Local JS suites (explorer, web wallet, CLI wallet, relayer,
 web3 client and monitoring) passed, as did Python syntax and Rust formatting;
 CI verifies the complete branch and Go integrations before merge.
+
+## H-01 partial mitigation: portable legacy Dilithium verifier
+
+The unpatched `pqcrypto-dilithium` advisory concerns AVX2 verification.
+Both root and FFI manifests now disable default/AVX2/NEON features and
+select only `std`, forcing the portable PQClean implementation without
+changing existing Dilithium2/3/5 key and signature encodings. The same
+feature selection was verified offline using `cargo tree -e features -i
+pqcrypto-dilithium --workspace --locked`; 10 FFI tests and 2 CLI tests
+passed against the preceding Wasmtime checkpoint. CI also checks that
+optimized features cannot be reintroduced through feature unification.
+The consensus configuration fingerprint binds the verifier selection,
+so nodes with differing signature-validation behavior cannot handshake.
+This is mitigation, **not** removal of the vulnerable package: cargo-audit
+still flags it. Keep the audit blocking, do not declare the finding closed,
+and review a maintained compatible implementation or a coordinated
+algorithm migration before enabling real-value PQ traffic.

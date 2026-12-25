@@ -16,8 +16,11 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # (file, regex that must match, description)
 CHECKS = [
     ("src/core/nusa_tx.rs",
-     r'NUSA_REQUIRE_PQ"\)\s*\n\s*\.unwrap_or_else\(\|_\| "false"',
-     "node code default"),
+     r'pub fn resolve_require_pq\(raw: Option<&str>\) -> bool \{\s*raw\.map\(\|v\| v\.trim\(\)\.eq_ignore_ascii_case\("true"\)\)\s*\.unwrap_or\(false\)\s*\}',
+     "node PQ resolver defaults to false"),
+    ("src/core/nusa_tx.rs",
+     r'resolve_require_pq\(std::env::var\("NUSA_REQUIRE_PQ"\)\.ok\(\)\.as_deref\(\)\)',
+     "node uses the PQ resolver"),
     (".env.example", r"^NUSA_REQUIRE_PQ=false$", ".env.example"),
     ("deploy/vps/.env.mainnet.example", r"^NUSA_REQUIRE_PQ=false$",
      "deploy env example"),
