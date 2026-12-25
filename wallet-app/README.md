@@ -97,7 +97,7 @@ node nusa-wallet.mjs address --keyfile /tmp/alice.json   # no password needed
 # recover the same wallet from the mnemonic into a fresh keyfile
 # (interactive prompt; checksum validated; same address as create):
 node nusa-wallet.mjs import-mnemonic --out /tmp/alice-recovered.json
-#    (or: import --key <32-byte hex seed> for a raw Ed25519 seed)
+#    (or: import for a raw Ed25519 seed via a hidden prompt)
 
 # old plaintext keyfile? encrypt it in place (address unchanged):
 node nusa-wallet.mjs migrate --keyfile /tmp/old-plaintext.json
@@ -196,3 +196,5 @@ Keyfile v2 shape:
 - Token amounts go through JSON numbers in module bodies (node-side
   convention), so very large token amounts (> 2^53) are not exact there;
   native amounts are exact (BigInt → u128).
+
+Raw Ed25519 seed import now prefers `node nusa-wallet.mjs import` with a hidden terminal prompt; the BIP39 import prompt is also hidden. Legacy `--key HEX` remains available but can expose the seed in process listings and shell history. Keep existing backups and keyfiles; this change does not delete or migrate them.

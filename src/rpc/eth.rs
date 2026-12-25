@@ -176,8 +176,8 @@ pub fn format_receipt(row: &TxInfo, block_hash: Option<&str>) -> Value {
         "blockNumber": hex_quantity(row.height),
         "from": to_eth_address(&row.from_addr),
         "to": to_eth_address(&row.to_addr),
-        "cumulativeGasUsed": hex_quantity(ETH_TRANSFER_GAS),
-        "gasUsed": hex_quantity(ETH_TRANSFER_GAS),
+        "cumulativeGasUsed": Value::Null,
+        "gasUsed": Value::Null,
         "effectiveGasPrice": hex_quantity(WALLET_GAS_PRICE_WEI),
         "contractAddress": Value::Null,
         "logs": [],
@@ -191,6 +191,7 @@ pub fn format_block(
     block: &BlockInfo,
     tx_hashes: &[String],
     full_txs: Option<Vec<Value>>,
+    gas_used: Option<u128>,
 ) -> Value {
     let transactions = match full_txs {
         Some(txs) => Value::Array(txs),
@@ -212,7 +213,7 @@ pub fn format_block(
         "extraData": "0x",
         "size": hex_quantity(1024 + 256 * tx_hashes.len() as u128),
         "gasLimit": hex_quantity(30_000_000),
-        "gasUsed": hex_quantity(ETH_TRANSFER_GAS * tx_hashes.len() as u128),
+        "gasUsed": gas_used.map(hex_quantity),
         "timestamp": hex_quantity(block.ts.max(0) as u128),
         "baseFeePerGas": hex_quantity(WALLET_GAS_PRICE_WEI),
         "transactions": transactions,
@@ -362,7 +363,6 @@ pub fn merge_evm_receipt(
     tx_hash: &str,
 ) -> Value {
     receipt["gasUsed"] = json!(hex_quantity(evm.gas_used as u128));
-    receipt["cumulativeGasUsed"] = json!(hex_quantity(evm.gas_used as u128));
     receipt["contractAddress"] = match &evm.contract_address {
         Some(addr) => json!(addr),
         None => Value::Null,

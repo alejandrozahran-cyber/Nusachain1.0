@@ -827,8 +827,9 @@ pub struct SaveStats {
 /// Persist a module snapshot as per-entity rows, writing only
 /// changed rows and deleting rows of removed entities (and
 /// the legacy blob on migration). Rides the ambient block
-/// transaction when one is open, so rollback undoes the save
-/// and any migration together.
+/// transaction when one is open. The write/delete delta is one storage
+/// mutation even outside a block, so migration and pruning cannot
+/// persist half-applied.
 pub async fn save_module_snapshot(
     state: &WorldState,
     module: &str,
@@ -860,12 +861,7 @@ pub async fn save_module_snapshot(
         rows_deleted: deletes.len(),
         migrated_legacy_blob,
     };
-    // Writes before deletes (batch-78 rule): a crash between
-    // them leaves complete new rows plus stale rows/blob, and
-    // rows win on load; inside the ambient block transaction
-    // the whole save is atomic anyway.
-    state.save_module_states(&writes).await?;
-    state.delete_module_states(&deletes).await?;
+    state.apply_module_state_delta(&writes, &deletes).await?;
     Ok(stats)
 }
 
@@ -1067,6 +1063,60 @@ mod tests {
             state.module_state_hash().await.unwrap(),
             "reload root identical"
         );
+    }
+
+    #[tokio::test]
+    async fn module_state_delta_delete_wins_and_rejects_duplicate_writes() {
+        let state = WorldState::new_in_memory();
+        state
+            .save_module_states(&[
+                ("keep".into(), json!(1)),
+                ("update".into(), json!(2)),
+                ("remove".into(), json!(3)),
+            ])
+            .await
+            .unwrap();
+        let before = state.load_all_module_states().await.unwrap();
+        assert!(state
+            .apply_module_state_delta(
+                &[("update".into(), json!(4)), ("update".into(), json!(5))],
+                &["remove".into()],
+            )
+            .await
+            .is_err());
+        assert_eq!(state.load_all_module_states().await.unwrap(), before);
+
+        let writes = [
+            ("update".into(), json!(4)),
+            ("remove".into(), json!(5)),
+            ("new".into(), json!(6)),
+        ];
+        let deletes = ["remove".into()];
+        let tx = state.begin_ambient_tx_guard().await.unwrap();
+        state
+            .apply_module_state_delta(&writes, &deletes)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.load_module_state("update").await.unwrap(),
+            Some(json!(4))
+        );
+        assert_eq!(state.load_module_state("remove").await.unwrap(), None);
+        tx.rollback().await.unwrap();
+        assert_eq!(state.load_all_module_states().await.unwrap(), before);
+        state
+            .apply_module_state_delta(&writes, &deletes)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.load_module_state("keep").await.unwrap(),
+            Some(json!(1))
+        );
+        assert_eq!(
+            state.load_module_state("new").await.unwrap(),
+            Some(json!(6))
+        );
+        assert_eq!(state.load_module_state("remove").await.unwrap(), None);
     }
 
     #[tokio::test]

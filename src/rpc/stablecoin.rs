@@ -1263,7 +1263,7 @@ impl Stablecoin {
         // only the implied-peg fallback). Used both for the implied
         // peg and for the expansion backing bound below.
         let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
-        let total_collateral_usd = {
+        let (total_collateral_usd, collateral_usd_e9) = {
             let mut active: Vec<(&String, &Position)> = positions
                 .iter()
                 .filter(|(_, p)| p.collateral_amount > 0)
@@ -1271,6 +1271,7 @@ impl Stablecoin {
             active.sort_by(|a, b| a.0.cmp(b.0));
             if !active.is_empty() {
                 let mut sum = 0.0;
+                let mut sum_e9 = 0u128;
                 for (_, pos) in active {
                     let (p_usd, _) = self.asset_price(&pos.collateral_asset).await?;
                     Self::validate_price(p_usd)?;
@@ -1280,12 +1281,20 @@ impl Stablecoin {
                         .await;
                     sum +=
                         (pos.collateral_amount as f64 / TokenRegistry::scale_factor(c_dec)) * p_usd;
+                    let value_e9 =
+                        Self::rebalance_collateral_value_e9(pos.collateral_amount, p_usd, c_dec)?;
+                    sum_e9 = sum_e9
+                        .checked_add(value_e9)
+                        .ok_or("rebalance collateral valuation overflow")?;
                 }
-                sum
+                (sum, sum_e9)
             } else {
-                (data.nusa_reserves as f64
-                    / TokenRegistry::scale_factor(crate::rpc::token::NATIVE_DECIMALS))
-                    * nusa_price
+                let decimals = crate::rpc::token::NATIVE_DECIMALS;
+                (
+                    (data.nusa_reserves as f64 / TokenRegistry::scale_factor(decimals))
+                        * nusa_price,
+                    Self::rebalance_collateral_value_e9(data.nusa_reserves, nusa_price, decimals)?,
+                )
             }
         };
         if !total_collateral_usd.is_finite() || total_collateral_usd < 0.0 {
@@ -1330,12 +1339,11 @@ impl Stablecoin {
             // collateral. Headroom = collateral_usd / BASE_CR - supply
             // (floored, conservative). No headroom = no expansion and
             // no CR loosening, however strong the peg signal.
-            let max_backed_whole = total_collateral_usd / BASE_COLLATERAL_RATIO;
-            let max_backed = if max_backed_whole.is_finite() && max_backed_whole > 0.0 {
-                (max_backed_whole * TokenRegistry::scale_factor(nusd_dec)).floor() as u128
-            } else {
-                0
-            };
+            // 150% = 1_500_000_000 in USD-e9. Round collateral value
+            // down before computing the backing cap and reject overflow.
+            // The peg signal and the existing 1% step/cap rules remain
+            // unchanged; no float-to-u128 saturation can expand supply.
+            let max_backed = Self::rebalance_backing_cap(collateral_usd_e9, nusd_dec)?;
             let headroom = max_backed.saturating_sub(data.nusd_supply);
             let cap_room = data.max_supply_cap.saturating_sub(data.nusd_supply);
             let expansion_amount = step.min(headroom).min(cap_room);
@@ -1821,6 +1829,29 @@ impl Stablecoin {
         10f64.powi(to_dec as i32 - from_dec as i32)
     }
 
+    fn rebalance_collateral_value_e9(
+        amount: u128,
+        price: f64,
+        decimals: u8,
+    ) -> Result<u128, String> {
+        Self::validate_price(price)?;
+        let scaled = (price * 1_000_000_000.0).floor();
+        if !scaled.is_finite() || scaled <= 0.0 || scaled >= u128::MAX as f64 {
+            return Err("invalid rebalance oracle price conversion".to_string());
+        }
+        let scale = 10u128
+            .checked_pow(decimals as u32)
+            .ok_or("rebalance collateral decimals overflow")?;
+        Self::mul_div_u128(amount, scaled as u128, scale)
+    }
+
+    fn rebalance_backing_cap(collateral_usd_e9: u128, decimals: u8) -> Result<u128, String> {
+        let scale = 10u128
+            .checked_pow(decimals as u32)
+            .ok_or("rebalance stablecoin decimals overflow")?;
+        Self::mul_div_u128(collateral_usd_e9, scale, 1_500_000_000)
+    }
+
     fn collateral_to_nusd(amount: u128, price: f64, cr: f64, coll_dec: u8, nusd_dec: u8) -> u128 {
         if amount == 0 || !price.is_finite() || price <= 0.0 || !cr.is_finite() || cr <= 0.0 {
             return 0;
@@ -1964,6 +1995,20 @@ impl Stablecoin {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rebalance_backing_cap_floors_and_rejects_overflow() {
+        assert_eq!(
+            super::Stablecoin::rebalance_collateral_value_e9(151, 1.0, 2).unwrap(),
+            1_510_000_000
+        );
+        assert_eq!(
+            super::Stablecoin::rebalance_backing_cap(1_510_000_000, 2).unwrap(),
+            100
+        );
+        assert!(super::Stablecoin::rebalance_backing_cap(u128::MAX, 38).is_err());
+        assert!(super::Stablecoin::rebalance_collateral_value_e9(1, 1.0, 255).is_err());
+    }
+
     use super::*;
 
     async fn seed_oracle(coin: &Stablecoin, price: f64) {

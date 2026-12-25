@@ -94,7 +94,7 @@ async fn async_main() {
 
     println!("╔═══════════════════════════════════════════════════════════╗");
     println!("║                                                           ║");
-    println!("║       🌌 ZRAX CHAIN - PRODUCTION BLOCKCHAIN 🌌             ║");
+    println!("║       🌌 ZRAX CHAIN - PRE-MAINNET NODE 🌌             ║");
     println!("║                                                           ║");
     println!("╚═══════════════════════════════════════════════════════════╝");
     println!();
@@ -183,18 +183,19 @@ async fn async_main() {
     // UBI Pool account (starts at 0, funded by 2% of BFT block reward + 30% tx fees).
     println!("✅ Sustainable UBI Pool initialized or verified");
     println!("   🌱 Funding: 2% of BFT block rewards + 30% of transaction fees");
-    println!("   👤 Distribution: 5 ZRAX/verified person/day");
-    println!("   ♻️  Model: Self-sustaining, no pre-mine needed");
+    println!(
+        "   👤 Distribution: operator-verified eligibility, dynamic daily amount; not guaranteed"
+    );
 
     let mempool = Arc::new(Mempool::new(10_000));
-    println!("✅ Mempool initialized (max: 10,000 txs)");
+    println!("✅ Mempool initialized (max: 10,000 txs, 64 MiB admission budget)");
 
     println!("✅ WASM VM ready");
     println!("✅ Crypto module: AES-256-GCM (scrypt KDF in password mode)");
     println!("✅ Contract call executes deployed WASM in the sandboxed VM (registry persisted if NUSA_CONTRACT_REGISTRY_PATH set, typed ABI)");
-    println!("✅ Governance module ready (1-account-1-vote, quorum 1 — hardening pending)");
+    println!("✅ Governance module ready (1-account-1-vote; sybil resistance pending)");
     println!("{}", upgrade_startup.status_line());
-    println!("✅ Token/NFT modules ready (no ERC-20 allowance semantics yet)");
+    println!("✅ Experimental token/NFT modules ready");
 
     // 🌍 UBI System Integration
     println!("🌍 UBI: served by this node (no separate Go UBI service)");
@@ -236,13 +237,6 @@ async fn async_main() {
         !consensus_mode,
     ));
 
-    println!("⚡ Block producer service starting...");
-
-    let producer_clone = producer.clone();
-    tokio::spawn(async move {
-        producer_clone.start().await;
-    });
-
     let server =
         rpc::server::RpcServer::new_with_state(state.clone(), mempool.clone(), producer.clone());
     // Hand the upgrade manager to the RPC layer (status line was
@@ -266,17 +260,6 @@ async fn async_main() {
     };
     producer.set_module_state_restore_hook(restore_hook.clone());
 
-    if consensus_mode {
-        let p2p = Arc::new(P2pNode::new(
-            consensus_config,
-            state.clone(),
-            mempool.clone(),
-        ));
-        server.set_p2p(p2p.clone()).await;
-        p2p.set_module_state_restore_hook(restore_hook);
-        p2p.start().await;
-    }
-
     // Fail closed (batch 16): serving executes with contracts /
     // host storage missing would let the next storage write
     // overwrite the persisted snapshot with near-empty state.
@@ -288,11 +271,30 @@ async fn async_main() {
         }
     }
 
+    if consensus_mode {
+        let p2p = Arc::new(P2pNode::new(
+            consensus_config,
+            state.clone(),
+            mempool.clone(),
+        ));
+        server.set_p2p(p2p.clone()).await;
+        p2p.set_module_state_restore_hook(restore_hook);
+        p2p.start().await;
+    }
+
+    // Start execution/network tasks only after all persisted module and
+    // WASM state has loaded and rollback hooks are installed.
+    println!("⚡ Block producer service starting...");
+    let producer_clone = producer.clone();
+    tokio::spawn(async move {
+        producer_clone.start().await;
+    });
+
     println!("🚀 ZaraX RPC Server starting...");
     println!("📡 JSON-RPC: http://127.0.0.1:8545 (default; RPC_BIND/RPC_PORT to override)");
     println!("🏥 Health: http://127.0.0.1:8545/health");
     println!("📊 Metrics: http://0.0.0.0:8545/metrics");
-    println!("✅ ZRAX Node Ready - Production Mode!");
+    println!("✅ ZRAX node ready (pre-mainnet; not production-certified)");
     println!();
 
     server.run().await;

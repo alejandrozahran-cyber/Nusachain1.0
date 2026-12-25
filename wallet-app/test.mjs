@@ -286,6 +286,22 @@ try {
   assert.notEqual(res.status, 0);
   assert.match(res.stderr, /wrong password/);
 
+  // Raw import requires hidden interactive entry by default; legacy
+  // inline import remains compatible but warns without echoing the seed.
+  const rawImport = path.join(tmpDir, "raw-import.json");
+  res = runCli(["import", "--out", rawImport], { NUSA_WALLET_PASSWORD: PASSWORD });
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /hidden key entry/);
+  assert.equal(fs.existsSync(rawImport), false);
+  const testSeed = kp.seed.toString("hex");
+  res = runCli(["import", "--key", testSeed, "--out", rawImport],
+    { NUSA_WALLET_PASSWORD: PASSWORD });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stderr, /--key can leak/);
+  assert.ok(!res.stderr.includes(testSeed) && !res.stdout.includes(testSeed));
+  assert.equal(decryptKeyfile(JSON.parse(fs.readFileSync(rawImport, "utf8")), PASSWORD).address,
+    kp.address);
+
   // migrate: plaintext v1 -> encrypted v2, address unchanged.
   const legacy = path.join(tmpDir, "legacy.json");
   fs.writeFileSync(legacy, JSON.stringify(plaintextKeyfile(kp), null, 2), { mode: 0o600 });
