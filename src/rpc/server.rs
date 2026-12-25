@@ -6935,10 +6935,7 @@ impl RpcServer {
             (status, format!("serialize snapshot: {e}"))
         })?;
 
-        let body = bytes::Bytes::from_owner(SnapshotExportBody {
-            bytes,
-            _slot: slot,
-        });
+        let body = bytes::Bytes::from_owner(SnapshotExportBody { bytes, _slot: slot });
         let mut reply = warp::reply::Response::new(body.into());
         reply.headers_mut().insert(
             warp::http::header::CONTENT_TYPE,
