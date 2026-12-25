@@ -1344,6 +1344,9 @@ impl P2pNode {
     }
 
     pub async fn export_certified_snapshot(&self) -> Result<ExportedStateSnapshot, String> {
+        // Bind the tip, certificate and exported rows to the same committed
+        // state. The process-global ambient transaction is not a read view.
+        let _exec_guard = execution_guard().await;
         let tip = self
             .state
             .try_latest_block()
@@ -1390,6 +1393,11 @@ impl P2pNode {
         // Batch 11: reject tampered/unsigned snapshots before any
         // quorum work (import_state_snapshot re-verifies).
         snap.verify_snapshot_mac()?;
+        // Match apply_block_payload's lock order. Keep both through the
+        // tip/validator checks and import so no concurrent block can advance
+        // the tip after the anti-rollback check, or expose speculative rows.
+        let _apply = self.apply_lock.lock().await;
+        let _exec_guard = execution_guard().await;
         let expected_chain = crate::core::nusa_tx::active_chain_id();
         if snap.chain_id != expected_chain {
             return Err(format!(
@@ -1460,8 +1468,6 @@ impl P2pNode {
                 tally.weight, tally.threshold_weight, tally.weighted
             ));
         }
-        let _exec_guard = execution_guard().await;
-        let _apply = self.apply_lock.lock().await;
         let hash = self.state.import_state_snapshot(snap).await?;
         if let Some(hook) = self.restore_hook() {
             let mod_snaps = self.state.load_all_module_states().await?;
@@ -5382,9 +5388,25 @@ mod wave2_p0_regression_tests {
         // Fresh node verifies +2/3 precommits + module_state_hash_post and imports cleanly.
         let dst_state = Arc::new(WorldState::new_in_memory());
         let dst_node = mk_node(dst_state.clone(), vals.clone(), None, "sync-node");
-        dst_node
-            .import_certified_snapshot(&reassembled)
+        // Hold the same apply lock as a finalized block. Snapshot import
+        // must wait for it WITHOUT monopolizing the execution lock, or the
+        // block holding apply_lock could never finish.
+        let apply = dst_node.apply_lock.lock().await;
+        let importing = dst_node.import_certified_snapshot(&reassembled);
+        tokio::pin!(importing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut importing)
+                .await
+                .is_err()
+        );
+        let exec = tokio::time::timeout(Duration::from_secs(10), execution_guard())
             .await
+            .expect("snapshot import must not hold execution lock while waiting for apply lock");
+        drop(exec);
+        drop(apply);
+        tokio::time::timeout(Duration::from_secs(10), &mut importing)
+            .await
+            .expect("snapshot import must finish after apply lock is released")
             .unwrap();
         assert_eq!(dst_state.get_balance("nusa1user").await, Some(75_000));
         assert_eq!(dst_state.latest_block().await.unwrap().height, 1);

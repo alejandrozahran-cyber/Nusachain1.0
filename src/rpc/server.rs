@@ -6776,7 +6776,10 @@ impl RpcServer {
         let p2p = self.p2p.lock().await.clone();
         let res = match p2p {
             Some(node) => node.export_certified_snapshot().await,
-            None => self.state.export_state_snapshot(Vec::new()).await,
+            None => {
+                let _guard = local_mutation_guard().await;
+                self.state.export_state_snapshot(Vec::new()).await
+            }
         };
         res.map_err(|e| (warp::http::StatusCode::INTERNAL_SERVER_ERROR, e))
     }
@@ -6793,6 +6796,9 @@ impl RpcServer {
                 .await
                 .map_err(|e| (warp::http::StatusCode::BAD_REQUEST, e))?,
             None => {
+                // The BFT branch locks inside import_certified_snapshot;
+                // the single-node recovery path has to lock here instead.
+                let _guard = local_mutation_guard().await;
                 #[cfg(not(test))]
                 {
                     let allow_unverified = std::env::var("NUSA_ALLOW_UNVERIFIED_SNAPSHOT_IMPORT")
@@ -7020,7 +7026,9 @@ pub(crate) fn needs_local_mutation_guard(
         // read/CPU-only. `wasm/call` stays read-only.
         || trimmed == "v1/wasm/execute"
         || trimmed.starts_with("v1/contract/")
-        || trimmed == "state/snapshot/import"
+    // Snapshot import owns its locks in the handler, not here. The
+    // P2P path must take apply_lock before execution_guard, and a
+    // second execution_guard would deadlock the request.
 }
 
 /// Read an HTTP request body with a strict byte cap and timeout, failing with
@@ -7817,7 +7825,7 @@ mod wave1_p0_regression_tests {
 
     #[tokio::test]
     async fn state_snapshot_export_import_and_guard_regression() {
-        assert!(needs_local_mutation_guard(
+        assert!(!needs_local_mutation_guard(
             "POST",
             "/state/snapshot/import",
             false,
@@ -7849,7 +7857,24 @@ mod wave1_p0_regression_tests {
         src_server.mark_all_modules_dirty();
         src_server.persist_module_states_inner().await.unwrap();
 
-        let snap = src_server.export_state_snapshot_reply().await.unwrap();
+        // Export must wait until the speculative state has rolled back,
+        // rather than reporting an uncommitted value as a valid snapshot.
+        let exec = local_mutation_guard().await;
+        let tx = src_state.begin_ambient_tx_guard().await.unwrap();
+        src_state.set_balance("0xSnapUser", 999_999).await;
+        let exporting = src_server.export_state_snapshot_reply();
+        tokio::pin!(exporting);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut exporting)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+        drop(exec);
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(10), &mut exporting)
+            .await
+            .expect("snapshot export must resume after rollback")
+            .unwrap();
         assert_eq!(
             snap.accounts
                 .iter()
