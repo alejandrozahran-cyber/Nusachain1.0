@@ -12849,20 +12849,32 @@ mod phase5_state_tests {
         // Tampered persisted tokenomics fail closed on load, then
         // the original row is restored exactly (restore before
         // asserting so a failure cannot leave the DB tampered).
-        let original = state
+        // Batch 81 replaced the legacy blob with v4 entity rows. The
+        // scalar supply counter lives in the root row's meta object.
+        assert!(state
             .load_module_state(TOKENOMICS_STATE_KEY)
             .await
             .unwrap()
-            .expect("tokenomics row persisted by mint/genesis above");
+            .is_none());
+        let root_key = crate::core::module_rows::row_key_prefix(TOKENOMICS_STATE_KEY);
+        let original = state
+            .load_module_state(&root_key)
+            .await
+            .unwrap()
+            .expect("tokenomics root row persisted by mint/genesis above");
+        assert_eq!(
+            original["meta"]["total_minted"],
+            tok1.to_json()["total_minted"]
+        );
         let mut tampered = original.clone();
-        tampered["total_minted"] = serde_json::Value::String((MAX_SUPPLY + 1).to_string());
+        tampered["meta"]["total_minted"] = serde_json::Value::String((MAX_SUPPLY + 1).to_string());
         state
-            .save_module_state(TOKENOMICS_STATE_KEY, &tampered)
+            .save_module_state(&root_key, &tampered)
             .await
             .unwrap();
         let load_result = state.load_tokenomics_state().await;
         state
-            .save_module_state(TOKENOMICS_STATE_KEY, &original)
+            .save_module_state(&root_key, &original)
             .await
             .unwrap();
         let err = load_result.expect_err("over-cap persisted total_minted must fail closed");
