@@ -18,6 +18,7 @@ import {
   createRelayerState,
   loadRelayerState,
   saveRelayerState,
+  serializeRelayerState,
   signExternalHeader,
   verifyMerkleProof,
 } from "./relayer.mjs";
@@ -179,6 +180,8 @@ describe("bridge-relayer primitives", () => {
 describe("batch 51 relayer continuity + restart", () => {
   const alice = testKeypair(1).address;
   const contractAddr = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+  const topic = "0x" + "dd".repeat(32);
+  const blockHash = (n) => "0x" + n.toString(16).padStart(64, "0");
   function mockCfg(overrides = {}) {
     const op = testKeypair(11);
     return {
@@ -194,7 +197,7 @@ describe("batch 51 relayer continuity + restart", () => {
       checkpointHash: "0x" + "00".repeat(32),
       startBlock: 101,
       contractToAsset: { [contractAddr]: "USDC" },
-      depositEventTopic0: "",
+      depositEventTopic0: topic,
       operatorKeypair: op,
       committeeKeypairs: [op],
       claimCoSigners: [op],
@@ -204,7 +207,7 @@ describe("batch 51 relayer continuity + restart", () => {
       ...overrides,
     };
   }
-  function installFetch({ tip = 103, logs = [], depositResponses = [] }) {
+  function installFetch({ tip = 103, logs = [], depositResponses = [], blockOverrides = {} }) {
     const submitted = [];
     const orig = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
@@ -222,9 +225,12 @@ describe("batch 51 relayer continuity + restart", () => {
         const n = Number.parseInt(req.params[0], 16);
         result = {
           number: req.params[0],
+          hash: blockHash(n),
+          parentHash: blockHash(n - 1),
           timestamp: "0x" + (1700000000 + n).toString(16),
           stateRoot: "0x" + "33".repeat(32),
           receiptsRoot: "0x" + "44".repeat(32),
+          ...(blockOverrides[n] || {}),
         };
       } else throw new Error("unexpected " + req.method);
       return { ok: true, status: 200, json: async () => ({ result }) };
@@ -235,7 +241,10 @@ describe("batch 51 relayer continuity + restart", () => {
     address: contractAddr,
     blockNumber: "0x" + blk.toString(16),
     transactionHash: "0x" + txByte.repeat(32),
+    blockHash: blockHash(blk),
     logIndex: "0x0",
+    topics: [topic],
+    removed: false,
     data: encodeDepositLogData(1000n, alice),
   });
 
@@ -291,6 +300,103 @@ describe("batch 51 relayer continuity + restart", () => {
       assert.equal(res.skippedProcessed, 1);
       assert.equal(state.nextBlock, 102);
       assert.equal(state.seenEventIds.size, 1);
+    } finally { mock.restore(); }
+  });
+
+  it("bad deposit log prevents all submissions and cursor persistence, corrected batch retries", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relayer-invalid-"));
+    const statePath = path.join(dir, "state.json");
+    const cfg = mockCfg({ statePath });
+    const state = createRelayerState(cfg);
+    saveRelayerState(statePath, state);
+    const before = fs.readFileSync(statePath, "utf8");
+    const good = depLog(101, "ab");
+    const corrected = depLog(103, "cd");
+    const invalid = { ...corrected, data: "0x" };
+    let mock = installFetch({ logs: [good, invalid] });
+    try {
+      await assert.rejects(pollOnce(cfg, state), /invalid selected deposit log; not advancing/);
+      assert.equal(mock.submitted.length, 0);
+      assert.equal(serializeRelayerState(state) + "\n", before);
+      assert.equal(fs.readFileSync(statePath, "utf8"), before);
+      mock.restore();
+      mock = installFetch({ logs: [good, corrected] });
+      const res = await pollOnce(cfg, state);
+      assert.equal(res.processed, 2);
+      assert.equal(mock.submitted.length, 2);
+      assert.equal(state.nextBlock, 104);
+      assert.equal(loadRelayerState(statePath, cfg).seenEventIds.size, 2);
+    } finally {
+      mock.restore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects wrong-topic, removed, duplicate and malformed log identities", async () => {
+    const cfg = mockCfg();
+    const good = depLog(101, "ab");
+    const late = depLog(103, "cd");
+    const cases = [
+      [good, { ...late, topics: ["0x" + "ee".repeat(32)] }],
+      [good, { ...late, removed: true }],
+      [good, good],
+      [good, { ...good, transactionHash: "0x" + "dd".repeat(32) }],
+      [good, { ...late, logIndex: "0x0junk" }],
+      [good, { ...late, logIndex: undefined }],
+      [good, { ...late, blockNumber: "0x10000000000000000" }],
+      [good, { ...late, args: { amount: "1000", recipient: alice } }],
+      [good, { ...late, blockNumber: "0x68" }],
+    ];
+    for (const logs of cases) {
+      const state = createRelayerState(cfg);
+      const before = serializeRelayerState(state);
+      const mock = installFetch({ logs });
+      try {
+        await assert.rejects(pollOnce(cfg, state), /invalid selected deposit log; not advancing/);
+        assert.equal(mock.submitted.length, 0);
+        assert.equal(serializeRelayerState(state), before);
+      } finally { mock.restore(); }
+    }
+  });
+
+  it("preflights EVM block hashes before signing or advancing any height", async () => {
+    const cfg = mockCfg();
+    const state = createRelayerState(cfg);
+    const before = serializeRelayerState(state);
+    const mock = installFetch({
+      logs: [depLog(101, "ab"), { ...depLog(103, "cd"), blockHash: blockHash(102) }],
+    });
+    try {
+      await assert.rejects(pollOnce(cfg, state), /blockHash mismatch/);
+      assert.equal(mock.submitted.length, 0);
+      assert.equal(serializeRelayerState(state), before);
+    } finally { mock.restore(); }
+  });
+
+  it("rejects discontinuous EVM parent hashes before any claim", async () => {
+    const cfg = mockCfg();
+    const state = createRelayerState(cfg);
+    const before = serializeRelayerState(state);
+    const mock = installFetch({
+      logs: [depLog(101, "ab"), depLog(103, "cd")],
+      blockOverrides: { 103: { parentHash: blockHash(100) } },
+    });
+    try {
+      await assert.rejects(pollOnce(cfg, state), /discontinuous block hashes/);
+      assert.equal(mock.submitted.length, 0);
+      assert.equal(serializeRelayerState(state), before);
+    } finally { mock.restore(); }
+  });
+
+  it("requires explicit event topic for live relaying", async () => {
+    const cfg = mockCfg({ depositEventTopic0: "" });
+    const state = createRelayerState(cfg);
+    const before = serializeRelayerState(state);
+    const mock = installFetch({ logs: [depLog(101, "ab")] });
+    try {
+      await assert.rejects(pollOnce(cfg, state), /DEPOSIT_EVENT_TOPIC0 is required/);
+      assert.equal(mock.submitted.length, 0);
+      assert.equal(serializeRelayerState(state), before);
     } finally { mock.restore(); }
   });
 
