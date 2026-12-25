@@ -44,7 +44,27 @@ pub fn resolve_receipt_retention_blocks(raw: Option<&str>) -> i64 {
 /// into the Merkle tree (scheme leaf) and the consensus
 /// `config_hash`. Changing it is a coordinated-upgrade
 /// break: old nodes mismatch at handshake, fail-closed.
-pub const STATE_HASH_SCHEME: &str = "merkle-v1";
+pub const STATE_HASH_SCHEME: &str = "merkle-v2-consensus-auth-nonces";
+pub const STATE_SNAPSHOT_VERSION: u32 = 3;
+
+// Namespaces are persisted in the existing nonce store. Unprefixed legacy
+// rows have ambiguous provenance and are retained only as local replay
+// history, never imported or committed as finalized consensus state.
+const CONSENSUS_AUTH_NONCE_PREFIX: &str = "consensus-auth-v2/";
+const LOCAL_AUTH_NONCE_PREFIX: &str = "local-auth-v2/";
+const AUTH_NONCE_SCHEMA_KEY: &str = "system:auth-nonce-schema";
+
+fn consensus_nonce_address(address: &str) -> String {
+    format!("{CONSENSUS_AUTH_NONCE_PREFIX}{address}")
+}
+
+fn local_nonce_address(address: &str) -> String {
+    format!("{LOCAL_AUTH_NONCE_PREFIX}{address}")
+}
+
+fn consensus_nonce_signer(address: &str) -> Option<&str> {
+    address.strip_prefix(CONSENSUS_AUTH_NONCE_PREFIX)
+}
 
 pub const GENESIS_PREV_HASH: &str =
     "0x0000000000000000000000000000000000000000000000000000000000000000";
@@ -179,7 +199,7 @@ pub const UBI_STATE_KEY: &str = "system:ubi";
 /// row is node-local and MUST stay out of `module_state_hash` —
 /// otherwise a local contract write would look like
 /// replicated-state divergence to other validators (same reason
-/// auth nonces are excluded).
+/// local auth nonces are excluded).
 pub const WASM_STORAGE_STATE_KEY: &str = "wasm-storage";
 /// `module_state` key for the `/wasm` registry (bytecode +
 /// commitment + host storage). Batch 19: `wasm/deploy` and
@@ -1814,6 +1834,7 @@ impl MemoryDb {
     /// a tree; idempotent.
     fn enable_merkle_tracking(&mut self) {
         self.accounts.enable_merkle_tracking();
+        self.auth_nonces.enable_merkle_tracking();
         self.module_state.enable_merkle_tracking();
         self.validator_stakes.enable_merkle_tracking();
         self.unbonding.enable_merkle_tracking();
@@ -1830,6 +1851,7 @@ impl MemoryDb {
     /// full-rebuilds instead of trusting dirty sets.
     fn merkle_tracking_complete(&self) -> bool {
         self.accounts.merkle_tracking()
+            && self.auth_nonces.merkle_tracking()
             && self.module_state.merkle_tracking()
             && self.validator_stakes.merkle_tracking()
             && self.unbonding.merkle_tracking()
@@ -1843,6 +1865,7 @@ impl MemoryDb {
     /// Persist dirty sets are untouched.
     fn clear_merkle_dirty(&mut self) {
         self.accounts.clear_merkle_dirty();
+        self.auth_nonces.clear_merkle_dirty();
         self.module_state.clear_merkle_dirty();
         self.validator_stakes.clear_merkle_dirty();
         self.unbonding.clear_merkle_dirty();
@@ -3172,6 +3195,14 @@ fn merkle_account_entry(
     )
 }
 
+fn merkle_auth_nonce_entry(signer: &str, nonce: u64) -> (String, Vec<u8>) {
+    // Escape signer so the tuple encoding cannot alias another leaf.
+    (
+        format!("auth-nonce/{}/{}", kv_escape_key(signer), nonce),
+        b"claimed".to_vec(),
+    )
+}
+
 fn merkle_module_entry(key: &str, value: &serde_json::Value) -> (String, Vec<u8>) {
     (
         format!("module/{}", key),
@@ -3220,6 +3251,11 @@ fn merkle_vote_entry(proposal_id: i64, voter: &str, vote_for: bool) -> (String, 
 fn merkle_entries_from_db(db: &MemoryDb) -> Vec<(String, Vec<u8>)> {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     entries.push(merkle_scheme_entry());
+    for (address, nonce) in db.auth_nonces.iter() {
+        if let Some(signer) = consensus_nonce_signer(address) {
+            entries.push(merkle_auth_nonce_entry(signer, *nonce));
+        }
+    }
     for (addr, a) in db.accounts.iter() {
         entries.push(merkle_account_entry(
             addr,
@@ -3310,6 +3346,7 @@ const PG_MERKLE_FULL_REBUILD_KEY: &str = "__full_rebuild__";
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PgDirtyKey {
     Account(String),
+    AuthNonce(String, i64),
     Module(String),
     Proposal(i64),
     Vote(i64, String),
@@ -3332,6 +3369,16 @@ fn parse_pg_dirty_key(key: &str) -> Option<PgDirtyKey> {
     }
     if let Some(addr) = key.strip_prefix("account/") {
         return (!addr.is_empty()).then(|| PgDirtyKey::Account(addr.to_string()));
+    }
+    if let Some(rest) = key.strip_prefix("auth-nonce/") {
+        let (nonce, address) = rest.split_once('/')?;
+        if consensus_nonce_signer(address).is_none_or(str::is_empty) {
+            return None;
+        }
+        return nonce
+            .parse::<i64>()
+            .ok()
+            .map(|n| PgDirtyKey::AuthNonce(address.to_string(), n));
     }
     if let Some(module) = key.strip_prefix("module/") {
         return (!module.is_empty()).then(|| PgDirtyKey::Module(module.to_string()));
@@ -3432,6 +3479,26 @@ const PG_MERKLE_DIRTY_DDL: &[&str] = &[
      RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
        PERFORM merkle_dirty_mark('__full_rebuild__'); \
        RETURN NULL; END $$",
+    "CREATE OR REPLACE FUNCTION merkle_dirty_auth_nonce() \
+     RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+       IF TG_OP = 'DELETE' OR TG_OP = 'UPDATE' THEN \
+         IF starts_with(OLD.address, 'consensus-auth-v2/') THEN \
+           PERFORM merkle_dirty_mark('auth-nonce/' || OLD.nonce::text || '/' || OLD.address); \
+         END IF; \
+       END IF; \
+       IF TG_OP = 'INSERT' OR TG_OP = 'UPDATE' THEN \
+         IF starts_with(NEW.address, 'consensus-auth-v2/') THEN \
+           PERFORM merkle_dirty_mark('auth-nonce/' || NEW.nonce::text || '/' || NEW.address); \
+         END IF; \
+       END IF; RETURN NULL; END $$",
+    "DROP TRIGGER IF EXISTS merkle_dirty_auth_nonces ON auth_nonces",
+    "CREATE TRIGGER merkle_dirty_auth_nonces \
+     AFTER INSERT OR UPDATE OR DELETE ON auth_nonces \
+     FOR EACH ROW EXECUTE FUNCTION merkle_dirty_auth_nonce()",
+    "DROP TRIGGER IF EXISTS merkle_dirty_auth_nonces_truncate ON auth_nonces",
+    "CREATE TRIGGER merkle_dirty_auth_nonces_truncate \
+     AFTER TRUNCATE ON auth_nonces \
+     FOR EACH STATEMENT EXECUTE FUNCTION merkle_dirty_truncate()",
     "DROP TRIGGER IF EXISTS merkle_dirty_accounts ON accounts",
     "CREATE TRIGGER merkle_dirty_accounts \
      AFTER INSERT OR UPDATE OR DELETE ON accounts \
@@ -6744,6 +6811,55 @@ impl WorldState {
     /// reject the request). Callers must claim only after the signature
     /// has verified, so attackers cannot burn someone else's nonces.
     pub async fn claim_auth_nonce(&self, address: &str, nonce: u64) -> Result<bool, String> {
+        if address.is_empty() {
+            return Err("empty consensus nonce signer".into());
+        }
+        self.claim_nonce_key(&consensus_nonce_address(address), nonce)
+            .await
+    }
+
+    /// Boot gate for the pre-public-testnet state-schema cutover. Never
+    /// reinterpret ambiguous replay rows on an existing chain or erase it.
+    pub async fn verify_or_initialize_nonce_schema(&self) -> Result<(), String> {
+        let marker = self.load_module_state(AUTH_NONCE_SCHEMA_KEY).await?;
+        let expected = serde_json::json!({"scheme": STATE_HASH_SCHEME});
+        match marker {
+            Some(value) if value == expected => Ok(()),
+            Some(_) => Err("unsupported auth nonce schema; preserve the old database".into()),
+            None => {
+                let tip = self.try_latest_block().await?;
+                if tip.is_some_and(|b| b.height > 0) {
+                    return Err("legacy state has no consensus nonce schema; preserve the old database and use a fresh pre-testnet database".into());
+                }
+                self.save_module_state(AUTH_NONCE_SCHEMA_KEY, &expected)
+                    .await?;
+                self.persist_kv().await
+            }
+        }
+    }
+
+    /// Node-local endpoints cannot reserve a consensus nonce. The caller
+    /// must hold the execution guard, even for a short local auth claim.
+    pub async fn claim_local_auth_nonce(&self, address: &str, nonce: u64) -> Result<bool, String> {
+        if self.ambient_tx_active() {
+            return Err("local auth nonce claim refused during ambient block execution".into());
+        }
+        // Retain protection from unprefixed historical rows locally.
+        if self.nonce_key_claimed(address, nonce).await? {
+            return Ok(false);
+        }
+        let claimed = self
+            .claim_nonce_key(&local_nonce_address(address), nonce)
+            .await?;
+        if claimed {
+            // KV local requests are not inside a block transaction;
+            // persist before acknowledging to prevent crash/restart replay.
+            self.persist_kv().await?;
+        }
+        Ok(claimed)
+    }
+
+    async fn claim_nonce_key(&self, address: &str, nonce: u64) -> Result<bool, String> {
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
             return Ok(db.auth_nonces.insert((address.to_string(), nonce)));
@@ -6770,6 +6886,11 @@ impl WorldState {
     /// without claiming: the claim itself happens deterministically
     /// at execution time on every node.
     pub async fn auth_nonce_claimed(&self, address: &str, nonce: u64) -> Result<bool, String> {
+        self.nonce_key_claimed(&consensus_nonce_address(address), nonce)
+            .await
+    }
+
+    async fn nonce_key_claimed(&self, address: &str, nonce: u64) -> Result<bool, String> {
         if let Some(db) = self.mem() {
             let db = db.lock().unwrap();
             return Ok(db.auth_nonces.contains(&(address.to_string(), nonce)));
@@ -6797,8 +6918,8 @@ impl WorldState {
     /// Coordinated upgrade: all validators upgrade together;
     /// pre-34 block payloads/snapshots carry the old hash and
     /// are not replayable/importable under this scheme
-    /// (snapshot version bumped 1 -> 2, import rejects v1
-    /// explicitly instead of a confusing hash mismatch).
+    /// (snapshot version 3 binds the consensus nonce domain; old snapshots
+    /// are rejected explicitly instead of a confusing hash mismatch).
     pub async fn module_state_hash(&self) -> Result<String, String> {
         self.state_merkle_root().await
     }
@@ -6811,8 +6932,8 @@ impl WorldState {
     /// proofs are O(log n). Identical entry construction on
     /// the memory/KV and Postgres backends (canonical JSON
     /// for structured values), so both backends commit to
-    /// the identical root. Auth nonces and local-only WASM
-    /// rows are excluded: local claims must not look like
+    /// the identical root. Consensus auth nonces are committed. Local
+    /// auth nonces and local-only WASM rows are excluded: local claims must not look like
     /// replicated-state divergence.
     pub async fn state_merkle_root(&self) -> Result<String, String> {
         // Batch 38: memory/KV root is incremental — only
@@ -6994,6 +7115,7 @@ impl WorldState {
         let mut updates: std::collections::BTreeMap<String, Option<Vec<u8>>> =
             std::collections::BTreeMap::new();
         let mut accounts: Vec<String> = Vec::new();
+        let mut auth_nonces: Vec<(String, i64)> = Vec::new();
         let mut modules: Vec<String> = Vec::new();
         let mut proposals: Vec<i64> = Vec::new();
         let mut votes: Vec<(i64, String)> = Vec::new();
@@ -7001,6 +7123,9 @@ impl WorldState {
         for key in keys {
             match key {
                 PgDirtyKey::Account(addr) => accounts.push(addr.clone()),
+                PgDirtyKey::AuthNonce(address, nonce) => {
+                    auth_nonces.push((address.clone(), *nonce))
+                }
                 PgDirtyKey::Module(module) => {
                     if !LOCAL_ONLY_MODULE_STATE_KEYS.contains(&module.as_str()) {
                         modules.push(module.clone());
@@ -7018,6 +7143,21 @@ impl WorldState {
                          incremental path"
                         .to_string())
                 }
+            }
+        }
+        if !auth_nonces.is_empty() {
+            let addresses: Vec<String> = auth_nonces.iter().map(|(a, _)| a.clone()).collect();
+            let nonces: Vec<i64> = auth_nonces.iter().map(|(_, n)| *n).collect();
+            let rows: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT address, nonce FROM auth_nonces WHERE (address, nonce) IN (SELECT * FROM unnest($1::text[], $2::bigint[]))"
+            ).bind(&addresses).bind(&nonces).fetch_all_on(self).await
+                .map_err(|e| format!("merkle dirty auth nonces: {e}"))?;
+            let found: HashSet<(String, i64)> = rows.into_iter().collect();
+            for (address, nonce) in auth_nonces {
+                let signer =
+                    consensus_nonce_signer(&address).ok_or("invalid consensus nonce dirty key")?;
+                let (key, value) = merkle_auth_nonce_entry(signer, nonce as u64);
+                updates.insert(key, found.contains(&(address, nonce)).then_some(value));
             }
         }
         if !accounts.is_empty() {
@@ -7388,6 +7528,17 @@ impl WorldState {
                         None => (format!("account/{}", addr), None),
                     };
                     updates.insert(key, value);
+                }
+                for (address, nonce) in db.auth_nonces.merkle_dirty_keys() {
+                    if let Some(signer) = consensus_nonce_signer(address) {
+                        let (key, value) = merkle_auth_nonce_entry(signer, *nonce);
+                        updates.insert(
+                            key,
+                            db.auth_nonces
+                                .contains(&(address.clone(), *nonce))
+                                .then_some(value),
+                        );
+                    }
                 }
                 // Module snapshots (local-only keys never
                 // enter the tree).
@@ -7854,6 +8005,17 @@ impl WorldState {
         }
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
         entries.push(merkle_scheme_entry());
+        let auth_nonces: Vec<(String, i64)> =
+            sqlx::query_as("SELECT address, nonce FROM auth_nonces WHERE starts_with(address, $1)")
+                .bind(CONSENSUS_AUTH_NONCE_PREFIX)
+                .fetch_all_on(self)
+                .await
+                .map_err(|e| format!("state_merkle_entries auth nonces: {e}"))?;
+        for (address, nonce) in auth_nonces {
+            let signer =
+                consensus_nonce_signer(&address).ok_or("invalid consensus nonce address")?;
+            entries.push(merkle_auth_nonce_entry(signer, nonce as u64));
+        }
         for (addr, balance, nonce, sequence) in &accounts {
             entries.push(merkle_account_entry(addr, balance, nonce, *sequence));
         }
@@ -9849,7 +10011,13 @@ impl WorldState {
                 .collect();
             module_states.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
-            let mut auth_nonces: Vec<(String, u64)> = db.auth_nonces.iter().cloned().collect();
+            let mut auth_nonces: Vec<(String, u64)> = db
+                .auth_nonces
+                .iter()
+                .filter_map(|(a, n)| {
+                    consensus_nonce_signer(a).map(|signer| (signer.to_string(), *n))
+                })
+                .collect();
             auth_nonces.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()).then(a.1.cmp(&b.1)));
 
             let mut validator_stakes: Vec<ExportedValidatorStake> = db
@@ -9907,7 +10075,7 @@ impl WorldState {
             validator_epochs.sort_by_key(|e| e.epoch);
 
             let mut snap = ExportedStateSnapshot {
-                version: 2,
+                version: STATE_SNAPSHOT_VERSION,
                 chain_id,
                 height: tip_height_u64,
                 block_hash: tip.hash,
@@ -10001,8 +10169,10 @@ impl WorldState {
         let mut auth_nonces: Vec<(String, u64)> = snap
             .auth_nonces
             .into_iter()
-            .map(|(a, n)| Ok((a, pg_u64_nonneg("auth_nonces.nonce", n)?)))
-            .collect::<Result<Vec<_>, String>>()?;
+            .filter_map(|(a, n)| {
+                consensus_nonce_signer(&a).map(|signer| (signer.to_string(), n as u64))
+            })
+            .collect();
         auth_nonces.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()).then(a.1.cmp(&b.1)));
 
         let mut validator_stakes: Vec<ExportedValidatorStake> = snap
@@ -10126,7 +10296,7 @@ impl WorldState {
             .collect::<Result<Vec<_>, String>>()?;
 
         let mut snap = ExportedStateSnapshot {
-            version: 2,
+            version: STATE_SNAPSHOT_VERSION,
             chain_id,
             height: tip_height_u64,
             block_hash: tip.hash,
@@ -10154,9 +10324,43 @@ impl WorldState {
         Ok(snap)
     }
 
-    /// Atomically import an [`ExportedStateSnapshot`] and verify that the
-    /// resulting `module_state_hash()` exactly matches `snap.module_state_hash_post`.
-    /// Rolls back cleanly on any validation error or state-hash mismatch.
+    /// Validate the replacement state and restore the saved state on any
+    /// root error, root mismatch or durability failure. Do not hide a
+    /// failed restoration: that requires operator recovery before serving.
+    async fn verify_imported_snapshot(
+        &self,
+        expected: &str,
+        backup: &StateSnapshot,
+    ) -> Result<String, String> {
+        let result = async {
+            let recomputed = self.module_state_hash().await?;
+            if recomputed != expected {
+                return Err(format!(
+                    "snapshot state hash mismatch: expected {}, got {}",
+                    expected, recomputed
+                ));
+            }
+            self.persist_kv().await?;
+            Ok(recomputed)
+        }
+        .await;
+        match result {
+            Ok(root) => Ok(root),
+            Err(error) => {
+                self.restore_state(backup).await.map_err(|rollback| {
+                    format!(
+                        "{error}; snapshot rollback failed: {rollback}; operator recovery required"
+                    )
+                })?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Import an [`ExportedStateSnapshot`] and verify that the resulting
+    /// `module_state_hash()` exactly matches `snap.module_state_hash_post`.
+    /// Caller serializes against execution. On post-replacement errors
+    /// attempt backup restoration and propagate any restoration failure.
     pub async fn import_state_snapshot(
         &self,
         snap: &ExportedStateSnapshot,
@@ -10164,14 +10368,11 @@ impl WorldState {
         if self.ambient_tx_active() {
             return Err("import_state_snapshot refused inside ambient block tx".to_string());
         }
-        // Batch 34: snapshot v2 commits to the Merkle-root
-        // state hash (STATE_HASH_SCHEME). A v1 snapshot carries
-        // the pre-34 full-scan hash; reject it explicitly
-        // (coordinated upgrade: re-export from an upgraded
-        // node) instead of failing later as a hash mismatch.
-        if snap.version != 2 {
+        // v3 commits to the nonce-aware Merkle root. Older exports have
+        // ambiguous replay state; never silently reinterpret them.
+        if snap.version != STATE_SNAPSHOT_VERSION {
             return Err(format!(
-                "unsupported state snapshot version {} (this node requires version 2, \
+                "unsupported state snapshot version {} (this node requires version 3, \
                  state-hash scheme {}; re-export the snapshot from an upgraded node)",
                 snap.version, STATE_HASH_SCHEME
             ));
@@ -10304,6 +10505,14 @@ impl WorldState {
             });
         }
 
+        let mut incoming_nonces = HashSet::new();
+        for (signer, nonce) in &snap.auth_nonces {
+            if signer.is_empty()
+                || !incoming_nonces.insert((consensus_nonce_address(signer), *nonce))
+            {
+                return Err("invalid or duplicate consensus auth nonce in snapshot".into());
+            }
+        }
         let backup = self.snapshot_state().await?;
 
         if let Some(db) = self.mem() {
@@ -10313,9 +10522,15 @@ impl WorldState {
                 guard
                     .module_state
                     .replace_all(snap.module_states.iter().cloned().collect());
-                guard
-                    .auth_nonces
-                    .replace_all(snap.auth_nonces.iter().cloned().collect());
+                // Preserve local/legacy replay history of this node, never copy it from a peer.
+                incoming_nonces.extend(
+                    guard
+                        .auth_nonces
+                        .iter()
+                        .filter(|(a, _)| consensus_nonce_signer(a).is_none())
+                        .cloned(),
+                );
+                guard.auth_nonces.replace_all(incoming_nonces);
                 guard.validator_stakes.replace_all(parsed_stakes);
                 guard.unbonding.replace_all(parsed_unbonding);
                 guard
@@ -10342,19 +10557,9 @@ impl WorldState {
                 guard.pending_ops.clear();
                 guard.module_receipts.clear();
             }
-            let recomputed = self.module_state_hash().await?;
-            if recomputed != snap.module_state_hash_post {
-                let _ = self.restore_state(&backup).await;
-                return Err(format!(
-                    "snapshot state hash mismatch: expected {}, got {}",
-                    snap.module_state_hash_post, recomputed
-                ));
-            }
-            // Batch 27: on the KV backend the import must be
-            // durable before returning (migration tool / state
-            // sync), not left to the background flusher.
-            self.persist_kv().await?;
-            return Ok(recomputed);
+            return self
+                .verify_imported_snapshot(&snap.module_state_hash_post, &backup)
+                .await;
         }
 
         // Batch 39: epoch weights were re-parsed with
@@ -10381,6 +10586,15 @@ impl WorldState {
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
+        if let SnapshotInner::Pg(previous) = &backup.inner {
+            incoming_nonces.extend(
+                previous
+                    .auth_nonces
+                    .iter()
+                    .filter(|(a, _)| consensus_nonce_signer(a).is_none())
+                    .map(|(a, n)| (a.clone(), *n as u64)),
+            );
+        }
         let pg_snap = PgSnapshot {
             accounts: snap
                 .accounts
@@ -10428,10 +10642,9 @@ impl WorldState {
                     )
                 })
                 .collect(),
-            auth_nonces: snap
-                .auth_nonces
-                .iter()
-                .map(|(a, n)| (a.clone(), *n as i64))
+            auth_nonces: incoming_nonces
+                .into_iter()
+                .map(|(a, n)| (a, n as i64))
                 .collect(),
             blocks: vec![(
                 snap.height as i64,
@@ -10486,15 +10699,8 @@ impl WorldState {
             inner: SnapshotInner::Pg(Box::new(pg_snap)),
         };
         self.restore_state(&state_snap).await?;
-        let recomputed = self.module_state_hash().await?;
-        if recomputed != snap.module_state_hash_post {
-            let _ = self.restore_state(&backup).await;
-            return Err(format!(
-                "snapshot state hash mismatch: expected {}, got {}",
-                snap.module_state_hash_post, recomputed
-            ));
-        }
-        Ok(recomputed)
+        self.verify_imported_snapshot(&snap.module_state_hash_post, &backup)
+            .await
     }
 
     /// Persist a pending module op before admission is acknowledged /
@@ -12147,6 +12353,81 @@ mod phase3_auth_block_data_tests {
     use super::*;
 
     #[tokio::test]
+    async fn consensus_nonce_root_and_snapshot_isolate_local_claims() {
+        let a = WorldState::new_in_memory();
+        let b = WorldState::new_in_memory();
+        let before = a.module_state_hash().await.unwrap();
+        assert_eq!(b.module_state_hash().await.unwrap(), before);
+        // Old unprefixed local/consensus history is ambiguous, never promoted.
+        assert!(a.claim_nonce_key("nusa1legacy", 9).await.unwrap());
+        assert!(!a.claim_local_auth_nonce("nusa1legacy", 9).await.unwrap());
+        assert!(!a.auth_nonce_claimed("nusa1legacy", 9).await.unwrap());
+        assert_eq!(a.module_state_hash().await.unwrap(), before);
+        a.begin_ambient_tx().await.unwrap();
+        assert!(a.claim_local_auth_nonce("nusa1alice", 1).await.is_err());
+        a.rollback_ambient_tx().await.unwrap();
+        assert!(a
+            .claim_local_auth_nonce("nusa1alice", u64::MAX)
+            .await
+            .unwrap());
+        assert!(!a
+            .claim_local_auth_nonce("nusa1alice", u64::MAX)
+            .await
+            .unwrap());
+        assert!(!a.auth_nonce_claimed("nusa1alice", u64::MAX).await.unwrap());
+        assert_eq!(a.module_state_hash().await.unwrap(), before);
+        assert!(a.claim_auth_nonce("nusa1alice", u64::MAX).await.unwrap());
+        let after = a.module_state_hash().await.unwrap();
+        assert_ne!(before, after);
+        assert_ne!(after, b.module_state_hash().await.unwrap());
+        assert!(b.claim_auth_nonce("nusa1alice", u64::MAX).await.unwrap());
+        assert_eq!(after, b.module_state_hash().await.unwrap());
+        let entries = a.state_merkle_entries().await.unwrap();
+        let rebuilt = super::super::merkle::IncrementalTree::build(&entries);
+        assert_eq!(after, format!("0x{}", rebuilt.root_hex()));
+
+        a.insert_block(1, "0xnonce", &genesis_block_hash(), 1_700_000_000, 0)
+            .await
+            .unwrap();
+        let snap = a.export_state_snapshot(Vec::new()).await.unwrap();
+        assert_eq!(snap.auth_nonces, vec![("nusa1alice".into(), u64::MAX)]);
+        let dst = WorldState::new_in_memory();
+        assert!(dst.claim_local_auth_nonce("nusa1local", 7).await.unwrap());
+        assert_eq!(dst.import_state_snapshot(&snap).await.unwrap(), after);
+        assert!(dst
+            .auth_nonce_claimed("nusa1alice", u64::MAX)
+            .await
+            .unwrap());
+        assert!(!dst.claim_local_auth_nonce("nusa1local", 7).await.unwrap());
+        assert!(dst
+            .claim_local_auth_nonce("nusa1alice", u64::MAX)
+            .await
+            .unwrap());
+        let mut tampered = snap.clone();
+        tampered.auth_nonces.clear();
+        tampered.apply_snapshot_mac().unwrap();
+        assert!(dst.import_state_snapshot(&tampered).await.is_err());
+        assert!(dst
+            .auth_nonce_claimed("nusa1alice", u64::MAX)
+            .await
+            .unwrap());
+        assert_eq!(dst.module_state_hash().await.unwrap(), after);
+    }
+
+    #[tokio::test]
+    async fn nonce_schema_cutover_requires_fresh_pretestnet_state() {
+        let fresh = WorldState::new_in_memory();
+        fresh.verify_or_initialize_nonce_schema().await.unwrap();
+        fresh.verify_or_initialize_nonce_schema().await.unwrap();
+        let old = WorldState::new_in_memory();
+        old.insert_block(1, "0xlegacy", &genesis_block_hash(), 1_700_000_000, 0)
+            .await
+            .unwrap();
+        assert!(old.verify_or_initialize_nonce_schema().await.is_err());
+        assert_eq!(old.latest_block().await.unwrap().height, 1);
+    }
+
+    #[tokio::test]
     async fn auth_nonce_claim_replay_in_memory() {
         let state = WorldState::new_in_memory();
         // First claim succeeds, replay of the same (address, nonce) fails.
@@ -12258,11 +12539,14 @@ mod phase5_state_tests {
             state.load_module_state("token").await.unwrap(),
             Some(serde_json::json!({"v": 1}))
         );
-        // Nonce claim rolled back: claimable again.
-        assert!(state.claim_auth_nonce("nusa1alice", 7).await.unwrap());
+        // The rollback restores both the nonce and root. A new claim
+        // is now a consensus state mutation and must change the root.
+        assert!(!state.auth_nonce_claimed("nusa1alice", 7).await.unwrap());
         assert_eq!(state.latest_block().await.unwrap().height, 0);
         assert!(state.list_validator_stakes().await.unwrap().is_empty());
         assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
+        assert!(state.claim_auth_nonce("nusa1alice", 7).await.unwrap());
+        assert_ne!(state.module_state_hash().await.unwrap(), hash_before);
     }
 
     #[tokio::test]
@@ -12512,15 +12796,16 @@ mod phase5_state_tests {
             state.load_module_state("token").await.unwrap(),
             Some(serde_json::json!({"v": 1}))
         );
-        assert!(state.claim_auth_nonce("nusa1alice", 7).await.unwrap());
+        assert!(!state.auth_nonce_claimed("nusa1alice", 7).await.unwrap());
         assert_eq!(state.latest_block().await.unwrap().height, 0);
         assert!(state.list_validator_stakes().await.unwrap().is_empty());
         assert_eq!(state.load_pending_ops().await.unwrap().len(), 1);
         state.delete_pending_ops(&[o.id()]).await.unwrap();
         assert!(state.load_pending_ops().await.unwrap().is_empty());
         assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
-        // Commit: writes persist. (Nonce 7 was claimed above, after
-        // rollback, so it is part of committed state now.)
+        // Commit: writes persist, including the re-claimed consensus nonce.
+        assert!(state.claim_auth_nonce("nusa1alice", 7).await.unwrap());
+        assert_ne!(state.module_state_hash().await.unwrap(), hash_before);
         state.begin_ambient_tx().await.unwrap();
         state.set_balance("nusa1alice", 900).await;
         state
@@ -12794,6 +13079,34 @@ mod phase5_state_tests {
             .unwrap()
             .iter()
             .all(|p| p.id() != o.id()));
+        assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
+
+        // Exercise nonce-aware dirty tracking against the complete PG scan.
+        let signer = format!("nusa1pgnonce{}", std::process::id());
+        assert!(state
+            .claim_local_auth_nonce(&signer, u64::MAX)
+            .await
+            .unwrap());
+        assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
+        assert!(!state.auth_nonce_claimed(&signer, u64::MAX).await.unwrap());
+        assert!(state.claim_auth_nonce(&signer, u64::MAX).await.unwrap());
+        let changed = state.module_state_hash().await.unwrap();
+        assert_ne!(changed, hash_before);
+        let entries = state.state_merkle_entries().await.unwrap();
+        let full = super::super::merkle::IncrementalTree::build(&entries);
+        assert_eq!(changed, format!("0x{}", full.root_hex()));
+        let exported = state.export_state_snapshot(Vec::new()).await.unwrap();
+        assert!(exported.auth_nonces.contains(&(signer.clone(), u64::MAX)));
+        assert_eq!(
+            state.import_state_snapshot(&exported).await.unwrap(),
+            changed
+        );
+        assert!(!state
+            .claim_local_auth_nonce(&signer, u64::MAX)
+            .await
+            .unwrap());
+        assert!(state.auth_nonce_claimed(&signer, u64::MAX).await.unwrap());
+        state.restore_state(&snap).await.unwrap();
         assert_eq!(state.module_state_hash().await.unwrap(), hash_before);
     }
 
@@ -14626,6 +14939,27 @@ mod batch27_kv_tests {
     }
 
     #[tokio::test]
+    async fn kv_local_nonce_is_durable_without_block_commit() {
+        let path = temp_kv_path("local_nonce_replay");
+        let state = WorldState::new_kv(&path).await.unwrap();
+        let root = state.module_state_hash().await.unwrap();
+        assert!(state
+            .claim_local_auth_nonce("nusa1local", 77)
+            .await
+            .unwrap());
+        drop(state);
+        let state = WorldState::new_kv(&path).await.unwrap();
+        assert!(!state
+            .claim_local_auth_nonce("nusa1local", 77)
+            .await
+            .unwrap());
+        assert!(!state.auth_nonce_claimed("nusa1local", 77).await.unwrap());
+        assert_eq!(state.module_state_hash().await.unwrap(), root);
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn kv_snapshot_import_equivalence() {
         // Migration equivalence: build replicated state on the
         // in-memory backend (same semantics as Postgres), export
@@ -15258,7 +15592,7 @@ mod batch27_kv_tests {
     }
 
     #[tokio::test]
-    async fn batch34_snapshot_v1_rejected_v2_round_trips() {
+    async fn snapshot_v1_v2_rejected_v3_round_trips() {
         let src = WorldState::new_in_memory();
         src.create_account("nusa1alice".to_string(), 500).await;
         // Export needs a tip block.
@@ -15266,7 +15600,7 @@ mod batch27_kv_tests {
             .await
             .unwrap();
         let snap = src.export_state_snapshot(Vec::new()).await.unwrap();
-        assert_eq!(snap.version, 2);
+        assert_eq!(snap.version, STATE_SNAPSHOT_VERSION);
         assert_eq!(
             snap.module_state_hash_post,
             src.module_state_hash().await.unwrap()
@@ -15277,11 +15611,13 @@ mod batch27_kv_tests {
         let dst = WorldState::new_in_memory();
         let err = dst.import_state_snapshot(&old).await.unwrap_err();
         assert!(
-            err.contains("version 2") && err.contains(STATE_HASH_SCHEME),
+            err.contains("version 3") && err.contains(STATE_HASH_SCHEME),
             "{}",
             err
         );
-        // v2 imports and reproduces the committed Merkle root.
+        old.version = 2;
+        assert!(dst.import_state_snapshot(&old).await.is_err());
+        // v3 imports and reproduces the committed Merkle root.
         let hash = dst.import_state_snapshot(&snap).await.unwrap();
         assert_eq!(hash, snap.module_state_hash_post);
         assert_eq!(dst.module_state_hash().await.unwrap(), hash);
@@ -16687,6 +17023,7 @@ mod batch60_tests {
                         let (k, v) = merkle_validators_entry(&validators);
                         updates.push((k, Some(v)));
                     }
+                    PgDirtyKey::AuthNonce(_, _) => panic!("auth nonce not simulated here"),
                     PgDirtyKey::FullRebuild => {
                         panic!("sentinel not simulated here")
                     }

@@ -101,6 +101,10 @@ async fn async_main() {
 
     // inisialisasi world state
     let state = Arc::new(WorldState::new().await);
+    if let Err(error) = state.verify_or_initialize_nonce_schema().await {
+        eprintln!("❌ Auth nonce schema refused: {error}");
+        std::process::exit(1);
+    }
     println!("🗄️  Storage backend: {}", state.storage_backend_name());
 
     // Genesis allocations for real (bech32) accounts, configured via env:
