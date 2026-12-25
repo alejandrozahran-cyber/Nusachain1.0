@@ -13222,7 +13222,10 @@ mod phase5_state_tests {
                 .unwrap_err();
             assert!(err.contains("refusing re-credit"));
             assert_eq!(
-                state.try_get_balance(FOUNDER_VESTING_ACCOUNT).await.unwrap(),
+                state
+                    .try_get_balance(FOUNDER_VESTING_ACCOUNT)
+                    .await
+                    .unwrap(),
                 None
             );
             tx.rollback().await.unwrap();
@@ -14443,7 +14446,10 @@ mod gate4_supply_tests {
             Some(0)
         );
         assert_eq!(
-            state.try_get_balance(FOUNDER_VESTING_ACCOUNT).await.unwrap(),
+            state
+                .try_get_balance(FOUNDER_VESTING_ACCOUNT)
+                .await
+                .unwrap(),
             Some(FOUNDER_GENESIS_ALLOCATION)
         );
     }
@@ -14473,7 +14479,10 @@ mod gate4_supply_tests {
         assert!(err.contains("refusing re-credit"));
         assert!(!state.ambient_tx_active());
         assert_eq!(
-            state.try_get_balance(FOUNDER_VESTING_ACCOUNT).await.unwrap(),
+            state
+                .try_get_balance(FOUNDER_VESTING_ACCOUNT)
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(state.total_account_balances().await.unwrap(), before);
