@@ -1205,8 +1205,7 @@ pub(crate) fn split_snapshot_chunks(
     snap: &ExportedStateSnapshot,
 ) -> Result<Vec<(u32, u32, String, String)>, String> {
     let mut writer = SnapshotWireBuffer::default();
-    serde_json::to_writer(&mut writer, snap)
-        .map_err(|e| format!("serialize snapshot: {}", e))?;
+    serde_json::to_writer(&mut writer, snap).map_err(|e| format!("serialize snapshot: {}", e))?;
     let bytes = writer.0;
     let total_hash = format!("0x{}", blake3::hash(&bytes).to_hex());
     let total_chunks = bytes.len().max(1).div_ceil(SNAPSHOT_CHUNK_BYTES) as u32;
@@ -2591,7 +2590,9 @@ impl P2pNode {
                                         &P2pMessage::SnapshotChunk {
                                             height: snap.height,
                                             block_hash: snap.block_hash.clone(),
-                                            module_state_hash_post: snap.module_state_hash_post.clone(),
+                                            module_state_hash_post: snap
+                                                .module_state_hash_post
+                                                .clone(),
                                             chunk_index,
                                             total_chunks,
                                             total_hash,
@@ -6015,14 +6016,20 @@ mod wave2_p0_regression_tests {
         );
         let (tx, mut rx) = mpsc::channel(1);
         node.peers.lock().await.insert(1, tx);
-        let slot = Arc::new(node.snapshot_export_slots.clone().try_acquire_owned().unwrap());
-        assert!(node
-            .queue_peer_frame(
+        let slot = Arc::new(
+            node.snapshot_export_slots
+                .clone()
+                .try_acquire_owned()
+                .unwrap(),
+        );
+        assert!(
+            node.queue_peer_frame(
                 1,
                 &P2pMessage::GetSnapshot { height: Some(1) },
                 Some(slot.clone()),
             )
-            .await);
+            .await
+        );
         drop(slot);
         assert_eq!(
             node.snapshot_export_slots.available_permits(),
