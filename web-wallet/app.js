@@ -762,8 +762,8 @@ function updateNetworkUI() {
   const mainnet = isMainnetNetwork(state.chainId, state.networkName);
   const netLabelEl = $("networkLabel");
   if (netLabelEl) {
-    const chainLabel = mainnet ? "Mainnet-ID" : "Testnet";
-    const label = state.rpcUrl === DEFAULT_RPC_URL ? `Local node · ${chainLabel}` : chainLabel;
+    const chainLabel = mainnet ? "ID Mainnet" : "Testnet";
+    const label = state.rpcUrl === DEFAULT_RPC_URL ? `Node lokal · ${chainLabel}` : chainLabel;
     netLabelEl.textContent = state.chainIdVerified ? label : `${label} (belum terverifikasi)`;
   }
   const chainBadgeEl = $("chainIdBadge");
@@ -795,6 +795,7 @@ function updateWalletChrome() {
   $("quickCreateBtn").classList.toggle("hidden", hasKs);
   $("importBackupBtn").classList.toggle("hidden", hasKs);
   const unlocked = state.unlocked;
+  $("walletBanner").classList.toggle("wallet-active", Boolean(unlocked));
   renderReceive();
   renderLocalActivity();
   const airdropAddr = $("walletAirdropAddress");
@@ -803,9 +804,9 @@ function updateWalletChrome() {
   if (unlocked) {
     $("copyAddrBtn").classList.remove("hidden");
     $("addrBadgeText").textContent = shortAddr(unlocked.address);
-    $("walletToggleBtn").textContent = "Lock Wallet";
-    $("walletGateTitle").textContent = `Wallet Active · ${shortAddr(unlocked.address)}`;
-    $("walletGateDesc").textContent = "Local signing · encrypted keystore · full address under Receive";
+    $("walletToggleBtn").textContent = "Kunci";
+    $("walletGateTitle").textContent = "Wallet aktif";
+    $("walletGateDesc").textContent = "Kunci terenkripsi di perangkat ini.";
     $("exportBackupBtn").classList.remove("hidden");
     $("refreshAllBtn").classList.remove("hidden");
     $("quickCreateBtn").textContent = "New Wallet";
@@ -821,13 +822,13 @@ function updateWalletChrome() {
     }
   } else {
     $("copyAddrBtn").classList.add("hidden");
-    $("walletToggleBtn").textContent = hasKs ? "Unlock Wallet" : "Create / Unlock";
+    $("walletToggleBtn").textContent = hasKs ? "Buka wallet" : "Buat wallet";
     $("walletGateTitle").textContent = hasKs
-      ? `Keystore Locked (${shortAddr(state.keystore.address)})`
-      : "Create or Unlock Non-Custodial Wallet";
+      ? `Wallet terkunci`
+      : "Mulai dengan wallet ZaraX";
     $("walletGateDesc").textContent = hasKs
-      ? "Enter your password to decrypt Ed25519 signing keys into browser memory."
-      : "Keys stay encrypted locally in your browser with PBKDF2 + AES-GCM. Private keys never leave your device.";
+      ? "Buka dengan kata sandi untuk memulihkan akses lokal."
+      : "Kunci privat terenkripsi di perangkatmu, bukan di server.";
     $("exportBackupBtn").classList.toggle("hidden", !hasKs);
     $("refreshAllBtn").classList.add("hidden");
     $("quickUnlockBtn").classList.toggle("hidden", !hasKs);
@@ -1173,7 +1174,7 @@ async function handleWalletModalConfirm() {
       state.unlocked = keypair;
       updateWalletChrome();
       showMnemonicPane(mnemonic, keypair.address);
-      showNotice($("globalNotice"), "Wallet created and encrypted locally. Keep your backup safe.", "ok");
+      showNotice($("globalNotice"), "Wallet siap. Simpan cadangan dengan aman.", "ok");
     } else if (mode === "unlock") {
       if (!state.keystore) throw new Error("No local keystore saved");
       state.unlocked = await decryptKeystore(state.keystore, pwd);
@@ -1298,7 +1299,7 @@ async function refreshNodeStatus() {
     if (health || latest) {
       $("rpcDot").className = state.chainIdVerified ? "dot online" : "dot offline";
       $("rpcStatusText").textContent = state.chainIdVerified
-        ? "Node Connected"
+        ? "Terhubung"
         : "Chain ID tidak terverifikasi";
       $("blockHeight").textContent =
         latest && latest.height !== undefined && latest.height !== null ? String(latest.height) : "—";
@@ -1307,7 +1308,7 @@ async function refreshNodeStatus() {
     }
   } catch {
     $("rpcDot").className = "dot offline";
-    $("rpcStatusText").textContent = "RPC Offline";
+    $("rpcStatusText").textContent = "Tidak terhubung";
   }
 }
 
@@ -1390,11 +1391,11 @@ async function refreshBalances() {
 export function ubiStatusText(status) {
   if (!status || typeof status.verified !== "boolean") return "— tidak diketahui";
   if (!status.verified) return "Belum terverifikasi";
-  if (status.eligible_now === true) return "Eligible menurut node; klaim memerlukan wallet aktif dan node yang sama";
+  if (status.eligible_now === true) return "Memenuhi syarat menurut node; klaim memerlukan wallet aktif dan node yang sama";
   if (Number.isSafeInteger(status.cooldown_remaining_secs) && status.cooldown_remaining_secs > 0) {
-    return `Cooldown ${Math.ceil(status.cooldown_remaining_secs / 60)} menit`;
+    return `Tunggu ${Math.ceil(status.cooldown_remaining_secs / 60)} menit`;
   }
-  return "Terverifikasi; belum eligible menurut node";
+  return "Terverifikasi; belum memenuhi syarat";
 }
 
 export function canClaimRegisteredUbi(status, address) {
@@ -1409,7 +1410,7 @@ function updateUbiClaimButton() {
     state.ubiUrl === state.rpcUrl && snapshot?.endpoint === state.rpcUrl && snapshot?.chainId === state.chainId &&
     snapshot?.signer === state.unlocked && canClaimRegisteredUbi(snapshot.status, state.unlocked.address);
   btn.disabled = !enabled;
-  btn.textContent = enabled ? "Claim UBI" : "Claim UBI (perlu eligibility)";
+  btn.textContent = "Klaim UBI";
 }
 
 async function refreshUbiStatus() {
@@ -1429,10 +1430,10 @@ async function refreshUbiStatus() {
     if (!current()) return;
     const remaining = pool.pool_balance ?? pool.pool_remaining;
     const balance = remaining === undefined ? null : BigInt(String(remaining));
-    $("ubiStatusLabel").textContent = "Pool tersedia (operator verification required)";
+    $("ubiStatusLabel").textContent = "Pool tersedia · perlu verifikasi";
     $("ubiPoolBalance").textContent = balance === null || balance < 0n ? "— tidak diketahui" : `${formatDecimalUnits(balance, 12)} ZRAX`;
     const daily = pool.claim_amount_preview ?? pool.estimated_next_daily_amount;
-    const label = pool.claim_amount_locked_today === true && pool.claim_amount_preview != null ? "jumlah hari ini; tidak menjamin eligible" : "estimasi, bukan jaminan";
+    const label = pool.claim_amount_locked_today === true && pool.claim_amount_preview != null ? "jumlah hari ini; tidak menjamin klaim" : "estimasi, bukan jaminan";
     $("ubiEstimateLabel").textContent = typeof daily === "string" && /^\d+$/.test(daily)
       ? `${formatDecimalUnits(daily, 12, 12)} ZRAX (${label})`
       : "— tidak diketahui";
@@ -1766,7 +1767,7 @@ async function onSendTx(e) {
     state.nativeSendBusy = false;
     if (submitBtn) {
       submitBtn.disabled = false;
-      submitBtn.textContent = "Sign & Send ZRAX";
+      submitBtn.textContent = "Tinjau dan kirim";
     }
   }
 }

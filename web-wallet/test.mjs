@@ -671,7 +671,7 @@ describe("UBI status honesty", () => {
     assert.match(ubiStatusText(null), /tidak diketahui/);
     assert.match(ubiStatusText({verified:false, eligible_now:true}), /Belum terverifikasi/);
     assert.match(ubiStatusText({verified:true, eligible_now:true}), /klaim memerlukan wallet aktif/);
-    assert.equal(ubiStatusText({verified:true, cooldown_remaining_secs:61}), "Cooldown 2 menit");
+    assert.equal(ubiStatusText({verified:true, cooldown_remaining_secs:61}), "Tunggu 2 menit");
     assert.equal(canClaimRegisteredUbi({address:"a",verified:true,eligible_now:true}, "a"), true);
     assert.equal(canClaimRegisteredUbi({address:"b",verified:true,eligible_now:true}, "a"), false);
     assert.equal(canClaimRegisteredUbi({address:"a",verified:false,eligible_now:true}, "a"), false);
