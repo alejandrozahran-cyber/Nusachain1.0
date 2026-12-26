@@ -326,8 +326,8 @@ if _HAS_PYDANTIC:
         @classmethod
         def _check_rollups(cls, v: Optional[List[str]]) -> Optional[List[str]]:
             if v is not None:
-                if len(v) > 100:
-                    raise ValueError("rollup_ids exceeds maximum count (100)")
+                if not 1 <= len(v) <= 100:
+                    raise ValueError("rollup_ids must contain 1..100 IDs or be omitted")
                 for item in v:
                     sanitize_path_segment(item, "rollup_id")
             return v
@@ -441,8 +441,8 @@ else:  # pragma: no cover - host fallback without third-party pydantic
             if dry_run is not None and not isinstance(dry_run, bool):
                 raise ValueError("dry_run must be a boolean")
             if rollup_ids is not None:
-                if not isinstance(rollup_ids, list) or len(rollup_ids) > 100:
-                    raise ValueError("rollup_ids must be a list of <= 100 strings")
+                if not isinstance(rollup_ids, list) or not 1 <= len(rollup_ids) <= 100:
+                    raise ValueError("rollup_ids must contain 1..100 IDs or be omitted")
                 for item in rollup_ids:
                     sanitize_path_segment(item, "rollup_id")
             self.dry_run = dry_run

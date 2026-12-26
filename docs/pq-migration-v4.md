@@ -26,8 +26,27 @@ still required. This is not an assertion of a validated FIPS module.
   Ed25519 seed if desired and generate a NEW ML-DSA seed. Use
   `NUSA_SIG_ALG=ml-dsa-44 NUSA_KEY_OUT=/path/to/new-keys.env`
   with `gen_nusa_tx` (existing Ed25519 seed via NUSA_PRIVKEY); do not
-  expose key material. Validator-kit rejects old key schema and requires
-  new configuration with coordinated genesis/peer identities.
+  expose key material. The output must be a **new, nonexistent file**;
+  the helper uses exclusive creation with mode 0600 on Unix, refuses
+  existing files/symlinks, and exports both seeds, the PQ public key,
+  exact scheme selectors, and the Ed25519/hybrid public addresses.
+  This is a plaintext private backup; protect it offline. The explicit
+  metadata allows a local restoration without reconstructing the PQ
+  public key from console history. If PQ key fields are supplied,
+  Ed-only mode (including its default) is refused instead of silently
+  signing from a different address. Never reuse a legacy Dilithium seed
+  as if it were a compatible ML-DSA key.
+
+  Current BFT consensus uses Ed25519, so the validator kit records
+  separate `consensus_address` and `hybrid_account_address` fields.
+  The kit's cryptographic preflight verifies both paired keys and
+  address commitments. Existing legacy manifests using a single
+  hybrid `address` are preserved; a hybrid `NODE_ID` is rejected
+  rather than silently changed. Back up and review configuration
+  before using the Ed25519 consensus address, and coordinate any
+  network-wide validator membership change. Do not delete old keys.
+  The kit will not certify `NUSA_REQUIRE_PQ=true` until a reviewed,
+  versioned consensus and account migration is implemented.
 - Post-quantum is still opt-in and limited to native hybrid transactions
   and signed module requests. Consensus, Ethereum tx, L3, bridge and
   browser wallet are not end-to-end quantum-resistant.

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Batch 85 validator-kit --check-only tests (temp copies only)."""
+"""Shell/config-only validator preflight tests (temp copies; explicit mock crypto helper).
+Actual key derivation/backup/manifest proof is covered separately by
+scripts/test_pq_key_recovery.py using a compiled Rust gen_nusa_tx.
+"""
 import json
 import os
 import pathlib
@@ -14,13 +17,33 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 def fixture(base, *, placeholder=False, seed=""):
     kit = base / "validator-kit"
     shutil.copytree(ROOT / "validator-kit", kit)
-    (kit / "keys").mkdir(exist_ok=True)
+    (kit / "keys").mkdir(mode=0o700, exist_ok=True)
     addr = "nusa1" + "a" * 38
+    hybrid_addr = "nusa1" + "w" * 38
+    # Test-only PATH override, fixture strings are NOT keys. Stub the
+    # public results of the Rust helper to test shell behavior without a
+    # heavyweight Rust build in this CI job. Never claim this is crypto.
+    helper_dir = base / "static-helper"
+    helper_dir.mkdir()
+    helper = helper_dir / "cargo"
+    helper.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "assert sys.argv[1:] == ['run','--quiet','--locked','--bin','gen_nusa_tx','--','--check-validator-key']\n"
+        "key=json.load(sys.stdin)\n"
+        "assert key['scheme']=='ed25519+ml-dsa-44'\n"
+        "legacy='address' in key\n"
+        f"print('Consensus address: {addr}')\n"
+        f"print('Hybrid account address: {hybrid_addr}')\n"
+        "print('Legacy manifest: '+str(legacy).lower())\n"
+    )
+    helper.chmod(0o700)
     ed = "11" * 32
     pq_pub = "22" * 1312
     pq_priv = "33" * 32
     key = {
-        "address": addr,
+        "consensus_address": addr,
+        "hybrid_account_address": hybrid_addr,
         "scheme": "ed25519+ml-dsa-44",
         "ed25519_privkey_hex": ed,
         "ed25519_pubkey_hex": "44" * 32,
@@ -61,11 +84,13 @@ def fixture(base, *, placeholder=False, seed=""):
     return kit
 
 
-def check(kit):
-    return subprocess.run(
-        ["bash", str(kit / "init-validator.sh"), "--check-only"],
-        capture_output=True, text=True, timeout=30,
-    )
+def check(kit, *, check_only=True):
+    env = os.environ.copy()
+    env["PATH"] = str(kit.parent / "static-helper") + os.pathsep + env.get("PATH", "")
+    args = ["bash", str(kit / "init-validator.sh")]
+    if check_only:
+        args.append("--check-only")
+    return subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
 
 
 class ValidatorKitTest(unittest.TestCase):
@@ -161,6 +186,75 @@ class ValidatorKitTest(unittest.TestCase):
             result = check(fixture(pathlib.Path(td), seed="seed1.nusa.network:30303"))
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("SEED_PEERS", result.stdout + result.stderr)
+
+
+    def test_legacy_manifest_preserved_but_hybrid_node_id_is_not_consensus(self):
+        with tempfile.TemporaryDirectory() as td:
+            kit = fixture(pathlib.Path(td))
+            key_file = kit / "keys" / "validator-key.json"
+            key = json.loads(key_file.read_text())
+            hybrid = key.pop("hybrid_account_address")
+            consensus = key.pop("consensus_address")
+            key["address"] = hybrid
+            key_file.write_text(json.dumps(key))
+            env = kit / ".env"
+            env.write_text(env.read_text().replace(f"NODE_ID={consensus}", f"NODE_ID={hybrid}"))
+            before = key_file.read_bytes(), env.read_bytes()
+            denied = check(kit, check_only=False)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn("Ed25519 consensus address", denied.stdout + denied.stderr)
+            self.assertEqual(before, (key_file.read_bytes(), env.read_bytes()))
+            env.write_text(env.read_text().replace(f"NODE_ID={hybrid}", f"NODE_ID={consensus}"))
+            self.assertEqual(check(kit).returncode, 0)
+
+    def test_local_hybrid_address_rejected_in_validator_list(self):
+        with tempfile.TemporaryDirectory() as td:
+            kit = fixture(pathlib.Path(td))
+            key = json.loads((kit / "keys" / "validator-key.json").read_text())
+            env = kit / ".env"
+            env.write_text(env.read_text().replace("VALIDATORS=\n", f"VALIDATORS={key['hybrid_account_address']}\n"))
+            result = check(kit)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("local hybrid account", result.stdout + result.stderr)
+
+    def test_existing_env_missing_key_never_regenerates(self):
+        with tempfile.TemporaryDirectory() as td:
+            kit = fixture(pathlib.Path(td))
+            key = kit / "keys" / "validator-key.json"
+            key.unlink()  # Only the temporary fixture.
+            env = kit / ".env"
+            before = env.read_bytes()
+            result = check(kit, check_only=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("restore your backup", result.stdout + result.stderr)
+            self.assertFalse(key.exists())
+            self.assertEqual(env.read_bytes(), before)
+
+    def test_symlink_private_file_refused_without_touching_target(self):
+        for relative in ("keys/validator-key.json", ".env"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as td:
+                kit = fixture(pathlib.Path(td))
+                key = kit / relative
+                target = pathlib.Path(td) / "sentinel"
+                key.rename(target)
+                before = target.read_bytes()
+                key.symlink_to(target)
+                result = check(kit, check_only=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("non-symlink", result.stdout + result.stderr)
+                self.assertTrue(key.is_symlink())
+                self.assertEqual(target.read_bytes(), before)
+
+    def test_classical_consensus_kit_refuses_pq_activation(self):
+        with tempfile.TemporaryDirectory() as td:
+            kit = fixture(pathlib.Path(td))
+            env = kit / ".env"
+            env.write_text(env.read_text().replace("NUSA_REQUIRE_PQ=false", "NUSA_REQUIRE_PQ=true"))
+            before = env.read_bytes()
+            result = check(kit)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("classical consensus", result.stdout + result.stderr)
+            self.assertEqual(env.read_bytes(), before)
 
 
 if __name__ == "__main__":

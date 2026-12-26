@@ -9,7 +9,7 @@ import os
 import tempfile
 import threading
 import time
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 import urllib.parse
 
 from security import parse_allowed_recipients, sanitize_path_segment  # noqa: E402
@@ -677,6 +677,7 @@ class NusaClient:
         path: str,
         payload: Dict[str, Any],
         dry_run: Optional[bool] = None,
+        before_send: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         normalized = path if path.startswith("/") else f"/{path}"
         # Monotonic dry_run: HTTP/callers may force dry_run=True, never False when client is dry_run=True.
@@ -713,14 +714,41 @@ class NusaClient:
         headers["content-type"] = "application/json"
 
         _require_http()
+        prepared_op_id = None
+        if before_send is not None:
+            from challenge_journal import module_op_id
+            prepared_op_id = module_op_id(normalized, body_bytes, headers)
+            # Durable reservation must succeed before any network send.
+            # If sending times out, this exact operation remains reserved.
+            before_send(prepared_op_id)
         with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(
-                f"{self.rpc_url}{normalized}",
-                content=body_bytes,
-                headers=headers,
-            )
-            resp.raise_for_status()
-            return resp.json()
+            if prepared_op_id is None:
+                resp = client.post(f"{self.rpc_url}{normalized}", content=body_bytes, headers=headers)
+                resp.raise_for_status()
+                return resp.json()
+            # Journaled responses carry only a small receipt envelope.
+            # Bound decoding and do not follow redirects or decompress data.
+            headers["accept-encoding"] = "identity"
+            deadline = time.monotonic() + self.timeout
+            with client.stream("POST", f"{self.rpc_url}{normalized}",
+                               content=body_bytes, headers=headers) as resp:
+                resp.raise_for_status()
+                if (resp.headers.get("x-nusa-module-op-id") != prepared_op_id
+                        or resp.headers.get("content-encoding", "identity").lower() != "identity"):
+                    raise RuntimeError("journaled module response identity/encoding unconfirmed")
+                recv = bytearray()
+                for chunk in resp.iter_bytes(chunk_size=16 * 1024):
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("journaled module response exceeded time budget")
+                    if len(recv) + len(chunk) > 64 * 1024:
+                        raise RuntimeError("journaled module response exceeded size budget")
+                    recv.extend(chunk)
+                result = json.loads(recv)
+                if not isinstance(result, dict) or result.get("module_op_id", prepared_op_id) != prepared_op_id:
+                    raise RuntimeError("journaled module response identity unconfirmed")
+                return {"success": result.get("success") is True,
+                        "pending": resp.status_code == 202,
+                        "module_op_id": prepared_op_id}
 
     # ----- L1 JSON-RPC helpers -----
 
@@ -821,6 +849,36 @@ class NusaClient:
             "proof": list(proof_bytes),
         }
         return self.post_signed("/rollups/proof/fraud", payload, dry_run=dry_run)
+
+    def get_journaled_module_receipt(self, op_id: str) -> Dict[str, Any]:
+        import re
+        if not isinstance(op_id, str) or re.fullmatch(r"0x[0-9a-f]{64}", op_id) is None:
+            raise ValueError("invalid local op id")
+        result = self.get_json(f"/module/op/{op_id}", max_bytes=64 * 1024)
+        return result if isinstance(result, dict) else {}
+
+    def get_journaled_rollup_batch(self, rollup_id: str, batch_id: int) -> Dict[str, Any]:
+        safe_id = sanitize_path_segment(rollup_id, "rollup_id")
+        if type(batch_id) is not int or not 1 <= batch_id < 1 << 128:
+            raise ValueError("invalid challenge batch id")
+        result = self.get_json(f"/rollups/{safe_id}/batch/{batch_id}",
+                               max_bytes=MAX_ROLLUP_RESPONSE_BYTES)
+        if not isinstance(result, dict) or result.get("success") is not True or not isinstance(result.get("data"), dict):
+            return {}
+        return result["data"]
+
+    def submit_journaled_fraud_proof(
+        self, rollup_id: str, batch_id: int, proof_bytes: bytes,
+        before_send: Callable[[str], None],
+    ) -> Dict[str, Any]:
+        sanitize_path_segment(rollup_id, "rollup_id")
+        if type(batch_id) is not int or not 1 <= batch_id < 1 << 128:
+            raise ValueError("invalid challenge batch id")
+        if not self.dry_run and not callable(before_send):
+            raise ValueError("live fraud requires a reservation")
+        return self.post_signed("/rollups/proof/fraud", {
+            "rollup_id": rollup_id, "batch_id": batch_id, "proof": list(proof_bytes),
+        }, before_send=before_send)
 
     def submit_rollup_tx(
         self,

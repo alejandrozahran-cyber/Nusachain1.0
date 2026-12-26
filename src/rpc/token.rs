@@ -787,6 +787,32 @@ impl TokenRegistry {
         }
     }
 
+    /// Account boundary for direct user-facing token transfers. Protocol
+    /// escrow and supply-holder balances are controlled by their module
+    /// accounting, not by ordinary transfers. Dedicated module handlers
+    /// retain the internal transfer_asset / transfer_erc20 path.
+    fn check_user_token_account(account: &str, role: &str) -> Result<(), String> {
+        if account.trim().is_empty() {
+            return Err(format!("{} must not be empty", role));
+        }
+        if account.starts_with("system:") || account == ERC20_SUPPLY_HOLDER {
+            return Err(format!("403: reserved protocol account cannot be {}", role));
+        }
+        Ok(())
+    }
+
+    pub async fn transfer_user_erc20(
+        &self,
+        token_address: &str,
+        from: &str,
+        to: &str,
+        amount: u128,
+    ) -> Result<serde_json::Value, String> {
+        Self::check_user_token_account(from, "sender")?;
+        Self::check_user_token_account(to, "recipient")?;
+        self.transfer_erc20(token_address, from, to, amount).await
+    }
+
     /// Transfer ERC20 tokens. The core token checks the sender's token
     /// balance and rejects overdrafts; the shadow ledger is updated only
     /// after the core transfer succeeds, under the shadow write lock so
@@ -964,12 +990,8 @@ impl TokenRegistry {
         to: &str,
         amount: u128,
     ) -> Result<serde_json::Value, String> {
-        if spender.trim().is_empty() {
-            return Err("spender must not be empty".to_string());
-        }
-        if to.trim().is_empty() {
-            return Err("to must not be empty".to_string());
-        }
+        Self::check_user_token_account(spender, "spender")?;
+        Self::check_user_token_account(to, "recipient")?;
         let tokens = self.erc20_tokens.read().await;
         let token = tokens
             .get(token_address)
@@ -1655,6 +1677,55 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn public_token_transfer_preserves_module_account_boundary() {
+        let reg = registry();
+        reg.create_token(CreateTokenRequest {
+            creator: None,
+            name: "Fixture Token".into(),
+            symbol: "BOUND".into(),
+            total_supply: 1000,
+            token_type: "ERC20".into(),
+            decimals: None,
+        })
+        .await
+        .unwrap();
+        let asset = "0xTOKEN_BOUND";
+        // Module-owned custody and ordinary transfers remain separate.
+        reg.transfer_erc20(asset, ERC20_SUPPLY_HOLDER, "alice", 300)
+            .await
+            .unwrap();
+        reg.transfer_user_erc20(asset, "alice", "bob", 50)
+            .await
+            .unwrap();
+        assert_eq!(balance(&reg, asset, "alice").await, "250");
+        assert_eq!(balance(&reg, asset, "bob").await, "50");
+        let escrow = "system:fixture:escrow";
+        assert!(reg
+            .transfer_user_erc20(asset, "alice", escrow, 20)
+            .await
+            .is_err());
+        assert_eq!(balance(&reg, asset, "alice").await, "250");
+        assert_eq!(balance(&reg, asset, escrow).await, "0");
+        reg.approve_erc20(asset, "alice", "bob", 40).await.unwrap();
+        assert!(reg
+            .transfer_from_erc20(asset, "bob", "alice", escrow, 20)
+            .await
+            .is_err());
+        assert_eq!(allowance(&reg, asset, "alice", "bob").await, "40");
+        assert_eq!(balance(&reg, asset, escrow).await, "0");
+        // Dedicated module paths may still place and withdraw custody
+        // after doing their own accounting.
+        reg.transfer_asset(asset, "alice", escrow, 20)
+            .await
+            .unwrap();
+        reg.transfer_asset(asset, escrow, "alice", 20)
+            .await
+            .unwrap();
+        assert_eq!(balance(&reg, asset, "alice").await, "250");
+        assert_eq!(balance(&reg, asset, escrow).await, "0");
     }
 
     #[tokio::test]

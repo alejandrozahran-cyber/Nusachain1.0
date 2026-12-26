@@ -941,6 +941,10 @@ impl Stablecoin {
         }
         let asset =
             crate::rpc::oracle::normalize_asset(req.collateral_asset.as_deref().unwrap_or("ZRAX"))?;
+        // A liability of this protocol is not independent collateral.
+        if asset == NUSD_SYMBOL {
+            return Err("ZRAXD cannot be used as its own collateral".to_string());
+        }
         let amount_str = req
             .collateral_amount
             .clone()
@@ -1018,6 +1022,18 @@ impl Stablecoin {
         let new_minted = existing_minted
             .checked_add(nusd_to_mint)
             .ok_or("Overflow in calculation")?;
+        // A new mint must satisfy the configured ratio for the entire
+        // position, including debt that accumulated before a price move.
+        let projected_health =
+            Self::checked_health_bps_for(new_collateral, new_minted, price, coll_dec, nusd_dec)?;
+        let required_bps =
+            (mint_ratio_for(&asset, data.collateral_ratio) * 10_000.0).round() as u128;
+        if projected_health < required_bps {
+            return Err(format!(
+                "Projected collateral ratio {} bps is below required {} bps",
+                projected_health, required_bps
+            ));
+        }
         let new_reserves = if is_native(&asset) {
             data.nusa_reserves
                 .checked_add(collateral_amount)
@@ -1135,8 +1151,13 @@ impl Stablecoin {
             let remaining_coll = deposited - proportional;
             let remaining_nusd = minted - nusd_amount;
             // Batch 25 fixed-point health (bps), not f64.
-            let remaining_health_bps =
-                Self::health_bps_for(remaining_coll, remaining_nusd, price, coll_dec, nusd_dec);
+            let remaining_health_bps = Self::checked_health_bps_for(
+                remaining_coll,
+                remaining_nusd,
+                price,
+                coll_dec,
+                nusd_dec,
+            )?;
             let required_bps =
                 (mint_ratio_for(&asset, data.collateral_ratio) * 10_000.0).round() as u128;
             if remaining_health_bps < required_bps {
@@ -1509,7 +1530,13 @@ impl Stablecoin {
             .await;
         let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
 
-        let health_bps = Self::health_bps(&position, price, coll_dec, nusd_dec);
+        let health_bps = Self::checked_health_bps_for(
+            position.collateral_amount,
+            position.nusd_minted,
+            price,
+            coll_dec,
+            nusd_dec,
+        )?;
         let (safe_at_bps, warn_at_bps): (u128, u128) =
             if is_usdc_collateral(&position.collateral_asset) {
                 (11_000, 10_500)
@@ -1607,7 +1634,7 @@ impl Stablecoin {
         let (price, price_source) = self.asset_price(&asset).await?;
         let coll_dec = self.tokens.asset_decimals_or_default(&asset).await;
         let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
-        let health_bps = Self::health_bps_for(collateral, debt, price, coll_dec, nusd_dec);
+        let health_bps = Self::checked_health_bps_for(collateral, debt, price, coll_dec, nusd_dec)?;
         let threshold_bps =
             (liquidation_threshold_for(&asset, liquidation_threshold) * 10_000.0).round() as u128;
         if health_bps >= threshold_bps {
@@ -1747,7 +1774,7 @@ impl Stablecoin {
         let (price, price_source) = self.asset_price(&asset).await?;
         let coll_dec = self.tokens.asset_decimals_or_default(&asset).await;
         let nusd_dec = self.tokens.asset_decimals_or_default(NUSD_SYMBOL).await;
-        let health_bps = Self::health_bps_for(collateral, debt, price, coll_dec, nusd_dec);
+        let health_bps = Self::checked_health_bps_for(collateral, debt, price, coll_dec, nusd_dec)?;
         let threshold_bps =
             (liquidation_threshold_for(&asset, liquidation_threshold) * 10_000.0).round() as u128;
         if health_bps >= threshold_bps {
@@ -1885,12 +1912,43 @@ impl Stablecoin {
         }
     }
 
-    /// Batch 25 fixed-point health in bps: collateral USD value /
-    /// debt USD value * 10_000, integer arithmetic only (the f64
-    /// oracle median is converted once to price_e9, exactly as
-    /// `collateral_to_nusd` already did). 0 debt = u128::MAX-ish
-    /// sentinel via `HEALTH_BPS_NO_DEBT`; callers that display it
-    /// map back to 100%.
+    /// Exact ratio in basis points after the existing oracle conversion
+    /// to price_e9. Keep the decimal denominators until the final division:
+    /// separately flooring USD-e9 values can turn a nonzero debt into zero.
+    /// Mutating risk decisions reject missing or out-of-range inputs.
+    fn checked_health_bps_for(
+        collateral_amount: u128,
+        debt: u128,
+        asset_price: f64,
+        coll_dec: u8,
+        nusd_dec: u8,
+    ) -> Result<u128, String> {
+        use num_bigint::BigUint;
+        use num_traits::ToPrimitive;
+        if debt == 0 {
+            return Ok(HEALTH_BPS_NO_DEBT);
+        }
+        if coll_dec > crate::rpc::token::MAX_DECIMALS || nusd_dec > crate::rpc::token::MAX_DECIMALS
+        {
+            return Err("Invalid collateral or debt decimal scale".to_string());
+        }
+        let scaled_price = (asset_price * 1_000_000_000.0).round();
+        if !scaled_price.is_finite() || scaled_price < 1.0 || scaled_price >= u128::MAX as f64 {
+            return Err("Invalid oracle price for collateral health".to_string());
+        }
+        let numerator = BigUint::from(collateral_amount)
+            * BigUint::from(scaled_price as u128)
+            * BigUint::from(10u128.pow(nusd_dec as u32))
+            * BigUint::from(10_000u32);
+        let denominator = BigUint::from(debt)
+            * BigUint::from(1_000_000_000u32)
+            * BigUint::from(10u128.pow(coll_dec as u32));
+        // Saturation is safe for display of ratios greater than u128::MAX;
+        // the mathematical ratio is already larger than all risk thresholds.
+        Ok((numerator / denominator).to_u128().unwrap_or(u128::MAX))
+    }
+
+    // Display/test compatibility; mutation paths use the checked result.
     fn health_bps_for(
         collateral_amount: u128,
         debt: u128,
@@ -1898,26 +1956,8 @@ impl Stablecoin {
         coll_dec: u8,
         nusd_dec: u8,
     ) -> u128 {
-        if debt == 0 {
-            return HEALTH_BPS_NO_DEBT;
-        }
-        if !asset_price.is_finite() || asset_price <= 0.0 {
-            return 0;
-        }
-        let price_e9 = (asset_price * 1_000_000_000.0).round() as u128;
-        if price_e9 == 0 {
-            return 0;
-        }
-        // USD values scaled by 1e9.
-        let coll_usd_e9 =
-            Self::mul_div_u128(collateral_amount, price_e9, 10u128.pow(coll_dec as u32))
-                .unwrap_or(u128::MAX);
-        let debt_usd_e9 = Self::mul_div_u128(debt, 1_000_000_000, 10u128.pow(nusd_dec as u32))
-            .unwrap_or(u128::MAX);
-        if debt_usd_e9 == 0 {
-            return HEALTH_BPS_NO_DEBT;
-        }
-        Self::mul_div_u128(coll_usd_e9, 10_000, debt_usd_e9).unwrap_or(u128::MAX)
+        Self::checked_health_bps_for(collateral_amount, debt, asset_price, coll_dec, nusd_dec)
+            .unwrap_or(0)
     }
 
     fn health_bps(position: &Position, asset_price: f64, coll_dec: u8, nusd_dec: u8) -> u128 {
@@ -2968,6 +3008,29 @@ mod tests {
             Stablecoin::health_bps_for(150_000_000_000_000, 100_000_000_000_000, 0.70, 12, 12),
             10_500
         );
+    }
+
+    #[test]
+    fn exact_health_ratio_preserves_sub_display_unit_debt() {
+        // Small balances must have the same ratio as scaled-up balances.
+        assert_eq!(
+            Stablecoin::checked_health_bps_for(150, 100, 1.0, 12, 12).unwrap(),
+            15_000
+        );
+        assert_eq!(
+            Stablecoin::checked_health_bps_for(150_000_000, 100_000_000, 1.0, 12, 12).unwrap(),
+            15_000
+        );
+        assert_eq!(
+            Stablecoin::checked_health_bps_for(0, 1, 1.0, 12, 12).unwrap(),
+            0
+        );
+        assert_eq!(
+            Stablecoin::checked_health_bps_for(0, 0, 0.0, 12, 12).unwrap(),
+            HEALTH_BPS_NO_DEBT
+        );
+        assert!(Stablecoin::checked_health_bps_for(150, 100, f64::NAN, 12, 12).is_err());
+        assert!(Stablecoin::checked_health_bps_for(150, 100, 1.0, 19, 12).is_err());
     }
 
     /// Batch 25: underwater liquidation records bad debt, supply

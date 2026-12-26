@@ -493,6 +493,9 @@ impl FlashLoanContext {
                     .to_string(),
             );
         }
+        if to.starts_with("system:") || to == "0x0000000000000000000000000000000000000000" {
+            return Err("Callback recipient must not be a protocol-held account".to_string());
+        }
         self.lending
             .move_leg(&self.asset, &self.user, to, amount)
             .await?;
@@ -1422,6 +1425,29 @@ impl LendingProtocol {
         out
     }
 
+    /// Risk decisions require actual registered asset metadata. A display
+    /// fallback may be useful for legacy views but must never value debt or
+    /// collateral used to authorize a balance-moving operation.
+    async fn decimals_for_risk(&self, assets: &[String]) -> Result<HashMap<String, u8>, String> {
+        let mut out = HashMap::new();
+        let mut ordered = assets.to_vec();
+        ordered.sort();
+        ordered.dedup();
+        for asset in &ordered {
+            let dec = self.tokens.asset_decimals(asset).await?;
+            if dec > crate::rpc::token::MAX_DECIMALS {
+                return Err("Invalid asset decimal scale".to_string());
+            }
+            let key = Self::price_key(asset);
+            if let Some(old) = out.insert(key, dec) {
+                if old != dec {
+                    return Err("Inconsistent asset decimal metadata".to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// USD value of `amount` base units of `asset` at oracle prices:
     /// `amount / 10^decimals * price_usd` for every asset. A missing
     /// price values at 0 — callers on price-dependent paths fetch via
@@ -2147,22 +2173,10 @@ impl LendingProtocol {
         let prices = self
             .prices_for(price_assets.iter().map(|a| a.as_str()))
             .await?;
-        let decimals = self.decimals_for(&price_assets).await;
+        let decimals = self.decimals_for_risk(&price_assets).await?;
 
-        // Check user position and calculate power (USD) with accrued debt.
-        let borrow_power =
-            self.calculate_borrow_power_internal(&pos, &accrued_pools, &prices, &decimals);
-        let current_borrowed = self.calculate_total_borrowed_internal(&pos, &prices, &decimals);
-
-        let new_borrowed_value =
-            current_borrowed + Self::value_usd(&asset_name, amount, &prices, &decimals);
-        if new_borrowed_value > borrow_power {
-            return Err(format!(
-                "Insufficient collateral. Borrow power (USD): {:.6}, Requested total (USD): {:.6}",
-                borrow_power, new_borrowed_value
-            ));
-        }
-
+        // Use the exact projected post-borrow ratio for the risk decision
+        // rather than a floating-point estimate of total collateral/debt.
         let current_asset_borrowed = pos.borrowed.get(&asset_name).copied().unwrap_or(0);
         let total_borrowed = current_asset_borrowed
             .checked_add(amount)
@@ -2173,15 +2187,18 @@ impl LendingProtocol {
         projected_pos
             .borrowed
             .insert(asset_name.clone(), total_borrowed);
-        let projected_hf = self.calculate_health_factor_internal(
-            &projected_pos,
-            &accrued_pools,
-            &prices,
-            &decimals,
-        );
-        // Batch 25: decision on fixed-point bps, not f64.
         let projected_bps =
-            self.health_bps_internal(&projected_pos, &accrued_pools, &prices, &decimals);
+            self.health_bps_checked(&projected_pos, &accrued_pools, &prices, &decimals)?;
+        if projected_bps < 10_000 {
+            return Err(
+                "Insufficient collateral: projected borrow exceeds borrowing power".to_string(),
+            );
+        }
+        let projected_hf = if projected_bps >= 1_000_000 {
+            100.0
+        } else {
+            projected_bps as f64 / 10_000.0
+        };
         let min_bps = (min_hf * 10_000.0).round() as u128;
         if projected_bps < min_bps {
             return Err(format!(
@@ -2368,13 +2385,21 @@ impl LendingProtocol {
             .chain(pos.borrowed.keys())
             .cloned()
             .collect();
-        let decimals = self.decimals_for(&price_assets).await;
+        let decimals = if has_debt {
+            self.decimals_for_risk(&price_assets).await?
+        } else {
+            self.decimals_for(&price_assets).await
+        };
         let prices = if has_debt {
             let p = self
                 .prices_for(price_assets.iter().map(|a| a.as_str()))
                 .await?;
-            let new_hf = self.calculate_health_factor_internal(&pos, &accrued_pools, &p, &decimals);
-            let new_bps = self.health_bps_internal(&pos, &accrued_pools, &p, &decimals);
+            let new_bps = self.health_bps_checked(&pos, &accrued_pools, &p, &decimals)?;
+            let new_hf = if new_bps >= 1_000_000 {
+                100.0
+            } else {
+                new_bps as f64 / 10_000.0
+            };
             let min_bps = (min_hf * 10_000.0).round() as u128;
             if new_bps < min_bps {
                 return Err(format!(
@@ -2854,10 +2879,12 @@ impl LendingProtocol {
         let prices = self
             .prices_for(price_assets.iter().map(|a| a.as_str()))
             .await?;
-        let decimals = self.decimals_for(&price_assets).await;
+        let decimals = self.decimals_for_risk(&price_assets).await?;
 
-        // Validate + plan (fixed-point USD e9 throughout).
-        let health_bps = self.health_bps_internal(&pos, &accrued_pools, &prices, &decimals);
+        // Health comparison retains small base units. Settlement below
+        // the existing USD-e9 settlement precision is blocked explicitly
+        // rather than allowing a zero-value repayment to seize collateral.
+        let health_bps = self.health_bps_checked(&pos, &accrued_pools, &prices, &decimals)?;
         let threshold_bps = (params.liquidation_threshold * 10_000.0).round() as u128;
         if health_bps >= threshold_bps {
             return Err(format!(
@@ -2881,6 +2908,11 @@ impl LendingProtocol {
             total_debt_value_e9 = total_debt_value_e9
                 .saturating_add(Self::value_usd_e9(asset, amount, &prices, &decimals));
         }
+        if total_debt_value_e9 == 0 {
+            return Err(
+                "Debt is below liquidation settlement precision; repay normally".to_string(),
+            );
+        }
         let underwater = collateral_value_e9 < total_debt_value_e9;
         let close_target = if underwater {
             debt
@@ -2898,6 +2930,11 @@ impl LendingProtocol {
             Self::amount_for_usd_e9(&debt_asset, max_repay_value_e9, &prices, &decimals).min(debt);
         let repay = close_target.min(max_repay);
         let repay_value_e9 = Self::value_usd_e9(&debt_asset, repay, &prices, &decimals);
+        if repay > 0 && repay_value_e9 == 0 {
+            return Err(
+                "Repayment is below liquidation settlement precision; repay normally".to_string(),
+            );
+        }
         // If repay was capped by collateral value, seize ALL
         // collateral explicitly: recomputing seize from the capped
         // repay loses dust to rounding and would leave the position
@@ -3124,26 +3161,78 @@ impl LendingProtocol {
         total
     }
 
-    /// Total borrowed value in USD at the given oracle prices.
-    fn calculate_total_borrowed_internal(
-        &self,
-        position: &Position,
+    /// Use one exact integer scale for every registered asset. Prices
+    /// retain the protocol's existing e9 oracle conversion; base-unit
+    /// fractions are not truncated before calculating the health ratio.
+    fn risk_value_scaled(
+        asset: &str,
+        amount: u128,
         prices: &HashMap<String, f64>,
         decimals: &HashMap<String, u8>,
-    ) -> f64 {
-        // Sorted by asset for deterministic float summation (phase 4).
-        let mut borrowed: Vec<(&String, &u128)> = position.borrowed.iter().collect();
-        borrowed.sort_by(|a, b| a.0.cmp(b.0));
-        borrowed
-            .iter()
-            .map(|(asset, &v)| Self::value_usd(asset, v, prices, decimals))
-            .sum()
+    ) -> Result<num_bigint::BigUint, String> {
+        use num_bigint::BigUint;
+        if amount == 0 {
+            return Ok(BigUint::from(0u8));
+        }
+        let key = Self::price_key(asset);
+        let price = prices.get(&key).ok_or("Missing risk oracle price")?;
+        let scaled = (*price * 1_000_000_000.0).round();
+        if !scaled.is_finite() || scaled < 1.0 || scaled >= u128::MAX as f64 {
+            return Err("Invalid risk oracle price".to_string());
+        }
+        let dec = *decimals.get(&key).ok_or("Missing risk asset decimals")?;
+        let max_dec = crate::rpc::token::MAX_DECIMALS;
+        if dec > max_dec {
+            return Err("Invalid risk decimal scale".to_string());
+        }
+        Ok(BigUint::from(amount)
+            * BigUint::from(scaled as u128)
+            * BigUint::from(10u128.pow(u32::from(max_dec - dec))))
     }
 
-    /// Batch 25 fixed-point health in bps: borrow power (collateral
-    /// value * collateral factor, per asset) / total borrowed value
-    /// * 10_000, integer arithmetic, sorted iteration. No debt =
-    /// 1_000_000 bps sentinel (displayed as health_factor 100.0).
+    /// Exact health ratio, rounded down only at the final basis-point
+    /// division. The debt-free sentinel applies only to genuinely zero
+    /// outstanding base units, not a tiny positive USD value.
+    fn health_bps_checked(
+        &self,
+        position: &Position,
+        pools: &HashMap<String, PoolData>,
+        prices: &HashMap<String, f64>,
+        decimals: &HashMap<String, u8>,
+    ) -> Result<u128, String> {
+        use num_bigint::BigUint;
+        use num_traits::{ToPrimitive, Zero};
+        if !position.borrowed.values().any(|&v| v > 0) {
+            return Ok(1_000_000);
+        }
+        let mut borrowed = BigUint::zero();
+        let mut debts: Vec<(&String, &u128)> = position.borrowed.iter().collect();
+        debts.sort_by(|a, b| a.0.cmp(b.0));
+        for (asset, &amount) in debts {
+            borrowed += Self::risk_value_scaled(asset, amount, prices, decimals)?;
+        }
+        if borrowed.is_zero() {
+            return Err("Nonzero debt has no valid risk valuation".to_string());
+        }
+        let mut weighted_power = BigUint::zero();
+        let mut collateral: Vec<(&String, &u128)> = position.collateral.iter().collect();
+        collateral.sort_by(|a, b| a.0.cmp(b.0));
+        for (asset, &amount) in collateral {
+            if amount == 0 {
+                continue;
+            }
+            let pool = pools.get(asset).ok_or("Collateral pool missing")?;
+            let cf_bps = (pool.collateral_factor * 10_000.0).round();
+            if !cf_bps.is_finite() || !(0.0..=10_000.0).contains(&cf_bps) {
+                return Err("Invalid collateral factor".to_string());
+            }
+            weighted_power += Self::risk_value_scaled(asset, amount, prices, decimals)?
+                * BigUint::from(cf_bps as u128);
+        }
+        Ok((weighted_power / borrowed).to_u128().unwrap_or(u128::MAX))
+    }
+
+    /// Display compatibility only; risk-changing paths propagate errors.
     fn health_bps_internal(
         &self,
         position: &Position,
@@ -3151,28 +3240,8 @@ impl LendingProtocol {
         prices: &HashMap<String, f64>,
         decimals: &HashMap<String, u8>,
     ) -> u128 {
-        let mut borrowed_e9: u128 = 0;
-        let mut borrowed: Vec<(&String, &u128)> = position.borrowed.iter().collect();
-        borrowed.sort_by(|a, b| a.0.cmp(b.0));
-        for (asset, &amount) in borrowed {
-            borrowed_e9 =
-                borrowed_e9.saturating_add(Self::value_usd_e9(asset, amount, prices, decimals));
-        }
-        if borrowed_e9 == 0 {
-            return 1_000_000;
-        }
-        let mut power_e9: u128 = 0;
-        let mut collateral: Vec<(&String, &u128)> = position.collateral.iter().collect();
-        collateral.sort_by(|a, b| a.0.cmp(b.0));
-        for (asset, &amount) in collateral {
-            if let Some(pool) = pools.get(asset) {
-                let cf_bps = (pool.collateral_factor * 10_000.0).round() as u128;
-                let value = Self::value_usd_e9(asset, amount, prices, decimals);
-                power_e9 =
-                    power_e9.saturating_add(mul_div_u128(value, cf_bps, 10_000).unwrap_or(0));
-            }
-        }
-        mul_div_u128(power_e9, 10_000, borrowed_e9).unwrap_or(u128::MAX)
+        self.health_bps_checked(position, pools, prices, decimals)
+            .unwrap_or(0)
     }
 
     /// Display health factor derived from fixed-point bps.
@@ -3319,6 +3388,62 @@ mod tests {
             .await
             .unwrap();
         (state, lending)
+    }
+
+    #[tokio::test]
+    async fn exact_risk_health_is_scale_invariant_and_requires_metadata() {
+        let (_state, lending) = setup().await;
+        let pools = lending.pools.read().await.clone();
+        let mut p = Position {
+            user: "fixture".into(),
+            supplied: HashMap::new(),
+            borrowed: HashMap::from([("ZRAX".into(), 100u128)]),
+            collateral: HashMap::from([("ZRAX".into(), 200u128)]),
+            supply_shares: HashMap::new(),
+            borrow_shares: HashMap::new(),
+            health_factor: 0.0,
+            supply_index: HashMap::new(),
+            borrow_index: HashMap::new(),
+            accrued_supply_interest: HashMap::new(),
+            accrued_borrow_interest: HashMap::new(),
+            last_accrual_block: 0,
+        };
+        let prices = HashMap::from([("ZRAX".into(), 1.0)]);
+        let decimals = HashMap::from([("ZRAX".into(), 12)]);
+        assert_eq!(
+            lending
+                .health_bps_checked(&p, &pools, &prices, &decimals)
+                .unwrap(),
+            15_000
+        );
+        p.borrowed.insert("ZRAX".into(), 100_000_000);
+        p.collateral.insert("ZRAX".into(), 200_000_000);
+        assert_eq!(
+            lending
+                .health_bps_checked(&p, &pools, &prices, &decimals)
+                .unwrap(),
+            15_000
+        );
+        assert!(lending
+            .health_bps_checked(&p, &pools, &HashMap::new(), &decimals)
+            .is_err());
+        assert!(lending
+            .health_bps_checked(&p, &pools, &prices, &HashMap::new())
+            .is_err());
+        p.collateral.clear();
+        assert_eq!(
+            lending
+                .health_bps_checked(&p, &pools, &prices, &decimals)
+                .unwrap(),
+            0
+        );
+        p.borrowed.clear();
+        assert_eq!(
+            lending
+                .health_bps_checked(&p, &pools, &HashMap::new(), &HashMap::new())
+                .unwrap(),
+            1_000_000
+        );
     }
 
     #[tokio::test]

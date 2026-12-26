@@ -26,9 +26,10 @@ services:
       # port to work. A non-empty API key is required.
       RPC_BIND: "${RPC_BIND:-0.0.0.0}"
       RPC_API_KEY: "${RPC_API_KEY:?RPC_API_KEY is required; set a strong value in .env}"
-      # Batch 85: one internal key per service (rotate independently);
-      # the node accepts RPC_API_KEY + this list as internal scope.
-      RPC_API_KEYS: "${EXPLORER_RPC_API_KEY:?EXPLORER_RPC_API_KEY is required},${L3_RPC_API_KEY:?L3_RPC_API_KEY is required},${TRADING_RPC_API_KEY:?TRADING_RPC_API_KEY is required},${GO_SIDECAR_RPC_API_KEY:?GO_SIDECAR_RPC_API_KEY is required}"
+      # Privileged internal service keys remain distinct; the L3
+      # watchdog is not an operator credential.
+      RPC_API_KEYS: "${EXPLORER_RPC_API_KEY:?EXPLORER_RPC_API_KEY is required},${TRADING_RPC_API_KEY:?TRADING_RPC_API_KEY is required},${GO_SIDECAR_RPC_API_KEY:?GO_SIDECAR_RPC_API_KEY is required}"
+      RPC_WATCHDOG_API_KEY: "${L3_RPC_API_KEY:?L3_RPC_API_KEY is required; set a distinct strong value in .env}"
       # Distinct public-proxy key injected by Caddy (deploy/vps);
       # general POST scope only, never operator endpoints.
       RPC_PUBLIC_API_KEY: "${RPC_PUBLIC_API_KEY:?RPC_PUBLIC_API_KEY is required; set a distinct strong value in .env}"

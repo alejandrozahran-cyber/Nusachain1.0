@@ -1,0 +1,151 @@
+# L3 watchdog maturity: local controls and remaining mainnet gates
+
+This is a pre-mainnet watchdog, not an external security audit, permissionless
+data-availability proof, or replacement for finalized L1 adjudication.
+
+## Monitoring
+
+The authenticated scan/status API distinguishes an observed **global** scan
+from a targeted/manual result. An empty filter is rejected. Unknown rollup
+types, invalid status flags, inconsistent retained IDs/tail/roots, invalid
+deadline data, missing finalized transaction history and dangling or duplicate
+transaction identities cannot be mistaken for complete coverage.
+
+- `replay_coverage_complete` applies to challengeable batches actually observed
+  in that scan. It does not claim an authenticated view of all rollups.
+- `coverage_complete` is deliberately stricter: nonempty full-scope live scan,
+  complete replay, no anomalies or limitations. Dry-run and targeted views
+  are never global live coverage.
+- The latest attempt and last successful global observation age are separate.
+  Ages use monotonic time, and subset scans cannot refresh global readiness.
+  `watchdog_status` can be idle, dry_run, limited, anomaly, stale, scanning,
+  not_scanned or covered. HTTP liveness remains independent.
+- Scope is active optimistic unfinalized batches in **the observed RPC
+  snapshot**. ZK/Sovereign rollups are not covered by this fraud watchdog.
+  `independent_da_verified` is always false.
+- Earliest-finalization time and near/past-window counts are informational,
+  compared to local wall time. A batch is still challengeable until actually
+  finalized/reverted; the clock alone is not a verdict.
+
+## Durable challenge intent journal (optional direct client, required live service)
+
+Dry run remains the default and opens no journal. A deployed auditor started
+with `DRY_RUN=false` now also requires:
+
+- `AUDITOR_CHALLENGE_JOURNAL_PATH`: absolute path inside an existing
+  service-owned private directory (0700), e.g. a dedicated persistent volume.
+- `AUDITOR_CHAIN_FINGERPRINT`: the expected chain/genesis fingerprint as
+  64 lower-case hex characters from the approved network specification.
+  The journal is bound to this identifier, configured chain ID and signer;
+  the configured node still must be independently authenticated before deployment.
+- `NUSA_NONCE_FILE`: persistent, private path for the dedicated challenge key's
+  nonce counter; one signer/process/journal/nonce set, never shared with trading
+  or operator keys.
+- Explicit dedicated Ed25519 key and scoped read/fraud-only RPC credential.
+  Do not assign a consensus validator or operator private key to the watchdog.
+  The L3 compose credential is configured separately as `RPC_WATCHDOG_API_KEY`
+  on the node. It permits only the watchdog's signed fraud-proof POST and
+  explicit rollup/receipt/health reads; it cannot authorize operator routes.
+  Verify the distinct key configuration and node identity before enabling
+  a persistent live watchdog. Other service roles require separate review.
+
+No existing compose profile is automatically enabled by these changes.
+Direct scratch/test clients can construct the watchdog without a durable
+journal, but their unresolved submission outcomes are blocked only in
+process until restart and are **not** a production deployment mode.
+
+The journal takes an exclusive local lock, checks private ownership and modes,
+uses SQLite full synchronous transactions, and reserves exact ModuleOp IDs
+before network submission. It stores only chain/signer scope, rollup ID,
+batch ID, root digest, operation ID, status and timestamps/receipt height.
+No private key, signed body, signature, proof, node credential or raw root is
+stored. The existing Rust content ID uses SHA256 over domain and UTF-8
+length-prefixed fields followed by BE nonce/timestamp/chain ID.
+
+A 202, timeout, missing or mismatched response identity, unavailable receipt,
+or inconsistent batch observation does not authorize re-signing. A successful
+POST or receipt alone is not called a successful challenge. The journal
+requires matching receipt ID/height/success and a fresh committed node
+observation of the exact batch ID and claimed-root digest marked reverted
+(and not finalized). A reversion observed without the matching successful
+receipt is unattributed. A receipt rejection is terminal for this local
+reservation. Unknown/pruned outcomes are never automatically retried.
+The operator must investigate them; do not delete/reinitialize the database
+to clear reservations. The journal retains all reservations and fails closed
+at its 10,000 record limit. Audited archival/retention, durable volume backup,
+and a replica coordination policy are required before scaling.
+
+Only already-existing trusted-node GET endpoints
+`/module/op/<id>` and `/rollups/<id>/batch/<id>` are used for reconciliation.
+Reconciliation is bounded to four pending records per global scan, in
+least-recently-checked order. The local node is not an independently certified
+data availability source. Do not expose these full reads on a broad public
+admin endpoint or give the verifier credentials that can import snapshots or
+produce blocks.
+
+## Independent WASM replay protocol draft
+
+`src/wasm_replay_protocol.py` is a **non-authorizing interface draft**.
+It neither executes WASM nor contacts or spawns a worker. The
+watchdog still treats verification based on RPC-reported WASM outputs as
+monitor-only (`wasm_execution_output_used_not_independent_vm`).
+The draft prepares bounded canonical UTF-8 JSON requests:
+
+- protocol `zarax-l2-replay-v1`, trusted release/rules fingerprint, previous root;
+- prestate balances as decimal u128 strings and string KV state;
+- original ordered raw transactions: hash, from, to, decimal value, base64 data;
+- SHA256 request correlation over exact canonical body (domain-separated).
+
+Reported execution output, fuel and unrelated RPC fields are **omitted**.
+The response is bounded to 4 KiB and must match the request ID, protocol,
+and pinned rules fingerprint. Computed root and fuel/count or a structured
+error/availability observation are shape-checked. Every parsed response
+explicitly returns `usable_for_challenge: false`. Matching metadata from a
+worker is not execution attestation.
+
+Required implementation/activation steps:
+
+1. Share the exact L1/L2 batch execution and Wasmtime engine via the Rust
+   `nusa-vm` crate, not a second ad-hoc Python implementation. Use the pinned
+   Cargo.lock and Wasmtime 36.0.25 in this revision, no imports/WASI/FS/network.
+   Preserve exact output/KV extraction semantics, including UTF-8 lossy
+   decoding, serde JSON, signed i32/i64 return, two-i32 pointer/len ABI,
+   NaN canonicalization, 1M fuel per tx, memory/table/output/write limits.
+2. Worker process/container has clean env, no wallet or RPC credentials/mounts,
+   no inherited sensitive FDs, no network, non-root read-only FS, bounded CPU,
+   RSS, process count and stdout, wall time and bounded compiled-module cache.
+   Kill/reap on timeout. Worker infrastructure failures, unsupported rules
+   versions or malformed input remain **coverage limitations**, never fraud.
+   Distinguish deterministic VM failures from resource/host-local failures
+   in L1 adjudication before enabling WASM auto-challenge.
+3. Pin consensus VM rules version per active batch/upgrade epoch, retain
+   compatible old engines through the complete challenge window. Avoid
+   changing interpreter behavior retroactively for unfinalized historical batches.
+4. Get bounded L1 replay manifests/chunks containing ordered tx bytes and
+   prestate, consistent counts/cursors, immutable view tied to a committed
+   certified L1 tip and authenticated artifact/state commitment. A 32 MiB
+   client receive limit alone does not prevent L1 full-history clone/serialization
+   exhaustion or guarantee completeness. The existing full /rollups snapshot
+   is not production DA; independent watchers cannot freely validate it now.
+5. Test real worker and L1 on matching and dishonest WASM batches: forged
+   reported output ignored, exact root and fuel, Unicode/nested JSON and
+   1024 KV cap, invalid pointers/len, imported host function rejection,
+   traps/infinite fuel, memory growth, unsupported return types, wasm version
+   mismatch, worker timeout/kill, oversized requests/outputs, restart replay,
+   reversion/rebatch convergence, and only bounded valid signed challenge.
+   Existing L1 remains sole adjudicator. No unilateral rollback authority.
+6. External review, independent replay/data-availability and multi-host
+   watchdog/testnet soak remain mainnet blockers.
+
+## Tests
+
+Run:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s l3-ai/tests -v
+```
+
+Unit and HTTP mock fixtures test controls, journal recovery and deterministic
+encoding. They do not exercise the real Rust worker or establish a certified
+mainnet replay source. The actual module-op ID/receipt agreement still needs
+a live isolated Rust-node integration fixture before live activation.
