@@ -55,7 +55,7 @@ export const TESTNET_CHAIN_ID = 1313376901;
 export const KNOWN_CHAIN_IDS = Object.freeze([MAINNET_CHAIN_ID, TESTNET_CHAIN_ID]);
 
 export const UBI_CLAIM_DISABLED_REASON =
-  "Klaim UBI belum tersedia di web wallet: klaim membutuhkan verifikasi manusia eksternal/operator (mis. World ID) yang belum terintegrasi. Wallet tidak mengirim proof buatan sendiri (alamat sendiri bukan proof), jadi tidak ada klaim yang diajukan.";
+  "Klaim UBI dinonaktifkan sampai verifikasi manusia eksternal/operator dan eligibility dilaporkan oleh node yang sama. Wallet tidak mengirim proof buatan sendiri (alamat sendiri bukan proof).";
 
 export const AIRDROP_NOT_OPEN_REASON =
   "Community airdrop ZaraX (2,000,000 ZRAX) belum dibuka: kriteria kelayakan, snapshot, dan jumlah per orang belum diputuskan Founder, dan backend eligibility belum ada. Tidak ada klaim yang bisa diajukan sekarang — hati-hati penipuan yang meminta seed phrase/private key/biaya.";
@@ -452,6 +452,11 @@ const state = {
   quoteSeq: 0,
   chainChangePending: null,
   modalMode: null,
+  modalBusy: false,
+  nativeSendBusy: false,
+  moduleSendBusy: false,
+  ubiClaimBusy: false,
+  ubiClaimStatus: null,
   importMode: "json",
   ethAccount: null, // connected injected-wallet 0x address, if any
 };
@@ -594,43 +599,43 @@ async function rpcGet(path) {
 }
 
 async function signedPost(baseUrl, path, bodyString) {
-  if (!state.unlocked) {
-    throw new Error("Unlock your wallet first to sign this action");
+  const signer = state.unlocked;
+  const endpoint = state.rpcUrl;
+  const apiKey = state.rpcApiKey;
+  if (!signer) throw new Error("Unlock your wallet first to sign this action");
+  if (baseUrl !== endpoint) throw new Error("Signing requires the verified node endpoint.");
+  if (state.moduleSendBusy) throw new Error("Another module action is in progress.");
+  state.moduleSendBusy = true;
+  try {
+    await assertVerifiedChainId();
+    const chainId = state.chainId;
+    const assertContext = () => {
+      if (state.unlocked !== signer || state.rpcUrl !== endpoint || state.rpcApiKey !== apiKey ||
+          state.chainId !== chainId || !state.chainIdVerified || state.chainChangePending) {
+        throw new Error("Wallet atau jaringan berubah; periksa dan ulangi.");
+      }
+    };
+    assertContext();
+    const ts = Math.floor(Date.now() / 1000);
+    const nonce = nextNonce();
+    const signedHeaders = await signedModuleHeaders(
+      signer, path, bodyString, nonce, ts, { chainId },
+    );
+    assertContext();
+    const headers = { "content-type": "application/json", ...signedHeaders };
+    if (apiKey) headers["x-api-key"] = apiKey;
+    const resp = await fetch(`${endpoint}${path}`, {
+      method: "POST", headers, body: bodyString,
+    });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok) throw new Error((data && (data.error || data.message)) || `HTTP ${resp.status}`);
+    if (!data || typeof data !== "object") throw new Error("Response tidak valid; periksa riwayat sebelum mengulang.");
+    if (data.error) throw new Error(typeof data.error === "string" ? data.error : JSON.stringify(data.error));
+    if (data.success === false) throw new Error(data.message || "Module action failed");
+    return data;
+  } finally {
+    state.moduleSendBusy = false;
   }
-  await assertVerifiedChainId();
-  const ts = Math.floor(Date.now() / 1000);
-  const nonce = nextNonce();
-  const signedHeaders = await signedModuleHeaders(
-    state.unlocked,
-    path,
-    bodyString,
-    nonce,
-    ts,
-    { chainId: state.chainId },
-  );
-  const headers = {
-    "content-type": "application/json",
-    ...signedHeaders,
-  };
-  if (state.rpcApiKey && baseUrl === state.rpcUrl) {
-    headers["x-api-key"] = state.rpcApiKey;
-  }
-  const resp = await fetch(`${baseUrl}${path}`, {
-    method: "POST",
-    headers,
-    body: bodyString,
-  });
-  const data = await resp.json().catch(() => null);
-  if (!resp.ok) {
-    throw new Error((data && (data.error || data.message)) || `HTTP ${resp.status}`);
-  }
-  if (data && data.error) {
-    throw new Error(typeof data.error === "string" ? data.error : JSON.stringify(data.error));
-  }
-  if (data && data.success === false && data.message) {
-    throw new Error(data.message);
-  }
-  return data;
 }
 
 /**
@@ -640,10 +645,13 @@ async function signedPost(baseUrl, path, bodyString) {
  * chain ids leave the wallet unverified and block sending.
  */
 async function verifyChainId() {
+  const endpoint = state.rpcUrl;
+  const apiKey = state.rpcApiKey;
   const previousChainId = state.chainId;
   const wasVerified = state.chainIdVerified;
   try {
     const result = await rpcJsonRpc("eth_chainId", []);
+    if (state.rpcUrl !== endpoint || state.rpcApiKey !== apiKey) return { status: "stale" };
     const evaluated = evaluateNodeChainId(result);
     if (evaluated.status !== "ok") throw new Error(evaluated.error);
     state.nodeChainId = evaluated.actual;
@@ -659,6 +667,7 @@ async function verifyChainId() {
       previousChainId, evaluated.actual, state.chainChangePending,
     );
     updateNetworkUI();
+    updateUbiClaimButton();
     const noticeEl = $("chainIdNotice");
     if (noticeEl && state.chainChangePending) {
       const pending = state.chainChangePending;
@@ -677,6 +686,7 @@ async function verifyChainId() {
           state.chainChangePending = null;
           saveSettings();
           hideNotice(noticeEl);
+          updateUbiClaimButton();
         }
       });
       noticeEl.appendChild(document.createTextNode(" "));
@@ -686,12 +696,14 @@ async function verifyChainId() {
     }
     return evaluated;
   } catch (err) {
+    if (state.rpcUrl !== endpoint || state.rpcApiKey !== apiKey) return { status: "stale" };
     state.chainIdVerified = false;
     state.nodeChainId = null;
     state.chainIdError =
       `Chain ID node tidak terverifikasi: ${err.message || err} ` +
       `Pengiriman diblokir sampai node mainnet (${MAINNET_CHAIN_ID}) atau testnet (${TESTNET_CHAIN_ID}) terhubung.`;
     updateNetworkUI();
+    updateUbiClaimButton();
     const noticeEl = $("chainIdNotice");
     if (noticeEl) showNotice(noticeEl, state.chainIdError, "err");
     return { status: "unverified", actual: null, networkName: null, error: state.chainIdError };
@@ -699,8 +711,8 @@ async function verifyChainId() {
 }
 
 async function assertVerifiedChainId() {
-  await verifyChainId();
-  if (!state.chainIdVerified) {
+  const verified = await verifyChainId();
+  if (verified.status !== "ok" || !state.chainIdVerified) {
     throw new Error(state.chainIdError || "Chain ID node belum terverifikasi; pengiriman diblokir.");
   }
   if (state.chainChangePending) {
@@ -750,7 +762,8 @@ function updateNetworkUI() {
   const mainnet = isMainnetNetwork(state.chainId, state.networkName);
   const netLabelEl = $("networkLabel");
   if (netLabelEl) {
-    const label = mainnet ? MAINNET_NETWORK_ID : (state.networkName || "testnet");
+    const chainLabel = mainnet ? "Mainnet-ID" : "Testnet";
+    const label = state.rpcUrl === DEFAULT_RPC_URL ? `Local node · ${chainLabel}` : chainLabel;
     netLabelEl.textContent = state.chainIdVerified ? label : `${label} (belum terverifikasi)`;
   }
   const chainBadgeEl = $("chainIdBadge");
@@ -776,7 +789,11 @@ function saveSettings() {
 }
 
 function updateWalletChrome() {
+  state.ubiClaimStatus = null;
+  if ($("claimUbiBtn")) $("claimUbiBtn").disabled = true;
   const hasKs = Boolean(state.keystore);
+  $("quickCreateBtn").classList.toggle("hidden", hasKs);
+  $("importBackupBtn").classList.toggle("hidden", hasKs);
   const unlocked = state.unlocked;
   renderReceive();
   renderLocalActivity();
@@ -788,7 +805,7 @@ function updateWalletChrome() {
     $("addrBadgeText").textContent = shortAddr(unlocked.address);
     $("walletToggleBtn").textContent = "Lock Wallet";
     $("walletGateTitle").textContent = `Wallet Active · ${shortAddr(unlocked.address)}`;
-    $("walletGateDesc").textContent = `Signed locally in browser (${unlocked.address}).`;
+    $("walletGateDesc").textContent = "Local signing · encrypted keystore · full address under Receive";
     $("exportBackupBtn").classList.remove("hidden");
     $("refreshAllBtn").classList.remove("hidden");
     $("quickCreateBtn").textContent = "New Wallet";
@@ -903,8 +920,10 @@ function copyHashButton(hash) {
   btn.className = "btn-ghost-sm";
   btn.textContent = "Copy hash";
   btn.addEventListener("click", async () => {
-    await navigator.clipboard?.writeText(hash).catch(() => {});
-    btn.textContent = "Copied";
+    try {
+      await navigator.clipboard.writeText(hash);
+      btn.textContent = "Copied";
+    } catch { btn.textContent = "Clipboard unavailable"; }
     setTimeout(() => { btn.textContent = "Copy hash"; }, 1500);
   });
   return btn;
@@ -1052,6 +1071,11 @@ async function refreshAirdropTab() {
 // ---------------------------------------------------------------- Modal Handling
 
 function openModal(mode) {
+  if (state.modalBusy) return;
+  if ((mode === "create" || mode === "import") && state.keystore) {
+    showNotice($("globalNotice"), "Backup wallet aktif sebelum reset; satu keystore lokal didukung.", "err");
+    return;
+  }
   state.modalMode = mode;
   hideNotice($("modalNotice"));
   $("modalWalletPane").classList.add("hidden");
@@ -1097,11 +1121,17 @@ function clearMnemonicPane() {
   if (done) done.disabled = true;
 }
 
-function closeModal() {
+function closeModal(force = false) {
+  if (state.modalBusy && !force) return;
+  if (!$("modalMnemonicPane").classList.contains("hidden") && !$("mnemonicAck").checked) return;
+  for (const id of ["walletPassword", "pqPubkeyInput", "importPassword", "importJsonText", "importMnemonicText", "importBip39Passphrase", "importRawHex", "importFileInput"]) {
+    if ($(id)) $(id).value = "";
+  }
   // Never leave a recovery phrase sitting in the DOM.
   clearMnemonicPane();
   $("modalBackdrop").classList.add("hidden");
   state.modalMode = null;
+  $("modalCloseBtn").disabled = false;
 }
 
 /** Show the one-time recovery phrase with its warning + ack gate. */
@@ -1115,10 +1145,15 @@ function showMnemonicPane(mnemonic, address) {
   $("mnemonicAck").checked = false;
   $("mnemonicDoneBtn").disabled = true;
   $("modalMnemonicPane").classList.remove("hidden");
+  $("modalCloseBtn").disabled = true;
   $("modalBackdrop").classList.remove("hidden");
 }
 
 async function handleWalletModalConfirm() {
+  if (state.modalBusy) return;
+  state.modalBusy = true;
+  $("modalConfirmWalletBtn").disabled = true;
+  $("modalCloseBtn").disabled = true;
   const pwd = $("walletPassword").value;
   // Capture before try: the finally block referenced an undefined
   // `mode` (ReferenceError on every create/unlock attempt, masking
@@ -1126,28 +1161,33 @@ async function handleWalletModalConfirm() {
   const mode = state.modalMode;
   try {
     if (mode === "create") {
+      if (state.keystore || localStorage.getItem(KEYSTORE_STORAGE_KEY)) throw new Error("Wallet lokal sudah ada; backup dan reset terlebih dahulu.");
       const pqHex = $("pqPubkeyInput").value.trim();
       const { keystore, keypair, mnemonic } = await createEncryptedWallet(pwd, pqHex ? { pqPubkeyHex: pqHex } : {});
-      state.keystore = keystore;
-      state.unlocked = keypair;
       // Save the encrypted keystore BEFORE showing the phrase, so a
       // shown phrase always belongs to a wallet that exists. The
       // phrase itself is never stored anywhere.
+      if (localStorage.getItem(KEYSTORE_STORAGE_KEY)) throw new Error("Wallet lokal sudah ada; backup dan reset terlebih dahulu.");
       localStorage.setItem(KEYSTORE_STORAGE_KEY, JSON.stringify(keystore));
+      state.keystore = keystore;
+      state.unlocked = keypair;
       updateWalletChrome();
       showMnemonicPane(mnemonic, keypair.address);
-      showNotice($("globalNotice"), `Wallet created & encrypted locally: ${keypair.address}`, "ok");
+      showNotice($("globalNotice"), "Wallet created and encrypted locally. Keep your backup safe.", "ok");
     } else if (mode === "unlock") {
       if (!state.keystore) throw new Error("No local keystore saved");
       state.unlocked = await decryptKeystore(state.keystore, pwd);
       updateWalletChrome();
-      closeModal();
+      closeModal(true);
       showNotice($("globalNotice"), `Wallet unlocked: ${state.unlocked.address}`, "ok");
       await refreshAll();
     }
   } catch (err) {
     showNotice($("modalNotice"), err.message || String(err), "err");
   } finally {
+    state.modalBusy = false;
+    $("modalConfirmWalletBtn").disabled = false;
+    $("modalCloseBtn").disabled = !$("modalMnemonicPane").classList.contains("hidden") && !$("mnemonicAck").checked;
     $("walletPassword").value = "";
     $("walletPassword").placeholder = mode === "create"
       ? "Minimum 12 karakter (password keystore baru)"
@@ -1170,57 +1210,60 @@ function setImportMode(mode) {
 }
 
 async function handleImportConfirm() {
+  if (state.modalBusy) return;
+  state.modalBusy = true;
+  $("modalConfirmImportBtn").disabled = true;
+  $("modalCloseBtn").disabled = true;
   const pwd = $("importPassword").value;
   try {
+    if (state.keystore || localStorage.getItem(KEYSTORE_STORAGE_KEY)) throw new Error("Wallet lokal sudah ada; backup dan reset terlebih dahulu.");
+    let candidate;
     if (state.importMode === "mnemonic") {
       const phrase = $("importMnemonicText").value.trim();
       const passphrase = $("importBip39Passphrase").value;
       const account = Number.parseInt($("importAccountIndex").value || "0", 10);
       const { keystore, keypair } = await importWalletFromMnemonic(phrase, pwd, { passphrase, account });
-      state.keystore = keystore;
-      state.unlocked = keypair;
-      localStorage.setItem(KEYSTORE_STORAGE_KEY, JSON.stringify(keystore));
+      candidate = { keystore, keypair };
       $("importMnemonicText").value = "";
       $("importBip39Passphrase").value = "";
     } else if (state.importMode === "hex") {
       const hex = $("importRawHex").value.trim();
       const { keystore, keypair } = await importWalletFromSeedHex(hex, pwd);
-      state.keystore = keystore;
-      state.unlocked = keypair;
-      localStorage.setItem(KEYSTORE_STORAGE_KEY, JSON.stringify(keystore));
+      candidate = { keystore, keypair };
       $("importRawHex").value = "";
     } else {
       const raw = $("importJsonText").value.trim();
       if (!raw) throw new Error("Select a backup JSON file or paste its content");
       if (/^(0x)?[0-9a-fA-F]{64}$/.test(raw)) {
         const { keystore, keypair } = await importWalletFromSeedHex(raw, pwd);
-        state.keystore = keystore;
-        state.unlocked = keypair;
-        localStorage.setItem(KEYSTORE_STORAGE_KEY, JSON.stringify(keystore));
+        candidate = { keystore, keypair };
       } else {
         const parsed = JSON.parse(raw);
         if (parsed.format === "nusa-web-keystore-v1") {
           const kp = await decryptKeystore(parsed, pwd);
-          state.keystore = parsed;
-          state.unlocked = kp;
-          localStorage.setItem(KEYSTORE_STORAGE_KEY, JSON.stringify(parsed));
+          candidate = { keystore: parsed, keypair: kp };
         } else if (parsed.private_key && /^(0x)?[0-9a-fA-F]{64}$/.test(parsed.private_key)) {
           const { keystore, keypair } = await importWalletFromSeedHex(parsed.private_key, pwd);
-          state.keystore = keystore;
-          state.unlocked = keypair;
-          localStorage.setItem(KEYSTORE_STORAGE_KEY, JSON.stringify(keystore));
+          candidate = { keystore, keypair };
         } else {
           throw new Error("Recognized JSON formats: nusa-web-keystore-v1 or CLI v1 keyfile");
         }
       }
     }
+    if (!candidate || localStorage.getItem(KEYSTORE_STORAGE_KEY)) throw new Error("Wallet lokal sudah ada atau impor tidak lengkap.");
+    localStorage.setItem(KEYSTORE_STORAGE_KEY, JSON.stringify(candidate.keystore));
+    state.keystore = candidate.keystore;
+    state.unlocked = candidate.keypair;
     updateWalletChrome();
-    closeModal();
+    closeModal(true);
     showNotice($("globalNotice"), `Imported & encrypted wallet ${state.unlocked.address}`, "ok");
     await refreshAll();
   } catch (err) {
     showNotice($("modalNotice"), err.message || String(err), "err");
   } finally {
+    state.modalBusy = false;
+    $("modalConfirmImportBtn").disabled = false;
+    $("modalCloseBtn").disabled = false;
     $("importPassword").value = "";
     $("importJsonText").value = "";
     $("importMnemonicText").value = "";
@@ -1282,7 +1325,9 @@ async function refreshBalances() {
     updateSwapSideUI();
     return;
   }
-  const addr = state.unlocked.address;
+  const signer = state.unlocked;
+  const endpoint = state.rpcUrl;
+  const addr = signer.address;
   const [nusaSettled, seqSettled, nusdSettled, wzraxSettled, usdcSettled] = await Promise.allSettled([
     rpcJsonRpc("nusa_getBalance", [addr]),
     rpcJsonRpc("nusa_getSequence", [addr]),
@@ -1291,6 +1336,7 @@ async function refreshBalances() {
     rpcGet(`/token/balance/0xTOKEN_USDC/${encodeURIComponent(addr)}`),
   ]);
 
+  if (state.unlocked !== signer || state.rpcUrl !== endpoint) return;
   const nusa = balanceStateFromSettled(nusaSettled);
   const nusd = balanceStateFromSettled(nusdSettled, (v) => v?.balance);
   const wzrax = balanceStateFromSettled(wzraxSettled, (v) => v?.balance);
@@ -1340,23 +1386,76 @@ async function refreshBalances() {
   updateSwapSideUI();
 }
 
+// Amounts are base-unit strings from L1, not human-readable floats.
+export function ubiStatusText(status) {
+  if (!status || typeof status.verified !== "boolean") return "— tidak diketahui";
+  if (!status.verified) return "Belum terverifikasi";
+  if (status.eligible_now === true) return "Eligible menurut node; klaim memerlukan wallet aktif dan node yang sama";
+  if (Number.isSafeInteger(status.cooldown_remaining_secs) && status.cooldown_remaining_secs > 0) {
+    return `Cooldown ${Math.ceil(status.cooldown_remaining_secs / 60)} menit`;
+  }
+  return "Terverifikasi; belum eligible menurut node";
+}
+
+export function canClaimRegisteredUbi(status, address) {
+  return Boolean(address && status?.address === address && status.verified === true && status.eligible_now === true);
+}
+
+function updateUbiClaimButton() {
+  const btn = $("claimUbiBtn");
+  if (!btn) return;
+  const snapshot = state.ubiClaimStatus;
+  const enabled = !state.ubiClaimBusy && state.unlocked && state.chainIdVerified && !state.chainChangePending &&
+    state.ubiUrl === state.rpcUrl && snapshot?.endpoint === state.rpcUrl && snapshot?.chainId === state.chainId &&
+    snapshot?.signer === state.unlocked && canClaimRegisteredUbi(snapshot.status, state.unlocked.address);
+  btn.disabled = !enabled;
+  btn.textContent = enabled ? "Claim UBI" : "Claim UBI (perlu eligibility)";
+}
+
 async function refreshUbiStatus() {
+  const endpoint = state.ubiUrl;
+  const addr = currentReceiveAddress();
+  const signer = state.unlocked;
+  const chainId = state.chainId;
+  state.ubiClaimStatus = null;
+  updateUbiClaimButton();
+  const hdrs = state.rpcApiKey && endpoint === state.rpcUrl ? { "x-api-key": state.rpcApiKey } : {};
+  const current = () => state.ubiUrl === endpoint && currentReceiveAddress() === addr;
+  $("ubiCooldownLabel").textContent = addr ? "Memuat…" : "Buat atau impor wallet";
   try {
-    const hdrs = state.rpcApiKey ? { "x-api-key": state.rpcApiKey } : {};
-    const poolResp = await fetch(`${state.ubiUrl}/ubi/pool`, { headers: hdrs });
-    const pool = await poolResp.json().catch(() => null);
-    if (!poolResp.ok || !pool) throw new Error("offline");
-    $("ubiStatusLabel").textContent = "Active (L1 On-Chain)";
-    if (pool.pool_balance !== undefined) {
-      $("ubiPoolBalance").textContent = `${formatDecimalUnits(String(pool.pool_balance), 12)} ZRAX`;
-    } else if (pool.pool_remaining !== undefined) {
-      $("ubiPoolBalance").textContent = `${pool.pool_remaining} ZRAX`;
-    } else {
-      $("ubiPoolBalance").textContent = "— tidak diketahui";
+    const resp = await fetch(`${endpoint}/ubi/pool`, { headers: hdrs });
+    const pool = await resp.json();
+    if (!resp.ok || !pool || typeof pool !== "object") throw new Error("offline");
+    if (!current()) return;
+    const remaining = pool.pool_balance ?? pool.pool_remaining;
+    const balance = remaining === undefined ? null : BigInt(String(remaining));
+    $("ubiStatusLabel").textContent = "Pool tersedia (operator verification required)";
+    $("ubiPoolBalance").textContent = balance === null || balance < 0n ? "— tidak diketahui" : `${formatDecimalUnits(balance, 12)} ZRAX`;
+    const daily = pool.claim_amount_preview ?? pool.estimated_next_daily_amount;
+    const label = pool.claim_amount_locked_today === true && pool.claim_amount_preview != null ? "jumlah hari ini; tidak menjamin eligible" : "estimasi, bukan jaminan";
+    $("ubiEstimateLabel").textContent = typeof daily === "string" && /^\d+$/.test(daily)
+      ? `${formatDecimalUnits(daily, 12, 12)} ZRAX (${label})`
+      : "— tidak diketahui";
+  } catch {
+    if (!current()) return;
+    $("ubiStatusLabel").textContent = "Status pool belum tersedia";
+    $("ubiPoolBalance").textContent = "—";
+    $("ubiEstimateLabel").textContent = "—";
+  }
+  if (!addr) return;
+  try {
+    const resp = await fetch(`${endpoint}/ubi/status/${encodeURIComponent(addr)}`, { headers: hdrs });
+    const status = await resp.json();
+    if (!resp.ok || status?.address !== addr) throw new Error("bad status");
+    if (current()) {
+      $("ubiCooldownLabel").textContent = ubiStatusText(status);
+      if (signer === state.unlocked && chainId === state.chainId && endpoint === state.rpcUrl) {
+        state.ubiClaimStatus = { status, endpoint, chainId, signer };
+      }
+      updateUbiClaimButton();
     }
   } catch {
-    $("ubiStatusLabel").textContent = `Service Offline (${state.ubiUrl})`;
-    $("ubiPoolBalance").textContent = "-";
+    if (current()) $("ubiCooldownLabel").textContent = "— status alamat tidak diketahui";
   }
 }
 
@@ -1606,13 +1705,20 @@ async function updateSwapQuote() {
 
 async function onSendTx(e) {
   e.preventDefault();
+  if (state.nativeSendBusy) return;
+  state.nativeSendBusy = true;
   const notice = $("sendTxResult");
   hideNotice(notice);
   const submitBtn = $("sendTxSubmit");
   try {
     if (!state.unlocked) throw new Error("Unlock wallet dulu untuk mengirim.");
+    const signer = state.unlocked;
+    const endpoint = state.rpcUrl;
+    const apiKey = state.rpcApiKey;
+    const to = $("sendTo").value.trim();
+    const memo = $("sendMemo").value;
     const check = validateSendForm({
-      to: $("sendTo").value,
+      to,
       amount: $("sendAmount").value,
       fee: $("sendFee").value,
       balanceUnits: state.balances.ZRAX,
@@ -1622,33 +1728,42 @@ async function onSendTx(e) {
       submitBtn.disabled = true;
       submitBtn.textContent = "Menandatangani & mengirim…";
     }
-    await assertVerifiedChainId();
-    const to = $("sendTo").value.trim();
     addressToBytes(to);
+    await assertVerifiedChainId();
+    const chainId = state.chainId;
+    const assertContext = () => {
+      if (state.unlocked !== signer || state.rpcUrl !== endpoint || state.rpcApiKey !== apiKey || state.chainId !== chainId || !state.chainIdVerified || state.chainChangePending) throw new Error("Wallet atau jaringan berubah; periksa dan ulangi.");
+    };
+    assertContext();
     const amountUnits = check.amountUnits;
     const feeUnits = check.feeUnits;
-    const memo = $("sendMemo").value;
-
-    const seq = await rpcJsonRpc("nusa_getSequence", [state.unlocked.address]);
-    const signed = await buildSignedTx(state.unlocked, {
+    if (!window.confirm(`Kirim ${formatDecimalUnits(amountUnits, 12, 12)} ZRAX ke ${to}?\nFee: ${feeUnits} base units · Chain ID ${chainId}`)) return;
+    const seq = await rpcJsonRpc("nusa_getSequence", [signer.address]);
+    assertContext();
+    if (!(typeof seq === "number" || (typeof seq === "string" && /^\d+$/.test(seq))) || !Number.isSafeInteger(Number(seq)) || Number(seq) < 0) throw new Error("Sequence node tidak valid; pengiriman dibatalkan.");
+    const signed = await buildSignedTx(signer, {
       to,
       amount: amountUnits,
       fee: feeUnits,
-      sequence: Number(seq || 0),
+      sequence: Number(seq),
       memo,
-      chainId: state.chainId,
+      chainId,
     });
+    assertContext();
     const txHash = await rpcJsonRpc("nusa_sendRawTx", [signed.raw]);
-    showNotice(notice, `Terkirim (NusaTxV1)! Hash: ${txHash}`, "ok");
+    if (typeof txHash !== "string" || !txHash.trim()) throw new Error("Node tidak mengembalikan hash; periksa riwayat sebelum mencoba lagi.");
+    showNotice(notice, `Diajukan ke node (belum finalized). Hash: ${txHash}`, "ok");
     recordActivity({
       kind: "send",
-      label: `Kirim ${formatDecimalUnits(amountUnits, 12)} ZRAX ke ${shortAddr(to)}`,
+      label: `Diajukan ${formatDecimalUnits(amountUnits, 12, 12)} ZRAX ke ${shortAddr(to)}`,
+      address: signer.address,
       hash: String(txHash ?? ""),
     });
     await refreshBalances();
   } catch (err) {
     showNotice(notice, err.message || String(err), "err");
   } finally {
+    state.nativeSendBusy = false;
     if (submitBtn) {
       submitBtn.disabled = false;
       submitBtn.textContent = "Sign & Send ZRAX";
@@ -1678,9 +1793,32 @@ async function onClaimFaucet() {
 }
 
 async function onClaimUbi() {
-  // Disabled honestly: no external/operator human verification exists yet,
-  // and the wallet must never submit its own address as a proof.
-  showNotice($("ubiFaucetResult"), UBI_CLAIM_DISABLED_REASON, "err");
+  const notice = $("ubiFaucetResult");
+  if (state.ubiClaimBusy) return;
+  state.ubiClaimBusy = true;
+  updateUbiClaimButton();
+  try {
+    const signer = state.unlocked;
+    const endpoint = state.rpcUrl;
+    if (!signer || state.ubiUrl !== endpoint) throw new Error("Unlock wallet dan gunakan endpoint UBI sama dengan RPC.");
+    await assertVerifiedChainId();
+    const chainId = state.chainId;
+    const status = await rpcGet(`/ubi/status/${encodeURIComponent(signer.address)}`);
+    if (state.unlocked !== signer || state.rpcUrl !== endpoint || state.ubiUrl !== endpoint ||
+        state.chainId !== chainId || !canClaimRegisteredUbi(status, signer.address)) {
+      throw new Error("Alamat belum terverifikasi/eligible, atau wallet/jaringan berubah.");
+    }
+    if (!window.confirm(`Ajukan klaim UBI untuk ${signer.address} di chain ID ${chainId}? Jumlah diputuskan oleh protokol; tidak dijamin.`)) return;
+    const result = await signedPost(endpoint, "/ubi/claim", JSON.stringify({ address: signer.address }));
+    const hash = result.transaction_hash || result.tx_hash || result.hash || "";
+    showNotice(notice, `Klaim diajukan ke node; periksa status on-chain sebelum mengulang. ${hash ? "Hash: " + hash : ""}`, "ok");
+    await refreshAll();
+  } catch (err) {
+    showNotice(notice, err.message || String(err), "err");
+  } finally {
+    state.ubiClaimBusy = false;
+    updateUbiClaimButton();
+  }
 }
 
 async function onExecuteSwap() {
@@ -1963,12 +2101,17 @@ function initUI() {
     });
   }
 
+  $("discoverAirdropBtn")?.addEventListener("click", () => document.querySelector('.tab-btn[data-tab="airdrop"]')?.click());
+  $("quickSwapBtn")?.addEventListener("click", () => document.querySelector('.tab-btn[data-tab="swap"]')?.click());
+
   // Receive / history (batch 82)
   $("copyReceiveBtn")?.addEventListener("click", async () => {
     const addr = currentReceiveAddress();
     if (!addr) return;
-    await navigator.clipboard.writeText(addr).catch(() => {});
-    showNotice($("globalNotice"), `Alamat terima disalin: ${addr}`, "ok");
+    try {
+      await navigator.clipboard.writeText(addr);
+      showNotice($("globalNotice"), `Alamat terima disalin: ${addr}`, "ok");
+    } catch { showNotice($("globalNotice"), "Clipboard tidak tersedia. Salin alamat secara manual.", "err"); }
   });
   $("refreshHistoryBtn")?.addEventListener("click", refreshOnchainHistory);
   $("clearActivityBtn")?.addEventListener("click", () => {
@@ -2006,8 +2149,11 @@ function initUI() {
   // Header & Wallet controls
   $("copyAddrBtn").addEventListener("click", async () => {
     if (!state.unlocked) return;
-    await navigator.clipboard.writeText(state.unlocked.address).catch(() => {});
-    showNotice($("globalNotice"), `Copied ${state.unlocked.address} to clipboard`, "ok");
+    const addr = state.unlocked.address;
+    try {
+      await navigator.clipboard.writeText(addr);
+      showNotice($("globalNotice"), `Copied ${addr} to clipboard`, "ok");
+    } catch { showNotice($("globalNotice"), "Clipboard tidak tersedia. Salin alamat secara manual.", "err"); }
   });
   $("walletToggleBtn").addEventListener("click", () => {
     if (state.unlocked) {
@@ -2028,9 +2174,10 @@ function initUI() {
   $("rpcSettingsBtn").addEventListener("click", () => openModal("rpc"));
 
   // Modals
-  $("modalCloseBtn").addEventListener("click", closeModal);
+  $("modalCloseBtn").addEventListener("click", () => closeModal());
   $("mnemonicAck").addEventListener("change", () => {
     $("mnemonicDoneBtn").disabled = !$("mnemonicAck").checked;
+    $("modalCloseBtn").disabled = !$("mnemonicAck").checked;
   });
   $("mnemonicDoneBtn").addEventListener("click", async () => {
     if (!$("mnemonicAck").checked) return;
@@ -2039,10 +2186,13 @@ function initUI() {
   });
   $("modalConfirmWalletBtn").addEventListener("click", handleWalletModalConfirm);
   $("modalDeleteKeystoreBtn").addEventListener("click", () => {
+    if (state.modalBusy || !state.keystore) return;
+    if (window.prompt("Pastikan backup dan password sudah disimpan. Reset menghapus satu-satunya keystore lokal. Ketik RESET untuk melanjutkan.") !== "RESET") return;
     localStorage.removeItem(KEYSTORE_STORAGE_KEY);
     state.keystore = null;
     state.unlocked = null;
     updateWalletChrome();
+    refreshBalances();
     closeModal();
     showNotice($("globalNotice"), "Local keystore cleared from browser storage", "ok");
   });
@@ -2063,6 +2213,10 @@ function initUI() {
       showNotice($("modalNotice"), "Endpoints must be relative (/...), localhost/LAN http://, or public https:// (API explorer boleh dikosongkan)", "err");
       return;
     }
+    state.chainIdVerified = false;
+    state.nodeChainId = null;
+    state.ubiClaimStatus = null;
+    updateUbiClaimButton();
     state.rpcUrl = rpc;
     state.ubiUrl = ubi;
     state.explorerApiUrl = explorer;
@@ -2080,9 +2234,8 @@ function initUI() {
   $("connectEthBtn").addEventListener("click", onConnectEthWallet);
   $("refreshEthBalanceBtn").addEventListener("click", refreshEthBalance);
   $("ethSendForm").addEventListener("submit", onSendEth);
-  $("claimUbiBtn").disabled = true;
-  $("claimUbiBtn").title = UBI_CLAIM_DISABLED_REASON;
-  if ($("ubiHumanId")) $("ubiHumanId").disabled = true;
+  updateUbiClaimButton();
+  $("claimUbiBtn").title = "Hanya akun yang telah diverifikasi operator dan eligible menurut node yang sama.";
   $("claimUbiBtn").addEventListener("click", onClaimUbi);
   $("claimFaucetBtn").addEventListener("click", onClaimFaucet);
 

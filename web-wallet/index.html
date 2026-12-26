@@ -4,10 +4,10 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; object-src 'none'; base-uri 'self'; form-action 'self';" />
-  <meta name="theme-color" content="#241923" />
+  <meta name="theme-color" content="#0d0e10" />
   <meta name="description" content="ZaraX Web Wallet — wallet non-custodial ZRAX, ZRAXD, WZRAX: kirim, terima (QR lokal), swap, staking, UBI, dan status community airdrop." />
   <title>ZaraX Web Wallet &amp; dApp Portal</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23241923'/%3E%3Ctext x='32' y='44' font-family='Georgia,serif' font-size='36' fill='%23D6B77A' text-anchor='middle'%3EX%3C/text%3E%3C/svg%3E" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d0e10'/%3E%3Ctext x='32' y='44' font-family='Georgia,serif' font-size='36' fill='%23E4E8ED' text-anchor='middle'%3EX%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -65,16 +65,21 @@
 
     <!-- Navigation Tabs -->
     <nav class="nav-tabs" aria-label="Portal sections" role="tablist">
-      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="wallet">Wallet &amp; UBI</button>
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="wallet">Wallet</button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="swap">DEX Swap</button>
-      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="staking">Staking &amp; Validator</button>
-      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="vault">ZRAXD Vault</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="staking">Stake</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="vault">Vault</button>
       <button type="button" class="tab-btn tab-btn-airdrop" role="tab" aria-selected="false" data-tab="airdrop">Airdrop</button>
     </nav>
 
     <!-- TAB 1: WALLET & UBI -->
     <section id="tab-wallet" class="tab-panel">
-      <div class="grid-3">
+      <div class="wallet-overview">
+        <div class="overview-heading">
+          <div><p class="eyebrow">YOUR ASSETS</p><h2>Portfolio</h2></div>
+          <span class="network-caption">Balances from your configured node</span>
+        </div>
+        <div class="grid-3 wallet-assets">
         <article class="card card-rose balance-card">
           <div class="balance-head">
             <div class="balance-asset">
@@ -122,12 +127,20 @@
           <div class="balance-value chrome-text" id="balUsdc">—</div>
           <div class="balance-raw mono">Token: 0xTOKEN_USDC</div>
         </article>
+        </div>
+        <nav class="wallet-actions" aria-label="Quick wallet actions">
+          <a href="#send-native"><span aria-hidden="true">↑</span>Send</a>
+          <a href="#receive-native"><span aria-hidden="true">↓</span>Receive</a>
+          <button type="button" id="quickSwapBtn"><span aria-hidden="true">⇄</span>Swap</button>
+          <a href="#wallet-history"><span aria-hidden="true">≡</span>Activity</a>
+        </nav>
+        <p class="portfolio-note">Native and token balances shown separately. Fiat valuations are not available.</p>
       </div>
 
       <div class="grid-2">
         <!-- Send ZRAX -->
-        <article class="card">
-          <h2>Send ZRAX (NusaTxV1)</h2>
+        <article class="card" id="send-native">
+          <h2>Send ZRAX</h2>
           <p class="muted">Signed directly in browser via Ed25519 + BLAKE3 and broadcast via <code class="mono">nusa_sendRawTx</code>.</p>
           <form id="sendTxForm">
             <div class="field">
@@ -154,10 +167,10 @@
         </article>
 
         <!-- Claim UBI (Testnet faucet hidden on Mainnet) -->
-        <article class="card">
+        <article class="card" id="ubi-service">
           <h2>Universal Basic Income (UBI)</h2>
-          <p class="muted">Daily sustainable UBI powered by 2% block reward, 30% gas fee, and 1% Wasm deploy pool.</p>
-          <p class="muted"><strong>Klaim UBI belum tersedia di web wallet:</strong> klaim membutuhkan verifikasi manusia eksternal/operator (mis. World ID) yang belum terintegrasi. Wallet tidak mengirim proof buatan sendiri — alamat sendiri bukan proof — jadi tombol klaim dinonaktifkan sampai verifikasi nyata tersedia.</p>
+          <p class="muted">Program UBI on-chain; jumlah bergantung pada saldo pool dan akun terverifikasi, dengan batas maksimum protokol. Tidak ada jaminan pendapatan.</p>
+          <p class="muted"><strong>Klaim UBI terdaftar:</strong> operator harus memverifikasi akun terlebih dahulu. Wallet tidak melakukan verifikasi identitas atau menerima proof buatan sendiri. Klaim hanya dapat diajukan jika node yang sama melaporkan alamat terverifikasi dan eligible.</p>
           <div class="quote-box">
             <div class="between">
               <span class="muted">UBI Service Status</span>
@@ -168,16 +181,16 @@
               <strong class="mono" id="ubiPoolBalance">-</strong>
             </div>
             <div class="between">
-              <span class="muted">Cooldown / Next Claim</span>
+              <span class="muted">Estimasi jumlah berikutnya</span>
+              <strong class="mono" id="ubiEstimateLabel">—</strong>
+            </div>
+            <div class="between">
+              <span class="muted">Status alamat / cooldown</span>
               <strong class="mono" id="ubiCooldownLabel">-</strong>
             </div>
           </div>
-          <div class="field">
-            <label for="ubiHumanId">Human ID (verifikasi eksternal — belum tersedia)</label>
-            <input type="text" id="ubiHumanId" placeholder="belum tersedia" disabled />
-          </div>
           <div class="row">
-            <button type="button" class="btn btn-primary" id="claimUbiBtn" disabled>Claim UBI (belum tersedia)</button>
+            <button type="button" class="btn btn-primary" id="claimUbiBtn" disabled>Claim UBI (perlu eligibility)</button>
             <button type="button" class="btn btn-chrome hidden" id="claimFaucetBtn" disabled>Claim Testnet Faucet</button>
           </div>
           <div class="notice hidden" id="ubiFaucetResult"></div>
@@ -186,7 +199,7 @@
 
       <div class="grid-2">
         <!-- Receive ZRAX (QR generated locally, batch 82) -->
-        <article class="card card-rose receive-card">
+        <article class="card card-rose receive-card" id="receive-native">
           <h2>Terima ZRAX</h2>
           <p class="muted" id="receiveNote">QR dibuat lokal di perangkatmu — alamat tidak dikirim ke layanan mana pun.</p>
           <div class="receive-body">
@@ -205,7 +218,7 @@
         </article>
 
         <!-- History: device-local activity + explorer indexer -->
-        <article class="card">
+        <article class="card" id="wallet-history">
           <div class="between">
             <h2>Riwayat</h2>
             <button type="button" class="btn btn-chrome btn-sm" id="refreshHistoryBtn">Muat riwayat on-chain</button>
@@ -221,6 +234,17 @@
           <ul class="activity-list" id="onchainHistoryList"></ul>
         </article>
       </div>
+
+      <section class="card discover-section" aria-labelledby="discover-title">
+        <p class="eyebrow">DISCOVER ZARAX</p>
+        <h2 id="discover-title">Network &amp; public features</h2>
+        <div class="discover-list">
+          <div class="discover-item"><h3>Explorer</h3><p class="muted">Browse indexed blocks, addresses and network activity.</p><a class="btn btn-chrome btn-sm" href="../explorer-frontend/index.html">Open explorer ↗</a></div>
+          <div class="discover-item"><h3>Universal Basic Income</h3><p class="muted">Public pool status is available from a configured node. Registered, eligible accounts can request a claim; identity verification itself is not offered here.</p><a class="btn btn-chrome btn-sm" href="#ubi-service">View UBI status</a></div>
+          <div class="discover-item"><h3>Community airdrop</h3><p class="muted">Eligibility rules and claims are not open. View current published status rather than entering a seed phrase.</p><button type="button" id="discoverAirdropBtn" class="btn btn-chrome btn-sm">View airdrop status</button></div>
+          <div class="discover-item"><h3>Bridge</h3><p class="muted">Committee-attested deposits are supported in the chain; external withdrawals are not live. No bridge transfer is offered here.</p></div>
+        </div>
+      </section>
 
       <!-- Ethereum wallet compatibility (EIP-3085 Add Network + eth_*) -->
       <article class="card">
@@ -550,7 +574,7 @@
   </div>
 
   <!-- Keystore & RPC Modal -->
-  <div class="modal-backdrop hidden" id="modalBackdrop" role="dialog" aria-modal="true">
+  <div class="modal-backdrop hidden" id="modalBackdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="card card-rose modal-card">
       <div class="between">
         <h2 id="modalTitle">Wallet Security</h2>
@@ -569,7 +593,7 @@
         </div>
         <div class="row">
           <button type="button" class="btn btn-primary" id="modalConfirmWalletBtn">Confirm</button>
-          <button type="button" class="btn btn-chrome" id="modalDeleteKeystoreBtn">Reset Local Keystore</button>
+          <button type="button" class="btn btn-chrome" id="modalDeleteKeystoreBtn">Reset Local Keystore (backup first)</button>
         </div>
       </div>
 

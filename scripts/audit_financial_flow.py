@@ -143,9 +143,9 @@ class Flow:
         raise RuntimeError("EVM transaction did not finalize")
 
 
-def main():
-    bench.configure_ci_postgres()
-    h.BIN = str(ROOT / "target/release")
+def main(profile="release", postgres_config=bench.configure_ci_postgres):
+    postgres_config()
+    h.BIN = str(ROOT / "target" / profile)
     h.ensure_postgres()
     h.fresh_dbs(NAMES)
     h.KEYS["val4"] = (bytes([6]) * 32).hex()
@@ -294,6 +294,34 @@ def main():
             s("alice", f"/governance/cancel/{pid}", {"proposer": alice})
             require(flow.balance(alice) == before_balance, "only proposer cancels and receives full escrow")
             s("bob", "/gamefi/player/register", {"address": bob, "username": "ci-audit"})
+
+            # UBI uses a synthetic operator-approved registry identity, not
+            # a real WorldID/Passport proof. The daily payout is variable.
+            def ubi_status():
+                rows = []
+                for port in PORTS:
+                    code, row, _ = bench.http_raw(port, "GET", f"/ubi/status/{bob}")
+                    require(code == 200 and isinstance(row, dict), "UBI account status readable")
+                    rows.append(row)
+                return rows
+
+            require(all(row.get("verified") is False and row.get("eligible_now") is False
+                        for row in ubi_status()), "unverified UBI account is ineligible")
+            s("bob", "/ubi/claim", {"address": bob}, False)
+            s("alice", "/ubi/verify", {"operator": alice, "address": bob,
+                                       "provider": "registry", "proof_id": "ci-audit-bob"})
+            require(all(row.get("verified") is True for row in ubi_status()),
+                    "operator-approved test identity replicated")
+            before_ubi = flow.balance(bob)
+            claim, _ = s("bob", "/ubi/claim", {"address": bob})
+            amount = int(claim["amount"])
+            require(0 < amount <= 5*UNIT and flow.balance(bob) == before_ubi + amount,
+                    "UBI payout credits exact variable amount within cap")
+            s("bob", "/ubi/claim", {"address": bob}, False)
+            require(flow.balance(bob) == before_ubi + amount and all(
+                row.get("claim_count") == 1 and int(row.get("total_claimed", 0)) == amount
+                and row.get("eligible_now") is False and row.get("cooldown_remaining_secs", 0) > 0
+                for row in ubi_status()), "UBI second claim denied and cooldown/status replicated")
 
             deployment = fixture("evm", "0", "-", "0x"+INITCODE.hex(), str(CHAIN))
             row = flow.evm_receipt(deployment)

@@ -172,8 +172,10 @@ discarded the error before converting the balance to an integer, so the
 specific error code in that attempt is unknown. Candidate now retries
 only explicit -32005 for committed read methods, with bounded time,
 logged reasons, fail-closed errors and unchanged receipt/accounting
-checks; retry delays remain inside the timed window. No merge until
-strict validation passes.
+checks; retry delays remain inside the timed window. This interrupted run was historical; strict validation subsequently passed.
+
+Final PR #17 run: [14/14 checks](https://github.com/alejandrozahran-cyber/Nusachain1.0/actions/runs/51847856185), runtime job [160293491968](https://github.com/alejandrozahran-cyber/Nusachain1.0/actions/runs/51847856185/job/160293491968). Exact tested head `bf2a5da8a48ae45a7ca0aeea0eb1ea1c2aabb581`, merged main `01d10ece18677cf47dc61d6c2d35d565872c81a5` (identical tree).
+922 Rust tests passed, 15 ignored, no failures; 86 L3 tests, 53 script tests; Clippy advisory 19 library/23 test diagnostics. 38 replicated module receipts restored after restart and cross-layer flow passed. Native finalized TPS: 3 validators 55.91 (2400/42.923 s); 4 validators 56.85 (2400/42.214 s), all receipts matched, zero rejected, failed or unresolved. Shared 4-vCPU AMD EPYC 9V74 Actions host, separate PostgreSQL databases, not an independent testnet or mainnet.
 
 ## Professional-chain bar
 
@@ -218,3 +220,38 @@ target, 4 protocol bootstrap minimum), sustained failure/recovery evidence,
 public RPC operational controls, signed network spec/images, protocol
 policy decisions, independent security audit and remediation sign-off.
 See [release evidence gates](pre-testnet-hardening-13.md).
+
+## Follow-up audit: local repeatability, public surfaces and UBI
+
+A dedicated local harness (`scripts/audit_local.py`) starts a fresh,
+password-authenticated PostgreSQL cluster bound to loopback on an OS-selected
+port, creates only audit-prefixed databases, and stops/removes its own scratch
+cluster. It refuses a checkout containing `.env` or inherited live settings;
+CI's separate scratch-only guard remains intact. Build with
+`cargo build --locked --bin nusa-node --bin gen_nusa_tx --bin sign_module_request`
+then run each `--stage layer`, `--stage financial` and `--stage tps` with
+`python3 scripts/audit_local.py --pg-bin /path/to/postgres/bin --profile debug`.
+Optimized benchmarking instead needs a release build and `--profile release`.
+The debug profile is a functional check, not comparable with release TPS.
+
+The UBI pool preview previously computed funding capacity from a new split
+rather than today's locked amount, and could claim capacity below the minimum
+payout. The read-only pool response now exposes exact `claim_amount_preview`
+and `claim_amount_locked_today` and computes funding capacity with the active
+amount and floor. The actual reward, consensus state, cooldown and verification
+policy are unchanged. UBI requires operator-approved identity by default; the
+wallet can sign an address-only claim after a fresh verified/eligible status
+check, never self-register or submit an invented identity proof. The new
+`ubi-verifier/` staging-only World ID v4 foundation checks a signed request
+context, wallet ownership, expected provider/action/environment and atomically
+rejects reused nullifiers in SQLite. Official IDKit hash vectors match; tests
+use synthetic provider responses. Actual provider registration, credentials,
+end-to-end proof verification and a dedicated consensus-validated enrollment
+role are required before public automatic verification can be enabled. The new financial flow
+checks unverified rejection, operator-approved synthetic registry, exact payout,
+repeat rejection and cooldown, with identical committed receipts; verification
+and amounts are dummy test data, not real user enrollment or payouts.
+
+Browser wallet and explorer improvements are scoped to signed/available
+protocol actions and public read-only data, with unavailable actions marked
+honestly. See the follow-up PR for exact test results; no mainnet readiness claim.

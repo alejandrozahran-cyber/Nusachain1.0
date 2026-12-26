@@ -42,6 +42,8 @@ import {
   appendActivity,
   sanitizeActivityEntry,
   historyPage,
+  ubiStatusText,
+  canClaimRegisteredUbi,
 } from "./app.js";
 import { qrMatrix, QR_MAX_PAYLOAD_BYTES } from "./qr.js";
 
@@ -343,17 +345,17 @@ describe("web-wallet honesty: chain-id verification, balance errors, UBI proof",
     assert.equal(balanceStateFromSettled({ status: "fulfilled", value: "-3" }).ok, false);
   });
 
-  it("never submits a fake UBI proof; claim path is disabled honestly", () => {
+  it("never submits a fake UBI proof; claim path requires registered eligibility", () => {
     const appJs = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
     assert.doesNotMatch(appJs, /proof_id|human_id/);
-    assert.doesNotMatch(appJs, /\/ubi\/claim/);
+    assert.match(appJs, /signedPost\(endpoint, "\/ubi\/claim", JSON.stringify\(\{ address: signer.address \}\)\)/);
     assert.match(UBI_CLAIM_DISABLED_REASON, /verifikasi manusia eksternal\/operator/);
     assert.match(UBI_CLAIM_DISABLED_REASON, /alamat sendiri bukan proof/);
 
     const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
     assert.match(html, /id="claimUbiBtn" disabled/);
-    assert.match(html, /id="ubiHumanId"[^>]*disabled/);
-    assert.match(html, /Klaim UBI belum tersedia/);
+    assert.doesNotMatch(html, /id="ubiHumanId"/);
+    assert.match(html, /Klaim UBI terdaftar/);
     // Balance/chain error surfaces exist and start unknown, not zero.
     assert.ok(html.includes('id="chainIdNotice"'));
     assert.ok(html.includes('id="balanceNotice"'));
@@ -660,5 +662,19 @@ describe("batch 82: QR receive, send validation, activity log, airdrop honesty",
     assert.equal(historyPage(items, 90).visible.length, 75);
     assert.equal(historyPage(items, 90).hasMore, false);
     assert.deepEqual(historyPage(null, 30), { visible: [], shown: 0, total: 0, hasMore: false });
+  });
+});
+
+
+describe("UBI status honesty", () => {
+  it("does not imply a verified or claimable state for missing and unverified responses", () => {
+    assert.match(ubiStatusText(null), /tidak diketahui/);
+    assert.match(ubiStatusText({verified:false, eligible_now:true}), /Belum terverifikasi/);
+    assert.match(ubiStatusText({verified:true, eligible_now:true}), /klaim memerlukan wallet aktif/);
+    assert.equal(ubiStatusText({verified:true, cooldown_remaining_secs:61}), "Cooldown 2 menit");
+    assert.equal(canClaimRegisteredUbi({address:"a",verified:true,eligible_now:true}, "a"), true);
+    assert.equal(canClaimRegisteredUbi({address:"b",verified:true,eligible_now:true}, "a"), false);
+    assert.equal(canClaimRegisteredUbi({address:"a",verified:false,eligible_now:true}, "a"), false);
+    assert.equal(canClaimRegisteredUbi({address:"a",verified:true,eligible_now:false}, "a"), false);
   });
 });

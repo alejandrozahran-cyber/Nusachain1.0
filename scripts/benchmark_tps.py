@@ -58,9 +58,14 @@ def configure_ci_postgres():
     """Use only the dedicated ephemeral GitHub Actions service; never DROP."""
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("ZARAX_AUDIT_SCRATCH") != "1":
         raise RuntimeError("--ci-postgres requires the dedicated scratch CI service")
-    h.PG = CI_PG
+    configure_scratch_postgres(CI_PG)
+
+
+def configure_scratch_postgres(pg, psql="psql"):
+    """Internal helper: caller owns a dedicated scratch cluster, never DROP."""
+    h.PG = pg
     def execute(sql):
-        subprocess.run(["psql", CI_PG + "/postgres", "-v", "ON_ERROR_STOP=1",
+        subprocess.run([psql, pg + "/postgres", "-v", "ON_ERROR_STOP=1",
                         "-c", sql], check=True, timeout=30)
     def fresh(names):
         for name in names:
@@ -713,7 +718,7 @@ class Bench:
             self.stop_nodes()
 
 
-def main():
+def main(postgres_config=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--profile", default="release", choices=["release", "debug"])
     ap.add_argument("--skip-build", action="store_true")
@@ -736,7 +741,11 @@ def main():
             or not 1 <= SENDER_POOL <= 2500 or args.count < 0
             or any(not 1 <= int(c) <= 800 for c in args.concurrencies.split(","))):
         ap.error("invalid topology, kind, sender pool, count or concurrency")
-    if args.ci_postgres:
+    if postgres_config is not None:
+        if args.ci_postgres:
+            ap.error("cannot combine CI and dedicated local cluster")
+        postgres_config()
+    elif args.ci_postgres:
         configure_ci_postgres()
     if not args.skip_build:
         cmd = [os.path.expanduser("~/.cargo/bin/cargo"), "build", "--bins"]

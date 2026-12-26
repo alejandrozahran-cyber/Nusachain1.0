@@ -8,6 +8,7 @@ import {
   sanitizeApiBase,
   detectSearchType,
   formatNusaUnits,
+  formatUbiClaim,
   truncateHash,
   formatRelativeAge,
   computeBlockRewardNusa,
@@ -392,4 +393,31 @@ test("batch83 explorer exposes share/filter/WZRAX UI wired to real data", () => 
   assert.match(html, /id="validatorFilterInput"/);
   assert.match(js, /0xTOKEN_WZRAX/);
   assert.match(js, /buildShareUrl\(window\.location\.origin/);
+});
+
+test("explorer does not present stale index or failed history as live data", () => {
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  assert.match(app, /statusData\.stale \? "connecting" : "online"/);
+  assert.match(app, /Activity history unavailable/);
+  assert.doesNotMatch(app, /catch\(\(\) => \(\{ history: \[\] \}\)\)/);
+  assert.match(app, /d\.hash === b\.hash/);
+  assert.doesNotMatch(app, /blockDetailsCache/);
+  assert.match(app, /requestId !== state\.drawerGeneration/);
+  assert.match(app, /requestId !== state\.endpointGeneration/);
+});
+
+test("ecosystem deep link, read-only module catalogue and malformed hash", () => {
+  assert.deepEqual(parseHashRoute("#/tab/ecosystem"), {kind:"tab", value:"ecosystem"});
+  assert.equal(parseHashRoute("#/tab/%ZZ"), null);
+  const app = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  assert.match(html, /data-panel="ecosystem"/);
+  assert.ok(app.includes("/api/modules/" + "$" + "{key}"));
+});
+
+test("UBI claim preview is exact and qualified, with honest older-node fallback", () => {
+  assert.equal(formatUbiClaim({claim_amount_preview:"100000000001", claim_amount_locked_today:true}), "0.100000000001 ZRAX / 24h (locked today)");
+  assert.equal(formatUbiClaim({claim_amount_preview:"0", claim_amount_locked_today:false, daily_claim_amount:"5000000000000"}), "0 ZRAX / 24h (estimate)");
+  assert.equal(formatUbiClaim({daily_claim_amount:"5000000000000"}), "5 ZRAX / 24h (last reported; not guaranteed)");
+  assert.equal(formatUbiClaim(null), UNKNOWN_LABEL);
 });

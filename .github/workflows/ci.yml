@@ -126,6 +126,13 @@ jobs:
           node bridge-relayer/test.mjs
           node web3-client/test.mjs
           node monitoring/test.mjs
+      # Staging-only verifier uses the built-in SQLite API (Node 24+).
+      # All provider responses in this suite are synthetic; no credentials or network calls.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - name: UBI staging proof verifier (fixture-only)
+        run: node --test ubi-verifier/verifier.test.mjs
 
   docker-build:
     name: Docker build ${{ matrix.name }}
@@ -336,6 +343,6 @@ jobs:
       - name: Testnet mesh verification unit tests
         run: python3 -m unittest scripts.test_verify_testnet_mesh -v
       - name: Benchmark accounting and scratch safety unit tests
-        run: python3 -m unittest scripts.test_benchmark_tps scripts.test_audit_financial_flow -v
+        run: python3 -m unittest scripts.test_benchmark_tps scripts.test_audit_financial_flow scripts.test_audit_local -v
       - name: Verify PQ default is explicit opt-in
         run: python3 scripts/test_pq_defaults.py

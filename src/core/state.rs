@@ -6808,11 +6808,29 @@ impl WorldState {
     }
 
     pub async fn ubi_pool_info(&self) -> Result<serde_json::Value, String> {
+        self.ubi_pool_info_at(chrono::Utc::now().timestamp()).await
+    }
+
+    async fn ubi_pool_info_at(&self, now_ts: i64) -> Result<serde_json::Value, String> {
         let ubi = self.load_ubi_state().await?;
         let tok = self.load_tokenomics_state().await?;
         let pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
         let est_daily = ubi_daily_amount(pool_bal, ubi.verified_identities.len());
-        let can_fund_claims = pool_bal.checked_div(est_daily).unwrap_or(0);
+        // The payout is locked on the first claim of a UTC day. Do not
+        // confuse tomorrow's estimate with the amount payable today, or
+        // report fundable claims below the minimum payout.
+        let epoch = now_ts.div_euclid(UBI_COOLDOWN_SECS);
+        let locked_today = ubi.daily_epoch == Some(epoch);
+        let preview = if locked_today {
+            ubi.daily_amount
+        } else {
+            est_daily
+        };
+        let can_fund_claims = if preview >= UBI_MIN_CLAIM_AMOUNT {
+            pool_bal / preview
+        } else {
+            0
+        };
         Ok(serde_json::json!({
             "pool_account": UBI_POOL_ACCOUNT,
             "pool_balance": pool_bal.to_string(),
@@ -6824,6 +6842,8 @@ impl WorldState {
             "daily_epoch": ubi.daily_epoch,
             "daily_claims": ubi.daily_claims,
             "estimated_next_daily_amount": est_daily.to_string(),
+            "claim_amount_preview": preview.to_string(),
+            "claim_amount_locked_today": locked_today,
             "claim_cap": UBI_CLAIM_AMOUNT.to_string(),
             "claim_cap_nusa": (UBI_CLAIM_AMOUNT as f64) / (NUSA_UNIT as f64),
             "min_claim_amount": UBI_MIN_CLAIM_AMOUNT.to_string(),
@@ -14342,6 +14362,45 @@ mod phase6_state_tests {
             serde_json::json!((5 * NUSA_UNIT).to_string())
         );
         assert_eq!(state.get_balance("nusa1sybil").await, Some(5 * NUSA_UNIT));
+    }
+
+    /// Read-only preview uses the active day amount, not a new split.
+    #[tokio::test]
+    async fn ubi_public_pool_capacity_uses_locked_daily_amount_and_floor() {
+        let state = WorldState::new_in_memory();
+        state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
+        let now = chrono::Utc::now().timestamp();
+        state
+            .ubi_verify_identity("nusa1a", "registry", "test-a", now)
+            .await
+            .unwrap();
+        state
+            .ubi_verify_identity("nusa1b", "registry", "test-b", now)
+            .await
+            .unwrap();
+        state
+            .add_balance(UBI_POOL_ACCOUNT, 2 * NUSA_UNIT)
+            .await
+            .unwrap();
+        state.ubi_claim("nusa1a", None, None, now, 1).await.unwrap();
+        state
+            .add_balance(UBI_POOL_ACCOUNT, 8 * NUSA_UNIT)
+            .await
+            .unwrap();
+        let info = state.ubi_pool_info_at(now).await.unwrap();
+        assert_eq!(info["claim_amount_preview"], NUSA_UNIT.to_string());
+        assert_eq!(info["claim_amount_locked_today"], true);
+        assert_eq!(info["can_fund_claims"], 9);
+        let poor = WorldState::new_in_memory();
+        poor.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
+        poor.ubi_verify_identity("nusa1poor", "registry", "test-poor", now)
+            .await
+            .unwrap();
+        poor.add_balance(UBI_POOL_ACCOUNT, UBI_MIN_CLAIM_AMOUNT - 1)
+            .await
+            .unwrap();
+        let low = poor.ubi_pool_info_at(now).await.unwrap();
+        assert_eq!(low["can_fund_claims"], 0);
     }
 
     /// Batch 72: dynamic UBI equal split — more verified

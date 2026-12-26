@@ -66,6 +66,16 @@ runner, 4 logical CPUs, 15.7 GB reported RAM, separate Postgres databases,
 | 3 | 2,400/2,400 | 41.84 s | 57.36 |
 | 4 | 2,400/2,400 | 40.72 s | 58.94 |
 
+PR #17 repeated the same strict release scenarios on a shared 4-vCPU
+AMD EPYC 9V74 Actions runner with separate PostgreSQL databases:
+
+| Validators | Finalized | Elapsed | Finalized TPS |
+| --- | --- | --- | --- |
+| 3 | 2,400/2,400 | 42.923 s | 55.91 |
+| 4 | 2,400/2,400 | 42.214 s | 56.85 |
+
+[PR #17 CI evidence](https://github.com/alejandrozahran-cyber/Nusachain1.0/actions/runs/51847856185).
+
 Zero rejected, failed or unresolved; every committed receipt matched on
 every node. These are same-host native-transfer measurements, not a
 production-network TPS guarantee. Capacity above 800 tx/block is
