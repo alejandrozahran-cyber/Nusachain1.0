@@ -149,8 +149,8 @@ services:
       - nusa-network
 
   # L3 signs Ed25519-only today; it works because NUSA_REQUIRE_PQ
-  # defaults OFF everywhere (batch 5). If an operator enables PQ,
-  # L3 signed requests will be rejected until L3 gains PQ signing.
+  # defaults OFF everywhere (batch 5). Pass policy to both L3 services;
+  # enabling PQ fails their startup instead of silently signing Ed25519.
   nusa-l3-ai:
     build:
       context: ./l3-ai
@@ -158,6 +158,7 @@ services:
     container_name: nusa-l3-ai
     environment:
       NUSA_L1_RPC: "http://nusa-node:8545"
+      NUSA_REQUIRE_PQ: "${NUSA_REQUIRE_PQ:-false}"
       RPC_API_KEY: "${L3_RPC_API_KEY:?L3_RPC_API_KEY is required; set a distinct strong value in .env}"
       L3_API_KEY: "${L3_API_KEY:?L3_API_KEY must be set}"
       ALLOWED_RECIPIENTS: "${ALLOWED_RECIPIENTS:-}"
@@ -198,6 +199,7 @@ services:
     environment:
       TRADING_BOT_MODE: "both"
       NUSA_L1_RPC: "http://nusa-node:8545"
+      NUSA_REQUIRE_PQ: "${NUSA_REQUIRE_PQ:-false}"
       RPC_API_KEY: "${TRADING_RPC_API_KEY:?TRADING_RPC_API_KEY is required; set a distinct strong value in .env}"
       L3_API_KEY: "${L3_API_KEY:?L3_API_KEY must be set}"
       ALLOWED_RECIPIENTS: "${ALLOWED_RECIPIENTS:-}"

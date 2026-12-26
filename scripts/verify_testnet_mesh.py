@@ -20,6 +20,8 @@ from urllib.parse import urlsplit
 TESTNET_CHAIN_ID = 1_313_376_901
 MIN_VALIDATORS = 10
 MAX_RESPONSE = 2 * 1024 * 1024
+MAX_SOAK_SECONDS = 7 * 24 * 3600
+MAX_SOAK_HEIGHTS = 100_000
 
 
 class ProbeError(RuntimeError):
@@ -219,15 +221,29 @@ def assess(samples, expected, observed):
     return {k: samples[0][k] for k in ("height", "tip_hash", "root", "config_hash", "genesis_hash", "active_validators")}
 
 
-def run(entries, checks, seconds, interval, timeout, expected_config, expected_genesis):
+def run(entries, checks, seconds, interval, timeout, expected_config, expected_genesis,
+        *, soak_max_gap=None):
     require(network_hash(expected_config) and network_hash(expected_genesis),
             "expected configuration/genesis hashes must be canonical 0x-prefixed SHA-256 hex")
-    end = time.monotonic() + seconds
+    if soak_max_gap is not None:
+        require(0 < interval < soak_max_gap < seconds <= MAX_SOAK_SECONDS,
+                "soak requires interval < maximum progress gap < duration <= 7 days")
+    start = time.monotonic()
+    end = start + seconds
+    last_progress = start
     expected = {e["validator"] for e in entries}
     observed, evidence, node_ids, last_heights = {}, [], {}, {}
     last_wait = "no observations"
+
+    def enforce_progress_deadline():
+        if soak_max_gap is not None:
+            require(min(time.monotonic(), end) - last_progress <= soak_max_gap,
+                    f"soak exceeded {soak_max_gap}s without a new matching finalized height")
+            require(len(observed) <= MAX_SOAK_HEIGHTS, "soak observation bound exceeded")
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(entries), 32)) as pool:
         while time.monotonic() < end:
+            enforce_progress_deadline()
             request_timeout = min(timeout, max(0.1, (end - time.monotonic()) / 4))
             futures = [pool.submit(sample, e, request_timeout) for e in entries]
             try:
@@ -254,6 +270,9 @@ def run(entries, checks, seconds, interval, timeout, expected_config, expected_g
                 if retry is not None:
                     raise retry
                 accepted = assess(samples, expected, observed)
+                # Never let a newly matching observation erase a gap that
+                # already exceeded the configured bound.
+                enforce_progress_deadline()
                 if time.monotonic() >= end:
                     break
                 if not evidence or accepted["height"] > evidence[-1]["height"]:
@@ -261,9 +280,12 @@ def run(entries, checks, seconds, interval, timeout, expected_config, expected_g
                         require(accepted["config_hash"] == evidence[0]["config_hash"] and
                                 accepted["genesis_hash"] == evidence[0]["genesis_hash"],
                                 "network identity changed during test")
+                    last_progress = time.monotonic()
+                    if soak_max_gap is not None:
+                        accepted["observation_elapsed_s"] = round(last_progress - start, 3)
                     evidence.append(accepted)
                     print(f"Observed matching finalized height {accepted['height']}", file=sys.stderr)
-                    if len(evidence) >= checks:
+                    if soak_max_gap is None and len(evidence) >= checks:
                         return evidence
                 elif accepted["height"] < evidence[-1]["height"]:
                     raise ProbeError("all validators regressed to an earlier height")
@@ -271,8 +293,13 @@ def run(entries, checks, seconds, interval, timeout, expected_config, expected_g
                     last_wait = "waiting for a new finalized height"
             except RetrySample as e:
                 last_wait = str(e)
+            # Retryable moving tips still count toward the progress gap.
+            enforce_progress_deadline()
             # Any network error is a failed check, not evidence of convergence.
             time.sleep(min(interval, max(0, end - time.monotonic())))
+    enforce_progress_deadline()
+    if soak_max_gap is not None and len(evidence) >= checks and time.monotonic() >= end:
+        return evidence
     raise ProbeError(f"timed out after {len(evidence)}/{checks} matched heights: {last_wait}")
 
 
@@ -285,6 +312,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=180)
     parser.add_argument("--interval", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=8)
+    parser.add_argument("--soak-max-gap", type=int, default=None,
+                        help="observe the entire --seconds duration; fail if no new matching finalized height within this many seconds")
     args = parser.parse_args()
     try:
         require(args.checks >= 3 and min(args.seconds, args.interval, args.timeout) > 0,
@@ -292,13 +321,24 @@ def main():
         with open(args.manifest, encoding="utf-8") as f:
             entries = load_manifest(json.load(f))
         validate_credentials(entries)
+        started_at = dt.datetime.now(dt.timezone.utc).isoformat()
+        started_monotonic = time.monotonic()
         evidence = run(entries, args.checks, args.seconds, args.interval, args.timeout,
-                       args.expected_config_hash, args.expected_genesis_hash)
+                       args.expected_config_hash, args.expected_genesis_hash,
+                       soak_max_gap=args.soak_max_gap)
         print(json.dumps({"result": "pass", "chain_id": TESTNET_CHAIN_ID,
                           "checked_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                          "started_at_utc": started_at,
+                          "elapsed_observation_s": round(time.monotonic() - started_monotonic, 3),
                           "validator_count": len(entries), "validators": [e["validator"] for e in entries],
+                          "mode": "full_duration_soak" if args.soak_max_gap is not None else "distinct_height_sample",
+                          "requested_duration_s": args.seconds if args.soak_max_gap is not None else None,
+                          "max_progress_gap_s": args.soak_max_gap,
+                          "matched_height_count": len(evidence),
+                          "sampling_interval_s": args.interval,
+                          "request_timeout_s": args.timeout,
                           "observations": evidence,
-                          "limitations": "RPC convergence only; not independent ownership, Byzantine safety, or mainnet approval"}, indent=2))
+                          "limitations": "Sampled RPC convergence/progress only; not continuous or cryptographically authenticated evidence, independent ownership, Byzantine safety, or mainnet approval"}, indent=2))
     except (ProbeError, OSError, ValueError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1

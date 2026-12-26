@@ -371,6 +371,28 @@ class SignedNativeTx:
     chain_id: int
 
 
+def _require_classical_configuration() -> None:
+    """The current L3 signer is Ed25519-only; never silently downgrade.
+
+    Deliberately refuse any hybrid key configuration, including malformed
+    or incomplete fields, rather than loading the separate classical
+    address or generating an ephemeral identity. This is a local preflight,
+    not discovery of the remote node's actual policy.
+    """
+    require_pq = os.environ.get("NUSA_REQUIRE_PQ", "false").strip().lower()
+    scheme = os.environ.get("NUSA_SIG_ALG", "ed25519").strip().lower()
+    hybrid_fields = (
+        "NUSA_PQ_PRIVKEY", "NUSA_PQ_PUBKEY", "NUSA_PQ_SCHEME",
+        "NUSA_PQ_SIGN_CMD", "NUSA_HYBRID_ADDRESS", "NUSA_HYBRID_BACKUP",
+    )
+    if (require_pq != "false" or scheme != "ed25519"
+            or any(field in os.environ for field in hybrid_fields)):
+        raise RuntimeError(
+            "L3 supports Ed25519 only; PQ/hybrid configuration requires "
+            "a reviewed compatible signer. Refusing to start or downgrade."
+        )
+
+
 class NusaKeypair:
     """Ed25519 keypair + BLAKE3 Bech32 address derivation for ZaraX."""
 
@@ -424,6 +446,7 @@ class NusaKeypair:
         key_file_env: str = "NUSA_KEY_FILE",
         allow_ephemeral: bool = True,
     ) -> "NusaKeypair":
+        _require_classical_configuration()
         for candidate in (env_var, "NUSA_AI_PRIVATE_KEY", "NUSA_PRIVATE_KEY"):
             raw_env = os.getenv(candidate, "").strip()
             if raw_env:
@@ -540,6 +563,7 @@ class NusaClient:
         nonce_file: Optional[str] = None,
         allowed_recipients: Optional[FrozenSet[str]] = None,
     ):
+        _require_classical_configuration()
         self.rpc_url = (
             rpc_url or os.getenv("NUSA_L1_RPC") or "http://127.0.0.1:8545"
         ).rstrip("/")

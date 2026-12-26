@@ -15,8 +15,31 @@ import { loadRustHybridBackup, parseRustHybridBackup } from "./pq-local.mjs";
 import { NusaClient } from "../web3-client/index.mjs";
 
 const fixture = JSON.parse(fs.readFileSync(new URL("./fixtures/hybrid-v4-interop.json",import.meta.url),"utf8"));
-const edHex = "81".repeat(32), pqHex = "82".repeat(32);
+// Independent public-only preflight: derive identity commitments and
+// verify the existing Rust fixture with the native providers before any
+// disposable seed is made available. These are NOT live request credentials.
 const sample = fixture.rustHeaders;
+const publicEd = Buffer.from(sample["x-nusa-pubkey"].slice(2), "hex");
+const publicPq = Buffer.from(sample["x-nusa-mldsa44-pubkey"].slice(2), "hex");
+const edPublicOnly = crypto.createPublicKey({key: Buffer.concat([
+  Buffer.from("302a300506032b6570032100", "hex"), publicEd]), format:"der", type:"spki"});
+const pqPublicOnly = crypto.createPublicKey({key: Buffer.concat([
+  Buffer.from("30820532300b06096086480165030403110382052100", "hex"), publicPq]), format:"der", type:"spki"});
+assert.equal(edPublicOnly.asymmetricKeyType,"ed25519");
+assert.equal(pqPublicOnly.asymmetricKeyType,"ml-dsa-44");
+assert.equal(addressFromHybridPubkeys(publicEd,publicPq),fixture.address);
+assert.notEqual(addressFromHybridPubkeys(publicEd,publicPq),fixture.ed25519Address);
+for (const headers of [fixture.rustHeaders,fixture.nodeHeaders]) {
+  assert.equal(headers["x-nusa-signer"],fixture.address);
+  assert.equal(headers["x-nusa-pubkey"],sample["x-nusa-pubkey"]);
+  assert.equal(headers["x-nusa-mldsa44-pubkey"],sample["x-nusa-mldsa44-pubkey"]);
+  const edPayload=Buffer.from(canonicalModulePayload("POST",fixture.path,fixture.body,String(fixture.nonce),fixture.timestamp,fixture.chainId));
+  const pqPayload=Buffer.from(canonicalModulePqPayload("POST",fixture.path,fixture.body,String(fixture.nonce),fixture.timestamp,fixture.chainId));
+  assert.ok(crypto.verify(null,edPayload,edPublicOnly,Buffer.from(headers["x-nusa-signature"].slice(2),"hex")));
+  assert.ok(crypto.verify(null,pqPayload,pqPublicOnly,Buffer.from(headers["x-nusa-mldsa44-sig"].slice(2),"hex")));
+  assert.equal(crypto.verify(null,Buffer.concat([pqPayload, Buffer.from("!")]),pqPublicOnly,Buffer.from(headers["x-nusa-mldsa44-sig"].slice(2),"hex")),false);
+}
+const edHex = "81".repeat(32), pqHex = "82".repeat(32);
 const text = [
   "NUSA_SIG_ALG=ml-dsa-44", "NUSA_PQ_SCHEME=ml-dsa-44",
   "NUSA_PQ_PUBKEY="+sample["x-nusa-mldsa44-pubkey"],
@@ -147,8 +170,15 @@ try{
         });
       });
     }
+    const beforeIdentityCheck=calls.length;
     let reply=await runCli("address");
-    assert.equal(reply.code,0);assert.equal(JSON.parse(reply.out).address,fixture.address);
+    assert.equal(reply.code,0);
+    const identity=JSON.parse(reply.out);
+    assert.equal(identity.address,fixture.address);
+    assert.equal(identity.ed25519_address,fixture.ed25519Address);
+    assert.equal(identity.public_key,sample["x-nusa-pubkey"]);
+    assert.equal(identity.pq_public_key,sample["x-nusa-mldsa44-pubkey"]);
+    assert.equal(calls.length,beforeIdentityCheck,"operator preflight must not contact RPC");
     calls.length=0;reply=await runCli("balance");
     assert.equal(reply.code,0);assert.equal(JSON.parse(reply.out).address,fixture.address);
     assert.deepEqual(calls.find(c=>c.method==="nusa_getBalance").params,[fixture.address]);

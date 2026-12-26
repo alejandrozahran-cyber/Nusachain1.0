@@ -54,6 +54,18 @@ still required. This is not an assertion of a validated FIPS module.
   there is no silent downgrade, automatic migration, file rewrite, or
   encrypted hybrid wallet. The backup remains plaintext and test-only. Consensus, Ethereum tx, L3, bridge and
   browser wallet are not end-to-end quantum-resistant.
+- L3's Python signer is classical-only: both compose services inherit
+  the node PQ policy, and the client refuses startup (including dry-run
+  and injected keys) for required PQ, unsupported schemes or any hybrid
+  key fields. It does not silently generate or sign from the separate
+  classical address. This is configuration preflight only, not detection
+  of an independently configured remote node's policy. The Go KMS is
+  likewise classical-only. For the existing test-only owner-private v4
+  backup, use the already reviewed Node 24+ CLI offline command
+  `node wallet-app/nusa-wallet.mjs address --hybrid-backup /path/to/backup`
+  without other signing configuration. Do not use the Go KMS to import
+  or replace this hybrid backup; it currently supports encrypted v2
+  classical keyfiles only. No private key file is modified.
 - Verify all CI jobs, cargo audit, Python audit, known vectors,
   null/malformed/tampered rejection and fresh testnet interoperability.
   No mainnet release or migration of funded accounts is authorized.

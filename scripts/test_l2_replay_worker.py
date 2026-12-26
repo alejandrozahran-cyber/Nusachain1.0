@@ -10,7 +10,10 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'l3-ai' / 'src'))
-from wasm_replay_protocol import ReplayProtocolError, prepare_replay_request
+from wasm_replay_protocol import ReplayProtocolError, prepare_replay_request, parse_replay_observation
+from retained_replay_collector import collect_replay_pages
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'l3-ai' / 'tests'))
+from test_retained_replay_collector import fixture
 from wasm_replay_worker import run_offline_observation
 
 WASM_42 = bytes.fromhex('0061736d010000000105016000017f030201000707010372756e00000a06010400412a0b')
@@ -39,6 +42,24 @@ class ActualReplayTests(unittest.TestCase):
         self.assertEqual(left,right);self.assertEqual(left['worker_status'],'computed')
         self.assertGreater(left['fuel_consumed'],0);self.assertFalse(left['usable_for_challenge'])
         self.assertNotEqual(left['state_root'],self.run_worker([self.tx(b'hello','2')])['state_root'])
+
+    def test_retained_capture_builds_exact_real_worker_request(self):
+        collected = collect_replay_pages(iter(fixture()), rollup_id="rid", batch_id="1",
+                                         rules_fingerprint=RULES)
+        # The CI/local caller explicitly pins this disposable built binary.
+        # Use its real stdin entry point with the collector's exact bytes.
+        reply = subprocess.run([str(BINARY)], input=collected.request, capture_output=True,
+                               timeout=15, check=True)
+        result = parse_replay_observation(reply.stdout, request_id=collected.request_id,
+                                          rules_fingerprint=RULES, expected_tx_count=2)
+        expected = self.run_worker([
+            dict(self.tx(WASM_42, "1"), tx_hash="hash1"),
+            dict(self.tx(b"", "1"), tx_hash="hash2"),
+        ], pre_state={"balances":{"alice":"10","bob":"0"}, "storage":{"x":"","é":"value"}})
+        self.assertEqual(result, expected)
+        self.assertEqual(result["worker_status"], "computed")
+        self.assertFalse(collected.usable_for_challenge)
+        self.assertFalse(result["usable_for_challenge"])
 
     def test_trap_and_invalid_balance_are_unavailable_not_fraud(self):
         for tx in (self.tx(WASM_LOOP),self.tx(WASM_42,'10')):

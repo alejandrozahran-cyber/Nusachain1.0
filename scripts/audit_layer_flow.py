@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 from urllib.parse import urlencode
+import urllib.request
+import urllib.error
 
 import acceptance_phase4 as h
 import benchmark_tps as bench
@@ -20,6 +22,8 @@ from auditor import RollupWatchdogAuditor
 from challenge_journal import ChallengeJournal
 from nusa_client import NusaClient, NusaKeypair
 from wasm_replay_worker import run_offline_observation
+from retained_replay_collector import CapturedPage, MAX_PAGE_BYTES, collect_replay_pages
+from wasm_replay_protocol import prepare_replay_request
 
 # (module (func (export "run") (result i32) i32.const 42))
 WASM_RETURN_42 = bytes.fromhex("0061736d010000000105016000017f030201000707010372756e00000a06010400412a0b")
@@ -115,20 +119,39 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres, require
                 params = {"rollup_id": rid, "batch_id": str(honest), "section": section}
                 if snapshot is not None: params["snapshot"] = snapshot
                 if cursor is not None: params["cursor"] = cursor
-                return h.http(port, "GET", "/state/rollup-replay/page?" + urlencode(params),
-                              headers={"x-api-key":key})
-            code, _, _ = audit_page(key=watchdog_rpc)
+                # Only the disposable loopback CI fixture captures raw pages.
+                # Limit the read before parsing and retain exact bytes separately.
+                req = urllib.request.Request(url + "/state/rollup-replay/page?" + urlencode(params),
+                                             headers={"x-api-key":key})
+                try:
+                    response = urllib.request.urlopen(req, timeout=30)
+                except urllib.error.HTTPError as exc:
+                    response = exc
+                with response as r:
+                    raw = r.read(MAX_PAGE_BYTES + 1)
+                    if len(raw) > MAX_PAGE_BYTES:
+                        raise RuntimeError("scratch replay page exceeds budget")
+                    try:
+                        parsed = json.loads(raw)
+                    except (UnicodeError, ValueError):
+                        if r.status == 200:
+                            raise
+                        parsed = None
+                    return r.status, parsed, {k.lower():v for k,v in r.headers.items()}, raw
+            code, _, _, _ = audit_page(key=watchdog_rpc)
             require(code in (401,403), "restricted watchdog cannot read private rollup replay pages")
-            code, manifest, headers = audit_page()
+            code, manifest, headers, raw = audit_page()
             require(code == 200 and headers.get("cache-control") == "no-store"
                     and manifest["coverage"] == "retained_unverified"
                     and manifest["scope"] == "node_local_retained_data_not_cryptographic_availability",
                     "operator private replay manifest labels local coverage only")
             cursor_token = manifest["snapshot"]
+            capture = [CapturedPage(rid, str(honest), "manifest", None, None, code, raw)]
             def fixture_rows(section):
                 rows=[]; cursor=None; visited=set()
                 for _ in range(20):
-                    code, page, _ = audit_page(section, cursor_token, cursor)
+                    code, page, _, raw = audit_page(section, cursor_token, cursor)
+                    capture.append(CapturedPage(rid, str(honest), section, cursor_token, cursor, code, raw))
                     if code != 200 or page.get("snapshot") != cursor_token or page.get("batch") != manifest["batch"]:
                         raise RuntimeError("scratch replay page stale/inconsistent")
                     rows.extend(page["rows"])
@@ -162,6 +185,13 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres, require
                         and paged_state["balances"].get(alice) == "1000"
                         and paged_txs[0]["data"] == list(WASM_RETURN_42),
                         "known scratch WASM prestate and ordered transaction available")
+                collected = collect_replay_pages(iter(capture), rollup_id=rid, batch_id=str(honest),
+                                                 rules_fingerprint=fingerprint)
+                expected = prepare_replay_request(fingerprint, committed["prev_state_root"], paged_state, paged_txs)
+                require((collected.request_id, collected.request) == expected
+                        and collected.claimed_root == committed["state_root"]
+                        and not collected.usable_for_challenge,
+                        "offline collector validates actual retained pages and exact worker request")
                 observed = run_offline_observation(executable=worker, expected_sha256=digest,
                     rules_fingerprint=fingerprint, prev_root=committed["prev_state_root"],
                     pre_state=paged_state, txs=paged_txs)
@@ -178,7 +208,7 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres, require
             require(not operator.get_rollup_batch(rid, honest)["reverted"],
                     "honest L2 batch remains intact")
             submit(30, b"")
-            stale_status, _, _ = audit_page("transactions", cursor_token)
+            stale_status, _, _, _ = audit_page("transactions", cursor_token)
             require(stale_status == 409, "committed change invalidates previous private replay cursor")
             dishonest = batch("f" * 64)
             preview = dog.scan_and_challenge(dry_run=True)

@@ -123,6 +123,62 @@ class MeshTest(unittest.TestCase):
             result = mesh.run(entries, 3, 20, 1, 1, CONFIG, GENESIS)
         self.assertEqual([v["height"] for v in result], [100, 101, 102])
 
+    def test_full_duration_soak_keeps_checking_after_minimum_matches(self):
+        entries = mesh.load_manifest(ENTRIES)
+        by_validator = {v: i for i, v in enumerate(VALIDATORS)}
+        clock = [0]
+        def fake_sample(entry, _timeout):
+            return mesh.extract_sample(entry, *observations(
+                by_validator[entry["validator"]], 100 + int(clock[0]) // 2))
+        def advance(seconds):
+            clock[0] += seconds
+        with patch.object(mesh, "sample", side_effect=fake_sample), \
+             patch.object(mesh.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(mesh.time, "sleep", side_effect=advance):
+            result = mesh.run(entries, 3, 12, 1, 1, CONFIG, GENESIS, soak_max_gap=3)
+        self.assertEqual(clock[0], 12)
+        self.assertEqual([v["height"] for v in result], [100, 101, 102, 103, 104, 105])
+
+    def test_soak_stall_after_minimum_matches_fails(self):
+        entries = mesh.load_manifest(ENTRIES)
+        by_validator = {v: i for i, v in enumerate(VALIDATORS)}
+        clock = [0]
+        def fake_sample(entry, _timeout):
+            return mesh.extract_sample(entry, *observations(
+                by_validator[entry["validator"]], 100 + min(int(clock[0]), 2)))
+        with patch.object(mesh, "sample", side_effect=fake_sample), \
+             patch.object(mesh.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(mesh.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            with self.assertRaisesRegex(mesh.ProbeError, "without a new matching"):
+                mesh.run(entries, 3, 12, 1, 1, CONFIG, GENESIS, soak_max_gap=3)
+
+    def test_soak_late_new_match_does_not_erase_an_expired_gap(self):
+        entries = mesh.load_manifest(ENTRIES)
+        by_validator = {v: i for i, v in enumerate(VALIDATORS)}
+        clock = [0]
+        # All validators move together, but the observer is unable to
+        # collect another coherent sample within the required gap.
+        def fake_sample(entry, _timeout):
+            return mesh.extract_sample(entry, *observations(
+                by_validator[entry["validator"]], 100 + int(clock[0])))
+        with patch.object(mesh, "sample", side_effect=fake_sample), \
+             patch.object(mesh.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(mesh.time, "sleep", side_effect=lambda _seconds: clock.__setitem__(0, clock[0] + 4)):
+            with self.assertRaisesRegex(mesh.ProbeError, "without a new matching"):
+                mesh.run(entries, 3, 12, 1, 1, CONFIG, GENESIS, soak_max_gap=3)
+
+    def test_soak_gap_covers_partial_retry_and_rejects_invalid_bounds(self):
+        entries = mesh.load_manifest(ENTRIES)
+        clock = [0]
+        with patch.object(mesh, "sample", side_effect=mesh.RetrySample("tip moved")), \
+             patch.object(mesh.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(mesh.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            with self.assertRaisesRegex(mesh.ProbeError, "without a new matching"):
+                mesh.run(entries, 3, 12, 1, 1, CONFIG, GENESIS, soak_max_gap=3)
+        for gap in (0, 1, 12, 13):
+            with self.assertRaisesRegex(mesh.ProbeError, "soak requires"):
+                mesh.run(entries, 3, 12, 1, 1, CONFIG, GENESIS, soak_max_gap=gap)
+
     def test_wrong_expected_identity_and_node_regression(self):
         entries = mesh.load_manifest(ENTRIES)
         by_validator = {v: i for i, v in enumerate(VALIDATORS)}
