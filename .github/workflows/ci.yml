@@ -141,6 +141,8 @@ jobs:
           node-version: "24"
       - name: ML-DSA-44 local wallet and SDK interoperability (fixture-only)
         run: node wallet-app/pq-local.test.mjs
+      - name: L3 native PQ provider cross-language fixture preflight
+        run: python3 scripts/test_l3_pq_preflight.py --node "$(command -v node)"
       - name: UBI staging proof verifier (fixture-only)
         run: node --test ubi-verifier/verifier.test.mjs
 

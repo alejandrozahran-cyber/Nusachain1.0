@@ -1,4 +1,5 @@
 """Test receipt evidence checks without invoking a real chain."""
+import copy
 import pathlib
 import sys
 import unittest
@@ -13,6 +14,36 @@ class FinancialEvidenceTests(unittest.TestCase):
         with patch.object(flow.bench, "http_raw", side_effect=answers):
             with self.assertRaisesRegex(RuntimeError, "differs"):
                 flow.Flow().get("/token/balance/CI/CI")
+
+    def test_oracle_fixture_verifies_exact_complete_evidence(self):
+        expected = {"fixture-c": 1.25, "fixture-a": 1.20, "fixture-b": 1.30}
+        view = {"asset": "ZRAX", "source": "oracle:median",
+                "quorum_met": True, "stale": False, "min_submitters": 3,
+                "stale_window_secs": 300, "submissions": 3, "price_usd": 1.25,
+                "pending_deviations": [],
+                "observations": [{"oracle": signer, "price_usd": expected[signer],
+                                  "timestamp": 900, "fresh": True}
+                                 for signer in sorted(expected)]}
+        flow.verify_oracle_fixture(view, expected, 1000, 1001)
+        for field, value in (("source", "unverified"), ("asset", "OTHER"),
+                             ("price_usd", float("nan")), ("price_usd", 10**400),
+                             ("min_submitters", True),
+                             ("submissions", 2), ("stale", 0),
+                             ("stale_window_secs", 600), ("quorum_met", 1)):
+            altered = dict(view, **{field: value})
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, "oracle observation"):
+                flow.verify_oracle_fixture(altered, expected, 1000, 1001)
+        for field, value in (("timestamp", 700), ("timestamp", True),
+                             ("oracle", "fixture-b"), ("fresh", 1),
+                             ("price_usd", 1.30)):
+            altered = copy.deepcopy(view)
+            altered["observations"][0][field] = value
+            with self.subTest(row_field=field), self.assertRaisesRegex(RuntimeError, "oracle observation"):
+                flow.verify_oracle_fixture(altered, expected, 1000, 1001)
+        for rows in (view["observations"][::-1], view["observations"][:2],
+                     view["observations"] + view["observations"][:1]):
+            with self.assertRaisesRegex(RuntimeError, "oracle observation"):
+                flow.verify_oracle_fixture(dict(view, observations=rows), expected, 1000, 1001)
 
     def test_signed_requires_exact_committed_receipt(self):
         result = {"success": False, "error": "synthetic denied"}

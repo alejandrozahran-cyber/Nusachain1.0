@@ -6,6 +6,8 @@ identical finalized receipts and committed state on each validator, including
 failure receipts. Never reset or drop a database; only a fresh CI service.
 """
 import json
+import math
+import statistics
 import os
 import pathlib
 import subprocess
@@ -30,6 +32,65 @@ def require(ok, label):
     if not ok:
         raise RuntimeError(label)
     print("PASS " + label, flush=True)
+
+
+# Fixed synthetic audit configuration, never a production policy change.
+ORACLE_FIXTURE_QUORUM = 3
+ORACLE_FIXTURE_WINDOW = 300
+
+
+def verify_oracle_fixture(view, expected, sample_start, sample_end):
+    """Validate the complete scratch-only ZRAX observation evidence.
+
+    expected is the independently generated map of fixture signer addresses
+    to submitted USD prices. This checks API evidence, not external market
+    truth or independent operator ownership. No settlement decisions use it.
+    """
+    def invalid():
+        raise RuntimeError("invalid synthetic oracle observation evidence")
+
+    def finite_number(value):
+        return (type(value) in (int, float) and
+                .01 <= value <= 100 and math.isfinite(value))
+
+    if (type(sample_start) is not int or type(sample_end) is not int or
+            not 0 < sample_start <= sample_end <= sample_start + ORACLE_FIXTURE_WINDOW or
+            type(expected) is not dict or len(expected) != ORACLE_FIXTURE_QUORUM or
+            any(not isinstance(k, str) or not k or not finite_number(v)
+                for k, v in expected.items())):
+        invalid()
+    if (type(view) is not dict or view.get("asset") != "ZRAX" or
+            view.get("source") != "oracle:median" or
+            view.get("quorum_met") is not True or view.get("stale") is not False or
+            type(view.get("min_submitters")) is not int or
+            view["min_submitters"] != ORACLE_FIXTURE_QUORUM or
+            type(view.get("stale_window_secs")) is not int or
+            view["stale_window_secs"] != ORACLE_FIXTURE_WINDOW or
+            type(view.get("submissions")) is not int or
+            view["submissions"] != ORACLE_FIXTURE_QUORUM or
+            not finite_number(view.get("price_usd")) or
+            view.get("pending_deviations") != []):
+        invalid()
+
+    rows = view.get("observations")
+    if type(rows) is not list or len(rows) != ORACLE_FIXTURE_QUORUM:
+        invalid()
+    observed = []
+    for row, signer in zip(rows, sorted(expected)):
+        if (type(row) is not dict or
+                set(row) != {"oracle", "price_usd", "timestamp", "fresh"} or
+                row.get("oracle") != signer or row.get("fresh") is not True or
+                not finite_number(row.get("price_usd")) or
+                row["price_usd"] != expected[signer] or
+                type(row.get("timestamp")) is not int or
+                # Every sample is on the same scratch host. Bound the
+                # observation by the wall-clock interval covering all reads.
+                not sample_end - ORACLE_FIXTURE_WINDOW <= row["timestamp"] <=
+                    sample_start + ORACLE_FIXTURE_WINDOW):
+            invalid()
+        observed.append(row["price_usd"])
+    if view["price_usd"] != statistics.median(observed):
+        invalid()
 
 
 def fixture(*args):
@@ -179,6 +240,8 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres):
                 "P2P_LISTEN": f"127.0.0.1:{PEERS[i]}",
                 "P2P_PEERS": ",".join(f"127.0.0.1:{x}" for j, x in enumerate(PEERS) if i != j),
                 "OPERATOR_ADDRESSES": alice, "ORACLE_ADDRESSES": ",".join([alice, bob, vals[0]]),
+                "ORACLE_MIN_SUBMITTERS": str(ORACLE_FIXTURE_QUORUM),
+                "ORACLE_STALE_SECS": str(ORACLE_FIXTURE_WINDOW),
                 "CONSENSUS_ROUND_TIMEOUT_MS": "3000", "MODULE_OP_WAIT_SECS": "60",
                 "EPOCH_BLOCKS": "1000", "BRIDGE_THRESHOLD": "2",
                 "BRIDGE_EXTERNAL_CHAIN_ID": "ci-synthetic-evm", "BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT": "100",
@@ -238,9 +301,12 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres):
 
             for signer, price in (("alice", 1.20), ("bob", 1.30), ("val1", 1.25)):
                 s(signer, "/oracle/price", {"oracle": h.ADDR[signer], "asset": "ZRAX", "price_usd": price})
+            sample_start = int(time.time())
             oracle = flow.get("/oracle/price?asset=ZRAX")
-            require(abs(float(oracle["price_usd"]) - 1.25) < 1e-9 and not oracle.get("stale"),
-                    "three independent scratch signers form fresh oracle median")
+            sample_end = int(time.time())
+            verify_oracle_fixture(oracle, {alice: 1.20, bob: 1.30, vals[0]: 1.25},
+                                  sample_start, sample_end)
+            require(True, "three distinct scratch signers form exact fresh oracle median")
             s("alice", "/lending/pool/create", {"operator": alice, "asset": "ZRAX", "collateral_factor": .75})
             s("alice", "/lending/supply", {"user": alice, "asset": "ZRAX", "amount": str(2*UNIT)})
             s("bob", "/lending/collateral/deposit", {"user": bob, "asset": "ZRAX", "amount": str(2*UNIT)})

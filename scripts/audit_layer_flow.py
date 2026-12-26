@@ -23,6 +23,7 @@ from challenge_journal import ChallengeJournal
 from nusa_client import NusaClient, NusaKeypair
 from wasm_replay_worker import run_offline_observation
 from retained_replay_collector import CapturedPage, MAX_PAGE_BYTES, collect_replay_pages
+from retained_replay_anchor import bind_retained_replay, rollup_row_key, MAX_PROOF_RESPONSE_BYTES
 from wasm_replay_protocol import prepare_replay_request
 
 # (module (func (export "run") (result i32) i32.const 42))
@@ -192,6 +193,27 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres, require
                         and collected.claimed_root == committed["state_root"]
                         and not collected.usable_for_challenge,
                         "offline collector validates actual retained pages and exact worker request")
+                # The known disposable node's finalized stored root is the
+                # checkpoint for THIS integration fixture only. An operational
+                # verifier must receive the checkpoint from an independent
+                # certified-header verification process, not the data node.
+                status, checkpoint, _ = h.http(port, "GET", "/module/state-hash",
+                                                headers={"x-api-key":operator_rpc})
+                require(status == 200 and checkpoint["height"] == int(collected.tip_height)
+                        and checkpoint["tip_hash"] == collected.tip_hash
+                        and checkpoint["stored_module_state_hash"] == checkpoint["module_state_hash"],
+                        "scratch retained row anchored to matching committed L1 tip")
+                proof_path = "/v1/state/proof?" + urlencode({"key":rollup_row_key(rid)})
+                req = urllib.request.Request(url + proof_path,headers={"x-api-key":operator_rpc})
+                with urllib.request.urlopen(req,timeout=30) as response:
+                    raw_proof = response.read(MAX_PROOF_RESPONSE_BYTES+1)
+                    if response.status != 200 or len(raw_proof)>MAX_PROOF_RESPONSE_BYTES:
+                        raise RuntimeError("scratch committed row proof unavailable")
+                bound = bind_retained_replay(collected=collected,rollup_id=rid,batch_id=str(honest),
+                    rules_fingerprint=fingerprint,raw_proof=raw_proof,trusted_height=checkpoint["height"],
+                    trusted_tip_hash=checkpoint["tip_hash"],trusted_root=checkpoint["stored_module_state_hash"])
+                require(bound.request_id == collected.request_id and not bound.usable_for_challenge,
+                        "existing Rust Merkle proof binds exact retained inputs at supplied scratch L1 root")
                 observed = run_offline_observation(executable=worker, expected_sha256=digest,
                     rules_fingerprint=fingerprint, prev_root=committed["prev_state_root"],
                     pre_state=paged_state, txs=paged_txs)
