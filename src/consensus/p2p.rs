@@ -61,7 +61,7 @@
 //! mid-apply crash (see module_log::crash_point).
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -517,6 +517,109 @@ fn validate_production_genesis_validators(
     Ok(())
 }
 
+// DNS is resolved once at startup only for operator-configured public
+// endpoints, never for unauthenticated peer messages or private allowlists.
+// The wire protocol and consensus configuration still use SocketAddr.
+const MAX_DNS_ADDRESSES_PER_HOST: usize = 8;
+
+fn resolve_configured_endpoint(
+    value: &str,
+    allow_dns: bool,
+    resolver: &mut impl FnMut(&str) -> Result<Vec<SocketAddr>, String>,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(addr) = value.parse::<SocketAddr>() {
+        if addr.port() == 0 {
+            return Err("peer port must be nonzero".into());
+        }
+        return Ok(vec![addr]);
+    }
+    if !allow_dns {
+        return Err("private peer must be a numeric IP:port".into());
+    }
+    let (host, port) = value
+        .rsplit_once(':')
+        .ok_or_else(|| "expected hostname:port or IP:port".to_string())?;
+    let port: u16 = port.parse().map_err(|_| "invalid peer port".to_string())?;
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if port == 0
+        || name.is_empty()
+        || name.len() > 253
+        || name.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        // Malformed numeric IPv4 literals must not fall through to DNS.
+        || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return Err("invalid peer hostname or port".into());
+    }
+    let mut addresses = resolver(value)?;
+    addresses.retain(|addr| {
+        addr.port() == port && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
+    });
+    addresses.sort_unstable();
+    addresses.dedup();
+    if addresses.is_empty() {
+        return Err("DNS returned no usable peer addresses".into());
+    }
+    if addresses.len() > MAX_DNS_ADDRESSES_PER_HOST {
+        return Err(format!("DNS returned more than {MAX_DNS_ADDRESSES_PER_HOST} addresses; use a dedicated endpoint"));
+    }
+    Ok(addresses)
+}
+
+fn parse_configured_endpoints(
+    raw: &str,
+    allow_dns: bool,
+    resolver: &mut impl FnMut(&str) -> Result<Vec<SocketAddr>, String>,
+) -> Result<Vec<SocketAddr>, String> {
+    let mut peers = Vec::new();
+    let mut seen = HashSet::new();
+    for value in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for addr in resolve_configured_endpoint(value, allow_dns, resolver)
+            .map_err(|err| format!("{value}: {err}"))?
+        {
+            if seen.insert(addr) {
+                if peers.len() >= MAX_P2P_PEERS {
+                    return Err(format!(
+                        "too many configured peer addresses (maximum {MAX_P2P_PEERS})"
+                    ));
+                }
+                peers.push(addr);
+            }
+        }
+    }
+    Ok(peers)
+}
+
+fn resolve_system_endpoint(value: &str) -> Result<Vec<SocketAddr>, String> {
+    value
+        .to_socket_addrs()
+        .map(|iter| iter.collect())
+        .map_err(|err| format!("DNS lookup failed: {err}"))
+}
+
+fn choose_advertise_endpoint(
+    addresses: &[SocketAddr],
+    listen: Option<SocketAddr>,
+) -> Result<SocketAddr, String> {
+    if let Some(addr) = listen {
+        addresses
+            .iter()
+            .copied()
+            .find(|candidate| candidate.is_ipv4() == addr.is_ipv4())
+            .ok_or_else(|| "advertise address has no matching listen IP family".into())
+    } else {
+        addresses
+            .first()
+            .copied()
+            .ok_or_else(|| "advertise address missing".into())
+    }
+}
+
 impl ConsensusConfig {
     /// Fail before opening or mutating persistent state. Observers can boot
     /// with the same validator set without possessing a validator private key.
@@ -528,15 +631,16 @@ impl ConsensusConfig {
         )
     }
 
-    fn parse_socket_addrs(env_name: &str) -> Vec<SocketAddr> {
-        std::env::var(env_name)
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|s| s.trim().parse::<SocketAddr>().ok())
-            .collect()
+    fn parse_socket_addrs(env_name: &str, allow_dns: bool) -> Result<Vec<SocketAddr>, String> {
+        parse_configured_endpoints(
+            &std::env::var(env_name).unwrap_or_default(),
+            allow_dns,
+            &mut resolve_system_endpoint,
+        )
+        .map_err(|err| format!("{env_name}: {err}"))
     }
 
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self, String> {
         let validators: Vec<String> = std::env::var("VALIDATORS")
             .unwrap_or_default()
             .split(',')
@@ -555,20 +659,37 @@ impl ConsensusConfig {
         });
         let listen = std::env::var("P2P_LISTEN")
             .ok()
-            .and_then(|v| v.trim().parse::<SocketAddr>().ok());
-        let peers = Self::parse_socket_addrs("P2P_PEERS");
-        let seed_peers = Self::parse_socket_addrs("SEED_PEERS");
-        let private_peers = Self::parse_socket_addrs("PRIVATE_PEERS");
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| {
+                v.trim()
+                    .parse::<SocketAddr>()
+                    .map_err(|_| "P2P_LISTEN must be a numeric IP:port".to_string())
+            })
+            .transpose()?;
+        let peers = Self::parse_socket_addrs("P2P_PEERS", true)?;
+        let seed_peers = Self::parse_socket_addrs("SEED_PEERS", true)?;
+        let private_peers = Self::parse_socket_addrs("PRIVATE_PEERS", false)?;
         let sentry_mode = std::env::var("SENTRY_MODE")
             .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let private_peers_only = std::env::var("PRIVATE_PEERS_ONLY")
             .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let advertise_addr = std::env::var("P2P_ADVERTISE_ADDR")
+        let advertise_addr = match std::env::var("P2P_ADVERTISE_ADDR")
             .ok()
-            .and_then(|v| v.trim().parse::<SocketAddr>().ok())
-            .or(listen);
+            .filter(|v| !v.trim().is_empty())
+        {
+            Some(value) => {
+                let addresses =
+                    resolve_configured_endpoint(value.trim(), true, &mut resolve_system_endpoint)
+                        .map_err(|err| format!("P2P_ADVERTISE_ADDR: {err}"))?;
+                Some(
+                    choose_advertise_endpoint(&addresses, listen)
+                        .map_err(|err| format!("P2P_ADVERTISE_ADDR: {err}"))?,
+                )
+            }
+            None => listen,
+        };
         let max_active_validators =
             resolve_max_active_validators(std::env::var("MAX_ACTIVE_VALIDATORS").ok().as_deref());
         let my_address = signing_key
@@ -579,7 +700,7 @@ impl ConsensusConfig {
         let round_timeout = Duration::from_millis(resolve_round_timeout_ms(
             std::env::var("CONSENSUS_ROUND_TIMEOUT_MS").ok().as_deref(),
         ));
-        Self {
+        Ok(Self {
             validators,
             signing_key,
             listen,
@@ -620,7 +741,7 @@ impl ConsensusConfig {
                 std::env::var("P2P_MAX_PEERS_PER_IP").ok().as_deref(),
                 MAX_P2P_PEERS_PER_IP,
             ),
-        }
+        })
     }
 
     pub fn enabled(&self) -> bool {
@@ -4802,6 +4923,108 @@ pub(crate) fn validate_proposal_timestamp(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod configured_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn public_dns_expands_deduplicates_and_preserves_numeric_peers() {
+        let mut resolver = |name: &str| {
+            assert_eq!(name, "validator.example.invalid:30303");
+            Ok(vec![
+                "[2001:db8::1]:30303".parse().unwrap(),
+                "192.0.2.1:30303".parse().unwrap(),
+                "192.0.2.1:30303".parse().unwrap(),
+            ])
+        };
+        let peers = parse_configured_endpoints(
+            "127.0.0.1:30303,validator.example.invalid:30303,192.0.2.1:30303",
+            true,
+            &mut resolver,
+        )
+        .unwrap();
+        assert_eq!(
+            peers,
+            vec![
+                "127.0.0.1:30303".parse().unwrap(),
+                "192.0.2.1:30303".parse().unwrap(),
+                "[2001:db8::1]:30303".parse().unwrap()
+            ]
+        );
+        assert_eq!(
+            choose_advertise_endpoint(&peers[1..], Some("0.0.0.0:30303".parse().unwrap())).unwrap(),
+            peers[1]
+        );
+        assert_eq!(
+            choose_advertise_endpoint(&peers[1..], Some("[::]:30303".parse().unwrap())).unwrap(),
+            peers[2]
+        );
+        assert!(
+            choose_advertise_endpoint(&peers[2..], Some("0.0.0.0:30303".parse().unwrap())).is_err()
+        );
+    }
+
+    #[test]
+    fn private_and_invalid_names_never_trigger_dns() {
+        let mut resolver =
+            |_: &str| -> Result<Vec<SocketAddr>, String> { panic!("unexpected DNS lookup") };
+        assert!(parse_configured_endpoints(
+            "validator.example.invalid:30303",
+            false,
+            &mut resolver
+        )
+        .is_err());
+        for invalid in [
+            "https://validator.example.invalid:30303",
+            "validator.example.invalid",
+            "bad..name:30303",
+            "bad-name:0",
+            "999.999.999.999:30303",
+        ] {
+            assert!(
+                parse_configured_endpoints(invalid, true, &mut resolver).is_err(),
+                "accepted {invalid}"
+            );
+        }
+        let literal =
+            parse_configured_endpoints("[::1]:30303,127.0.0.1:30303", false, &mut resolver)
+                .unwrap();
+        assert_eq!(literal.len(), 2);
+        assert!(parse_configured_endpoints("", true, &mut resolver)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn dns_failure_and_oversized_answers_fail_closed() {
+        let mut missing = |_: &str| Err("not found".to_string());
+        assert!(
+            parse_configured_endpoints("validator.example.invalid:30303", true, &mut missing)
+                .is_err()
+        );
+        let mut bad = |_: &str| {
+            Ok(vec![
+                "0.0.0.0:30303".parse().unwrap(),
+                "192.0.2.1:9999".parse().unwrap(),
+            ])
+        };
+        assert!(
+            parse_configured_endpoints("validator.example.invalid:30303", true, &mut bad).is_err()
+        );
+        let mut oversized = |_: &str| {
+            Ok((1..=9)
+                .map(|i| format!("192.0.2.{i}:30303").parse().unwrap())
+                .collect())
+        };
+        assert!(parse_configured_endpoints(
+            "validator.example.invalid:30303",
+            true,
+            &mut oversized
+        )
+        .is_err());
+    }
 }
 
 #[cfg(test)]

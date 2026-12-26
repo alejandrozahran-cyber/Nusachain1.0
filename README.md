@@ -22,6 +22,16 @@ a zero-dependency CLI wallet.
 > validators. Do not deploy with real value. Current state and
 > remaining work: [`ROADMAP.md`](ROADMAP.md).
 
+## Public branding and planned network endpoint
+
+The public brand is **ZaraX** (ZRAX). `zahran.live` is the chosen domain
+namespace; `wallet.zahran.live` remains the existing wallet CNAME.
+`validator.zahran.live:30303` is reserved in the plan for a public testnet
+sentry/seed, **not a live node**. No DNS record or validator deployment has
+been confirmed. See [validator kit configuration](validator-kit/README.md).
+Canonical protocol addresses (`nusa1…`), chain IDs and signatures are not
+renamed by the branding decision.
+
 ## Tokenomics (locked)
 
 Hard cap **19,000,000 ZRAX** = dev fund 2,000,000 + Founder

@@ -165,7 +165,8 @@ VALIDATOR_PQ_PUBKEY=${pq_pub}
 # Mainnet/testnet: at least four distinct canonical genesis validator addresses:
 VALIDATORS=
 
-# Network peers: set SEED_PEERS to bootstrap via P2P Peer Exchange (PEX)
+# Network peers: IP:port or hostname:port (resolved at node startup).
+# Planned validator.zahran.live:30303 is NOT live; leave empty until verified.
 SEED_PEERS=
 P2P_PEERS=
 P2P_ADVERTISE_ADDR=

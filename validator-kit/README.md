@@ -29,9 +29,24 @@ Edit `validator-kit/.env` to set:
 - `VALIDATORS` (**required before production boot**): the identical ordered list of at least four distinct canonical genesis validator addresses from independent operators. The shell preflight checks shape and uniqueness; the node also checks the checksum and configured validator limit. Do not use dummy addresses.
 - `NUSA_DEV_FUND_MULTISIG_SIGNERS`, `NUSA_FOUNDER_MULTISIG_SIGNERS`, `NUSA_COMMUNITY_MULTISIG_SIGNERS`, corresponding thresholds (2–128, default 3), and `NUSA_FOUNDER_ADDRESS`: agree on test-only public addresses/thresholds before genesis; the node refuses production/testnet boot without complete configs. The kit validates shape, distinctness and sufficiency; Rust validates checksums. Never share private signing keys.
 - `NUSA_SNAPSHOT_MAC_KEY`: independent random 32-byte hex backup key generated locally by the initializer; must not be shared across operators.
-- `SEED_PEERS`: operator-supplied `host:30303` list. No public ZaraX seed is live yet; placeholder hosts are rejected by `--check-only`
-- `P2P_ADVERTISE_ADDR` (your public `IP:30303` or DNS name if behind NAT/LB)
-- Optional sentry settings (`SENTRY_MODE`, `PRIVATE_PEERS`, `PRIVATE_PEERS_ONLY`)
+- `SEED_PEERS` / `P2P_PEERS`: operator-supplied comma-separated numeric `IP:30303` or `hostname:30303` list. DNS is resolved only at startup and distinct A/AAAA addresses are used, bounded to eight results per hostname. Unresolvable or malformed explicitly configured endpoints cause a startup error; fix DNS/config rather than silently starting disconnected.
+- `P2P_ADVERTISE_ADDR`: an optional public numeric `IP:30303` or `hostname:30303`. Use one hostname resolving to the advertised node IP, with a matching listen IP family. A hostname is resolved once at startup; restart after changing its DNS. `P2P_LISTEN` remains a numeric bind address.
+- Optional sentry settings (`SENTRY_MODE`, `PRIVATE_PEERS`, `PRIVATE_PEERS_ONLY`). Keep private allowlist addresses numeric; public DNS never controls this allowlist.
+
+### Planned ZaraX validator domain (not live)
+
+Founder selected `zahran.live` and **ZaraX** as final public branding. Reserve
+`validator.zahran.live:30303` as a proposed public **sentry/seed** endpoint,
+not a private validator signing node. No DNS record, server, or reachable peer
+has been verified; this is not a running endpoint or a default peer. Leave
+`SEED_PEERS`, `P2P_PEERS`, and `P2P_ADVERTISE_ADDR` blank until a testnet sentry,
+its independently verified public IP, and the signed test-only network spec
+are ready. Then add a DNS-only A or AAAA record in the domain's authoritative
+DNS, matching TCP port 30303 through the sentry firewall; confirm resolution
+and a ZaraX handshake on the testnet before sharing the endpoint. Never expose
+Postgres, private RPC, or signing keys. Do not change the existing wallet
+subdomain or root domain records for this work. Canonical `nusa1…` addresses,
+chain IDs, signatures, and other existing protocol namespaces remain unchanged.
 
 Re-validate configuration before starting:
 
