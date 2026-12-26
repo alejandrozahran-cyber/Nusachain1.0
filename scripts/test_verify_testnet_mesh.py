@@ -24,11 +24,11 @@ ENTRIES = [{"validator": v, "url": f"http://127.0.0.1:{19000+i}", "api_key_env":
 def observations(i=0, height=100):
     chain = {"jsonrpc": "2.0", "id": 1, "result": hex(mesh.TESTNET_CHAIN_ID)}
     status = {"validator": VALIDATORS[i], "is_validator": True, "height": height,
-              "tip_hash": f"block-{height}", "tip_error": None, "module_state_hash": f"root-{height}",
+              "tip_hash": f"0x{height:064x}", "tip_error": None, "module_state_hash": f"0x{height + 10000:064x}",
               "config_hash": CONFIG, "genesis_hash": GENESIS, "node_id": f"node-{i}", "epoch_error": None,
               "active_validators": VALIDATORS, "peers_connected": 9}
     roots = {"height": height, "tip_hash": status["tip_hash"], "merkle_root": status["module_state_hash"],
-             "merkle_root_committed": True, "stored_module_state_hash": status["module_state_hash"],
+             "merkle_root_committed": True, "state_hash_scheme": mesh.STATE_HASH_SCHEME, "stored_module_state_hash": status["module_state_hash"],
              "module_state_hash": status["module_state_hash"]}
     return chain, status, roots, copy.deepcopy(status)
 
@@ -61,6 +61,42 @@ class MeshTest(unittest.TestCase):
         with self.assertRaisesRegex(mesh.ProbeError, "testnet"):
             mesh.extract_sample(ENTRIES[0], chain, before, roots, after)
 
+    def test_noncanonical_commitments_scheme_and_rpc_id_rejected(self):
+        for field, value in (("tip_hash", "block"), ("merkle_root", "root"),
+                             ("state_hash_scheme", "unknown"), ("state_hash_scheme", None)):
+            chain, before, roots, after = observations()
+            roots[field] = value
+            with self.assertRaises(mesh.ProbeError):
+                mesh.extract_sample(ENTRIES[0], chain, before, roots, after)
+        for key, value in (("jsonrpc", "1.0"), ("id", True), ("id", 2)):
+            chain, before, roots, after = observations()
+            chain[key] = value
+            with self.assertRaisesRegex(mesh.ProbeError, "response does not match"):
+                mesh.extract_sample(ENTRIES[0], chain, before, roots, after)
+        chain, _, _, _ = observations()
+        chain["id"] = 2
+        with patch.object(mesh, "fetch", return_value=chain) as fetch:
+            with self.assertRaisesRegex(mesh.ProbeError, "response does not match"):
+                mesh.sample(ENTRIES[0], 1)
+            self.assertEqual(fetch.call_count, 1)
+        chain, before, roots, after = observations()
+        before["active_validators"] = after["active_validators"] = VALIDATORS + ["bad"]
+        with self.assertRaisesRegex(mesh.ProbeError, "active validator set"):
+            mesh.extract_sample(ENTRIES[0], chain, before, roots, after)
+
+    def test_strict_json_and_numeric_bounds(self):
+        for raw in (b'{"a":1,"a":2}', b'{"nested":{"a":1,"a":2}}',
+                    b'{"a":NaN}', b'{"a":Infinity}', b'{"a":1e999}', b'{'):
+            with self.assertRaises(mesh.ProbeError):
+                mesh.strict_json(raw)
+        for v in (True, 1.0, "01", "+1", " 1", "1_0", str(2**128), 2**128, -1):
+            with self.assertRaises(mesh.ProbeError):
+                mesh.number(v, "fixture")
+        self.assertEqual(mesh.number(str(2**128-1), "fixture"), 2**128-1)
+        self.assertEqual(mesh.number(0, "fixture"), 0)
+        with self.assertRaises(mesh.ProbeError):
+            mesh.load_manifest(ENTRIES * 13)
+
     def test_uncommitted_state_and_wrong_identity_rejected(self):
         for key, value in (("stored_module_state_hash", "bad"), ("merkle_root_committed", False)):
             chain, before, roots, after = observations()
@@ -84,7 +120,7 @@ class MeshTest(unittest.TestCase):
 
     def test_mesh_commitment_conflict_is_fatal_even_with_lag(self):
         data = samples()
-        self.assertEqual(mesh.assess(data, set(VALIDATORS), {})["root"], "root-100")
+        self.assertEqual(mesh.assess(data, set(VALIDATORS), {})["root"], f"0x{10100:064x}")
         lag = mesh.extract_sample(ENTRIES[-1], *observations(9, 99))
         data[-1] = lag
         with self.assertRaises(mesh.RetrySample):
@@ -251,7 +287,7 @@ class MeshTest(unittest.TestCase):
             # Explicitly ignore inherited proxy settings; the validator
             # origin must be contacted directly even if a proxy is configured.
             with patch.dict(mesh.os.environ, {"http_proxy": "http://127.0.0.1:1", "no_proxy": ""}):
-                self.assertEqual(mesh.sample(entry, 2)["root"], "root-100")
+                self.assertEqual(mesh.sample(entry, 2)["root"], f"0x{10100:064x}")
             self.assertEqual(requests, [("POST", "/", "eth_chainId"), ("GET", "/p2p/status"),
                                        ("GET", "/module/state-hash"), ("GET", "/p2p/status")])
         finally:

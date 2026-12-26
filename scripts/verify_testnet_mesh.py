@@ -10,6 +10,7 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import json
+import math
 import os
 import re
 import sys
@@ -19,6 +20,9 @@ from urllib.parse import urlsplit
 
 TESTNET_CHAIN_ID = 1_313_376_901
 MIN_VALIDATORS = 10
+MAX_VALIDATORS = 128  # existing protocol active-set cap
+STATE_HASH_SCHEME = "merkle-v2-consensus-auth-nonces"
+MAX_MANIFEST = 256 * 1024
 MAX_RESPONSE = 2 * 1024 * 1024
 MAX_SOAK_SECONDS = 7 * 24 * 3600
 MAX_SOAK_HEIGHTS = 100_000
@@ -47,14 +51,37 @@ def nonempty(value):
 
 
 def number(value, field):
-    if isinstance(value, bool) or not isinstance(value, (int, str)):
-        raise ProbeError(f"invalid {field}")
-    try:
+    if type(value) is int:
+        result = value
+    elif isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,38}", value):
         result = int(value)
-    except ValueError:
-        raise ProbeError(f"invalid {field}") from None
-    require(result >= 0, f"invalid {field}")
+    else:
+        raise ProbeError(f"invalid {field}")
+    require(0 <= result < 2**128, f"invalid {field}")
     return result
+
+
+def strict_json(raw):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            require(key not in result, "duplicate JSON member")
+            result[key] = value
+        return result
+
+    def invalid_constant(_value):
+        raise ProbeError("non-finite JSON value")
+
+    def finite_float(value):
+        result = float(value)
+        require(math.isfinite(result), "non-finite JSON value")
+        return result
+
+    try:
+        return json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant,
+                          parse_float=finite_float)
+    except (ValueError, RecursionError, UnicodeError):
+        raise ProbeError("invalid JSON") from None
 
 
 BECH32_ALPHABET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -83,8 +110,8 @@ def network_hash(value):
 
 
 def load_manifest(data):
-    require(isinstance(data, list) and len(data) >= MIN_VALIDATORS,
-            f"manifest must list at least {MIN_VALIDATORS} validators")
+    require(isinstance(data, list) and MIN_VALIDATORS <= len(data) <= MAX_VALIDATORS,
+            f"manifest must list {MIN_VALIDATORS}–{MAX_VALIDATORS} validators")
     validators, endpoints, key_names = set(), set(), set()
     result = []
     for entry in data:
@@ -143,19 +170,20 @@ def fetch(entry, path, body, timeout):
     with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
         raw = response.read(MAX_RESPONSE + 1)
     require(len(raw) <= MAX_RESPONSE, "oversized response")
-    result = json.loads(raw)
+    result = strict_json(raw)
     require(isinstance(result, dict), "expected JSON object")
     return result
 
 
+def validate_chain_response(chain):
+    require(chain.get("jsonrpc") == "2.0" and type(chain.get("id")) is int and chain["id"] == 1
+            and chain.get("error") is None and isinstance(chain.get("result"), str),
+            "chain ID not available or response does not match request")
+    require(chain["result"] == hex(TESTNET_CHAIN_ID), "not the ZaraX testnet chain ID")
+
+
 def extract_sample(entry, chain, before, roots, after):
-    require(chain.get("error") is None and isinstance(chain.get("result"), str),
-            "chain ID not available")
-    try:
-        chain_id = int(chain["result"], 16)
-    except ValueError:
-        raise ProbeError("invalid chain ID") from None
-    require(chain_id == TESTNET_CHAIN_ID, "not the ZaraX testnet chain ID")
+    validate_chain_response(chain)
     for status in (before, after):
         require("tip_error" in status and status["tip_error"] is None, "node reported a tip error")
         require("epoch_error" in status and status["epoch_error"] is None, "node reported an epoch error")
@@ -166,10 +194,12 @@ def extract_sample(entry, chain, before, roots, after):
         raise RetrySample("tip moved during observation")
     require(heights[0] > 0, "no non-genesis finalized block")
     hashes = [v.get("tip_hash") for v in (before, roots, after)]
-    require(all(nonempty(v) for v in hashes) and len(set(hashes)) == 1,
-            "conflicting block hash at same height")
+    require(all(network_hash(v) for v in hashes), "noncanonical block hash")
+    require(len(set(hashes)) == 1, "conflicting block hash at same height")
+    require(roots.get("state_hash_scheme") == STATE_HASH_SCHEME,
+            "unexpected committed state hash scheme")
     state_root = roots.get("merkle_root")
-    require(nonempty(state_root) and roots.get("merkle_root_committed") is True and
+    require(network_hash(state_root) and roots.get("merkle_root_committed") is True and
             roots.get("stored_module_state_hash") == state_root and
             roots.get("module_state_hash") == state_root and
             before.get("module_state_hash") == state_root and after.get("module_state_hash") == state_root,
@@ -179,7 +209,8 @@ def extract_sample(entry, chain, before, roots, after):
     require(nonempty(before.get("node_id")) and after.get("node_id") == before["node_id"], "invalid or changed node_id")
     active = before.get("active_validators")
     active_after = after.get("active_validators")
-    require(all(isinstance(v, list) and all(nonempty(item) for item in v) and
+    require(all(isinstance(v, list) and 1 <= len(v) <= MAX_VALIDATORS and
+                all(canonical_validator(item) for item in v) and
                 len(v) == len(set(v)) for v in (active, active_after)) and
             set(active) == set(active_after), "invalid or changed active validator set")
     require(entry["validator"] in active, "expected validator not in active set")
@@ -194,8 +225,7 @@ def extract_sample(entry, chain, before, roots, after):
 def sample(entry, timeout):
     chain = fetch(entry, "/", {"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}, timeout)
     # Reject a wrong network before making the remaining observations.
-    if chain.get("error") is not None or chain.get("result") != hex(TESTNET_CHAIN_ID):
-        raise ProbeError("not the ZaraX testnet chain ID")
+    validate_chain_response(chain)
     before = fetch(entry, "/p2p/status", None, timeout)
     roots = fetch(entry, "/module/state-hash", None, timeout)
     after = fetch(entry, "/p2p/status", None, timeout)
@@ -318,8 +348,10 @@ def main():
     try:
         require(args.checks >= 3 and min(args.seconds, args.interval, args.timeout) > 0,
                 "require at least 3 distinct heights and positive time bounds")
-        with open(args.manifest, encoding="utf-8") as f:
-            entries = load_manifest(json.load(f))
+        with open(args.manifest, "rb") as f:
+            raw = f.read(MAX_MANIFEST + 1)
+        require(len(raw) <= MAX_MANIFEST, "oversized manifest")
+        entries = load_manifest(strict_json(raw))
         validate_credentials(entries)
         started_at = dt.datetime.now(dt.timezone.utc).isoformat()
         started_monotonic = time.monotonic()
@@ -327,6 +359,7 @@ def main():
                        args.expected_config_hash, args.expected_genesis_hash,
                        soak_max_gap=args.soak_max_gap)
         print(json.dumps({"result": "pass", "chain_id": TESTNET_CHAIN_ID,
+                          "state_hash_scheme": STATE_HASH_SCHEME,
                           "checked_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
                           "started_at_utc": started_at,
                           "elapsed_observation_s": round(time.monotonic() - started_monotonic, 3),

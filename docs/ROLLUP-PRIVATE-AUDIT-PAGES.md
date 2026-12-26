@@ -163,3 +163,23 @@ independent validator authorization, verified activation history, or exit
 liveness. Oversized/pruned history requires a separately reviewed
 versioned commitment/proof and retention design; no production rule is
 changed by this helper.
+
+
+### Corroborate separately collected captures offline
+
+The operator-side `corroborate_retained_replays` helper accepts a tuple of
+two to eight labeled `CapturedAnchor` objects from separately arranged
+collections. Each contains a completed local collector result and its
+own bounded raw proof. The operator must provide the exact same
+independently verified L1 checkpoint and pinned rules fingerprint.
+The helper independently checks **every** proof and exact canonical
+replay input, rejects duplicate/invalid labels, and refuses a result if
+even one capture is missing, differs, or is unavailable. It returns only
+checkpoint, request ID, and capture count; labels are not independent
+operator authentication and are not output. Distinct labels alone cannot
+demonstrate distinct hosts or sustained data availability. Its
+`independently_authenticated_sources` and `usable_for_challenge` fields
+remain explicitly false. Do not substitute this comparison for verified
+validator-set history, certificate verification, or an independent
+archive retention/exit test. No network, worker execution, signing,
+live watchdog or consensus behavior is enabled.

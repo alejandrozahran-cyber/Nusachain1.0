@@ -172,3 +172,61 @@ def bind_retained_replay(*, collected: CollectedReplay, rollup_id: str, batch_id
             and _root(batch.get("state_root")) == collected.claimed_root,
             "captured replay disagrees with committed row")
     return RootBoundReplay(request_id, trusted_height, trusted_tip_hash, trusted_root)
+
+
+@dataclass(frozen=True)
+class CapturedAnchor:
+    """One operator-labeled independent collection; label is not identity proof."""
+    source_label: str
+    collected: CollectedReplay
+    raw_proof: bytes
+
+
+@dataclass(frozen=True)
+class CorroboratedRetainedReplay:
+    request_id: str
+    checkpoint_height: int
+    checkpoint_tip_hash: str
+    checkpoint_root: str
+    capture_count: int
+    scope: str = "matching_retained_captures_at_supplied_trusted_root"
+    independently_authenticated_sources: bool = False
+    usable_for_challenge: bool = False
+
+
+def corroborate_retained_replays(*, captures: tuple[CapturedAnchor, ...], rollup_id: str,
+                                 batch_id: str, rules_fingerprint: str,
+                                 trusted_height: int, trusted_tip_hash: str,
+                                 trusted_root: str) -> CorroboratedRetainedReplay:
+    """Check >=2 separately collected, bounded captures at the same trusted root.
+
+    Operators must supply the independently verified checkpoint and arrange
+    separate sources; arbitrary source labels cannot prove independence.
+    Each proof is checked separately, and every canonical request must match.
+    Unavailable or differing captures invalidate the entire observation.
+    This is neither a data availability proof nor challenge authorization.
+    It does not fetch data, run workers, verify certificates, or sign.
+    """
+    require(type(captures) is tuple and 2 <= len(captures) <= 8,
+            "require two to eight retained captures")
+    labels = set()
+    first = None
+    for capture in captures:
+        require(type(capture) is CapturedAnchor
+                and type(capture.source_label) is str
+                and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", capture.source_label)
+                is not None, "invalid retained source label")
+        require(capture.source_label not in labels, "duplicate retained source label")
+        labels.add(capture.source_label)
+        bound = bind_retained_replay(
+            collected=capture.collected, rollup_id=rollup_id, batch_id=batch_id,
+            rules_fingerprint=rules_fingerprint, raw_proof=capture.raw_proof,
+            trusted_height=trusted_height, trusted_tip_hash=trusted_tip_hash,
+            trusted_root=trusted_root)
+        if first is None:
+            first = capture.collected
+        else:
+            require(capture.collected == first, "retained captures disagree")
+        require(bound.usable_for_challenge is False, "invalid retained binding scope")
+    return CorroboratedRetainedReplay(first.request_id, trusted_height, trusted_tip_hash,
+                                      trusted_root, len(captures))

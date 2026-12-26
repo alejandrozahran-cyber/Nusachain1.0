@@ -10,7 +10,8 @@ from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent / "src"))
 import nusa_client
 from retained_replay_anchor import (bind_retained_replay, leaf_hash, node_hash,
-                                    rollup_row_key, ReplayProtocolError, SCHEME)
+                                    rollup_row_key, ReplayProtocolError, SCHEME,
+                                    CapturedAnchor, corroborate_retained_replays)
 from retained_replay_collector import CollectedReplay
 from wasm_replay_protocol import prepare_replay_request
 
@@ -79,6 +80,41 @@ class AnchorTest(unittest.TestCase):
             self.assertEqual(result.checkpoint_root,root)
             self.assertEqual(result.request_id,c.request_id)
             self.assertFalse(result.usable_for_challenge)
+
+    def test_multiple_captures_same_checkpoint_are_non_authorizing(self):
+        c, rollup = material()
+        root, obj = proof_for(rollup)
+        # Differently serialized envelopes can still carry the same
+        # independently verified proof and exact canonical replay input.
+        a = CapturedAnchor("operator-a", c, json.dumps(obj).encode())
+        b = CapturedAnchor("operator-b", replace(c), json.dumps(obj, indent=2).encode())
+        result = corroborate_retained_replays(captures=(a,b), rollup_id=ROLLUP,
+            batch_id="1", rules_fingerprint=PIN, trusted_height=HEIGHT,
+            trusted_tip_hash=TIP, trusted_root=root)
+        self.assertEqual(result.capture_count, 2)
+        self.assertEqual(result.request_id, c.request_id)
+        self.assertEqual(result.checkpoint_root, root)
+        self.assertFalse(result.independently_authenticated_sources)
+        self.assertFalse(result.usable_for_challenge)
+
+    def test_corroboration_requires_every_capture_and_unique_label(self):
+        c, rollup = material()
+        root, obj = proof_for(rollup)
+        a = CapturedAnchor("operator-a", c, json.dumps(obj).encode())
+        b = CapturedAnchor("operator-b", replace(c), a.raw_proof)
+        different_tip = replace(b, collected=replace(c, tip_hash="0x"+"3"*64))
+        different_input = replace(b, collected=replace(c, request=b"{}"))
+        unavailable = replace(b, raw_proof=b"")
+        bad_proof = copy.deepcopy(obj)
+        bad_proof["proof"]["steps"][0]["sibling"] = "0"*64
+        invalid_path = replace(b, raw_proof=json.dumps(bad_proof).encode())
+        for captures in ((), (a,), (a,a), (a,replace(b,source_label=" bad")),
+                         (a,different_tip), (a,different_input), (a,unavailable),
+                         (a,invalid_path), (a,b)*5, [a,b]):
+            with self.subTest(captures_count=len(captures)), self.assertRaises(ReplayProtocolError):
+                corroborate_retained_replays(captures=captures, rollup_id=ROLLUP,
+                    batch_id="1", rules_fingerprint=PIN, trusted_height=HEIGHT,
+                    trusted_tip_hash=TIP, trusted_root=root)
 
     def test_untrusted_root_tip_height_and_schema_rejected(self):
         c,rollup=material();root,obj=proof_for(rollup)

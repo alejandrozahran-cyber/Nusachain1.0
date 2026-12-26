@@ -62,7 +62,14 @@ Use the expected hashes from the independently agreed testnet spec, not
 values discovered from the endpoints being tested. Each manifest entry
 requires a separate operator-local API-key environment variable; actual
 credentials never appear in the manifest or output. The probe rejects
-invalid Bech32 identities, epoch errors, node ID changes and regressions.
+invalid Bech32 identities (including the reported active set), epoch errors,
+node ID changes and regressions. The manifest is bounded to 256 KiB and
+10–128 entries (the existing active-validator cap); responses reject duplicate
+JSON members, non-finite numbers, invalid RPC correlation IDs, and noncanonical
+heights or commitment hashes. The state root must use the current
+`merkle-v2-consensus-auth-nonces` scheme. These checks strengthen the
+read-only evidence parser, not consensus or independently authenticated
+finality.
 
 For the 24-hour independent-host convergence/progress evidence during an
 agreed synthetic mixed-workload soak, use the same operator-local manifest:
