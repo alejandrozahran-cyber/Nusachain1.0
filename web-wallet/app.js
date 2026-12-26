@@ -1812,7 +1812,7 @@ async function onClaimUbi() {
     if (!window.confirm(`Ajukan klaim UBI untuk ${signer.address} di chain ID ${chainId}? Jumlah diputuskan oleh protokol; tidak dijamin.`)) return;
     const result = await signedPost(endpoint, "/ubi/claim", JSON.stringify({ address: signer.address }));
     const hash = result.transaction_hash || result.tx_hash || result.hash || "";
-    showNotice(notice, `Klaim diajukan ke node; periksa status on-chain sebelum mengulang. ${hash ? "Hash: " + hash : ""}`, "ok");
+    showNotice(notice, `Klaim diajukan ke node; periksa status on-chain sebelum mengulang. ${hash ? "Referensi internal: " + hash : ""}`, "ok");
     await refreshAll();
   } catch (err) {
     showNotice(notice, err.message || String(err), "err");

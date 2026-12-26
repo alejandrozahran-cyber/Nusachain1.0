@@ -80,8 +80,17 @@ class Flow:
             if code != 200 or (isinstance(body, dict) and body.get("error")):
                 raise RuntimeError(f"GET {path} failed on {p}: {code} {str(body)[:200]}")
             rows.append(body)
+        # Keep strict equality, but identify differing fields without logging
+        # arbitrary response values (e.g. identity or proof material).
         if any(x != rows[0] for x in rows):
-            raise RuntimeError(f"GET {path} differs across validators")
+            if all(isinstance(x, dict) for x in rows):
+                keys = set().union(*(x.keys() for x in rows))
+                differing = sorted(key for key in keys if any(
+                    key not in x or key not in rows[0] or x[key] != rows[0][key] for x in rows
+                ))
+            else:
+                differing = ["response"]
+            raise RuntimeError(f"GET {path} differs across validators; fields={differing}")
         return rows[0]
 
     def balance(self, address):

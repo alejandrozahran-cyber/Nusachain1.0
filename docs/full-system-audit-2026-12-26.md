@@ -255,3 +255,19 @@ and amounts are dummy test data, not real user enrollment or payouts.
 Browser wallet and explorer improvements are scoped to signed/available
 protocol actions and public read-only data, with unavailable actions marked
 honestly. See the follow-up PR for exact test results; no mainnet readiness claim.
+
+### UBI replicated receipt divergence (PR #18)
+
+The first full runtime attempt reproduced a concrete bug: all four validators
+returned the same unverified rejection and operator-approved test identity, but
+the successful UBI claim returned unequal `/module/op` receipts.
+[Failing CI runtime evidence](https://github.com/alejandrozahran-cyber/Nusachain1.0/actions/runs/51920736679/job/160527116439). The Postgres `transfer_balance` returned a
+wall-clock/random reference after the debit; the in-memory path used a different
+non-unique hash. The replacement derives the internal movement reference from
+length-prefixed addresses, amount and committed pre-debit sender nonce under
+the same lock. Existing `transaction_hash` in UBI response is a legacy name
+for this reference, not a native transaction hash or a new signed transaction.
+The balance, amount, fee, nonce increment and UBI rules remain unchanged.
+Tests check backend-independent identity and distinct repeated transfers plus
+speculative rollback/re-apply. The four-validator exact receipt equality gate
+remains strict. This fix is not validated until fresh runtime CI completes.

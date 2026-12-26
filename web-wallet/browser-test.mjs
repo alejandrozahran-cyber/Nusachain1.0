@@ -85,7 +85,7 @@ try {
   await page.locator('#claimUbiBtn').click();
   await page.waitForFunction(() => document.querySelector('#ubiFaucetResult').textContent.includes('Klaim diajukan'));
   assert.equal(claims,1);
-  assert.match(await page.locator('#ubiFaucetResult').innerText(), /Hash: 0x(?:de){32}/);
+  assert.match(await page.locator('#ubiFaucetResult').innerText(), /Referensi internal: 0x(?:de){32}/);
   await page.waitForFunction(() => document.querySelector('#claimUbiBtn').disabled);
 
   assert.equal(await page.locator('#importBackupBtn').isVisible(),false);
