@@ -23,7 +23,8 @@ from challenge_journal import ChallengeJournal
 from nusa_client import NusaClient, NusaKeypair
 from wasm_replay_worker import run_offline_observation
 from retained_replay_collector import CapturedPage, MAX_PAGE_BYTES, collect_replay_pages
-from retained_replay_anchor import bind_retained_replay, rollup_row_key, MAX_PROOF_RESPONSE_BYTES
+from retained_replay_anchor import (bind_retained_replay, rollup_row_key, MAX_PROOF_RESPONSE_BYTES,
+                                    CapturedAnchor, corroborate_retained_replays)
 from wasm_replay_protocol import prepare_replay_request
 
 # (module (func (export "run") (result i32) i32.const 42))
@@ -148,12 +149,13 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres, require
                     "operator private replay manifest labels local coverage only")
             cursor_token = manifest["snapshot"]
             capture = [CapturedPage(rid, str(honest), "manifest", None, None, code, raw)]
-            def fixture_rows(section):
+            def fixture_rows(section, page_manifest=manifest, recording=capture):
+                token = page_manifest["snapshot"]
                 rows=[]; cursor=None; visited=set()
                 for _ in range(20):
-                    code, page, _, raw = audit_page(section, cursor_token, cursor)
-                    capture.append(CapturedPage(rid, str(honest), section, cursor_token, cursor, code, raw))
-                    if code != 200 or page.get("snapshot") != cursor_token or page.get("batch") != manifest["batch"]:
+                    code, page, _, raw = audit_page(section, token, cursor)
+                    recording.append(CapturedPage(rid, str(honest), section, token, cursor, code, raw))
+                    if code != 200 or page.get("snapshot") != token or page.get("batch") != page_manifest["batch"]:
                         raise RuntimeError("scratch replay page stale/inconsistent")
                     rows.extend(page["rows"])
                     if page["next_cursor"] is None:
@@ -204,16 +206,39 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres, require
                         and checkpoint["stored_module_state_hash"] == checkpoint["module_state_hash"],
                         "scratch retained row anchored to matching committed L1 tip")
                 proof_path = "/v1/state/proof?" + urlencode({"key":rollup_row_key(rid)})
-                req = urllib.request.Request(url + proof_path,headers={"x-api-key":operator_rpc})
-                with urllib.request.urlopen(req,timeout=30) as response:
-                    raw_proof = response.read(MAX_PROOF_RESPONSE_BYTES+1)
-                    if response.status != 200 or len(raw_proof)>MAX_PROOF_RESPONSE_BYTES:
-                        raise RuntimeError("scratch committed row proof unavailable")
+                def fixture_proof():
+                    req = urllib.request.Request(url + proof_path, headers={"x-api-key":operator_rpc})
+                    with urllib.request.urlopen(req,timeout=30) as response:
+                        raw = response.read(MAX_PROOF_RESPONSE_BYTES+1)
+                        if response.status != 200 or len(raw)>MAX_PROOF_RESPONSE_BYTES:
+                            raise RuntimeError("scratch committed row proof unavailable")
+                        return raw
+                raw_proof = fixture_proof()
                 bound = bind_retained_replay(collected=collected,rollup_id=rid,batch_id=str(honest),
                     rules_fingerprint=fingerprint,raw_proof=raw_proof,trusted_height=checkpoint["height"],
                     trusted_tip_hash=checkpoint["tip_hash"],trusted_root=checkpoint["stored_module_state_hash"])
                 require(bound.request_id == collected.request_id and not bound.usable_for_challenge,
                         "existing Rust Merkle proof binds exact retained inputs at supplied scratch L1 root")
+                # Two separate actual collections from the SAME disposable node.
+                # This demonstrates API integration, not independent availability.
+                code2, manifest2, _, raw2 = audit_page()
+                require(code2 == 200, "second scratch replay capture available")
+                capture2 = [CapturedPage(rid, str(honest), "manifest", None, None, code2, raw2)]
+                for section in ("transactions", "prestate_balances", "prestate_storage"):
+                    fixture_rows(section, manifest2, capture2)
+                collected2 = collect_replay_pages(iter(capture2), rollup_id=rid,
+                    batch_id=str(honest), rules_fingerprint=fingerprint)
+                corroborated = corroborate_retained_replays(captures=(
+                    CapturedAnchor("scratch-read-one", collected, raw_proof),
+                    CapturedAnchor("scratch-read-two", collected2, fixture_proof())),
+                    rollup_id=rid, batch_id=str(honest), rules_fingerprint=fingerprint,
+                    trusted_height=checkpoint["height"], trusted_tip_hash=checkpoint["tip_hash"],
+                    trusted_root=checkpoint["stored_module_state_hash"])
+                require(corroborated.request_id == collected.request_id
+                        and corroborated.capture_count == 2
+                        and not corroborated.independently_authenticated_sources
+                        and not corroborated.usable_for_challenge,
+                        "two actual same-node captures corroborate exact retained replay, non-authorizing")
                 observed = run_offline_observation(executable=worker, expected_sha256=digest,
                     rules_fingerprint=fingerprint, prev_root=committed["prev_state_root"],
                     pre_state=paged_state, txs=paged_txs)
