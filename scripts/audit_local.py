@@ -40,20 +40,22 @@ def main():
     ap.add_argument("--binary-dir", type=pathlib.Path, default=None,
                     help="TPS stage only; explicit prebuilt scratch binaries")
     ap.add_argument("--label", default="local-audit")
+    ap.add_argument("--consensus-timings", action="store_true",
+                    help="TPS stage only: collect bounded local consensus phase observations")
     args = ap.parse_args()
     if os.getuid() == 0:
         ap.error("run as a non-root user")
     if any((directory / ".env").exists() for directory in (ROOT, *ROOT.parents)):
         ap.error("use a clean test-only checkout without .env in it or its parents")
     unsafe = [key for key in os.environ if re.match(
-        r"^(NUSA_|ZRAX_|DATABASE_URL$|VALIDATOR|GENESIS_|BRIDGE_|P2P_|RPC_|GO_EVENT_|OPERATOR_|ORACLE_|FAUCET_|CONSENSUS_|MODULE_|EPOCH_|PG)", key)]
+        r"^(NUSA_|ZRAX_|ZARAX_LOCAL_CONSENSUS_TIMINGS$|DATABASE_URL$|VALIDATOR|GENESIS_|BRIDGE_|P2P_|RPC_|GO_EVENT_|OPERATOR_|ORACLE_|FAUCET_|CONSENSUS_|MODULE_|EPOCH_|PG)", key)]
     if unsafe:
         ap.error("unset live configuration variables before local audit: " + ", ".join(sorted(unsafe)))
     for tool in ("initdb", "pg_ctl", "psql"):
         if not (args.pg_bin / tool).is_file():
             ap.error(f"missing {tool} in --pg-bin")
-    if args.stage != "tps" and (args.binary_dir is not None or args.native_signature != "ed25519"):
-        ap.error("custom binary or signature settings apply only to the TPS stage")
+    if args.stage != "tps" and (args.binary_dir is not None or args.native_signature != "ed25519" or args.consensus_timings):
+        ap.error("custom binary, signature or timing settings apply only to the TPS stage")
     binary_dir = args.binary_dir.resolve() if args.binary_dir else ROOT / "target" / args.profile
     for name in ("nusa-node", "gen_nusa_tx", "sign_module_request"):
         if not (binary_dir / name).is_file():
@@ -98,7 +100,7 @@ def main():
                         "--topologies", "3val,4val", "--kinds", "native",
                         "--concurrencies", "100", "--count", str(args.count),
                         "--native-signature", args.native_signature, "--binary-dir", str(binary_dir),
-                        "--label", args.label] + (["--out", args.out] if args.out else [])
+                        "--label", args.label] + (["--out", args.out] if args.out else []) + (["--consensus-timings"] if args.consensus_timings else [])
             return bench.main(configure)
         finally:
             # Stop only our private cluster. No command can drop an arbitrary DB.

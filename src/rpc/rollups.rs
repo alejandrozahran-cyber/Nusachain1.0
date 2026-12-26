@@ -51,6 +51,10 @@ use crate::core::WorldState;
 use crate::rpc::zkvm_real;
 use nusa_vm::{L2State, L2StateSnapshot, NusaVM, DEFAULT_FUEL_LIMIT};
 
+#[path = "rollup_audit.rs"]
+mod rollup_audit;
+pub use rollup_audit::RollupAuditQuery;
+
 /// Maximum transactions per batch. Bounds create-batch and fraud-proof
 /// re-execution work (both run under the rollups lock); excess pending
 /// transactions stay pending for the next batch.
@@ -398,6 +402,10 @@ pub struct RollupService {
     /// than block a Tokio worker or mutate the checked state mid-transfer.
     /// The production module execution guard also serializes committed ops.
     mutation_lock: Arc<tokio::sync::Mutex<()>>,
+    // Node-local read pagination epoch; not persisted, hashed, or used
+    // by consensus. Any acquired mutation invalidates existing cursors.
+    audit_instance: u128,
+    audit_revision: Arc<std::sync::atomic::AtomicU64>,
     experimental_zk: bool,
     history_retention: RollupHistoryRetention,
 }
@@ -413,6 +421,8 @@ impl Clone for RollupService {
             state: self.state.clone(),
             vm: self.vm.clone(),
             mutation_lock: self.mutation_lock.clone(),
+            audit_instance: self.audit_instance,
+            audit_revision: self.audit_revision.clone(),
             experimental_zk: self.experimental_zk,
             history_retention: self.history_retention,
         }
@@ -435,9 +445,12 @@ struct RollupSnapshot {
 
 impl RollupService {
     fn try_mutation_guard(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
-        self.mutation_lock
+        let guard = self
+            .mutation_lock
             .try_lock()
-            .map_err(|_| "Rollup mutation busy; retry after current action".to_string())
+            .map_err(|_| "Rollup mutation busy; retry after current action".to_string())?;
+        self.invalidate_audit_pages();
+        Ok(guard)
     }
 
     fn checked_balance_total(
@@ -468,6 +481,8 @@ impl RollupService {
             state,
             vm,
             mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            audit_instance: rand::random::<u128>(),
+            audit_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             experimental_zk: crate::rpc::privacy::experimental_zk_enabled(),
             history_retention: RollupHistoryRetention::from_env(),
         }
@@ -530,6 +545,7 @@ impl RollupService {
     /// remains the ledger-unchecked variant for tests/local use.
     pub async fn restore_checked(&self, v: serde_json::Value) -> Result<(), String> {
         let _mutation_guard = self.mutation_lock.lock().await;
+        self.invalidate_audit_pages();
         // Parse deposit totals first to know which escrows to read.
         let deposits = v
             .get("deposits")
@@ -1569,6 +1585,7 @@ impl RollupService {
             return Err("Invalid from address".to_string());
         }
         let _mutation_guard = self.mutation_lock.lock().await;
+        self.invalidate_audit_pages();
 
         // Stage all fallible arithmetic and identifiers while no other rollup
         // mutation (including fraud reversion or restore) can interleave.
@@ -1689,6 +1706,7 @@ impl RollupService {
             return Err("Invalid to address".to_string());
         }
         let _mutation_guard = self.mutation_lock.lock().await;
+        self.invalidate_audit_pages();
 
         // Plan exact debits before the native transfer. Preserve the existing
         // exit gates and deterministic deposit debit order: recipient's own
@@ -1952,53 +1970,17 @@ impl RollupService {
         let mut fuel_consumed = Vec::with_capacity(expected_count);
 
         for tx in txs {
-            if tx.value > 0 {
-                let from_bal = working.balances.get(&tx.from).copied().unwrap_or(0);
-                if tx.value > from_bal {
-                    return Err(format!(
-                        "Insufficient L2 balance in batch for {}: has {}, needs {}",
-                        tx.from, from_bal, tx.value
-                    ));
-                }
-                let remaining = from_bal - tx.value;
-                if remaining == 0 {
-                    working.balances.remove(&tx.from);
-                } else {
-                    working.balances.insert(tx.from.clone(), remaining);
-                }
-
-                let to_bal = working.balances.get(&tx.to).copied().unwrap_or(0);
-                let updated_to = to_bal
-                    .checked_add(tx.value)
-                    .ok_or("Recipient L2 balance overflow")?;
-                working.balances.insert(tx.to.clone(), updated_to);
-            }
-
-            if nusa_vm::is_wasm_bytecode(&tx.data) {
-                let exec = vm.execute_with_fuel(&tx.data, DEFAULT_FUEL_LIMIT)?;
-                for (k, v) in exec.storage_writes {
-                    working
-                        .storage
-                        .insert(format!("ns:{}:{}:{}", tx.to, tx.from, k), v);
-                }
-                working
-                    .storage
-                    .insert(format!("tx:{}:output", tx.tx_hash), exec.output.clone());
-                fuel_consumed.push(exec.fuel_consumed);
-                tx_outputs.push((tx.tx_hash.clone(), exec.output));
-            } else if !tx.data.is_empty() {
-                let data_hash = blake3::hash(&tx.data).to_hex().to_string();
-                let out = format!("data:{}", data_hash);
-                working
-                    .storage
-                    .insert(format!("tx:{}:data", tx.tx_hash), data_hash);
-                fuel_consumed.push(0);
-                tx_outputs.push((tx.tx_hash.clone(), out));
-            } else {
-                let out = format!("transfer:{}", tx.value);
-                fuel_consumed.push(0);
-                tx_outputs.push((tx.tx_hash.clone(), out));
-            }
+            let (output, fuel) = nusa_vm::execute_l2_transaction(
+                vm,
+                &mut working,
+                &tx.tx_hash,
+                &tx.from,
+                &tx.to,
+                tx.value,
+                &tx.data,
+            )?;
+            fuel_consumed.push(fuel);
+            tx_outputs.push((tx.tx_hash.clone(), output));
         }
 
         let new_root = nusa_vm::compute_state_root(prev_state_root, &working, &tx_outputs);

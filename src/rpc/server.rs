@@ -349,6 +349,8 @@ pub struct RpcServer {
     /// Local recovery exports share this small budget. When consensus
     /// is active, RPC instead uses the P2P node's same outbound slots.
     local_snapshot_export_slots: Arc<tokio::sync::Semaphore>,
+    /// Private read-only rollup audit pages have a separate response budget.
+    rollup_audit_slots: Arc<tokio::sync::Semaphore>,
     /// Maximum HTTP request body size (bytes) enforced before auth/JSON parsing.
     max_body_bytes: usize,
     /// Maximum concurrent TCP connections accepted by the RPC listener.
@@ -540,6 +542,7 @@ impl RpcServer {
             local_snapshot_export_slots: Arc::new(tokio::sync::Semaphore::new(
                 crate::consensus::p2p::MAX_OUTBOUND_SNAPSHOT_TRANSFERS,
             )),
+            rollup_audit_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             max_body_bytes: resolve_capped_usize_env(
                 std::env::var("RPC_MAX_BODY_BYTES").ok().as_deref(),
                 2 * 1024 * 1024,
@@ -5172,10 +5175,12 @@ impl RpcServer {
         // (no NUSA_UPGRADE_ADMIN_PUBKEY) fails closed with 503.
         let upgrade_routes = self.upgrade.routes();
 
+        let rollup_audit = rollup_audit_route(self.clone());
         let routes = rpc
             .or(upgrade_routes)
             .or(p2p_status)
             .or(state_snapshot_export)
+            .or(rollup_audit)
             .or(state_snapshot_import)
             .or(module_state_hash)
             .or(module_op_receipt)
@@ -6677,6 +6682,11 @@ impl RpcServer {
                             {
                                 return Ok(json_err(403, "RPC service credential is not authorized for this route".to_string()));
                             }
+                            if path == "/state/rollup-replay/page"
+                                && parts.uri.query().is_some_and(|query| query.len() > 16 * 1024)
+                            {
+                                return Ok(json_err(414, "audit query too large".to_string()));
+                            }
                             let content_len = headers.get("content-length").map(|s| s.as_str());
                             let body_bytes = match read_limited_body(
                                 body,
@@ -7820,6 +7830,70 @@ fn require_api_key(
     })
 }
 
+/// Internal-key-only read route; never allowed by the public proxy or the
+/// scoped watchdog credential. The outer hyper layer supplies the normal
+/// committed-state read guard before dispatching this GET.
+fn rollup_audit_route(
+    server: RpcServer,
+) -> impl Filter<Extract = (warp::reply::Response,), Error = warp::Rejection> + Clone {
+    warp::path!("state" / "rollup-replay" / "page")
+        .and(warp::get())
+        .and(require_api_key(server.api_keys.internal.clone()))
+        .and(warp::query::<crate::rpc::rollups::RollupAuditQuery>())
+        .and_then(move |authorized: bool, query| {
+            let server = server.clone();
+            async move {
+                fn reply_error(status: u16, error: &str) -> warp::reply::Response {
+                    let mut reply = warp::reply::with_status(
+                        warp::reply::json(&json!({"error": error})),
+                        warp::http::StatusCode::from_u16(status)
+                            .unwrap_or(warp::http::StatusCode::INTERNAL_SERVER_ERROR),
+                    )
+                    .into_response();
+                    reply.headers_mut().insert(
+                        warp::http::header::CACHE_CONTROL,
+                        warp::http::HeaderValue::from_static("no-store"),
+                    );
+                    reply
+                }
+                if !authorized {
+                    return Ok::<_, warp::Rejection>(reply_error(401, "internal RPC key required"));
+                }
+                let Ok(slot) = server.rollup_audit_slots.clone().try_acquire_owned() else {
+                    return Ok(reply_error(429, "audit page busy; retry"));
+                };
+                let tip = match server.state.try_latest_block().await {
+                    Ok(Some(tip)) => tip,
+                    _ => return Ok(reply_error(503, "committed tip unavailable")),
+                };
+                match server
+                    .rollups
+                    .audit_replay_page(query, tip.height, &tip.hash)
+                {
+                    Ok((status, bytes)) => {
+                        // Retain the separate budget until the HTTP body
+                        // allocation is dropped, including Bytes clones.
+                        let bytes =
+                            bytes::Bytes::from_owner(SnapshotExportBody { bytes, _slot: slot });
+                        let mut reply = warp::reply::Response::new(bytes.into());
+                        *reply.status_mut() = warp::http::StatusCode::from_u16(status)
+                            .unwrap_or(warp::http::StatusCode::INTERNAL_SERVER_ERROR);
+                        reply.headers_mut().insert(
+                            warp::http::header::CONTENT_TYPE,
+                            warp::http::HeaderValue::from_static("application/json"),
+                        );
+                        reply.headers_mut().insert(
+                            warp::http::header::CACHE_CONTROL,
+                            warp::http::HeaderValue::from_static("no-store"),
+                        );
+                        Ok(reply)
+                    }
+                    Err((status, error)) => Ok(reply_error(status, error)),
+                }
+            }
+        })
+}
+
 /// 401 reply for endpoints gated by [`require_api_key`].
 fn unauthorized_reply() -> warp::reply::WithStatus<warp::reply::Json> {
     warp::reply::with_status(
@@ -8347,6 +8421,7 @@ mod wave1_p0_regression_tests {
             "/explorer/address/a/history",
             "/module/op/x",
             "/v1/state/proof",
+            "/state/rollup-replay/page",
         ] {
             assert!(needs_rest_committed_guard("GET", path, false), "{path}");
         }
@@ -9288,6 +9363,80 @@ mod eth_wallet_tests {
 mod wave1_surface_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn rollup_audit_route_requires_internal_key_and_caps_inflight_pages() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let producer = Arc::new(BlockProducer::new(
+            mempool.clone(),
+            state.clone(),
+            "0xValidator".to_string(),
+            500,
+            false,
+        ));
+        let mut server = RpcServer::new_with_state(state, mempool, producer);
+        let rid = server
+            .rollups
+            .deploy_rollup(
+                "fixture".into(),
+                crate::rpc::rollups::RollupType::Optimistic,
+                "seq".into(),
+            )
+            .unwrap();
+        let path = format!("/state/rollup-replay/page?rollup_id={rid}&batch_id=1");
+        server.api_keys = RpcApiKeys::default();
+        let unset = rollup_audit_route(server.clone());
+        let response = warp::test::request()
+            .method("GET")
+            .path(&path)
+            .header("x-api-key", "internal")
+            .reply(&unset)
+            .await;
+        assert_eq!(response.status().as_u16(), 401);
+
+        server.api_keys = RpcApiKeys::from_parts(Some("internal"), None, Some("public"))
+            .with_watchdog(Some("watchdog"));
+        let route = rollup_audit_route(server.clone());
+        for key in ["public", "watchdog", "wrong"] {
+            let response = warp::test::request()
+                .method("GET")
+                .path(&path)
+                .header("x-api-key", key)
+                .reply(&route)
+                .await;
+            assert_eq!(response.status().as_u16(), 401);
+        }
+        let response = warp::test::request()
+            .method("GET")
+            .path(&path)
+            .reply(&route)
+            .await;
+        assert_eq!(response.status().as_u16(), 401);
+        let response = warp::test::request()
+            .method("GET")
+            .path(&path)
+            .header("x-api-key", "internal")
+            .reply(&route)
+            .await;
+        assert_eq!(response.status().as_u16(), 404);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(body["coverage"], "not_retained");
+        drop(response);
+        let _slots = server
+            .rollup_audit_slots
+            .clone()
+            .try_acquire_many_owned(2)
+            .unwrap();
+        let response = warp::test::request()
+            .method("GET")
+            .path(&path)
+            .header("x-api-key", "internal")
+            .reply(&route)
+            .await;
+        assert_eq!(response.status().as_u16(), 429);
+    }
+
     /// Fail-closed API-key gate used by POST /v1/control/produce_block
     /// and GET /state/snapshot/export: no configured key rejects
     /// everyone (even with a header), wrong/missing key rejects, only
@@ -9366,6 +9515,10 @@ mod wave1_surface_tests {
             "/state/snapshot/export"
         ));
         assert!(!RpcApiKeys::watchdog_route_allowed("GET", "/events/ws"));
+        assert!(!RpcApiKeys::watchdog_route_allowed(
+            "GET",
+            "/state/rollup-replay/page"
+        ));
         let duplicated =
             RpcApiKeys::from_parts(Some("same"), None, Some("same")).with_watchdog(Some("same"));
         assert!(!duplicated.accepts_internal(Some("same")));

@@ -1771,3 +1771,64 @@ mod parent_hybrid_tests {
         assert!(NusaTxV1::decode_and_verify_batch(&tampered).is_err());
     }
 }
+
+// Public signatures emitted by Rust fips204 and Node/OpenSSL ML-DSA-44
+// using known disposable test keys. No private material in the fixture.
+#[cfg(test)]
+#[test]
+fn node24_hybrid_v4_interoperability_fixture() {
+    use std::collections::HashMap;
+
+    let f: serde_json::Value = serde_json::from_str(include_str!(
+        "../../wallet-app/fixtures/hybrid-v4-interop.json"
+    ))
+    .expect("public interoperability fixture");
+    let address = f["address"].as_str().unwrap();
+    let chain_id = f["chainId"].as_u64().unwrap() as u32;
+    for raw_field in ["nodeRaw", "rustRaw"] {
+        let raw = hex::decode(f[raw_field].as_str().unwrap().trim_start_matches("0x")).unwrap();
+        let tx = NusaTxV1::decode_raw(&raw).expect("decode hybrid v4 fixture");
+        assert_eq!(tx.version, VERSION_PQ);
+        assert_eq!(tx.chain_id, chain_id);
+        assert_eq!(tx.from, address);
+        assert_eq!(tx.to, f["to"].as_str().unwrap());
+        assert_eq!(tx.sequence, f["sequence"].as_u64().unwrap());
+        assert_eq!(tx.amount, f["amount"].as_u64().unwrap() as u128);
+        assert_eq!(tx.fee, f["fee"].as_u64().unwrap() as u128);
+        assert_eq!(tx.memo, f["memo"].as_str().unwrap().as_bytes());
+        assert_eq!(tx.calculate_hash(), f["txHash"].as_str().unwrap());
+        tx.verify_signature().expect("native hybrid verification");
+        let mut tampered = tx.clone();
+        tampered.pq_signature.as_mut().unwrap()[0] ^= 1;
+        assert!(tampered.verify_signature().is_err());
+    }
+    let now = f["timestamp"].as_i64().unwrap();
+    for header_field in ["nodeHeaders", "rustHeaders"] {
+        let headers: HashMap<String, String> =
+            serde_json::from_value(f[header_field].clone()).unwrap();
+        let verified = crate::core::auth::verify_signed_request_with_options(
+            "POST",
+            f["path"].as_str().unwrap(),
+            f["body"].as_str().unwrap().as_bytes(),
+            &headers,
+            now,
+            60,
+            chain_id,
+            true,
+        )
+        .expect("hybrid module auth fixture");
+        assert_eq!(verified.address, address);
+        assert_eq!(verified.nonce, f["nonce"].as_u64().unwrap());
+        assert!(crate::core::auth::verify_signed_request_with_options(
+            "POST",
+            f["path"].as_str().unwrap(),
+            b"{}",
+            &headers,
+            now,
+            60,
+            chain_id,
+            true,
+        )
+        .is_err());
+    }
+}

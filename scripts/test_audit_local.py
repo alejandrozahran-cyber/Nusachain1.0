@@ -27,6 +27,9 @@ class AuditLocalGuardTest(unittest.TestCase):
             with patch.object(os, "getuid", return_value=1000), patch.dict(os.environ, {"DATABASE_URL": "do-not-use"}):
                 with self.assertRaises(SystemExit):
                     audit_local.main()
+            with patch.object(os, "getuid", return_value=1000), patch.dict(os.environ, {"ZARAX_LOCAL_CONSENSUS_TIMINGS": "1"}):
+                with self.assertRaises(SystemExit):
+                    audit_local.main()
             run.assert_not_called()
 
     def test_local_cluster_creates_only_audit_databases(self):

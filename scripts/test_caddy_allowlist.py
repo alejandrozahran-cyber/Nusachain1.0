@@ -75,6 +75,7 @@ class CaddyAllowlistTest(unittest.TestCase):
         for method, path in [
             ("POST", "/v1/control/produce_block"),
             ("GET", "/state/snapshot/export"),
+            ("GET", "/state/rollup-replay/page"),
             ("POST", "/state/snapshot/import"),
             ("POST", "/dex/pool/bootstrap"),
             ("POST", "/stablecoin/pause"), ("POST", "/lending/pause"),

@@ -146,3 +146,38 @@ npm test   # node test.mjs — offline, mock JSON-RPC + one HTTP round-trip
 Covers RPC encoding, error surfacing, balance scaling, Ed25519 and
 secp256k1 signing determinism/addresses (incl. the EIP-155 vector), and
 chain-id mismatch refusal on both signing paths.
+
+
+### Optional local ML-DSA-44 v4 transfers (pre-mainnet)
+
+With a Node 24+ build supporting native ML-DSA-44, the SDK can validate and
+load the existing eight-field Rust `gen_nusa_tx` hybrid backup on Unix/WSL
+(owner-only mode 0600/0400). It remains plaintext, is never rewritten, and
+must not be exposed or sourced into a shell. This is a pre-mainnet test
+capability, not production account migration or end-to-end quantum security.
+The file loader fails if the provider is unavailable or metadata/keypairs
+do not match.
+
+```js
+import { NusaClient, loadRustHybridBackup, TESTNET_CHAIN_ID } from "./index.mjs";
+const hybrid = loadRustHybridBackup("/private/test-hybrid.env");
+// Use only your controlled test RPC with the correct chain ID:
+const client = new NusaClient({
+  rpcUrl: "http://127.0.0.1:8545",
+  expectedChainId: TESTNET_CHAIN_ID,
+});
+const result = await client.sendHybridTransfer({
+  keypair: hybrid.keypair,
+  pqSigner: hybrid.pqSigner,
+  to: "nusa1...", // replace with your test recipient
+  amountNative: "1000",
+});
+```
+
+`sendHybridTransfer` explicitly checks the chain ID before signing,
+obtains sequence for the hybrid address, and submits native wire v4 via
+`nusa_sendRawTx`. It never falls back to v1. Caller-managed signers may
+implement the existing `{scheme: "ml-dsa-44", publicKeyBytes, sign(bytes)}`
+contract; the local loader verifies the keypair and uses the native crypto
+provider. Restored hybrid keypairs are rejected by the classical signing
+helper. The returned submission hash is not proof of finality.

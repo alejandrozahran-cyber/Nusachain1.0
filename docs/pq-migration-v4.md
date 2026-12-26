@@ -48,7 +48,11 @@ still required. This is not an assertion of a validated FIPS module.
   The kit will not certify `NUSA_REQUIRE_PQ=true` until a reviewed,
   versioned consensus and account migration is implemented.
 - Post-quantum is still opt-in and limited to native hybrid transactions
-  and signed module requests. Consensus, Ethereum tx, L3, bridge and
+  and signed module requests. The Node CLI and SDK may explicitly read the
+  existing owner-only Rust hybrid backup with a supported Node 24+ native
+  ML-DSA-44 provider. Both keypairs and derived addresses are validated;
+  there is no silent downgrade, automatic migration, file rewrite, or
+  encrypted hybrid wallet. The backup remains plaintext and test-only. Consensus, Ethereum tx, L3, bridge and
   browser wallet are not end-to-end quantum-resistant.
 - Verify all CI jobs, cargo audit, Python audit, known vectors,
   null/malformed/tampered rejection and fresh testnet interoperability.

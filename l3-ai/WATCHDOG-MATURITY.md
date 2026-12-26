@@ -149,3 +149,31 @@ Unit and HTTP mock fixtures test controls, journal recovery and deterministic
 encoding. They do not exercise the real Rust worker or establish a certified
 mainnet replay source. The actual module-op ID/receipt agreement still needs
 a live isolated Rust-node integration fixture before live activation.
+
+## Offline Rust replay worker (pre-mainnet increment)
+
+The `l2_replay_worker` binary uses the same shared transaction transition and
+BLAKE3 root implementation as L1. It receives strictly canonical bounded
+requests on stdin; its Wasmtime budget, output/working-state limits and error
+handling are deliberately conservative. The Linux-only Python offline runner
+requires a locally trusted executable SHA-256 and pinned rules fingerprint,
+executes the same open file descriptor with resource/time/output limits and a
+minimal environment, and validates the response. It does not implement a
+general OS network sandbox and must not be used for arbitrary executable code.
+The worker itself has no signing, network, live RPC or key access. No worker
+computed result is a fraud proof; errors are unavailable, not adjudicated as
+fraud. No automated challenge or live watchdog activation is wired here.
+
+For the disposable integration fixture only:
+
+```sh
+cargo build --locked --bin l2_replay_worker
+python3 scripts/test_l2_replay_worker.py --worker target/debug/l2_replay_worker
+```
+
+The helper fingerprint binds source and dependency lock, but is not external
+attestation, and self-reported values cannot be trusted in production. An
+operator must pin a verified release/binary independently. No prestate or
+transaction-availability proof is provided by this worker; authenticated
+retention/history, versioned runtime activation, certified L1 commitments,
+independent host verification and exit liveness are still release gates.

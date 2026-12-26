@@ -4240,6 +4240,31 @@ mod tests {
 
     #[tokio::test]
     async fn with_block_tx_raii_guards_cleanup_on_panic_and_abort() {
+        // The crash hooks and deterministic execution clock are process-wide
+        // by design (a production node has one execution domain). Other unit
+        // tests use separate in-memory WorldStates concurrently. Assert the
+        // original process-global cleanup invariants in an isolated copy of
+        // this exact test instead of racing unrelated executions.
+        const ISOLATED: &str = "ZARAX_TEST_ISOLATED_BLOCK_RAII";
+        if std::env::var_os(ISOLATED).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "core::module_log::tests::with_block_tx_raii_guards_cleanup_on_panic_and_abort",
+                    "--exact",
+                    "--test-threads=1",
+                ])
+                .env(ISOLATED, "1")
+                .output()
+                .expect("run isolated process-global guard test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "isolated guard test failed: {}\n{}",
+                stdout,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let state = WorldState::new_in_memory();
         state.set_balance("nusa1alice", 1_000).await;
 

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Live L1/Pg + L2 VM + L3 watchdog smoke test, only dedicated CI scratch."""
+import argparse
 import hashlib
 import json
 import os
 import pathlib
 import secrets
+import subprocess
 import sys
 import tempfile
+from urllib.parse import urlencode
 
 import acceptance_phase4 as h
 import benchmark_tps as bench
@@ -16,6 +19,7 @@ sys.path.insert(0, str(ROOT / "l3-ai" / "src"))
 from auditor import RollupWatchdogAuditor
 from challenge_journal import ChallengeJournal
 from nusa_client import NusaClient, NusaKeypair
+from wasm_replay_worker import run_offline_observation
 
 # (module (func (export "run") (result i32) i32.const 42))
 WASM_RETURN_42 = bytes.fromhex("0061736d010000000105016000017f030201000707010372756e00000a06010400412a0b")
@@ -27,7 +31,7 @@ def require(condition, label):
     print("PASS " + label, flush=True)
 
 
-def main(profile="release", postgres_config=bench.configure_ci_postgres):
+def main(profile="release", postgres_config=bench.configure_ci_postgres, require_replay_worker=False):
     postgres_config()
     h.BIN = str(ROOT / "target" / profile)
     h.ensure_postgres()
@@ -105,6 +109,68 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres):
             before = operator.get_rollup(rid)
             require(any(t.get("tx_hash") == txhash and t.get("execution_output") == "ok:42"
                         for t in before["transactions"]), "L2 actual Wasmtime output ok:42")
+            # The private audit input route is never exposed to the scoped
+            # watchdog, nor should pages themselves be considered proof.
+            def audit_page(section="manifest", snapshot=None, cursor=None, key=operator_rpc):
+                params = {"rollup_id": rid, "batch_id": str(honest), "section": section}
+                if snapshot is not None: params["snapshot"] = snapshot
+                if cursor is not None: params["cursor"] = cursor
+                return h.http(port, "GET", "/state/rollup-replay/page?" + urlencode(params),
+                              headers={"x-api-key":key})
+            code, _, _ = audit_page(key=watchdog_rpc)
+            require(code in (401,403), "restricted watchdog cannot read private rollup replay pages")
+            code, manifest, headers = audit_page()
+            require(code == 200 and headers.get("cache-control") == "no-store"
+                    and manifest["coverage"] == "retained_unverified"
+                    and manifest["scope"] == "node_local_retained_data_not_cryptographic_availability",
+                    "operator private replay manifest labels local coverage only")
+            cursor_token = manifest["snapshot"]
+            def fixture_rows(section):
+                rows=[]; cursor=None; visited=set()
+                for _ in range(20):
+                    code, page, _ = audit_page(section, cursor_token, cursor)
+                    if code != 200 or page.get("snapshot") != cursor_token or page.get("batch") != manifest["batch"]:
+                        raise RuntimeError("scratch replay page stale/inconsistent")
+                    rows.extend(page["rows"])
+                    if page["next_cursor"] is None:
+                        if not page["section_exhausted"]: raise RuntimeError("incomplete scratch replay page")
+                        return rows
+                    cursor=page["next_cursor"]
+                    if cursor in visited: raise RuntimeError("cyclic scratch replay page")
+                    visited.add(cursor)
+                raise RuntimeError("scratch replay page count exceeded")
+            raw_txs=fixture_rows("transactions"); bal=fixture_rows("prestate_balances"); storage=fixture_rows("prestate_storage")
+            indices=[row["source_index"] for row in raw_txs]
+            require(len(raw_txs) == manifest["batch"]["tx_count"] == 1
+                    and indices == sorted(set(indices)) and raw_txs[0]["tx_hash"] == txhash
+                    and "execution_output" not in raw_txs[0]
+                    and len(bal) == manifest["batch"]["prestate_balance_count"] == len({r["key"] for r in bal})
+                    and len(storage) == manifest["batch"]["prestate_storage_count"] == len({r["key"] for r in storage}),
+                    "complete known scratch replay page counts and ordered input, no reported outputs")
+            paged_state={"balances":{r["key"]:r["value"] for r in bal},"storage":{r["key"]:r["value"] for r in storage}}
+            paged_txs=[{**t,"data":list(bytes.fromhex(t["data_hex"]))} for t in raw_txs]
+            # Differentially replay the known actual committed fixture via the
+            # separate local process. Provenance outside this fixture is not authenticated.
+            worker = (ROOT / "target" / profile / "l2_replay_worker").resolve()
+            if worker.is_file():
+                with worker.open("rb") as f:
+                    digest = hashlib.file_digest(f, "sha256").hexdigest()
+                fingerprint = subprocess.check_output([str(worker), "--rules-fingerprint"],
+                                                      text=True, timeout=10).strip()
+                committed = operator.get_rollup_batch(rid, honest)
+                require(paged_state == committed["pre_batch_state"]
+                        and paged_state["balances"].get(alice) == "1000"
+                        and paged_txs[0]["data"] == list(WASM_RETURN_42),
+                        "known scratch WASM prestate and ordered transaction available")
+                observed = run_offline_observation(executable=worker, expected_sha256=digest,
+                    rules_fingerprint=fingerprint, prev_root=committed["prev_state_root"],
+                    pre_state=paged_state, txs=paged_txs)
+                require(observed.get("worker_status") == "computed"
+                        and observed.get("state_root") == committed["state_root"]
+                        and observed.get("usable_for_challenge") is False,
+                        "separate offline Rust worker matches committed WASM batch root, non-authorizing")
+            elif require_replay_worker:
+                raise RuntimeError("required scratch replay worker not built")
             scan = dog.scan_and_challenge(dry_run=True)
             require(not scan["anomalies"] and not scan["challenges"], "L3 honest batch not challenged")
             bad_proof = watchdog.submit_fraud_proof(rid, honest, b"invalid-proof")
@@ -112,6 +178,8 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres):
             require(not operator.get_rollup_batch(rid, honest)["reverted"],
                     "honest L2 batch remains intact")
             submit(30, b"")
+            stale_status, _, _ = audit_page("transactions", cursor_token)
+            require(stale_status == 409, "committed change invalidates previous private replay cursor")
             dishonest = batch("f" * 64)
             preview = dog.scan_and_challenge(dry_run=True)
             require(any(a["batch_id"] == dishonest for a in preview["anomalies"]),
@@ -204,4 +272,6 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres):
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--require-replay-worker", action="store_true")
+    main(require_replay_worker=parser.parse_args().require_replay_worker)
