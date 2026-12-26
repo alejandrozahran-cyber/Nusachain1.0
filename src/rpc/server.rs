@@ -1,6 +1,7 @@
 use crate::consensus::{BlockProducer, P2pNode};
 use crate::core::auth;
 use crate::core::contract::ContractEngine;
+use crate::core::mempool::VerifiedAdmission;
 use crate::core::module_log::{
     is_replicated_path, local_mutation_guard, try_committed_read_guard, AdmitOutcome,
     ModuleDispatch, ModuleMempool, ModuleOp,
@@ -269,6 +270,9 @@ pub struct RpcServer {
     mining_mode: bool,
     /// Concurrency limiter for CPU-heavy local endpoints (/zkvm/prove, /v1/wasm/execute).
     compute_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Bounded CPU-only transaction signature verification. No state reads
+    /// are allowed until the committed-state guard is acquired.
+    tx_verify_slots: Arc<tokio::sync::Semaphore>,
     /// Batch 36: concurrency limiter for the light-client
     /// state-proof endpoint. Proof building is O(state)
     /// (canonical entries + tree), so it gets its own small
@@ -454,6 +458,11 @@ impl RpcServer {
                 1,
                 64,
             ))),
+            tx_verify_slots: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism()
+                    .map(|n| n.get().saturating_sub(1).clamp(1, 8))
+                    .unwrap_or(1),
+            )),
             proof_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 std::env::var("RPC_MAX_CONCURRENT_PROOFS")
                     .ok()
@@ -772,67 +781,63 @@ impl RpcServer {
         if expected_from != from {
             return Err("From address does not match pubkey".to_string());
         }
-        tx.verify_signature()?;
+        let verified = self.verify_admission(move || Ok(tx)).await?;
+        self.admit_tx(verified, state, true).await
+    }
 
-        // Batch 40: corrupt sender row errors distinctly;
-        // it must not read as sequence/balance 0 at admission.
-        let expected_sequence = state
-            .try_get_sequence(from)
-            .await?
-            .ok_or_else(|| "Sender not found".to_string())?;
-        if expected_sequence != sequence {
-            return Err(format!(
-                "Invalid sequence: expected {}, got {}",
-                expected_sequence, sequence
-            ));
-        }
-
-        let balance = state
-            .try_get_balance(from)
-            .await?
-            .ok_or_else(|| "Sender not found".to_string())?;
-        let total_cost = amount
-            .checked_add(fee)
-            .ok_or_else(|| "Overflow when computing total cost".to_string())?;
-        if balance < total_cost {
-            return Err(format!(
-                "Insufficient balance: has {}, needs {} (amount {} + fee {})",
-                balance, total_cost, amount, fee
-            ));
-        }
-
-        self.mempool
-            .add_transaction(tx.clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        self.gossip_tx(&tx).await;
-        Ok(tx.hash)
+    /// Parse/verify the owned transaction on a bounded blocking worker. The
+    /// permit is held by the actual worker, not by the awaiting request, so
+    /// cancellation cannot leak capacity or spawn unbounded background work.
+    /// Neither this stage nor the closure may read/write speculative state.
+    async fn verify_admission<F>(&self, decode: F) -> Result<VerifiedAdmission, String>
+    where
+        F: FnOnce() -> Result<NusaTxV1, String> + Send + 'static,
+    {
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.tx_verify_slots.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| TX_VERIFICATION_BUSY.to_string())?
+        .map_err(|_| TX_VERIFICATION_BUSY.to_string())?;
+        let chain_id = self.chain_id;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let tx = decode()?;
+            if tx.chain_id != chain_id {
+                return Err(format!(
+                    "Invalid chain_id: expected {}, got {}",
+                    chain_id, tx.chain_id
+                ));
+            }
+            VerifiedAdmission::verify(tx)
+        })
+        .await
+        .map_err(|_| "Transaction verification worker failed".to_string())?
     }
 
     async fn admit_tx(
         &self,
-        tx: NusaTxV1,
+        verified: VerifiedAdmission,
         state: Arc<WorldState>,
         strict_sender: bool,
     ) -> Result<String, String> {
         const MIN_FEE: u128 = 1;
-        if tx.chain_id != self.chain_id {
-            return Err(format!(
-                "Invalid chain_id: expected {}, got {}",
-                self.chain_id, tx.chain_id
-            ));
-        }
-        tx.verify_signature()?;
+        let tx = verified.transaction();
         if tx.fee < MIN_FEE {
             return Err(format!("Fee too low: {}, minimum {}", tx.fee, MIN_FEE));
         }
-        // Perf (20 Dec): balance + sequence in one query.
-        // Batch 41: fallible read — a corrupt sender row is
-        // an error, NOT a fresh address. The old wrapper
-        // read corrupt as absent, and the non-strict (eth)
-        // path then admitted sequence 0 / balance 0: a
-        // replay window batch 40 closed for nusa_sendTx
-        // but missed here (raw + eth admission).
+
+        // Only state-dependent admission needs the process-global committed
+        // guard. Keep it through the mempool insertion (ensures admission
+        // cannot race speculative rollback or block finalization). Signature
+        // verification cannot hold this guard or serialize unrelated RPCs.
+        let committed =
+            tokio::time::timeout(std::time::Duration::from_secs(5), local_mutation_guard())
+                .await
+                .map_err(|_| TX_STATE_BUSY.to_string())?;
+        // One committed, fallible balance+sequence lookup. A corrupt
+        // account row is an error, never an absent/zero account.
         let (balance, expected_sequence) =
             match state.try_get_balance_and_sequence(&tx.from).await? {
                 Some(pair) => pair,
@@ -857,10 +862,10 @@ impl RpcServer {
                 balance, total_cost, tx.amount, tx.fee
             ));
         }
-        self.mempool
-            .add_transaction(tx.clone())
-            .await
-            .map_err(|e| e.to_string())?;
+        let tx = tx.clone();
+        self.mempool.add_verified_transaction(verified).await?;
+        // Gossip is not a committed-state read or mutation.
+        drop(committed);
         self.gossip_tx(&tx).await;
         Ok(tx.hash)
     }
@@ -870,9 +875,13 @@ impl RpcServer {
         raw_hex: String,
         state: Arc<WorldState>,
     ) -> Result<String, String> {
-        let raw_bytes = Self::parse_hex_bytes(&raw_hex)?;
-        let tx = NusaTxV1::decode_raw(&raw_bytes)?;
-        self.admit_tx(tx, state, true).await
+        let verified = self
+            .verify_admission(move || {
+                let raw_bytes = Self::parse_hex_bytes(&raw_hex)?;
+                NusaTxV1::decode_raw(&raw_bytes)
+            })
+            .await?;
+        self.admit_tx(verified, state, true).await
     }
 
     /// Resolve canonical order from the stored signed block payload when
@@ -1148,13 +1157,17 @@ impl RpcServer {
                     Ok(b) => b,
                     Err(e) => return err(-32602, e),
                 };
-                let tx = match decode_eth_transfer(&raw, self.chain_id) {
-                    Ok(tx) => tx,
-                    Err(e) => return err(-32000, e),
+                let chain_id = self.chain_id;
+                let verified = match self
+                    .verify_admission(move || decode_eth_transfer(&raw, chain_id))
+                    .await
+                {
+                    Ok(verified) => verified,
+                    Err(e) => return err(tx_admission_error_code(&e), e),
                 };
-                match self.admit_tx(tx, state, false).await {
+                match self.admit_tx(verified, state, false).await {
                     Ok(hash) => (json!(hash), None),
-                    Err(e) => err(-32000, e),
+                    Err(e) => err(tx_admission_error_code(&e), e),
                 }
             }
             "eth_getTransactionByHash" => {
@@ -1539,7 +1552,11 @@ impl RpcServer {
     }
 
     async fn handle_request(&self, req: JsonRpcRequest, state: Arc<WorldState>) -> JsonRpcResponse {
-        let _committed = if json_rpc_needs_committed_guard(&req.method) {
+        // Transaction admission owns a narrower guard after stateless
+        // verification. All other committed RPC queries keep this outer guard.
+        let _committed = if json_rpc_needs_committed_guard(&req.method)
+            && !json_rpc_is_tx_admission(&req.method)
+        {
             match tokio::time::timeout(std::time::Duration::from_secs(5), local_mutation_guard())
                 .await
             {
@@ -1559,14 +1576,9 @@ impl RpcServer {
         } else {
             None
         };
-        // Bound read execution as well as lock acquisition; mutating
-        // mempool admission is not cancelled mid-write.
-        if _committed.is_some()
-            && !matches!(
-                req.method.as_str(),
-                "eth_sendRawTransaction" | "nusa_sendRawTx" | "nusa_sendTx"
-            )
-        {
+        // Bound read execution as well as lock acquisition. Admission
+        // takes its own guard and is not cancelled mid-write.
+        if _committed.is_some() {
             let id = req.id;
             return match tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -1652,7 +1664,7 @@ impl RpcServer {
                         Ok(hash) => (json!(hash), None),
                         Err(err) => (
                             serde_json::Value::Null,
-                            Some(json!({"code": -32000, "message": err})),
+                            Some(rpc_error(tx_admission_error_code(&err), err)),
                         ),
                     }
                 } else {
@@ -1678,7 +1690,7 @@ impl RpcServer {
                         Ok(hash) => (json!(hash), None),
                         Err(err) => (
                             serde_json::Value::Null,
-                            Some(json!({"code": -32000, "message": err})),
+                            Some(rpc_error(tx_admission_error_code(&err), err)),
                         ),
                     }
                 } else {
@@ -7331,6 +7343,26 @@ fn public_json_rpc_method_allowed(method: &str) -> bool {
     )
 }
 
+const TX_STATE_BUSY: &str = "state busy; retry against finalized state";
+const TX_VERIFICATION_BUSY: &str = "transaction verification busy; retry";
+
+fn tx_admission_error_code(message: &str) -> i64 {
+    if message == TX_STATE_BUSY || message == TX_VERIFICATION_BUSY {
+        -32005
+    } else {
+        -32000
+    }
+}
+
+/// These three methods still require coherent committed state, but take the
+/// guard *inside* admit_tx after the CPU-only verification stage.
+fn json_rpc_is_tx_admission(method: &str) -> bool {
+    matches!(
+        method,
+        "eth_sendRawTransaction" | "nusa_sendRawTx" | "nusa_sendTx"
+    )
+}
+
 /// JSON-RPC queries and transaction admission need a coherent committed
 /// view. The faucet already takes the non-reentrant mutation guard;
 /// stateless metadata and mempool count need no chain-state reads.
@@ -8200,6 +8232,12 @@ mod wave1_p0_regression_tests {
         assert!(json_rpc_needs_committed_guard("eth_getBalance"));
         assert!(json_rpc_needs_committed_guard("eth_sendRawTransaction"));
         assert!(json_rpc_needs_committed_guard("nusa_getTx"));
+        for method in ["eth_sendRawTransaction", "nusa_sendRawTx", "nusa_sendTx"] {
+            assert!(json_rpc_needs_committed_guard(method));
+            assert!(json_rpc_is_tx_admission(method));
+        }
+        assert!(!json_rpc_is_tx_admission("eth_getBalance"));
+        assert!(!json_rpc_is_tx_admission("eth_call"));
         assert!(!json_rpc_needs_committed_guard("nusa_faucet"));
         assert!(!json_rpc_needs_committed_guard("eth_chainId"));
         for path in [
@@ -8455,6 +8493,95 @@ mod eth_wallet_tests {
                 state.clone(),
             )
             .await
+    }
+
+    #[tokio::test]
+    async fn rpc_pq_verification_precedes_guard_but_admission_uses_committed_nonce() {
+        use crate::core::nusa_tx::sign_nusa_tx_pq;
+        use std::time::Duration;
+
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let producer = Arc::new(BlockProducer::new(
+            mempool.clone(),
+            state.clone(),
+            "0xValidator".to_string(),
+            500,
+            false,
+        ));
+        let server = RpcServer::new_with_state(state.clone(), mempool.clone(), producer);
+        let (pk, sk) = zrax_pq_signatures::ml_dsa_44::keypair().unwrap();
+        let tx = sign_nusa_tx_pq(
+            &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+            &pk,
+            &sk,
+            NusaTxV1::address_from_pubkey(&[8; 32]),
+            10,
+            1,
+            0,
+            Vec::new(),
+            MAINNET_CHAIN_ID,
+        )
+        .unwrap();
+        state.create_account(tx.from.clone(), 100).await;
+        let raw = format!("0x{}", hex::encode(tx.encode_signed()));
+        let mut changed = tx.clone();
+        changed.pq_signature.as_mut().unwrap()[0] ^= 1;
+        let bad_raw = format!("0x{}", hex::encode(changed.encode_signed()));
+
+        // Simulate the guard being held by block execution. An invalid
+        // signature should be rejected without waiting for chain state.
+        let guard = local_mutation_guard().await;
+        let invalid = tokio::time::timeout(
+            Duration::from_secs(10),
+            rpc(&server, &state, "nusa_sendRawTx", json!([bad_raw])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            invalid.error.unwrap()["message"],
+            json!("Invalid PQ signature")
+        );
+
+        // A cryptographically valid request must wait for the state guard.
+        // Advance the nonce under the guard to model a committed block before
+        // allowing admission; the verified token must not bypass nonce checks.
+        let pending = rpc(&server, &state, "nusa_sendRawTx", json!([raw.clone()]));
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(mempool.size().await, 0);
+        state.set_sequence(&tx.from, 1).await;
+        drop(guard);
+        let rejected = tokio::time::timeout(Duration::from_secs(10), &mut pending)
+            .await
+            .unwrap();
+        assert_eq!(
+            rejected.error.unwrap()["message"],
+            json!("Invalid sequence: expected 1, got 0")
+        );
+        assert_eq!(mempool.size().await, 0);
+
+        // Successful admission and duplicate race still use the exact
+        // signed object and the same write-side deduplication.
+        {
+            let _guard = local_mutation_guard().await;
+            state.set_sequence(&tx.from, 0).await;
+        }
+        let (a, b) = tokio::join!(
+            rpc(&server, &state, "nusa_sendRawTx", json!([raw.clone()])),
+            rpc(&server, &state, "nusa_sendRawTx", json!([raw])),
+        );
+        let responses = [a, b];
+        assert_eq!(responses.iter().filter(|r| r.error.is_none()).count(), 1);
+        assert_eq!(responses.iter().filter(|r| r.error.is_some()).count(), 1);
+        assert_eq!(mempool.size().await, 1);
+        let admitted = mempool.get_transactions(1).await.pop().unwrap();
+        assert_eq!(admitted.encode_signed(), tx.encode_signed());
+        assert_eq!(admitted.hash, tx.hash);
     }
 
     /// Batch 73: full wallet flow — deploy via

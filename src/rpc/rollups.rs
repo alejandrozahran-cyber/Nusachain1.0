@@ -371,6 +371,16 @@ pub struct RollupBatch {
     pub reverted: bool,
 }
 
+/// A batch executes against a working state and stages only small metadata
+/// plus the committed outputs. Input transactions remain borrowed until the
+/// entire batch succeeds; no payload bytes are copied for execution/replay.
+struct ExecutedBatch {
+    state: L2State,
+    root: String,
+    outputs: Vec<(String, String)>,
+    fuel_consumed: Vec<u64>,
+}
+
 pub struct RollupService {
     rollups: Arc<Mutex<BTreeMap<String, Rollup>>>,
     /// Recorded bridge deposits: rollup_id -> address -> base units.
@@ -620,7 +630,9 @@ impl RollupService {
                 prev_id = batch.batch_id;
             }
             if rollup.next_batch_id == 0 {
-                rollup.next_batch_id = prev_id + 1;
+                rollup.next_batch_id = prev_id
+                    .checked_add(1)
+                    .ok_or("Invalid rollup snapshot: batch id exhausted")?;
             } else if rollup.next_batch_id <= prev_id {
                 return Err(format!(
                     "Invalid rollup snapshot: next_batch_id {} in {} would reuse an existing/pruned batch id (highest {})",
@@ -669,14 +681,17 @@ impl RollupService {
                     )
                 })?;
             }
-            let l2_total: u128 = l2_states
-                .get(rollup_id)
-                .map(|st| {
-                    st.balances
-                        .values()
-                        .fold(0u128, |acc, amt| acc.saturating_add(*amt))
-                })
-                .unwrap_or(0);
+            let l2_total: u128 = match l2_states.get(rollup_id) {
+                Some(st) => st.balances.values().try_fold(0u128, |acc, amt| {
+                    acc.checked_add(*amt).ok_or_else(|| {
+                        format!(
+                            "Invalid rollup snapshot: L2 balance total overflow in {}",
+                            rollup_id
+                        )
+                    })
+                })?,
+                None => 0,
+            };
             if l2_total != deposit_total {
                 return Err(format!(
                     "Invalid rollup snapshot: L2 balances {} != recorded deposits {} in {}",
@@ -930,16 +945,22 @@ impl RollupService {
                 MAX_TX_DATA_BYTES
             ));
         }
-        let pending_count = rollup
-            .transactions
-            .iter()
-            .filter(|t| t.batch_id == 0)
-            .count();
-        if pending_count >= MAX_PENDING_TXS {
-            return Err(format!(
-                "Pending transaction pool full ({}); batch existing transactions first",
-                MAX_PENDING_TXS
-            ));
+        // Count pending work and sender reservations in one pass. Stop as
+        // soon as the pool is full; neither cap nor reservation semantics
+        // change. Accumulate the sender total only when it is needed.
+        let mut pending_count = 0;
+        let mut pending_outgoing = Some(0u128);
+        for pending in rollup.transactions.iter().filter(|t| t.batch_id == 0) {
+            pending_count += 1;
+            if pending_count >= MAX_PENDING_TXS {
+                return Err(format!(
+                    "Pending transaction pool full ({}); batch existing transactions first",
+                    MAX_PENDING_TXS
+                ));
+            }
+            if value > 0 && pending.from == from {
+                pending_outgoing = pending_outgoing.and_then(|amt| amt.checked_add(pending.value));
+            }
         }
 
         let l2_states = self.l2_states.lock().unwrap();
@@ -949,17 +970,8 @@ impl RollupService {
                 .and_then(|st| st.balances.get(&from))
                 .copied()
                 .unwrap_or(0);
-            let mut pending_outgoing = 0u128;
-            for pending in rollup
-                .transactions
-                .iter()
-                .filter(|t| t.batch_id == 0 && t.from == from)
-            {
-                pending_outgoing = pending_outgoing
-                    .checked_add(pending.value)
-                    .ok_or("Pending outgoing L2 value overflow")?;
-            }
             let needed = pending_outgoing
+                .ok_or("Pending outgoing L2 value overflow")?
                 .checked_add(value)
                 .ok_or("L2 transfer value overflow")?;
             if needed > l2_balance {
@@ -1030,26 +1042,26 @@ impl RollupService {
         }
 
         let mut l2_states = self.l2_states.lock().unwrap();
-        let pre_state = l2_states.get(&rollup_id).cloned().unwrap_or_default();
+        let empty_state = L2State::default();
+        let pre_state = l2_states.get(&rollup_id).unwrap_or(&empty_state);
         let prev_state_root = rollup.state_root.clone();
 
-        let pending_indices: Vec<usize> = rollup
-            .transactions
-            .iter()
-            .enumerate()
-            .filter(|(_, tx)| tx.batch_id == 0)
-            .map(|(idx, _)| idx)
-            .collect();
-
-        // tx_count == 0 means "all pending", capped at MAX_BATCH_TXS so a
-        // single batch (and its fraud-proof re-execution) stays bounded;
-        // the remainder stays pending for the next batch.
+        // tx_count == 0 means "all pending", capped at MAX_BATCH_TXS.
+        // Apply the cap *before* collecting indexes: no need to allocate an
+        // index for every pending transaction in a large rollup.
         let take = if tx_count == 0 {
             MAX_BATCH_TXS
         } else {
             tx_count.min(MAX_BATCH_TXS)
         };
-        let selected_indices: Vec<usize> = pending_indices.into_iter().take(take).collect();
+        let selected_indices: Vec<usize> = rollup
+            .transactions
+            .iter()
+            .enumerate()
+            .filter(|(_, tx)| tx.batch_id == 0)
+            .map(|(idx, _)| idx)
+            .take(take)
+            .collect();
         if selected_indices.is_empty() {
             // Batch 52: an empty batch advances the state root and
             // challenge/finality bookkeeping without moving any
@@ -1058,16 +1070,25 @@ impl RollupService {
             return Err("Cannot create empty batch: no pending transactions".to_string());
         }
 
-        let mut batch_txs: Vec<RollupTransaction> = selected_indices
-            .iter()
-            .map(|&idx| rollup.transactions[idx].clone())
-            .collect();
-
-        let (working_state, computed_root) = Self::execute_batch_transactions(
+        // Reserve the next id before any mutation (including malicious or
+        // corrupt snapshots whose persisted counter is exhausted).
+        let batch_id = Self::last_batch_id(rollup)
+            .checked_add(1)
+            .ok_or("Rollup batch id exhausted")?;
+        let following_id = batch_id.checked_add(1).ok_or("Rollup batch id exhausted")?;
+        let ExecutedBatch {
+            state: working_state,
+            root: computed_root,
+            outputs,
+            fuel_consumed,
+        } = Self::execute_batch_transactions(
             &self.vm,
             &prev_state_root,
-            &pre_state,
-            &mut batch_txs,
+            pre_state,
+            selected_indices
+                .iter()
+                .map(|&idx| &rollup.transactions[idx]),
+            selected_indices.len(),
         )?;
 
         let trimmed_claimed = new_state_root.trim();
@@ -1086,30 +1107,29 @@ impl RollupService {
             ));
         };
 
-        // Batch 63: ids come from the persisted counter, never
-        // from the retained length, so pruned ids are never reused.
-        let batch_id = Self::last_batch_id(rollup) + 1;
-        rollup.next_batch_id = batch_id + 1;
+        // Only now materialize the pre-state snapshot and commit metadata.
+        let pre_batch_state = pre_state.to_snapshot();
+        rollup.next_batch_id = following_id;
         let current_time = Self::current_timestamp();
 
-        for (&idx, executed_tx) in selected_indices.iter().zip(batch_txs.iter()) {
+        for ((&idx, (_, output)), fuel) in selected_indices.iter().zip(outputs).zip(fuel_consumed) {
             let target = &mut rollup.transactions[idx];
             target.batch_id = batch_id;
             target.reverted_pending = false;
-            target.execution_output = executed_tx.execution_output.clone();
-            target.fuel_consumed = executed_tx.fuel_consumed;
+            target.execution_output = Some(output);
+            target.fuel_consumed = fuel;
         }
 
         let batch = RollupBatch {
             batch_id,
-            tx_count: batch_txs.len(),
+            tx_count: selected_indices.len(),
             prev_state_root,
             state_root: committed_root.clone(),
             proof: None,
             timestamp: current_time,
             finalized: false,
             challenge_period_end: current_time + CHALLENGE_PERIOD_SECS,
-            pre_batch_state: Some(pre_state.to_snapshot()),
+            pre_batch_state: Some(pre_batch_state),
             reverted: false,
         };
 
@@ -1123,7 +1143,7 @@ impl RollupService {
             "📦 Batch created: {} in rollup {} ({} txs)",
             batch_id,
             rollup_id,
-            batch_txs.len()
+            selected_indices.len()
         );
 
         Ok(batch_id)
@@ -1177,25 +1197,42 @@ impl RollupService {
 
         let prev_state_root = rollup.batches[batch_idx].prev_state_root.clone();
         let claimed_root = rollup.batches[batch_idx].state_root.clone();
-        let mut working_restore = match rollup.batches[batch_idx].pre_batch_state.as_ref() {
-            Some(snap) => L2State::from_snapshot(snap)?,
-            None => L2State::default(),
-        };
-
-        let mut replay_txs: Vec<RollupTransaction> = rollup
+        // A missing predecessor or missing/excess transaction data is not
+        // evidence of fraud. Never execute against an invented empty state or
+        // partially retained history, since either could falsely revert an
+        // honest batch and change balances. Legacy incomplete snapshots can
+        // still be read, but cannot authorize a destructive challenge.
+        let batch = &rollup.batches[batch_idx];
+        let pre_snapshot = batch
+            .pre_batch_state
+            .as_ref()
+            .ok_or("Cannot verify fraud proof: missing pre-batch state")?;
+        let expected_count = batch.tx_count;
+        if expected_count == 0 || expected_count > MAX_BATCH_TXS {
+            return Err("Cannot verify fraud proof: invalid batch transaction count".to_string());
+        }
+        let replay_txs: Vec<&RollupTransaction> = rollup
             .transactions
             .iter()
             .filter(|tx| tx.batch_id == batch_id)
-            .cloned()
+            .take(expected_count + 1)
             .collect();
+        if replay_txs.len() != expected_count {
+            return Err(
+                "Cannot verify fraud proof: incomplete or inconsistent batch transaction data"
+                    .to_string(),
+            );
+        }
+        let mut working_restore = L2State::from_snapshot(pre_snapshot)?;
 
         let fraud_detected = match Self::execute_batch_transactions(
             &self.vm,
             &prev_state_root,
             &working_restore,
-            &mut replay_txs,
+            replay_txs.into_iter(),
+            expected_count,
         ) {
-            Ok((_, recomputed_root)) => recomputed_root != claimed_root,
+            Ok(recomputed) => recomputed.root != claimed_root,
             Err(_) => true,
         };
 
@@ -1763,16 +1800,18 @@ impl RollupService {
         stats
     }
 
-    fn execute_batch_transactions(
+    fn execute_batch_transactions<'a>(
         vm: &NusaVM,
         prev_state_root: &str,
         base_state: &L2State,
-        txs: &mut [RollupTransaction],
-    ) -> Result<(L2State, String), String> {
+        txs: impl Iterator<Item = &'a RollupTransaction>,
+        expected_count: usize,
+    ) -> Result<ExecutedBatch, String> {
         let mut working = base_state.clone();
-        let mut tx_outputs: Vec<(String, String)> = Vec::with_capacity(txs.len());
+        let mut tx_outputs: Vec<(String, String)> = Vec::with_capacity(expected_count);
+        let mut fuel_consumed = Vec::with_capacity(expected_count);
 
-        for tx in txs.iter_mut() {
+        for tx in txs {
             if tx.value > 0 {
                 let from_bal = working.balances.get(&tx.from).copied().unwrap_or(0);
                 if tx.value > from_bal {
@@ -1805,8 +1844,7 @@ impl RollupService {
                 working
                     .storage
                     .insert(format!("tx:{}:output", tx.tx_hash), exec.output.clone());
-                tx.execution_output = Some(exec.output.clone());
-                tx.fuel_consumed = exec.fuel_consumed;
+                fuel_consumed.push(exec.fuel_consumed);
                 tx_outputs.push((tx.tx_hash.clone(), exec.output));
             } else if !tx.data.is_empty() {
                 let data_hash = blake3::hash(&tx.data).to_hex().to_string();
@@ -1814,19 +1852,22 @@ impl RollupService {
                 working
                     .storage
                     .insert(format!("tx:{}:data", tx.tx_hash), data_hash);
-                tx.execution_output = Some(out.clone());
-                tx.fuel_consumed = 0;
+                fuel_consumed.push(0);
                 tx_outputs.push((tx.tx_hash.clone(), out));
             } else {
                 let out = format!("transfer:{}", tx.value);
-                tx.execution_output = Some(out.clone());
-                tx.fuel_consumed = 0;
+                fuel_consumed.push(0);
                 tx_outputs.push((tx.tx_hash.clone(), out));
             }
         }
 
         let new_root = nusa_vm::compute_state_root(prev_state_root, &working, &tx_outputs);
-        Ok((working, new_root))
+        Ok(ExecutedBatch {
+            state: working,
+            root: new_root,
+            outputs: tx_outputs,
+            fuel_consumed,
+        })
     }
 
     fn verify_validity_proof(batch: &RollupBatch, proof: &[u8]) -> Result<(), String> {
@@ -2771,6 +2812,164 @@ mod tests {
             .await
             .unwrap();
         (state, svc, rid)
+    }
+
+    #[tokio::test]
+    async fn borrowed_batch_keeps_order_roots_payload_and_fuel() {
+        let (_state, svc, rid) = gate3_setup().await;
+        let original = svc.get_l2_state(&rid).unwrap();
+        let large_payload = vec![0xab; MAX_TX_DATA_BYTES];
+        let tx1 = svc
+            .submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
+            .unwrap();
+        let tx2 = svc
+            .submit_transaction(
+                rid.clone(),
+                "alice".into(),
+                "carol".into(),
+                25,
+                large_payload.clone(),
+            )
+            .unwrap();
+        let tx3 = svc
+            .submit_transaction(
+                rid.clone(),
+                "alice".into(),
+                "bob".into(),
+                50,
+                WASM_RETURN_42.to_vec(),
+            )
+            .unwrap();
+        // A fourth transaction must remain pending; the staged execution
+        // cannot mutate a transaction beyond the requested prefix.
+        let tx4 = svc
+            .submit_transaction(rid.clone(), "alice".into(), "carol".into(), 10, vec![])
+            .unwrap();
+        let baseline_fuel = svc.get_rollup(rid.clone()).unwrap().transactions[2].fuel_consumed;
+        let batch_id = svc
+            .create_batch(rid.clone(), 3, String::new(), Some("seq"))
+            .unwrap();
+        let rollup = svc.get_rollup(rid.clone()).unwrap();
+        let mut expected = original.clone();
+        expected.balances.insert("alice".into(), 825);
+        expected.balances.insert("bob".into(), 150);
+        expected.balances.insert("carol".into(), 25);
+        let digest = blake3::hash(&large_payload).to_hex().to_string();
+        expected
+            .storage
+            .insert(format!("tx:{}:data", tx2), digest.clone());
+        expected
+            .storage
+            .insert(format!("tx:{}:output", tx3), "ok:42".into());
+        let outputs = vec![
+            (tx1.clone(), "transfer:100".into()),
+            (tx2.clone(), format!("data:{}", digest)),
+            (tx3.clone(), "ok:42".into()),
+        ];
+        assert_eq!(
+            rollup.state_root,
+            nusa_vm::compute_state_root("genesis_root", &expected, &outputs)
+        );
+        assert_eq!(svc.get_l2_state(&rid).unwrap(), expected);
+        assert_eq!(
+            rollup.batches[0].pre_batch_state,
+            Some(original.to_snapshot())
+        );
+        for (tx, (hash, output)) in rollup.transactions.iter().zip(&outputs) {
+            assert_eq!(&tx.tx_hash, hash);
+            assert_eq!(tx.execution_output.as_ref(), Some(output));
+            assert_eq!(tx.batch_id, batch_id);
+        }
+        assert_eq!(rollup.transactions[1].data, large_payload);
+        assert_eq!(rollup.transactions[2].data, WASM_RETURN_42);
+        assert_eq!(rollup.transactions[0].fuel_consumed, 0);
+        assert_eq!(rollup.transactions[1].fuel_consumed, 0);
+        assert_eq!(rollup.transactions[2].fuel_consumed, baseline_fuel);
+        assert!(baseline_fuel > 0);
+        assert_eq!(rollup.transactions[3].tx_hash, tx4);
+        assert_eq!(rollup.transactions[3].batch_id, 0);
+        assert!(rollup.transactions[3].execution_output.is_none());
+        assert!(svc
+            .submit_fraud_proof(rid.clone(), batch_id, b"challenge".to_vec())
+            .is_err());
+        assert_eq!(svc.get_l2_state(&rid).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn fraud_replay_missing_inputs_never_reverts_or_changes_balances() {
+        let (_state, svc, rid) = gate3_setup().await;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
+            .unwrap();
+        let batch = svc
+            .create_batch(rid.clone(), 1, String::new(), Some("seq"))
+            .unwrap();
+        let good = svc.snapshot();
+        let mut cases = Vec::new();
+        let mut missing_predecessor = good.clone();
+        missing_predecessor["rollups"][&rid]["batches"][0]["pre_batch_state"] =
+            serde_json::Value::Null;
+        cases.push((missing_predecessor, "missing pre-batch state"));
+        let mut missing_tx = good.clone();
+        missing_tx["rollups"][&rid]["transactions"]
+            .as_array_mut()
+            .unwrap()
+            .clear();
+        cases.push((missing_tx, "incomplete or inconsistent"));
+        let mut extra_tx = good.clone();
+        let extra = extra_tx["rollups"][&rid]["transactions"][0].clone();
+        extra_tx["rollups"][&rid]["transactions"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        cases.push((extra_tx, "incomplete or inconsistent"));
+        let mut excessive_count = good.clone();
+        excessive_count["rollups"][&rid]["batches"][0]["tx_count"] =
+            serde_json::json!(MAX_BATCH_TXS + 1);
+        cases.push((excessive_count, "invalid batch transaction count"));
+        for (snapshot, expected_error) in cases {
+            // Legacy incomplete history is readable, but cannot authorize a
+            // destructive revert. Restore remains atomic and format-compatible.
+            svc.restore(snapshot).unwrap();
+            let before = svc.snapshot();
+            let err = svc
+                .submit_fraud_proof(rid.clone(), batch, b"proof".to_vec())
+                .unwrap_err();
+            assert!(err.contains(expected_error), "{err}");
+            assert_eq!(svc.snapshot(), before);
+            assert_eq!(svc.get_l2_balance(&rid, "alice"), 900);
+            assert_eq!(svc.get_l2_balance(&rid, "bob"), 100);
+        }
+        svc.restore(good).unwrap();
+        assert!(svc
+            .submit_fraud_proof(rid, batch, b"honest".to_vec())
+            .unwrap_err()
+            .contains("matches claimed state_root"));
+    }
+
+    #[tokio::test]
+    async fn rollup_snapshot_arithmetic_overflow_fails_closed() {
+        let (_state, svc, rid) = gate3_setup().await;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 5, vec![])
+            .unwrap();
+        let good = svc.snapshot();
+        let mut bad_total = good.clone();
+        bad_total["deposits"][&rid] = serde_json::json!({"alice": u128::MAX.to_string()});
+        bad_total["l2_states"][&rid]["balances"] =
+            serde_json::json!({"alice": u128::MAX.to_string(), "bob": "1"});
+        assert!(svc
+            .restore(bad_total)
+            .unwrap_err()
+            .contains("L2 balance total overflow"));
+        assert_eq!(svc.snapshot(), good);
+        let mut exhausted = good;
+        exhausted["rollups"][&rid]["next_batch_id"] = serde_json::json!(u128::MAX.to_string());
+        svc.restore(exhausted).unwrap();
+        let before = svc.snapshot();
+        assert!(svc
+            .create_batch(rid, 0, String::new(), Some("seq"))
+            .unwrap_err()
+            .contains("batch id exhausted"));
+        assert_eq!(svc.snapshot(), before);
     }
 
     #[tokio::test]

@@ -1,11 +1,29 @@
 #![allow(dead_code)]
 
-use super::nusa_tx::NusaTxV1;
+use super::nusa_tx::{require_pq, NusaTxV1, VERSION_ED25519};
 use std::collections::{HashSet, VecDeque};
 use tokio::sync::RwLock;
 
 /// Local admission policy, not a consensus/block validity rule.
 const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
+
+/// Owned proof of local cryptographic verification, not a proof of state-dependent
+/// admission. Only this module can construct it; callers get a shared reference
+/// to the exact transaction verified. No hash-keyed signature cache or unchecked
+/// constructor: a changed payload, signature, or chain must verify again.
+pub(crate) struct VerifiedAdmission(NusaTxV1);
+
+impl VerifiedAdmission {
+    pub(crate) fn verify(tx: NusaTxV1) -> Result<Self, String> {
+        tx.validate_chain_id()?;
+        tx.verify_signature()?;
+        Ok(Self(tx))
+    }
+
+    pub(crate) fn transaction(&self) -> &NusaTxV1 {
+        &self.0
+    }
+}
 
 struct QueuedTx {
     tx: NusaTxV1,
@@ -68,7 +86,27 @@ impl Mempool {
             return Err("Transaction exceeds mempool byte budget".to_string());
         }
         tx.validate_chain_id()?;
-        if tx.verify_signature().is_err() {
+        let verified =
+            VerifiedAdmission::verify(tx).map_err(|_| "Invalid signature".to_string())?;
+        self.add_verified_transaction(verified).await
+    }
+
+    /// Consumes proof of verification for this exact, owned transaction.
+    /// Admission limits and duplicate checks still run here, not at verification
+    /// time. RPC must check committed sender state while holding its guard.
+    pub(crate) async fn add_verified_transaction(
+        &self,
+        verified: VerifiedAdmission,
+    ) -> Result<(), String> {
+        let tx = verified.0;
+        let charge = retained_charge(&tx);
+        if charge > self.max_bytes {
+            return Err("Transaction exceeds mempool byte budget".to_string());
+        }
+        // Re-check the current chain/policy after any admission wait, even
+        // though process configuration normally remains fixed after startup.
+        tx.validate_chain_id()?;
+        if require_pq() && tx.version == VERSION_ED25519 {
             return Err("Invalid signature".to_string());
         }
 
@@ -132,6 +170,12 @@ impl Mempool {
             pending.hashes.remove(hash);
         }
         pending.bytes -= released;
+    }
+
+    /// Local pending duplicate hint only. The write-side check remains
+    /// authoritative; an existing hash does not authenticate another payload.
+    pub async fn contains_pending_hash(&self, hash: &str) -> bool {
+        self.pending.read().await.hashes.contains(hash)
     }
 
     /// A pending RPC lookup must not clone the entire queue.
@@ -207,6 +251,69 @@ mod tests {
         pool.remove_transactions(&[tx1.hash.clone()]).await;
         assert_eq!(pool.pending.read().await.bytes, 0);
         pool.add_transaction(tx2).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn verified_admission_binds_payload_and_rechecks_queue_limits() {
+        let tx = signed_tx(NUSA_CHAIN_ID);
+        let mut changed = tx.clone();
+        changed.amount += 1;
+        // Identical claimed hash is not authority to skip signature verification.
+        assert_eq!(changed.hash, tx.hash);
+        assert!(VerifiedAdmission::verify(changed).is_err());
+
+        let mut changed = tx.clone();
+        changed.signature[0] ^= 1;
+        assert!(VerifiedAdmission::verify(changed).is_err());
+        assert!(VerifiedAdmission::verify(signed_tx(NUSA_CHAIN_ID + 1)).is_err());
+
+        let pool = Mempool::with_limits(1, retained_charge(&tx));
+        let proof1 = VerifiedAdmission::verify(tx.clone()).unwrap();
+        let proof2 = VerifiedAdmission::verify(tx.clone()).unwrap();
+        assert!(!pool.contains_pending_hash(&tx.hash).await);
+        pool.add_verified_transaction(proof1).await.unwrap();
+        assert!(pool.contains_pending_hash(&tx.hash).await);
+        // Both proofs are genuine; only one may be admitted.
+        assert_eq!(
+            pool.add_verified_transaction(proof2).await.unwrap_err(),
+            "Transaction already exists"
+        );
+        assert_eq!(pool.get_transactions(1).await[0].hash, tx.hash);
+        assert!(!pool.contains_pending_hash(&tx.hash).await);
+        pool.add_verified_transaction(VerifiedAdmission::verify(tx.clone()).unwrap())
+            .await
+            .unwrap();
+        pool.remove_transactions(&[tx.hash.clone()]).await;
+        assert!(!pool.contains_pending_hash(&tx.hash).await);
+        assert_eq!(pool.pending.read().await.bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn verified_pq_admission_still_rejects_corrupted_pq_signature() {
+        use crate::core::nusa_tx::sign_nusa_tx_pq;
+        let sender = SigningKey::from_bytes(&[5; 32]);
+        let (pk, sk) = zrax_pq_signatures::ml_dsa_44::keypair().unwrap();
+        let tx = sign_nusa_tx_pq(
+            &sender,
+            &pk,
+            &sk,
+            NusaTxV1::address_from_pubkey(&[6; 32]),
+            1,
+            1,
+            0,
+            Vec::new(),
+            NUSA_CHAIN_ID,
+        )
+        .unwrap();
+        let mut changed = tx.clone();
+        changed.pq_signature.as_mut().unwrap()[0] ^= 1;
+        assert_eq!(changed.hash, tx.hash);
+        assert!(VerifiedAdmission::verify(changed).is_err());
+        let pool = Mempool::new(1);
+        pool.add_verified_transaction(VerifiedAdmission::verify(tx).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(pool.size().await, 1);
     }
 
     #[tokio::test]

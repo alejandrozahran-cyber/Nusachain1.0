@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,27 @@ from security import (  # noqa: E402
 MAX_CHALLENGED_BATCHES = 1000
 MAX_L2_STORAGE_WRITES = 1024  # l2-vm/src/lib.rs
 MAX_U128 = (1 << 128) - 1
+MAX_CHALLENGES_PER_SCAN = 8
+CHALLENGE_RETRY_BASE_SECS = 30
+CHALLENGE_RETRY_MAX_SECS = 300
+MAX_BATCH_TXS = 1000  # src/rpc/rollups.rs
+
+
+class ScanBusy(RuntimeError):
+    """Another scan owns the challenge lock; callers must retry later."""
+
+
+def _bounded_uint(value: Any) -> int:
+    """The Rust snapshot serializes u128 as integer or decimal string."""
+    if type(value) is int:
+        parsed = value
+    elif isinstance(value, str) and 0 < len(value) <= 39 and value.isascii() and value.isdecimal():
+        parsed = int(value)
+    else:
+        raise ValueError("invalid unsigned integer")
+    if not 0 <= parsed <= MAX_U128:
+        raise ValueError("unsigned integer out of range")
+    return parsed
 
 
 class ReplayCoverageLimit(ValueError):
@@ -2534,13 +2556,7 @@ def audit_api(contract_code: str, address: str) -> Dict[str, Any]:
 
 
 def _is_hex_root(value: str) -> bool:
-    if len(value) != 64:
-        return False
-    try:
-        int(value, 16)
-        return True
-    except ValueError:
-        return False
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 def _extract_kv_writes(output: str) -> Dict[str, str]:
@@ -2601,14 +2617,32 @@ class RollupWatchdogAuditor:
             maxlen=MAX_CHALLENGED_BATCHES
         )
         self._challenged_index: Set[Tuple[str, int]] = set()
+        self._retry_after: OrderedDict[Tuple[str, int], Tuple[int, float]] = OrderedDict()
+        self._clock = time.monotonic
         self.last_scan: Dict[str, Any] = {
             "scanned_at": 0,
             "rollups_checked": 0,
             "batches_checked": 0,
             "anomalies": [],
             "challenges": [],
+            "coverage_complete": False,
             "error": None,
         }
+
+    def _can_retry(self, key: Tuple[str, int]) -> bool:
+        return self._retry_after.get(key, (0, 0.0))[1] <= self._clock()
+
+    def _defer_retry(self, key: Tuple[str, int]) -> None:
+        count = min(self._retry_after.get(key, (0, 0.0))[0] + 1, 5)
+        delay = min(CHALLENGE_RETRY_MAX_SECS, CHALLENGE_RETRY_BASE_SECS * 2 ** (count - 1))
+        self._retry_after[key] = (count, self._clock() + delay)
+        self._retry_after.move_to_end(key)
+        if len(self._retry_after) > MAX_CHALLENGED_BATCHES:
+            self._retry_after.popitem(last=False)
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {**self.last_scan, "scan_in_progress": self._scan_lock.locked()}
 
     def _is_challenged(self, key: Tuple[str, int]) -> bool:
         with self._lock:
@@ -2630,59 +2664,96 @@ class RollupWatchdogAuditor:
         batch: Dict[str, Any],
         prev_expected_root: str,
         limitations: Optional[List[Dict[str, Any]]] = None,
+        batch_txs: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Detect structural or deterministic state-root anomalies in an Optimistic batch."""
         if batch.get("finalized") or batch.get("reverted"):
             return None
 
-        batch_id = int(batch.get("batch_id", 0))
-        claimed_root = str(batch.get("state_root", "")).strip()
-        prev_root = str(batch.get("prev_state_root", "")).strip() or prev_expected_root
-        tx_count = int(batch.get("tx_count", 0))
+        batch_id = _bounded_uint(batch["batch_id"])
+        claimed_root = batch.get("state_root", "")
+        prev_root = batch.get("prev_state_root", "")
+        # Historical optimistic batches may contain malformed commitments.
+        # A bounded/redacted observation must not hide an otherwise exact
+        # deterministic mismatch. Never copy arbitrary root text into the
+        # summary or signed proof evidence.
+        if not isinstance(claimed_root, str):
+            raise ValueError("invalid claimed root type")
+        if not isinstance(prev_root, str):
+            raise ValueError("invalid predecessor type")
+        claimed_well_formed = _is_hex_root(claimed_root)
+        root_observation = {"claimed_state_root": claimed_root if claimed_well_formed else None}
+        if not claimed_well_formed:
+            raw_root = claimed_root.encode("utf-8")
+            root_observation.update({
+                "claimed_state_root_sha256": hashlib.sha256(raw_root).hexdigest(),
+                "claimed_state_root_length_bytes": len(raw_root),
+            })
+        prev_well_formed = prev_root == "genesis_root" or _is_hex_root(prev_root)
+        expected_well_formed = (not prev_expected_root or prev_expected_root == "genesis_root"
+                                or _is_hex_root(prev_expected_root))
+        tx_count = _bounded_uint(batch["tx_count"])
+        if tx_count > MAX_BATCH_TXS:
+            raise ValueError("batch tx_count out of range")
         reasons: List[str] = []
 
         if not claimed_root or (tx_count > 0 and claimed_root == "genesis_root"):
             reasons.append("missing_or_unchanged_state_root")
-        elif claimed_root != "genesis_root" and not _is_hex_root(claimed_root):
+        elif not claimed_well_formed:
             reasons.append("malformed_non_hex_state_root")
 
         if prev_expected_root and prev_root != prev_expected_root:
-            reasons.append(
-                f"prev_state_root_mismatch(expected={prev_expected_root},got={prev_root})"
-            )
+            # Roots are shown separately only when well-formed; don't
+            # propagate arbitrary predecessor strings from older snapshots.
+            reasons.append("prev_state_root_mismatch")
 
-        batch_txs = [
-            tx
-            for tx in (rollup.get("transactions") or [])
-            if int(tx.get("batch_id", -1)) == batch_id
-        ]
+        if batch_txs is None:
+            batch_txs = [
+                tx for tx in rollup.get("transactions", [])
+                if _bounded_uint(tx["batch_id"]) == batch_id
+            ]
         if len(batch_txs) != tx_count:
             reasons.append(
                 f"tx_count_mismatch(declared={tx_count},actual={len(batch_txs)})"
             )
 
         pre_snap = batch.get("pre_batch_state")
+        replay_complete = True
+        deterministic_mismatch = False
+
         def note_limit(reason):
+            nonlocal replay_complete
+            replay_complete = False
             if limitations is not None:
                 limitations.append({"rollup_id": rollup.get("rollup_id"),
                                     "batch_id": batch_id, "reason": reason})
 
-        if pre_snap is not None and len(batch_txs) == tx_count:
+        if not prev_well_formed:
+            note_limit("invalid_predecessor_encoding")
+        if not expected_well_formed:
+            note_limit("invalid_retained_predecessor_anchor")
+        if not replay_complete:
+            pass
+        elif pre_snap is not None and len(batch_txs) == tx_count:
             try:
                 recomputed = self._recompute_batch_root(prev_root, pre_snap, batch_txs)
             except BatchExecutionAnomaly as anomaly:
+                deterministic_mismatch = True
                 reasons.append(anomaly.reason)
             except ReplayCoverageLimit as limit:
                 note_limit(str(limit))
             else:
                 if recomputed is not None and recomputed != claimed_root:
+                    deterministic_mismatch = True
                     reasons.append(
-                        f"deterministic_root_mismatch(expected={recomputed},claimed={claimed_root})"
+                        f"deterministic_root_mismatch(expected={recomputed},claimed={claimed_root if claimed_well_formed else 'malformed'})"
                     )
             if any((tx.get("data") or [])[:4] == [0, 97, 115, 109] for tx in batch_txs):
                 note_limit("wasm_execution_output_used_not_independent_vm")
         elif pre_snap is None:
             note_limit("missing_pre_batch_state")
+        else:
+            note_limit("incomplete_transaction_history")
 
         if not reasons:
             return None
@@ -2690,9 +2761,12 @@ class RollupWatchdogAuditor:
         return {
             "rollup_id": rollup.get("rollup_id"),
             "batch_id": batch_id,
-            "claimed_state_root": claimed_root,
-            "prev_state_root": prev_root,
+            **root_observation,
+            "prev_state_root": prev_root if prev_well_formed else None,
             "reasons": reasons,
+            # Only a complete, deterministic replay may trigger a signed
+            # challenge. Structural observations remain visible to operators.
+            "challenge_eligible": replay_complete and deterministic_mismatch,
         }
 
     def _recompute_batch_root(
@@ -2701,23 +2775,37 @@ class RollupWatchdogAuditor:
         pre_snap: Dict[str, Any],
         batch_txs: List[Dict[str, Any]],
     ) -> Optional[str]:
-        balances: Dict[str, int] = {
-            str(addr): int(amt)
-            for addr, amt in (pre_snap.get("balances") or {}).items()
-            if int(amt) > 0
-        }
-        storage: Dict[str, str] = {
-            str(k): str(v) for k, v in (pre_snap.get("storage") or {}).items()
-        }
+        if not isinstance(pre_snap, dict) or not isinstance(pre_snap.get("balances"), dict) or not isinstance(pre_snap.get("storage"), dict):
+            raise ReplayCoverageLimit("invalid_pre_batch_state")
+        balances: Dict[str, int] = {}
+        for addr, raw in pre_snap["balances"].items():
+            if not isinstance(addr, str):
+                raise ReplayCoverageLimit("invalid_balance_address")
+            amt = _bounded_uint(raw)
+            if amt:
+                balances[addr] = amt
+        storage = pre_snap["storage"].copy()
+        if any(not isinstance(k, str) or not isinstance(v, str) for k, v in storage.items()):
+            raise ReplayCoverageLimit("invalid_storage_encoding")
         tx_outputs: List[Tuple[str, str]] = []
 
         for tx in batch_txs:
-            tx_hash = str(tx.get("tx_hash", ""))
-            from_addr = str(tx.get("from", ""))
-            to_addr = str(tx.get("to", ""))
-            value = int(tx.get("value", 0))
-            data_bytes = bytes(int(b) for b in (tx.get("data") or []))
+            tx_hash = tx.get("tx_hash")
+            from_addr = tx.get("from")
+            to_addr = tx.get("to")
+            if any(not isinstance(v, str) or not v for v in (tx_hash, from_addr, to_addr)):
+                raise ReplayCoverageLimit("invalid_transaction_identity")
+            value = tx.get("value")
+            if type(value) is int and value < 0:
+                raise BatchExecutionAnomaly("negative_transfer_value_in_batch_tx")
+            value = _bounded_uint(value)
+            raw_data = tx.get("data")
+            if not isinstance(raw_data, list) or any(type(b) is not int or not 0 <= b <= 255 for b in raw_data):
+                raise ReplayCoverageLimit("invalid_transaction_data")
+            data_bytes = bytes(raw_data)
             exec_out = tx.get("execution_output")
+            if exec_out is not None and not isinstance(exec_out, str):
+                raise ReplayCoverageLimit("invalid_execution_output")
 
             if value < 0:
                 raise BatchExecutionAnomaly("negative_transfer_value_in_batch_tx")
@@ -2725,7 +2813,7 @@ class RollupWatchdogAuditor:
                 from_bal = balances.get(from_addr, 0)
                 if value > from_bal:
                     raise BatchExecutionAnomaly(
-                        f"insufficient_balance_in_batch_tx(from={from_addr},need={value},have={from_bal})"
+                        "insufficient_balance_in_batch_tx"
                     )
                 rem = from_bal - value
                 if rem == 0:
@@ -2760,13 +2848,17 @@ class RollupWatchdogAuditor:
         dry_run: Optional[bool] = None,
         rollup_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        # Periodic and HTTP scans can overlap. Serialize the full scan to
-        # avoid two challenges racing through the deduplication check.
-        with self._scan_lock:
-            return self._scan(dry_run, rollup_ids)
+        # Never queue unbounded HTTP worker threads behind a slow scan.
+        # The lock also guarantees challenge submissions remain serialized.
+        if not self._scan_lock.acquire(blocking=False):
+            raise ScanBusy("watchdog scan already running")
+        started = time.monotonic()
+        try:
+            return self._scan(dry_run, rollup_ids, started)
+        finally:
+            self._scan_lock.release()
 
-    def _scan(self, dry_run, rollup_ids):
-        # Monotonic dry_run: HTTP/callers may never disable client.dry_run=True.
+    def _scan(self, dry_run, rollup_ids, started):
         effective_dry_run = self.client.dry_run or bool(dry_run)
         target_ids: Optional[Set[str]] = None
         if rollup_ids is not None:
@@ -2774,79 +2866,176 @@ class RollupWatchdogAuditor:
             for rid in rollup_ids:
                 sanitize_path_segment(rid, "rollup_id")
                 target_ids.add(rid)
-
-        rollups = self.client.list_rollups()
         anomalies: List[Dict[str, Any]] = []
         challenges: List[Dict[str, Any]] = []
         limitations: List[Dict[str, Any]] = []
         batches_checked = 0
+        batches_replayed = 0
+        rollups_checked = 0
+        challenge_attempts = 0
+        error = None
+        try:
+            rollups = self.client.list_rollups()
+            if not isinstance(rollups, list):
+                raise ValueError("invalid rollup list")
+        except Exception:
+            # Do not expose upstream exception messages (URLs/headers/body).
+            rollups = []
+            error = "rollup_snapshot_unavailable"
+            limitations.append({"reason": error})
 
+        selected_ids = set()
+        ids = Counter(r.get("rollup_id") for r in rollups
+                      if isinstance(r, dict) and isinstance(r.get("rollup_id"), str))
         for rollup in rollups:
+            if not isinstance(rollup, dict):
+                limitations.append({"reason": "malformed_rollup_snapshot"})
+                continue
             if rollup.get("rollup_type") != "Optimistic" or not rollup.get("active", True):
                 continue
-
-            rollup_id = str(rollup.get("rollup_id", ""))
-            if target_ids is not None and rollup_id not in target_ids:
+            rollup_id = rollup.get("rollup_id")
+            if target_ids is not None and isinstance(rollup_id, str) and rollup_id not in target_ids:
                 continue
-
-            watermark = int(rollup.get("pruned_through_batch_id") or 0)
-            # A legitimate retained prefix cannot be replayed from genesis.
-            # Start at the first retained non-reverted batch's declared
-            # predecessor; explicitly record the unavailable history.
-            prev_expected_root = "" if watermark else "genesis_root"
+            try:
+                sanitize_path_segment(rollup_id, "rollup_id")
+                if ids[rollup_id] != 1:
+                    raise ValueError("duplicate rollup")
+                selected_ids.add(rollup_id)
+                watermark = _bounded_uint(rollup.get("pruned_through_batch_id", 0))
+                batches = rollup.get("batches")
+                transactions = rollup.get("transactions")
+                if not isinstance(batches, list) or not isinstance(transactions, list):
+                    raise ValueError("missing history")
+                # Build one index instead of walking all transactions for each
+                # batch. Retain original transaction order and pending txs
+                # remain excluded. Skip indexing finalized/reverted batches.
+                active_batch_ids = set()
+                last_id = watermark
+                for batch in batches:
+                    bid = _bounded_uint(batch["batch_id"])
+                    if bid <= last_id:
+                        raise ValueError("nonmonotonic batch history")
+                    last_id = bid
+                    if not batch.get("finalized") and not batch.get("reverted"):
+                        active_batch_ids.add(bid)
+                by_batch: Dict[int, List[Dict[str, Any]]] = {}
+                for tx in transactions:
+                    bid = _bounded_uint(tx["batch_id"])
+                    if bid in active_batch_ids:
+                        bucket = by_batch.setdefault(bid, [])
+                        if len(bucket) >= MAX_BATCH_TXS:
+                            raise ValueError("oversized batch tx history")
+                        bucket.append(tx)
+            except (TypeError, ValueError, KeyError, AttributeError):
+                limitations.append({"reason": "malformed_rollup_history"})
+                continue
+            rollups_checked += 1
             if watermark:
                 limitations.append({"rollup_id": rollup_id,
                                     "reason": "history_pruned_before_retained_anchor",
                                     "pruned_through_batch_id": watermark})
-            for batch in rollup.get("batches") or []:
+            prev_expected_root = "" if watermark else "genesis_root"
+            submitted_from_snapshot = False
+            for batch in batches:
                 if batch.get("reverted"):
                     continue
+                bid = _bounded_uint(batch["batch_id"])
                 batches_checked += 1
-                anomaly = self.inspect_optimistic_batch(rollup, batch, prev_expected_root, limitations)
-                prev_expected_root = str(batch.get("state_root", prev_expected_root))
-
+                if bid not in active_batch_ids:
+                    # Finalized batches cannot be challenged, but preserve
+                    # their root as the retained successor's anchor.
+                    prev_expected_root = str(batch.get("state_root", ""))
+                    continue
+                before = len(limitations)
+                try:
+                    anomaly = self.inspect_optimistic_batch(
+                        rollup, batch, prev_expected_root, limitations, by_batch.get(bid, []))
+                    if len(limitations) == before:
+                        batches_replayed += 1
+                except (TypeError, ValueError, KeyError, AttributeError, OverflowError, UnicodeError):
+                    # Malformed or non-reproducible data is an observation
+                    # gap, never an independently proven fraud allegation.
+                    anomaly = None
+                    limitations.append({"rollup_id": rollup_id, "batch_id": bid,
+                                        "reason": "batch_replay_input_invalid"})
+                prev_expected_root = str(batch.get("state_root", ""))
                 if anomaly is None:
                     continue
-
                 anomalies.append(anomaly)
-                key = (rollup_id, int(anomaly["batch_id"]))
+                if not anomaly.get("challenge_eligible"):
+                    continue
+                key = (rollup_id, bid)
                 if self._is_challenged(key):
                     continue
-
+                # A live challenge can revert the disputed batch and its
+                # descendants. Never sign more than one challenge against
+                # the same rollup snapshot (including uncertain outcomes).
+                if submitted_from_snapshot and not effective_dry_run:
+                    limitations.append({"rollup_id": rollup_id, "batch_id": bid,
+                                        "reason": "fresh_snapshot_required_after_challenge"})
+                    continue
+                if not effective_dry_run and not self._can_retry(key):
+                    limitations.append({"rollup_id": rollup_id, "batch_id": bid,
+                                        "reason": "challenge_retry_deferred"})
+                    continue
+                if challenge_attempts >= MAX_CHALLENGES_PER_SCAN:
+                    limitations.append({"rollup_id": rollup_id, "batch_id": bid,
+                                        "reason": "challenge_budget_exhausted"})
+                    continue
+                challenge_attempts += 1
+                submitted_from_snapshot = True
                 evidence = json.dumps(
-                    {
-                        "auditor": self.client.keypair.address,
-                        "detected_at": int(time.time()),
-                        **anomaly,
-                    },
+                    {"auditor": self.client.keypair.address, "detected_at": int(time.time()), **anomaly},
                     separators=(",", ":"),
                 ).encode("utf-8")
-
-                challenge_res = self.client.submit_fraud_proof(
-                    rollup_id=rollup_id,
-                    batch_id=int(anomaly["batch_id"]),
-                    proof_bytes=evidence,
-                    dry_run=effective_dry_run,
-                )
-                if not challenge_res.get("dry_run") and challenge_res.get("success") is True:
-                    self._mark_challenged(key)
-                challenges.append(
-                    {
-                        "rollup_id": rollup_id,
-                        "batch_id": int(anomaly["batch_id"]),
-                        "result": challenge_res,
+                try:
+                    challenge_res = self.client.submit_fraud_proof(
+                        rollup_id=rollup_id, batch_id=bid, proof_bytes=evidence,
+                        dry_run=effective_dry_run,
+                    )
+                    # Dry run is monotonic even if an upstream result lies.
+                    if not effective_dry_run and not challenge_res.get("dry_run") and challenge_res.get("success") is True:
+                        self._mark_challenged(key)
+                        self._retry_after.pop(key, None)
+                    # Expose only the outcome, never arbitrary returned
+                    # payloads, signatures, headers, or exception messages.
+                    safe_result = {
+                        k: challenge_res[k] for k in ("success", "dry_run", "unsigned", "payload_redacted")
+                        if type(challenge_res.get(k)) is bool
                     }
-                )
+                    if effective_dry_run:
+                        safe_result["dry_run"] = True
+                    elif safe_result.get("success") is not True or safe_result.get("dry_run"):
+                        self._defer_retry(key)
+                        limitations.append({"rollup_id": rollup_id, "batch_id": bid,
+                                            "reason": "challenge_not_confirmed"})
+                except Exception:
+                    # Do not issue an automatic retry here; the outcome may
+                    # be ambiguous. The next scan reads current chain state
+                    # before considering a fresh signed challenge.
+                    safe_result = {"success": False, "error": "challenge_submission_unconfirmed"}
+                    if not effective_dry_run:
+                        self._defer_retry(key)
+                    limitations.append({"rollup_id": rollup_id, "batch_id": bid,
+                                        "reason": "challenge_submission_unconfirmed"})
+                challenges.append({"rollup_id": rollup_id, "batch_id": bid, "result": safe_result})
 
+        if target_ids is not None:
+            for missing in sorted(target_ids - selected_ids):
+                limitations.append({"rollup_id": missing, "reason": "target_not_observed"})
         summary = {
             "scanned_at": int(time.time()),
+            "duration_ms": round((time.monotonic() - started) * 1000, 2),
             "dry_run": effective_dry_run,
-            "rollups_checked": len(rollups),
+            "rollups_checked": rollups_checked,
             "batches_checked": batches_checked,
+            "batches_replayed": batches_replayed,
+            "challenge_attempts": challenge_attempts,
             "anomalies": anomalies,
             "challenges": challenges,
             "coverage_limitations": limitations,
-            "error": None,
+            "coverage_complete": not limitations,
+            "error": error,
         }
         with self._lock:
             self.last_scan = summary
@@ -2863,10 +3052,15 @@ _stop_event = threading.Event()
 
 
 def _watchdog_loop(poll_secs: float) -> None:
+    failures = 0
     while not _stop_event.is_set():
         try:
-            watchdog.scan_and_challenge()
-        except Exception as exc:  # pragma: no cover - background resilience
+            summary = watchdog.scan_and_challenge()
+            failures = min(failures + 1, 5) if summary["error"] else 0
+        except ScanBusy:
+            pass
+        except Exception:  # pragma: no cover - background resilience
+            failures = min(failures + 1, 5)
             with watchdog._lock:
                 watchdog.last_scan = {
                     "scanned_at": int(time.time()),
@@ -2874,9 +3068,12 @@ def _watchdog_loop(poll_secs: float) -> None:
                     "batches_checked": 0,
                     "anomalies": [],
                     "challenges": [],
-                    "error": str(exc),
+                    "error": "watchdog_scan_failed",
+                    "coverage_complete": False,
                 }
-        _stop_event.wait(poll_secs)
+        # Back off unavailable node reads; don't hammer the node during
+        # sustained outages. Event wait remains interruptible on shutdown.
+        _stop_event.wait(min(max(poll_secs, 300), poll_secs * 2 ** failures))
 
 
 if FastAPI is not None:
@@ -2906,10 +3103,23 @@ if FastAPI is not None:
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
+        status = watchdog.status()
+        scanned_at = status.get("scanned_at", 0)
+        age = max(0, int(time.time()) - scanned_at) if scanned_at else None
+        poll_secs = float(os.getenv("AUDITOR_POLL_SECS", "15"))
+        # "healthy" remains process liveness; expressly separate last scan
+        # readiness so an alive HTTP service is not mistaken for full coverage.
+        readiness = ("scanning" if status["scan_in_progress"] else
+                     "not_scanned" if not scanned_at else
+                     "stale" if poll_secs > 0 and age > max(30, poll_secs * 3) else
+                     "covered" if status.get("coverage_complete") else "limited")
         return {
             "status": "healthy",
             "service": "nusa-l3-auditor",
             "dry_run": nusa_client.dry_run,
+            "watchdog_status": readiness,
+            "last_scan_age_secs": age,
+            "watchdog_poll_enabled": poll_secs > 0,
         }
 
     @app.post("/audit")
@@ -2918,8 +3128,7 @@ if FastAPI is not None:
 
     @app.get("/rollups/status")
     def rollups_status() -> Dict[str, Any]:
-        with watchdog._lock:
-            return watchdog.last_scan
+        return watchdog.status()
 
     @app.post("/rollups/scan")
     def rollups_scan(payload: Optional[ScanRequest] = None) -> Dict[str, Any]:
@@ -2928,6 +3137,8 @@ if FastAPI is not None:
                 dry_run=payload.dry_run if payload is not None else None,
                 rollup_ids=payload.rollup_ids if payload is not None else None,
             )
+        except ScanBusy as exc:
+            raise HTTPException(status_code=409, detail="watchdog scan already running") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 else:  # pragma: no cover

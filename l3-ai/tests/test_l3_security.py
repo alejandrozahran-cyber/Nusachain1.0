@@ -96,6 +96,7 @@ class L3SecurityTests(unittest.TestCase):
             "pool?foo=bar",
             "pool#frag",
             "pool name",
+            "pool\n",
             "a" * 65,
         ]:
             with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
@@ -397,6 +398,8 @@ class L3SecurityTests(unittest.TestCase):
         }
         client.list_rollups = lambda: [rollup]
         dog = auditor.RollupWatchdogAuditor(client)
+        clock = [100.0]
+        dog._clock = lambda: clock[0]
 
         # Failed fraud proof submission (success=False) must NOT poison challenged_batches.
         client.submit_fraud_proof = lambda **_kw: {"dry_run": False, "success": False}
@@ -411,6 +414,12 @@ class L3SecurityTests(unittest.TestCase):
         self.assertTrue(res_dry["dry_run"])
         self.assertFalse(dog._is_challenged(("opt1", 1)))
 
+        # Failed live submissions are deferred; dry-run does not bypass
+        # the live retry delay or poison the challenge index.
+        deferred = dog.scan_and_challenge()
+        self.assertEqual(deferred["challenges"], [])
+        self.assertEqual(deferred["coverage_limitations"][-1]["reason"], "challenge_retry_deferred")
+        clock[0] += auditor.CHALLENGE_RETRY_BASE_SECS
         # Live success=True records challenged_batches.
         client.submit_fraud_proof = lambda **_kw: {"dry_run": False, "success": True}
         res_ok = dog.scan_and_challenge()
@@ -475,6 +484,8 @@ class L3HttpCompatibilityTests(unittest.IsolatedAsyncioTestCase):
                 health = await client.get("/health")
                 self.assertEqual(health.status_code, 200)
                 self.assertEqual(health.json()["status"], "healthy")
+                self.assertIn(health.json()["watchdog_status"], ("not_scanned", "covered", "limited", "stale", "scanning"))
+                self.assertIn("last_scan_age_secs", health.json())
                 self.assertEqual(
                     (await client.get("/rollups/status")).status_code, 401
                 )

@@ -1359,14 +1359,18 @@ struct PendingSnapshot {
 /// Snapshot frames share a permit until the socket writer drains them.
 /// Normal peer messages do not consume a snapshot export slot.
 struct PeerFrame {
-    line: String,
+    // One immutable, newline-terminated encoding per broadcast, shared by
+    // all bounded peer queues. Slow peers no longer retain full copies of
+    // the same proposal/block/transaction; the wire bytes are unchanged.
+    line: Arc<String>,
     _snapshot_slot: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 impl From<String> for PeerFrame {
-    fn from(line: String) -> Self {
+    fn from(mut line: String) -> Self {
+        line.push('\n');
         Self {
-            line,
+            line: Arc::new(line),
             _snapshot_slot: None,
         }
     }
@@ -2188,13 +2192,26 @@ impl P2pNode {
     }
 
     async fn broadcast(&self, msg: &P2pMessage) {
-        let line = match serde_json::to_string(msg) {
-            Ok(s) => s,
+        self.broadcast_except(msg, None).await;
+    }
+
+    async fn broadcast_except(&self, msg: &P2pMessage, ingress: Option<u64>) {
+        let frame = match serde_json::to_string(msg) {
+            Ok(s) => PeerFrame::from(s),
             Err(_) => return,
         };
         let peers = self.peers.lock().await;
-        for tx in peers.values() {
-            let _ = tx.try_send(line.clone().into());
+        for (&conn, tx) in peers.iter() {
+            // An authenticated ingress already sent us this exact gossip;
+            // do not reflect it back. Locally originated gossip and all
+            // consensus/sync broadcasts still fan out to every connection.
+            if ingress == Some(conn) {
+                continue;
+            }
+            let _ = tx.try_send(PeerFrame {
+                line: Arc::clone(&frame.line),
+                _snapshot_slot: None,
+            });
         }
     }
 
@@ -2209,14 +2226,11 @@ impl P2pNode {
         snapshot_slot: Option<Arc<OwnedSemaphorePermit>>,
     ) -> bool {
         if let Ok(line) = serde_json::to_string(msg) {
+            let mut frame = PeerFrame::from(line);
+            frame._snapshot_slot = snapshot_slot;
             let peers = self.peers.lock().await;
             if let Some(tx) = peers.get(&conn) {
-                return tx
-                    .try_send(PeerFrame {
-                        line,
-                        _snapshot_slot: snapshot_slot,
-                    })
-                    .is_ok();
+                return tx.try_send(frame).is_ok();
             }
         }
         false
@@ -2466,16 +2480,23 @@ impl P2pNode {
             *next += 1;
             id
         };
+        // Votes and control messages are latency sensitive. Avoid Nagle's
+        // delayed sends; the original per-peer message/rate bounds remain.
+        if let Err(e) = stream.set_nodelay(true) {
+            eprintln!("⚠️ P2P failed to set TCP_NODELAY for {}: {}", remote, e);
+        }
         let (read_half, mut write_half) = stream.into_split();
         let (tx, mut rx) = mpsc::channel::<PeerFrame>(256);
         let writer = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
                 // A stalled socket may not retain queued snapshot
                 // permits (or ordinary peer messages) indefinitely.
-                let written = tokio::time::timeout(P2P_READ_TIMEOUT, async {
-                    write_half.write_all(frame.line.as_bytes()).await?;
-                    write_half.write_all(b"\n").await
-                })
+                // The delimiter travels with the serialized JSON in a single
+                // write_all, rather than a separate small TCP write.
+                let written = tokio::time::timeout(
+                    P2P_READ_TIMEOUT,
+                    write_half.write_all(frame.line.as_bytes()),
+                )
                 .await;
                 if !matches!(written, Ok(Ok(()))) {
                     break;
@@ -2722,12 +2743,12 @@ impl P2pNode {
                 }
                 P2pMessage::Tx { raw } => {
                     if gossip_budget.admit(Instant::now(), line.len()) {
-                        self.on_tx(raw).await;
+                        self.on_tx(conn_id, raw).await;
                     }
                 }
                 P2pMessage::ModuleOp { op } => {
                     if gossip_budget.admit(Instant::now(), line.len()) {
-                        self.on_module_op(op).await;
+                        self.on_module_op(conn_id, op).await;
                     }
                 }
                 P2pMessage::Proposal { proposal } => {
@@ -2976,7 +2997,7 @@ impl P2pNode {
         }
     }
 
-    async fn on_tx(&self, raw: String) {
+    async fn on_tx(&self, ingress: u64, raw: String) {
         let bytes = match hex::decode(raw.trim_start_matches("0x")) {
             Ok(b) => b,
             Err(_) => return,
@@ -2990,6 +3011,14 @@ impl P2pNode {
             return;
         }
         if tx.fee == 0 {
+            return;
+        }
+        // A decoded hash is derived from the transaction itself, never a
+        // claimed wire hash. Already-pending hashes can only be *rejected*
+        // here, never marked verified. Fresh transactions still undergo the
+        // full balance, sequence, chain and signature admission checks, and
+        // add_transaction still arbitrates concurrent duplicate inserts.
+        if self.mempool.contains_pending_hash(&tx.hash).await {
             return;
         }
         // Read committed balances/sequence, never an ambient speculative
@@ -3023,15 +3052,25 @@ impl P2pNode {
         drop(admission);
         if self.mempool.add_transaction(tx).await.is_ok() {
             self.consensus_notify.notify_waiters();
-            self.broadcast(&P2pMessage::Tx { raw }).await;
+            self.broadcast_except(&P2pMessage::Tx { raw }, Some(ingress))
+                .await;
         }
     }
 
     /// Phase 4 gossip admission: same checks as fresh RPC submission
     /// (signature, actor, role, freshness window, nonce not yet claimed),
     /// then dedupe into the pending queue and rebroadcast if new.
-    async fn on_module_op(&self, op: ModuleOp) {
-        self.consensus_notify.notify_waiters();
+    async fn on_module_op(&self, ingress: u64, op: ModuleOp) {
+        // Keep the existing cheap body-size bound ahead of hashing.
+        if op.body.len() > crate::core::module_log::MAX_MODULE_OP_BODY_BYTES {
+            return;
+        }
+        let mempool = self.module_mempool();
+        // Content id includes the complete signed op. This local rejection
+        // of an existing pending op cannot authorize any new operation.
+        if mempool.contains_pending_id(&op.id()).await {
+            return;
+        }
         let now = chrono::Utc::now().timestamp();
         if let Err(e) = op.verify(Some((now, self.config.auth_window_secs))) {
             eprintln!("⚠️ Rejecting gossiped module op {}: {}", op.id(), e);
@@ -3055,11 +3094,14 @@ impl P2pNode {
                 return;
             }
         }
-        let mempool = self.module_mempool();
         let admitted = mempool.admit(op.clone()).await;
         drop(admission_guard);
         if matches!(admitted, AdmitOutcome::New) {
-            self.broadcast(&P2pMessage::ModuleOp { op }).await;
+            // Wake consensus only for genuinely new admitted work, not
+            // invalid or repetitive gossip from remote connections.
+            self.consensus_notify.notify_waiters();
+            self.broadcast_except(&P2pMessage::ModuleOp { op }, Some(ingress))
+                .await;
         }
     }
 
@@ -3521,32 +3563,62 @@ impl P2pNode {
         Ok(verified_txs)
     }
 
+    /// BFT block construction needs only the ordered transaction hashes
+    /// and module op ids. Rehashing a Block after each add_transaction/
+    /// add_module_op is quadratic in block length and clones entire signed
+    /// PQ transactions. Preserve the existing canonical hash exactly while
+    /// hashing the complete, bounded block once.
+    #[allow(clippy::too_many_arguments)]
+    fn validator_block_hash(
+        height: u64,
+        timestamp: i64,
+        prev_hash: &str,
+        proposer: &str,
+        txs: &[NusaTxV1],
+        module_ops: &[ModuleOp],
+        module_state_hash_prev: &str,
+        module_state_hash_post: &str,
+        last_commit_signers: &[String],
+    ) -> String {
+        let tx_hashes: Vec<&str> = txs.iter().map(|tx| tx.hash.as_str()).collect();
+        let op_ids: Vec<String> = module_ops.iter().map(ModuleOp::id).collect();
+        // Same canonicalization as Block::set_last_commit_signers.
+        // This does not replace the independent strict sorted/unique and
+        // prev-height quorum validation at the proposal/apply boundaries.
+        let mut signers = last_commit_signers.to_vec();
+        signers.sort();
+        signers.dedup();
+        Block::compute_hash_from_parts(
+            height as u128,
+            timestamp,
+            prev_hash,
+            proposer,
+            0, // BFT nonce
+            0, // BFT difficulty
+            &tx_hashes,
+            &op_ids,
+            module_state_hash_prev,
+            module_state_hash_post,
+            &signers,
+        )
+    }
+
     fn recompute_block_hash_from_txs(proposal: &Proposal, verified_txs: &[NusaTxV1]) -> String {
         let block_proposer = proposal
             .block_proposer
             .as_deref()
             .unwrap_or(&proposal.proposer);
-        let mut block = Block::new(
-            proposal.height as u128,
-            proposal.prev_hash.clone(),
-            block_proposer.to_string(),
-        );
-        block.timestamp = proposal.timestamp;
-        block.hash = block.calculate_hash();
-        for tx in verified_txs {
-            block.add_transaction(tx.clone());
-        }
-        for op in &proposal.module_ops {
-            block.add_module_op(op.id());
-        }
-        block.set_module_state_hashes(
-            proposal.module_state_hash_prev.clone(),
-            proposal.module_state_hash_post.clone(),
-        );
-        if !proposal.last_commit_signers.is_empty() {
-            block.set_last_commit_signers(proposal.last_commit_signers.clone());
-        }
-        block.hash
+        Self::validator_block_hash(
+            proposal.height,
+            proposal.timestamp,
+            &proposal.prev_hash,
+            block_proposer,
+            verified_txs,
+            &proposal.module_ops,
+            &proposal.module_state_hash_prev,
+            &proposal.module_state_hash_post,
+            &proposal.last_commit_signers,
+        )
     }
 
     fn recompute_block_hash(proposal: &Proposal) -> Result<String, String> {
@@ -4266,15 +4338,6 @@ impl P2pNode {
         if kept_txs.is_empty() && kept_ops.is_empty() {
             return Ok(None);
         }
-        let mut block = Block::new(height as u128, prev_hash.to_string(), my_addr.to_string());
-        block.timestamp = timestamp;
-        block.hash = block.calculate_hash();
-        for tx in &kept_txs {
-            block.add_transaction(tx.clone());
-        }
-        for op in &kept_ops {
-            block.add_module_op(op.id());
-        }
         let mut last_commit_signers: Vec<String> = Vec::new();
         let mut last_commit_votes: Vec<Vote> = Vec::new();
         let mut active_prev: Vec<String> = Vec::new();
@@ -4340,20 +4403,24 @@ impl P2pNode {
         if module_state_hash_post.is_empty() {
             return Err("empty module_state_hash_post".to_string());
         }
-        block.set_module_state_hashes(
-            module_state_hash_prev.clone(),
-            module_state_hash_post.clone(),
+        let block_hash = Self::validator_block_hash(
+            height,
+            timestamp,
+            prev_hash,
+            my_addr,
+            &kept_txs,
+            &kept_ops,
+            &module_state_hash_prev,
+            &module_state_hash_post,
+            &last_commit_signers,
         );
-        if !last_commit_signers.is_empty() {
-            block.set_last_commit_signers(last_commit_signers.clone());
-        }
         let mut proposal = sign_proposal_with_commit_and_weights(
             key,
             crate::core::nusa_tx::active_chain_id(),
             height,
             round,
             prev_hash,
-            &block.hash,
+            &block_hash,
             timestamp,
             raw_txs,
             kept_ops,
@@ -4463,30 +4530,21 @@ impl P2pNode {
             .block_proposer
             .as_deref()
             .unwrap_or(&payload.proposer);
-        let mut block = Block::new(
-            payload.height as u128,
-            payload.prev_hash.clone(),
-            block_proposer.to_string(),
+        let block_hash = Self::validator_block_hash(
+            payload.height,
+            payload.timestamp,
+            &payload.prev_hash,
+            block_proposer,
+            &txs,
+            &payload.module_ops,
+            &payload.module_state_hash_prev,
+            &payload.module_state_hash_post,
+            &payload.last_commit_signers,
         );
-        block.timestamp = payload.timestamp;
-        block.hash = block.calculate_hash();
-        for tx in &txs {
-            block.add_transaction(tx.clone());
-        }
-        for op in &payload.module_ops {
-            block.add_module_op(op.id());
-        }
-        block.set_module_state_hashes(
-            payload.module_state_hash_prev.clone(),
-            payload.module_state_hash_post.clone(),
-        );
-        if !payload.last_commit_signers.is_empty() {
-            block.set_last_commit_signers(payload.last_commit_signers.clone());
-        }
-        if block.hash != payload.hash {
+        if block_hash != payload.hash {
             return Err(format!(
                 "block hash mismatch: recomputed {} != payload {}",
-                block.hash, payload.hash
+                block_hash, payload.hash
             ));
         }
         if !payload.last_commit_signers.windows(2).all(|w| w[0] < w[1]) {
@@ -5649,7 +5707,7 @@ mod wave2_p0_regression_tests {
         };
         assert!(unauthorized_op.verify(Some((now, 300))).is_ok());
         // Attacker is NOT in OPERATOR_ADDRESSES -> P2P gossip must reject before mempool!
-        node.on_module_op(unauthorized_op).await;
+        node.on_module_op(0, unauthorized_op).await;
         assert_eq!(node.module_mempool().size().await, 0);
     }
 
@@ -6495,6 +6553,356 @@ mod wave2_p0_regression_tests {
             node.snapshot_assemblers.lock().await.len(),
             MAX_INBOUND_SNAPSHOT_TRANSFERS
         );
+    }
+
+    #[test]
+    fn validator_block_hash_matches_incremental_hash_and_binds_order() {
+        let sender = val_key(4);
+        let first = sign_nusa_tx(&sender, val_addr(5), 1, 1, 0, Vec::new(), NUSA_CHAIN_ID);
+        let second = sign_nusa_tx(&sender, val_addr(6), 2, 1, 1, vec![1, 2], NUSA_CHAIN_ID);
+        let pq_sk = zrax_pq_signatures::ml_dsa_44::SecretKey::from_bytes(&[11; 32]).unwrap();
+        let pq_pk = pq_sk.public_key();
+        let hybrid = crate::core::nusa_tx::sign_nusa_tx_pq(
+            &sender,
+            &pq_pk,
+            &pq_sk,
+            val_addr(6),
+            3,
+            1,
+            2,
+            vec![3],
+            NUSA_CHAIN_ID,
+        )
+        .unwrap();
+        let evm = crate::core::nusa_tx::wallet_v3_tests::signed_v3_with_gas(
+            2,
+            NUSA_CHAIN_ID,
+            0,
+            crate::core::nusa_tx::ETH_TRANSFER_GAS,
+        );
+        let txs = [first, second, hybrid, evm];
+        let op_a = ModuleOp {
+            path: "/token/create".into(),
+            query: String::new(),
+            body: "{}".into(),
+            signer: val_addr(4),
+            pubkey: "test-pubkey".into(),
+            nonce: 1,
+            timestamp: 1_700_000_001,
+            signature: "test-signature".into(),
+            chain_id: NUSA_CHAIN_ID,
+            pq_pubkey: None,
+            pq_signature: None,
+        };
+        let mut op_b = op_a.clone();
+        op_b.nonce = 2;
+        op_b.body = "{\"x\":1}".into();
+        let ops = [op_a, op_b];
+        let signers = [val_addr(7), val_addr(2), val_addr(7)];
+        let height = 2;
+        let ts = 1_700_000_003;
+        let parent = "0xparent";
+        let proposer = val_addr(1);
+        let legacy =
+            |txs: &[NusaTxV1], ops: &[ModuleOp], prev: &str, post: &str, signers: &[String]| {
+                let mut block = Block::new(height as u128, parent.into(), proposer.clone());
+                block.timestamp = ts;
+                block.hash = block.calculate_hash();
+                for tx in txs {
+                    block.add_transaction(tx.clone());
+                }
+                for op in ops {
+                    block.add_module_op(op.id());
+                }
+                block.set_module_state_hashes(prev.into(), post.into());
+                if !signers.is_empty() {
+                    block.set_last_commit_signers(signers.to_vec());
+                }
+                assert!(block.verify());
+                block.hash
+            };
+        let optimized =
+            |txs: &[NusaTxV1], ops: &[ModuleOp], prev: &str, post: &str, signers: &[String]| {
+                P2pNode::validator_block_hash(
+                    height, ts, parent, &proposer, txs, ops, prev, post, signers,
+                )
+            };
+        // Include empty/legacy, module-only, transaction-only and mixed
+        // Ed25519/ML-DSA/EVM contents. Exercise every prefix and root/signer
+        // combination rather than a single illustrative happy path.
+        for tx_count in 0..=txs.len() {
+            for op_count in 0..=ops.len() {
+                for (prev, post, signers) in [
+                    ("", "", &[][..]),
+                    ("0xprev", "", &signers[..1]),
+                    ("", "0xpost", &signers[..2]),
+                    ("0xprev", "0xpost", &signers[..]),
+                ] {
+                    let t = &txs[..tx_count];
+                    let o = &ops[..op_count];
+                    assert_eq!(
+                        optimized(t, o, prev, post, signers),
+                        legacy(t, o, prev, post, signers)
+                    );
+                }
+            }
+        }
+        let committed = optimized(&txs, &ops, "0xprev", "0xpost", &signers);
+        let mut reordered = txs.clone();
+        reordered.swap(0, 1);
+        assert_ne!(
+            committed,
+            optimized(&reordered, &ops, "0xprev", "0xpost", &signers)
+        );
+        assert_ne!(
+            committed,
+            optimized(
+                &txs,
+                &[ops[1].clone(), ops[0].clone()],
+                "0xprev",
+                "0xpost",
+                &signers
+            )
+        );
+        assert_ne!(
+            committed,
+            optimized(&txs, &ops, "0xprev", "0xwrong", &signers)
+        );
+        assert_ne!(
+            committed,
+            optimized(&txs, &ops, "0xprev", "0xpost", &signers[..1])
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_shares_wire_bytes_and_does_not_reflect_ingress() {
+        let node = mk_node(
+            Arc::new(WorldState::new_in_memory()),
+            vec![val_addr(1)],
+            None,
+            "shared-gossip-frame",
+        );
+        let (tx1, mut rx1) = mpsc::channel(1);
+        let (tx2, mut rx2) = mpsc::channel(1);
+        let (tx3, mut rx3) = mpsc::channel(1);
+        let (slow_tx, mut slow_rx) = mpsc::channel(1);
+        assert!(slow_tx
+            .try_send(PeerFrame::from("prior".to_string()))
+            .is_ok());
+        node.peers
+            .lock()
+            .await
+            .extend([(1, tx1), (2, tx2), (3, tx3), (4, slow_tx)]);
+
+        // Include a newline in the JSON string to exercise escaping; the
+        // framing delimiter must remain a single literal final newline.
+        let msg = P2pMessage::Tx {
+            raw: "0x00\n00".into(),
+        };
+        let expected = serde_json::to_string(&msg).unwrap();
+        node.broadcast_except(&msg, Some(1)).await;
+        assert!(matches!(
+            rx1.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let a = rx2.try_recv().unwrap();
+        let b = rx3.try_recv().unwrap();
+        assert!(
+            Arc::ptr_eq(&a.line, &b.line),
+            "payload must not be copied per peer"
+        );
+        assert_eq!(a.line.as_str(), format!("{expected}\n"));
+        assert_eq!(slow_rx.try_recv().unwrap().line.as_str(), "prior\n");
+        assert!(matches!(
+            slow_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let mut reader = BufReader::new(a.line.as_bytes());
+        assert_eq!(
+            read_bounded_line(&mut reader, expected.len(), Duration::from_secs(1))
+                .await
+                .unwrap(),
+            Some(expected),
+        );
+        assert!(read_bounded_line(&mut reader, 1, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .is_none());
+
+        // Local/consensus traffic still reaches every connection.
+        let local = P2pMessage::GetPeers;
+        node.broadcast(&local).await;
+        let first = rx1.try_recv().unwrap();
+        for other in [
+            rx2.try_recv().unwrap(),
+            rx3.try_recv().unwrap(),
+            slow_rx.try_recv().unwrap(),
+        ] {
+            assert!(Arc::ptr_eq(&first.line, &other.line));
+        }
+    }
+
+    #[tokio::test]
+    async fn p2p_duplicate_tx_is_rejected_before_execution_guard_and_fresh_tx_is_verified() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let node = mk_node(state.clone(), vec![val_addr(1)], None, "pending-tx-gossip");
+        let sender = val_key(8);
+        state.set_balance(&val_addr(8), 100).await;
+        let tx = sign_nusa_tx(&sender, val_addr(9), 10, 1, 0, Vec::new(), NUSA_CHAIN_ID);
+        let raw = format!("0x{}", hex::encode(tx.encode_signed()));
+        let (source, mut source_rx) = mpsc::channel(2);
+        let (other, mut other_rx) = mpsc::channel(2);
+        node.peers.lock().await.extend([(1, source), (2, other)]);
+
+        node.on_tx(1, raw.clone()).await;
+        assert_eq!(node.mempool.size().await, 1);
+        assert!(matches!(
+            source_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            other_rx.try_recv().unwrap().line.as_str(),
+            format!(
+                "{}\n",
+                serde_json::to_string(&P2pMessage::Tx { raw: raw.clone() }).unwrap()
+            ),
+        );
+
+        // Native hashes exclude signature bytes. A malformed-signature twin
+        // of a genuine pending transaction must only be rejected, never
+        // gain verification status or be relayed as a verified transaction.
+        let mut tampered = tx.clone();
+        tampered.signature[0] ^= 1;
+        let invalid_raw = format!("0x{}", hex::encode(tampered.encode_signed()));
+        assert_eq!(
+            NusaTxV1::decode_raw(&tampered.encode_signed())
+                .unwrap()
+                .hash,
+            tx.hash
+        );
+        {
+            let _guard = execution_guard().await;
+            tokio::time::timeout(Duration::from_secs(1), node.on_tx(2, raw))
+                .await
+                .expect("pending duplicate should not wait for the execution guard");
+            tokio::time::timeout(Duration::from_secs(1), node.on_tx(2, invalid_raw.clone()))
+                .await
+                .expect("pending duplicate hash is an early rejection only");
+        }
+        assert_eq!(node.mempool.size().await, 1);
+        assert!(matches!(
+            source_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            other_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // Removal clears the duplicate index: the malformed twin must now
+        // take the normal path and fail signature validation.
+        node.mempool.remove_transaction(&tx.hash).await;
+        node.on_tx(2, invalid_raw).await;
+        assert_eq!(node.mempool.size().await, 0);
+        assert!(matches!(
+            source_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            other_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn p2p_duplicate_module_op_is_rejected_before_execution_guard() {
+        let node = mk_node(
+            Arc::new(WorldState::new_in_memory()),
+            vec![val_addr(1)],
+            None,
+            "pending-module-gossip",
+        );
+        let signer = val_key(10);
+        let path = "/token/create";
+        let body = serde_json::json!({"creator": val_addr(10), "name": "test"}).to_string();
+        let now = chrono::Utc::now().timestamp();
+        let hdrs: HashMap<String, String> =
+            auth::sign_request(&signer, "POST", path, body.as_bytes(), 1, now)
+                .into_iter()
+                .collect();
+        let op = ModuleOp {
+            path: path.into(),
+            query: String::new(),
+            body,
+            signer: hdrs[auth::HEADER_SIGNER].clone(),
+            pubkey: hdrs[auth::HEADER_PUBKEY].clone(),
+            nonce: 1,
+            timestamp: now,
+            signature: hdrs[auth::HEADER_SIGNATURE].clone(),
+            chain_id: crate::core::nusa_tx::active_chain_id(),
+            pq_pubkey: hdrs.get(auth::HEADER_PQ_PUBKEY).cloned(),
+            pq_signature: hdrs.get(auth::HEADER_PQ_SIGNATURE).cloned(),
+        };
+        assert!(op.verify(Some((now, node.config.auth_window_secs))).is_ok());
+        let id = op.id();
+        let (source, mut source_rx) = mpsc::channel(2);
+        let (other, mut other_rx) = mpsc::channel(2);
+        node.peers.lock().await.extend([(1, source), (2, other)]);
+        let mut notified = Box::pin(node.consensus_notify.notified());
+        notified.as_mut().enable();
+        node.on_module_op(1, op.clone()).await;
+        tokio::time::timeout(Duration::from_millis(100), notified)
+            .await
+            .unwrap();
+        assert!(node.module_mempool().contains_pending_id(&id).await);
+        assert_eq!(node.module_mempool().size().await, 1);
+        assert!(matches!(
+            source_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            other_rx.try_recv().unwrap().line.as_str(),
+            format!(
+                "{}\n",
+                serde_json::to_string(&P2pMessage::ModuleOp { op: op.clone() }).unwrap()
+            ),
+        );
+
+        let mut notified = Box::pin(node.consensus_notify.notified());
+        notified.as_mut().enable();
+        {
+            let _guard = execution_guard().await;
+            tokio::time::timeout(Duration::from_secs(1), node.on_module_op(2, op.clone()))
+                .await
+                .expect("pending duplicate should not wait for the execution guard");
+        }
+        // Duplicate gossip must not wake consensus nor echo.
+        assert!(tokio::time::timeout(Duration::from_millis(10), notified)
+            .await
+            .is_err());
+        assert!(matches!(
+            source_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            other_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        node.module_mempool().remove_pending(&[op.clone()]).await;
+        assert!(!node.module_mempool().contains_pending_id(&id).await);
+        let mut tampered = op;
+        tampered.signature = "invalid".into();
+        node.on_module_op(2, tampered).await;
+        assert_eq!(node.module_mempool().size().await, 0);
+        assert!(matches!(
+            source_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            other_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

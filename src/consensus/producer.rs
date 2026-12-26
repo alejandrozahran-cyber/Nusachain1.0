@@ -304,14 +304,16 @@ impl BlockProducer {
                     None,
                 )
                 .await?;
-                for op in &module_ops {
-                    block.add_module_op(op.id());
-                }
+                // Hash is not observed until set_module_state_hashes below.
+                // Collect final contents once instead of rehashing every
+                // growing prefix. Keep exactly the prior order and filter:
+                // all module ids, only successful transaction hashes.
+                block.module_op_ids = module_ops.iter().map(|op| op.id()).collect();
                 let mut successful_count = 0usize;
                 let mut failed_count = 0usize;
                 for (tx, receipt) in transactions.iter().zip(outcome.tx_receipts.iter()) {
                     if receipt.status {
-                        block.add_transaction(tx.clone());
+                        block.transactions.push(tx.clone());
                         successful_count += 1;
                     } else {
                         failed_count += 1;
@@ -587,4 +589,174 @@ struct TxAppliedEvent {
     sequence: u64,
     status: String,
     ts: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::auth;
+    use crate::core::module_log::{AdmitOutcome, ModuleOp};
+    use crate::core::nusa_tx::{active_chain_id, sign_nusa_tx};
+    use ed25519_dalek::SigningKey;
+    use std::collections::HashMap;
+
+    fn addr(key: &SigningKey) -> String {
+        NusaTxV1::address_from_pubkey(&key.verifying_key().to_bytes())
+    }
+
+    fn signed_op(key: &SigningKey, nonce: u64, fail: bool) -> ModuleOp {
+        let path = "/token/create";
+        let body = serde_json::json!({"creator": addr(key), "fail": fail}).to_string();
+        let timestamp = chrono::Utc::now().timestamp();
+        let headers: HashMap<String, String> =
+            auth::sign_request(key, "POST", path, body.as_bytes(), nonce, timestamp)
+                .into_iter()
+                .collect();
+        ModuleOp {
+            path: path.into(),
+            query: String::new(),
+            body,
+            signer: headers[auth::HEADER_SIGNER].clone(),
+            pubkey: headers[auth::HEADER_PUBKEY].clone(),
+            signature: headers[auth::HEADER_SIGNATURE].clone(),
+            nonce,
+            timestamp,
+            chain_id: active_chain_id(),
+            pq_pubkey: headers.get(auth::HEADER_PQ_PUBKEY).cloned(),
+            pq_signature: headers.get(auth::HEADER_PQ_SIGNATURE).cloned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn produce_once_hash_matches_incremental_mixed_success_and_failure() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(10));
+        let modules = Arc::new(ModuleMempool::new());
+        let sender = SigningKey::from_bytes(&[1; 32]);
+        let unfunded = SigningKey::from_bytes(&[2; 32]);
+        let recipient = addr(&SigningKey::from_bytes(&[3; 32]));
+        let validator = addr(&SigningKey::from_bytes(&[4; 32]));
+        state.create_account(addr(&sender), 100).await;
+        state.create_account(addr(&unfunded), 1).await;
+        let first = sign_nusa_tx(
+            &sender,
+            recipient.clone(),
+            10,
+            1,
+            0,
+            vec![],
+            active_chain_id(),
+        );
+        let failed = sign_nusa_tx(
+            &unfunded,
+            recipient.clone(),
+            10,
+            1,
+            0,
+            vec![],
+            active_chain_id(),
+        );
+        let second = sign_nusa_tx(&sender, recipient, 20, 1, 1, vec![], active_chain_id());
+        for tx in [&first, &failed, &second] {
+            mempool.add_transaction(tx.clone()).await.unwrap();
+        }
+
+        let mut producer = BlockProducer::new(
+            mempool.clone(),
+            state.clone(),
+            validator.clone(),
+            12_000,
+            true,
+        );
+        producer.go_event_url = None; // No external network.
+        producer.epoch_blocks = 100;
+        producer.batch.max_txs = 10;
+        producer.batch.max_module_ops = 10;
+        let dispatch: ModuleDispatch = Arc::new(|op, _ts| {
+            Box::pin(async move {
+                let body: serde_json::Value = serde_json::from_str(&op.body).unwrap();
+                if body["fail"] == true {
+                    Ok((200, serde_json::json!({"error": "intentional failure"})))
+                } else {
+                    Ok((200, serde_json::json!({"success": true})))
+                }
+            })
+        });
+        // Wire a test-only in-memory dispatcher without the asynchronous
+        // restart recovery task; persistence and finalization still use
+        // the same attached state in the real producer entry point.
+        modules.attach_state(state.clone());
+        *producer.module_mempool.lock().unwrap() = modules.clone();
+        *producer.module_dispatch.lock().unwrap() = Some(dispatch);
+        let op_a = signed_op(&sender, 1, true);
+        let op_b = signed_op(&sender, 2, false);
+        assert!(op_a.verify(None).is_ok());
+        assert!(op_b.verify(None).is_ok());
+        assert!(matches!(
+            modules.admit(op_a.clone()).await,
+            AdmitOutcome::New
+        ));
+        assert!(matches!(
+            modules.admit(op_b.clone()).await,
+            AdmitOutcome::New
+        ));
+
+        assert!(producer.produce_once().await);
+        let payload: crate::consensus::BlockPayload =
+            serde_json::from_value(state.load_block_payload(1).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            payload.txs,
+            vec![
+                format!("0x{}", hex::encode(first.encode_signed())),
+                format!("0x{}", hex::encode(second.encode_signed())),
+            ],
+            "failed transfer is persisted as a receipt, not committed in dev block contents",
+        );
+        assert_eq!(
+            payload
+                .module_ops
+                .iter()
+                .map(ModuleOp::id)
+                .collect::<Vec<_>>(),
+            vec![op_a.id(), op_b.id()]
+        );
+        assert_eq!(state.get_tx(&failed.hash).await.unwrap().status, "failed");
+        assert_eq!(state.get_tx(&first.hash).await.unwrap().status, "success");
+        assert_eq!(state.get_tx(&second.hash).await.unwrap().status, "success");
+        assert!(
+            !state
+                .load_receipt(&op_a.id())
+                .await
+                .unwrap()
+                .unwrap()
+                .success
+        );
+        assert!(
+            state
+                .load_receipt(&op_b.id())
+                .await
+                .unwrap()
+                .unwrap()
+                .success
+        );
+        assert_eq!(mempool.size().await, 0);
+        assert_eq!(modules.size().await, 0);
+
+        // Recreate the old per-item hashing on the actual persisted payload.
+        let mut legacy = Block::new(1, payload.prev_hash.clone(), validator);
+        legacy.timestamp = payload.timestamp;
+        for op in &payload.module_ops {
+            legacy.add_module_op(op.id());
+        }
+        for tx in [first, second] {
+            legacy.add_transaction(tx);
+        }
+        legacy.set_module_state_hashes(
+            payload.module_state_hash_prev,
+            payload.module_state_hash_post,
+        );
+        assert!(legacy.verify());
+        assert_eq!(legacy.hash, payload.hash);
+        assert_eq!(state.latest_block().await.unwrap().hash, payload.hash);
+    }
 }

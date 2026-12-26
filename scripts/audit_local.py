@@ -35,6 +35,11 @@ def main():
     ap.add_argument("--stage", choices=("layer", "financial", "tps"), required=True)
     ap.add_argument("--count", type=int, default=200)
     ap.add_argument("--out", default="")
+    ap.add_argument("--native-signature", choices=("ed25519", "hybrid"), default="ed25519",
+                    help="TPS stage only; hybrid workloads use disposable scratch keys")
+    ap.add_argument("--binary-dir", type=pathlib.Path, default=None,
+                    help="TPS stage only; explicit prebuilt scratch binaries")
+    ap.add_argument("--label", default="local-audit")
     args = ap.parse_args()
     if os.getuid() == 0:
         ap.error("run as a non-root user")
@@ -47,8 +52,11 @@ def main():
     for tool in ("initdb", "pg_ctl", "psql"):
         if not (args.pg_bin / tool).is_file():
             ap.error(f"missing {tool} in --pg-bin")
+    if args.stage != "tps" and (args.binary_dir is not None or args.native_signature != "ed25519"):
+        ap.error("custom binary or signature settings apply only to the TPS stage")
+    binary_dir = args.binary_dir.resolve() if args.binary_dir else ROOT / "target" / args.profile
     for name in ("nusa-node", "gen_nusa_tx", "sign_module_request"):
-        if not (ROOT / "target" / args.profile / name).is_file():
+        if not (binary_dir / name).is_file():
             ap.error(f"missing {name}; build the selected profile first")
     if args.count < 1:
         ap.error("--count must be positive")
@@ -74,7 +82,7 @@ def main():
         port = available_port()
         ctl = [str(pg_bin / "pg_ctl"), "-D", str(data)]
         startup = [*ctl, "-l", str(path / "postgres.log"), "-o",
-                   f"-p {port} -h 127.0.0.1 -k {path}", "-w", "-t", "30", "start"]
+                   f"-p {port} -h 127.0.0.1 -c unix_socket_directories=", "-w", "-t", "30", "start"]
         try:
             subprocess.run(startup, check=True, timeout=45)
             pg = f"postgres://zarax_local:{password}@127.0.0.1:{port}"
@@ -89,7 +97,8 @@ def main():
             sys.argv = [sys.argv[0], "--skip-build", "--strict", "--profile", args.profile,
                         "--topologies", "3val,4val", "--kinds", "native",
                         "--concurrencies", "100", "--count", str(args.count),
-                        "--label", "local-audit"] + (["--out", args.out] if args.out else [])
+                        "--native-signature", args.native_signature, "--binary-dir", str(binary_dir),
+                        "--label", args.label] + (["--out", args.out] if args.out else [])
             return bench.main(configure)
         finally:
             # Stop only our private cluster. No command can drop an arbitrary DB.

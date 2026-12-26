@@ -1,6 +1,7 @@
 import pathlib
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -45,6 +46,34 @@ class BenchmarkEvidenceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "only committed"):
                 bench.committed_rpc_result(18661, "nusa_sendRawTx", ["scratch"])
             self.assertEqual(rpc.call_count, 1)
+
+    def test_pair_scratch_database_names_are_fixed(self):
+        obj = object.__new__(bench.Bench)
+        for ns in ("", "baseline", "candidate", "baseline_pq", "candidate_pq", "candidate_stress"):
+            obj.args = SimpleNamespace(db_namespace=ns)
+            expected = f"nusa_bench_{ns + '_' if ns else ''}4val_2"
+            self.assertEqual(obj.db_name("4val_2"), expected)
+        obj.args = SimpleNamespace(db_namespace="live; DROP")
+        with self.assertRaises(ValueError):
+            obj.db_name("4val_2")
+
+    def test_hybrid_presigning_reuses_exact_scratch_keys(self):
+        obj = object.__new__(bench.Bench)
+        obj.args = SimpleNamespace(native_signature="hybrid")
+        obj.sender_keys = ["dummy-ed-key"]
+        obj.sender_pq = [{"NUSA_SIG_ALG": "hybrid", "NUSA_PQ_SCHEME": "ml-dsa-44",
+                          "NUSA_PQ_PUBKEY": "dummy-pk", "NUSA_PQ_PRIVKEY": "dummy-sk"}]
+        obj.sender_seq = {}
+        raw = "0x" + "a" * 110
+        with patch.object(bench, "SENDER_POOL", 1), patch.dict(bench.h.ADDR, {"bob": "bob"}), \
+                patch.object(obj, "helper", return_value=raw) as sign:
+            self.assertEqual(obj.presign_native_txs(2), [(0, raw), (0, raw)])
+            self.assertEqual(sign.call_count, 2)
+            for call, seq in zip(sign.call_args_list, ["0", "1"]):
+                env = call.args[1]
+                self.assertEqual(env["NUSA_SIG_ALG"], "hybrid")
+                self.assertEqual(env["NUSA_PQ_PUBKEY"], "dummy-pk")
+                self.assertEqual(env["NUSA_SEQUENCE"], seq)
 
     def test_scratch_mode_refuses_non_ci(self):
         with patch.dict(bench.os.environ, {}, clear=True):
