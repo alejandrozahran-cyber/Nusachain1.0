@@ -70,6 +70,20 @@ observation of the exact batch ID and claimed-root digest marked reverted
 (and not finalized). A reversion observed without the matching successful
 receipt is unattributed. A receipt rejection is terminal for this local
 reservation. Unknown/pruned outcomes are never automatically retried.
+Decimal batch identifiers must match the locally reserved canonical decimal
+representation exactly; leading-zero strings or other malformed encodings
+cannot resolve an uncertain submission. Offline synthetic backup fixtures
+cover both a prepared reservation and a successful receipt with unresolved
+batch state. The copy retains their exact operation IDs, refuses duplicate
+reservations and contradictory receipts, and leaves the source unchanged.
+A separate synthetic child exits abruptly just after its synchronous
+reservation commits; reopening the journal retains the pending intent and
+refuses a replacement. This is process-exit evidence, not a power-loss test.
+This is local SQLite evidence only: no live client, nonce recovery, signing
+or automatic resubmission is performed. A copy must never be activated as a
+second live watchdog; independently reviewed recovery and exclusive operator
+authority remain required.
+
 The operator must investigate them; do not delete/reinitialize the database
 to clear reservations. The journal retains all reservations and fails closed
 at its 10,000 record limit. Audited archival/retention, durable volume backup,
