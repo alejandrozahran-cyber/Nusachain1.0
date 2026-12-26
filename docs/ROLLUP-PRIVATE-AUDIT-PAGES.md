@@ -129,3 +129,37 @@ page metadata cannot substitute for those commitments. Define migration,
 rollback, challenge/exit semantics and independent availability/verification
 evidence before enabling public asset paths. This is a design gate, not a
 new protocol, proof format, activation or trust assertion.
+
+## Bounded L1 inclusion check at an independently supplied checkpoint
+
+For a small retained optimistic-rollup entity, the existing committed
+Merkle API can supply the `module/module-row-v4:rollups:rollups:<escaped-id>`
+leaf. This is not a new consensus commitment or RPC. The existing 64 KiB
+canonical value cap remains in force; large or unavailable proofs must
+fail closed, not be replaced with a node's claims. The current row format
+commits the retained batch vector, transaction vector and historical
+prestate as one entity.
+
+The offline `retained_replay_anchor.bind_retained_replay` helper takes a
+completed collector result, the exact rollup/batch and independent rules
+fingerprint, raw proof response, and an **independently trusted** L1 block
+height, hash and committed root. It verifies the expected key/format,
+bounded BLAKE3 Merkle path (including position and odd-tail duplication),
+checkpoint equality and canonical committed row bytes, then reconstructs
+the ordered replay inputs and prestate directly from that verified row.
+Only byte-identical worker requests and matching historical claimed roots
+are accepted. It never derives trust from the proof or page response
+itself. The existing pinned native BLAKE3 provider is used when installed;
+tests also compare the pre-existing fallback against native large inputs.
+
+This binds a small retained observation to the **supplied** root, not to
+a certificate the helper has independently validated. Supplying a root
+read from the same untrusted RPC does not provide independent trust.
+The live synthetic differential fixture obtains the known scratch
+committed root separately and checks the actual Rust inclusion proof;
+it establishes interoperability only. There is no automatic challenge,
+cryptographic data-availability guarantee, archival completeness,
+independent validator authorization, verified activation history, or exit
+liveness. Oversized/pruned history requires a separately reviewed
+versioned commitment/proof and retention design; no production rule is
+changed by this helper.

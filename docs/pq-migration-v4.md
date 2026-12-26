@@ -66,6 +66,25 @@ still required. This is not an assertion of a validated FIPS module.
   without other signing configuration. Do not use the Go KMS to import
   or replace this hybrid backup; it currently supports encrypted v2
   classical keyfiles only. No private key file is modified.
+- Offline L3 native provider preflight is a fixture-only Python-to-Node
+  integration: Python copies independently hash-pinned Node executable,
+  helper, wallet modules and public Rust/Node fixture into a private
+  temporary directory, checks regular-file ownership and write modes,
+  then runs the fixed test with bounded CPU, memory, output, wall time,
+  no inherited configuration or input. The Node helper verifies the
+  Rust and Node public fixture, signs and verifies a known disposable
+  fixture using the existing native ML-DSA-44 and Ed25519 providers,
+  and returns only fixed capability booleans (no headers or signature).
+  It does not access real backups, RPC, or the live L3 signer. Test:
+  `python3 scripts/test_l3_pq_preflight.py --node "$(command -v node)"`
+  on Linux with Node 24+. The test computes pins only for disposable
+  synthetic fixtures; actual operators must obtain expected hashes
+  independently from a trusted reviewed release. This is a bounded
+  process, not a general sandbox, not proof of live key compatibility,
+  and does not enable PQ signing by L3; the fail-closed configuration
+  guard remains unchanged. The Python package can call
+  `run_fixture_preflight` explicitly in a suitable operator-local
+  environment, not via the L3 API or container startup.
 - Verify all CI jobs, cargo audit, Python audit, known vectors,
   null/malformed/tampered rejection and fresh testnet interoperability.
   No mainnet release or migration of funded accounts is authorized.
