@@ -32,7 +32,7 @@ def main():
     ap.add_argument("--pg-bin", type=pathlib.Path, required=True,
                     help="directory containing initdb, pg_ctl and psql")
     ap.add_argument("--profile", choices=("debug", "release"), default="debug")
-    ap.add_argument("--stage", choices=("layer", "financial", "tps"), required=True)
+    ap.add_argument("--stage", choices=("layer", "financial", "tps", "recovery"), required=True)
     ap.add_argument("--count", type=int, default=200)
     ap.add_argument("--out", default="")
     ap.add_argument("--native-signature", choices=("ed25519", "hybrid"), default="ed25519",
@@ -51,7 +51,10 @@ def main():
         r"^(NUSA_|ZRAX_|ZARAX_LOCAL_CONSENSUS_TIMINGS$|DATABASE_URL$|VALIDATOR|GENESIS_|BRIDGE_|P2P_|RPC_|GO_EVENT_|OPERATOR_|ORACLE_|FAUCET_|CONSENSUS_|MODULE_|EPOCH_|PG)", key)]
     if unsafe:
         ap.error("unset live configuration variables before local audit: " + ", ".join(sorted(unsafe)))
-    for tool in ("initdb", "pg_ctl", "psql"):
+    tools = ("initdb", "pg_ctl", "psql")
+    if args.stage == "recovery":
+        tools += ("pg_dump", "pg_restore")
+    for tool in tools:
         if not (args.pg_bin / tool).is_file():
             ap.error(f"missing {tool} in --pg-bin")
     if args.stage != "tps" and (args.binary_dir is not None or args.native_signature != "ed25519" or args.consensus_timings):
@@ -90,9 +93,49 @@ def main():
             pg = f"postgres://zarax_local:{password}@127.0.0.1:{port}"
             def configure():
                 bench.configure_scratch_postgres(pg, str(pg_bin / "psql"))
-            if args.stage == "layer":
+            if args.stage in ("layer", "recovery"):
                 import audit_layer_flow
-                return audit_layer_flow.main(args.profile, configure)
+                if args.stage == "layer":
+                    return audit_layer_flow.main(args.profile, configure)
+
+                # Only the just-created isolated loopback cluster is used.
+                # Fixed names, no external database/path input, no DROP,
+                # no restore-over-existing database or cross-operator key sharing.
+                def recovery(node, node_env, rpc_port, observe):
+                    before = observe()
+                    node.terminate()
+                    node.wait(timeout=10)
+                    if node.poll() is None:
+                        raise RuntimeError("scratch source process still running")
+                    from audit_local_recovery import restore_archive
+                    dest = "nusa_bench_layer_restore"
+                    audit_layer_flow.h.fresh_dbs([dest])
+                    restore_archive(pg_bin=pg_bin, port=port, password=password, scratch=path)
+                    # The fixture has no external upgrade state. Keep restored
+                    # node's local path separate; this drill covers DB only.
+                    copied_env = dict(node_env)
+                    copied_env["NUSA_UPGRADE_STATE_FILE"] = str(path / "restored-upgrade.json")
+                    restored = audit_layer_flow.h.start_node(
+                        "audit-layer-restored", rpc_port, dest, copied_env)
+                    after = observe()
+                    if before != after:
+                        raise RuntimeError("restored database evidence disagrees with source")
+                    print("PASS fresh scratch database restore matches exact tip/root, balances, "
+                          "sequences, L2 state and receipts", flush=True)
+                    restored.terminate()
+                    restored.wait(timeout=10)
+                    source = audit_layer_flow.h.start_node(
+                        "audit-layer-original-after-restore", rpc_port,
+                        "nusa_bench_layer_flow", node_env)
+                    if observe() != before:
+                        raise RuntimeError("original scratch database evidence changed")
+                    print("PASS original scratch database still matches the backup point",
+                          flush=True)
+                    source.terminate()
+                    source.wait(timeout=10)
+
+                return audit_layer_flow.main(args.profile, configure, require_replay_worker=True,
+                                             recovery_rehearsal=recovery)
             if args.stage == "financial":
                 import audit_financial_flow
                 return audit_financial_flow.main(args.profile, configure)
