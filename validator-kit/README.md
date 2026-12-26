@@ -97,3 +97,15 @@ For high-value validators, keep your validator off the public P2P mesh:
 - Stake using signed `POST /validator/stake` (see `src/bin/sign_module_request.rs` or `wallet-app/`).
 - If your validator misses more than `LIVENESS_MAX_MISSED_PCT` (`50%`) of blocks within `LIVENESS_WINDOW_BLOCKS` (`100`), it is automatically marked `jailed = true` without slashing stake and removed from quorum on the next epoch.
 - Once your node is healthy again and `UNJAIL_COOLDOWN_BLOCKS` (`50`) have passed since jailing, submit a signed transaction from your validator address (`NODE_ID`) to `POST /validator/unjail` with body `{"validator":"nusa1..."}` to re-enter active set eligibility.
+
+
+## 6. Independent testnet convergence and soak evidence
+
+The four bootstrap validators are not the independent-ten-operator release
+gate. After test-only hosts, private RPC tunnels, distinct operator keys and
+agreed genesis/config hashes have been independently verified, use the
+[read-only mesh probe and optional full-duration soak](../docs/pre-testnet-hardening.md)
+to record matching finalized commitments and progress. It rejects mainnet
+and does not submit load, certify independence, or approve release. Keep
+evidence and operational credentials private; no real assets or public
+validator RPC exposure are required for the test.

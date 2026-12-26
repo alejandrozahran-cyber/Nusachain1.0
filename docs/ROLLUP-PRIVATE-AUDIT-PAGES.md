@@ -75,3 +75,57 @@ availability and deterministic replay, queue and bridge/exit safety,
 archive/pruning compatibility, multi-host testing and external audit. This
 change does not alter the serialized consensus snapshot, retention policy,
 proof format, challenge/finality rules, tokenomics, or write authorization.
+
+## Offline capture assembly (optimistic rollups only)
+
+`l3-ai/src/retained_replay_collector.py` accepts an iterable of
+`CapturedPage` values. Each contains the actual recorded rollup/batch,
+section, request snapshot/cursor, HTTP status and raw response bytes. It
+does **not** fetch RPC data, hold credentials, write files, contact the live
+watchdog, or initiate challenges. Start from a manifest, then collect
+transactions, prestate balances and prestate storage, in precisely that
+order; no section may be skipped or resumed from a later cursor. The
+capture producer is outside this offline API. Treat even its recorded
+request metadata as an untrusted observation. Keep raw captures private.
+
+`collect_replay_pages(..., rollup_id=..., batch_id=...,
+rules_fingerprint=...)` returns the exact canonical worker request bytes,
+request ID, claimed root, node-observed tip, and transaction count. The
+caller must supply the independently pinned rules fingerprint. It checks
+status/identity/version, identical snapshot/tip/batch/retention metadata,
+coverage, no redacted/malformed roots, all section starts and terminal
+pages, monotone numeric scan cursors (including sparse empty pages), row
+ranges, unique inputs/hash/order/map keys, cursor progression and exact
+manifest counts. Every non-200 status, missing/extra/malformed page,
+inconsistent field or over-budget input raises `ReplayProtocolError`:
+discard the *entire* capture and obtain a new one if possible. No partial
+request is returned. Additional conservative total limits: 2 MiB per page,
+64 MiB raw capture bytes, 16,384 pages, one million retained transaction
+vector records, and the same raw/request/transaction/state limits as the
+offline replay protocol. Even valid larger history may be unavailable.
+
+Successful assembly identifies a **locally consistent capture**, not a
+certified L1 state or independently available history. Both the collection
+and worker observations explicitly carry `usable_for_challenge=False`.
+The separately pinned offline worker computes a replay root from inputs;
+a matching or differing root still does not establish authenticity or
+fraud. CI's synthetic fixtures and loopback disposable-chain audit exercise
+the collector against the actual worker's canonical request and known
+committed Wasmtime execution. No runtime or public entrypoint is enabled.
+
+### Future authenticated checkpoint binding (design only)
+
+Before any independent validator can trust replay history, define a
+reviewed, versioned commitment that binds the exact network/chain,
+rollup/batch identity, predecessor root, ordered admitted input bytes and
+count, canonical prestate representation, runtime/rules activation, and
+result root. Independently verify its inclusion in the exact L1 certified
+history with the applicable validator set/quorum and an explicit trusted
+checkpoint/transition history, rather than merely accepting an endpoint's
+tip hash. Obtain complete data from independent available archives; verify
+content commitments and retention/recovery under partition, rollback,
+pruning, and mixed-version activation. A matching request ID or identical
+page metadata cannot substitute for those commitments. Define migration,
+rollback, challenge/exit semantics and independent availability/verification
+evidence before enabling public asset paths. This is a design gate, not a
+new protocol, proof format, activation or trust assertion.

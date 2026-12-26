@@ -56,6 +56,16 @@ unrecoverable wallet (neither `--out` nor `--show-mnemonic`).
 
 ## Honest limits
 
+- This KMS is Ed25519-only, not an ML-DSA provider. It cannot restore,
+  encrypt, sign or migrate Rust hybrid v4 backups. Do not import a
+  hybrid account's separate Ed component as though it were the hybrid
+  identity. For explicit offline test-only ML-DSA backup preflight use
+  the Node 24+ `wallet-app/nusa-wallet.mjs address --hybrid-backup FILE`
+  command on the existing owner-private file; it independently derives
+  both keypairs and checks address commitments without changing the
+  backup. Preserve old keys until a reviewed migration and recovery
+  plan exists. See [PQ migration notes](../docs/pq-migration-v4.md).
+
 - No password/passphrase recovery. Lose the keyfile password *and*
   the mnemonic (+ passphrase, if set) and the funds are gone.
 - The BIP39 passphrase is a "25th word": a wrong passphrase derives a

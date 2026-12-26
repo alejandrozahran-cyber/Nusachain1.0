@@ -64,6 +64,32 @@ requires a separate operator-local API-key environment variable; actual
 credentials never appear in the manifest or output. The probe rejects
 invalid Bech32 identities, epoch errors, node ID changes and regressions.
 
+For the 24-hour independent-host convergence/progress evidence during an
+agreed synthetic mixed-workload soak, use the same operator-local manifest:
+
+```bash
+python3 scripts/verify_testnet_mesh.py /path/to/private-manifest.json \
+  --expected-config-hash "$TESTNET_CONFIG_HASH" \
+  --expected-genesis-hash "$TESTNET_GENESIS_HASH" \
+  --seconds 86400 --checks 3 --interval 5 --timeout 8 \
+  --soak-max-gap 120 > testnet-mesh-soak.json
+```
+
+The opt-in soak mode does not exit successfully when it first matches three
+heights. It observes for the entire requested duration (up to seven days),
+requires a new common finalized height within the configured progress gap
+from startup, between observations and through the end, and returns
+relative observation times, elapsed duration and matched-height count.
+A network/identity/commitment error, regression, excessive observation
+count or progress gap fails closed. A moving tip is retryable only within
+the bounded gap. This read-only probe does not generate transactions; a
+separately agreed synthetic test-only load must keep the network producing
+blocks. The example 120-second bound is an explicit observation policy,
+not a protocol setting. It samples endpoints and cannot prove properties
+between observations or validate an independently reconstructed certificate.
+Do not use it for planned fault/outage drills without recording those as
+separate scenarios. No 24-hour multi-host soak has been performed here.
+
 A successful probe is convergence evidence only, not proof of independent
 operators or Byzantine tolerance. Keep the report private if it contains
 operator data. Verify ownership/host independence, controlled offline and

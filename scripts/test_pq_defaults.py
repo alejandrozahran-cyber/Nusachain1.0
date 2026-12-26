@@ -53,6 +53,16 @@ def main() -> int:
         text = (ROOT / rel).read_text()
         if re.search(pattern, text, re.M):
             failures.append(f"{rel}: PQ default true found, must be OFF")
+    # The classical L3 services must explicitly inherit the node's policy.
+    # Split only at the top-level service declarations; this test is about
+    # the known, fixed compose file rather than arbitrary YAML parsing.
+    compose = (ROOT / "docker-compose.yml").read_text()
+    for name in ("nusa-l3-ai", "nusa-trading-bot"):
+        match = re.search(r"^  " + re.escape(name) + r":\s*\n(.*?)(?=^  [\w-]+:|^\w|\Z)",
+                          compose, re.M | re.S)
+        if not match or not re.search(r'^      NUSA_REQUIRE_PQ: "\$\{NUSA_REQUIRE_PQ:-false\}"$',
+                                      match.group(1), re.M):
+            failures.append(f"{name}: node PQ policy must reach classical client")
     if failures:
         print("PQ DEFAULT INCONSISTENT:")
         for f in failures:

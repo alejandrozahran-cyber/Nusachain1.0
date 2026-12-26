@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -109,6 +111,61 @@ class L3SecurityTests(unittest.TestCase):
             client.get_dex_pool("../oracle/price")
         with self.assertRaises(ValueError):
             client.get_rollup("r1?evil=1")
+
+    def test_classical_client_refuses_pq_policy_without_downgrade(self):
+        # Known disposable Ed component from the Rust/Node v4 fixture.
+        seed = "81" * 32
+        fixture = json.loads(
+            (_ROOT.parent / "wallet-app/fixtures/hybrid-v4-interop.json").read_text()
+        )
+        keypair = nusa_client.NusaKeypair.from_hex(seed)
+        self.assertEqual(keypair.address, fixture["ed25519Address"])
+        self.assertNotEqual(keypair.address, fixture["address"])
+        for options in (
+            {"NUSA_REQUIRE_PQ": "true"},
+            {"NUSA_REQUIRE_PQ": " TRUE "},
+            {"NUSA_REQUIRE_PQ": ""},
+            {"NUSA_REQUIRE_PQ": "yes"},
+            {"NUSA_SIG_ALG": "ml-dsa-44"},
+            {"NUSA_SIG_ALG": "dilithium2"},
+            {"NUSA_SIG_ALG": ""},
+            {"NUSA_PQ_PUBKEY": fixture["rustHeaders"]["x-nusa-mldsa44-pubkey"]},
+            {"NUSA_PQ_PRIVKEY": "82" * 32},
+            {"NUSA_PQ_SCHEME": "ml-dsa-44"},
+            {"NUSA_PQ_SIGN_CMD": ""},
+            {"NUSA_HYBRID_ADDRESS": fixture["address"]},
+            {"NUSA_HYBRID_BACKUP": "does-not-exist"},
+        ):
+            with self.subTest(option=next(iter(options))):
+                with mock.patch.dict(os.environ, options, clear=True):
+                    with mock.patch.object(nusa_client.NusaKeypair, "generate",
+                                           side_effect=AssertionError("ephemeral downgrade")):
+                        with self.assertRaisesRegex(RuntimeError, "Refusing to start or downgrade"):
+                            nusa_client.NusaKeypair.from_env_or_ephemeral()
+                        with self.assertRaisesRegex(RuntimeError, "Refusing to start or downgrade"):
+                            nusa_client.NusaClient(keypair=keypair, dry_run=True)
+                        with self.assertRaisesRegex(RuntimeError, "Refusing to start or downgrade"):
+                            nusa_client.NusaClient(keypair=keypair, dry_run=False)
+        with mock.patch.dict(os.environ, {"NUSA_REQUIRE_PQ": "false",
+                                           "NUSA_SIG_ALG": "ed25519",
+                                           "NUSA_PRIVATE_KEY": seed}, clear=True):
+            self.assertEqual(nusa_client.NusaClient().keypair.address, fixture["ed25519Address"])
+
+    def test_l3_process_entrypoints_reject_pq_before_service_or_rpc(self):
+        # Exercise both real command entrypoints, not a mocked constructor.
+        # The deliberately unusable loopback endpoint cannot be contacted
+        # before configuration validation, and no service is started.
+        env = {"PATH": os.environ.get("PATH", ""), "NUSA_REQUIRE_PQ": "true",
+               "NUSA_PRIVATE_KEY": "81" * 32, "NUSA_L1_RPC": "http://127.0.0.1:1",
+               "DRY_RUN": "true"}
+        for entry in ("auditor.py", "trading_bot.py"):
+            with self.subTest(entry=entry):
+                run = subprocess.run([sys.executable, str(_SRC / entry)],
+                                     env=env, capture_output=True, text=True,
+                                     timeout=20)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("Refusing to start or downgrade", run.stderr)
+                self.assertNotIn(env["NUSA_PRIVATE_KEY"], run.stderr + run.stdout)
 
     def test_h5_2_fail_closed_without_key_when_live_and_atomic_nonce(self):
         with mock.patch.dict(os.environ, {}, clear=True):
