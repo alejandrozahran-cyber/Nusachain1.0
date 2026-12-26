@@ -1,5 +1,6 @@
 import pathlib
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -74,6 +75,49 @@ class BenchmarkEvidenceTest(unittest.TestCase):
                 self.assertEqual(env["NUSA_SIG_ALG"], "hybrid")
                 self.assertEqual(env["NUSA_PQ_PUBKEY"], "dummy-pk")
                 self.assertEqual(env["NUSA_SEQUENCE"], seq)
+
+    def timing_line(self, counts="1,10,10", missed="0"):
+        stages = " ".join(f"{name}={counts}" for name in bench.LOCAL_TIMING_STAGES)
+        return f"{bench.LOCAL_TIMING_PREFIX} missed={missed} {stages}\n".encode()
+
+    def test_timing_parser_bounded_and_numeric_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "node.log"
+            path.write_bytes(
+                b"unrelated data\n" + self.timing_line() + self.timing_line("2,25,15", "1")
+                + self.timing_line("-1,1,1") + self.timing_line("0,1,1")
+                + self.timing_line("2,1,2") + self.timing_line("18446744073709551616,1,1")
+                + self.timing_line().replace(b"incoming_total", b"unknown_stage")
+                + self.timing_line().replace(b"missed=0", b"missed=raw-value")
+                + self.timing_line("4,40,10")[:-1]
+            )
+            result = bench.latest_local_timing_snapshot(path)
+            self.assertEqual(result["missed"], 1)
+            self.assertEqual(result["incoming_total"], dict(attempts=2, sum_us=25, max_us=15))
+            self.assertEqual(set(result), {"missed", *bench.LOCAL_TIMING_STAGES})
+            path.write_bytes(self.timing_line() + b"x" * (bench.LOCAL_TIMING_TAIL_BYTES + 1))
+            self.assertIsNone(bench.latest_local_timing_snapshot(path))
+            path.unlink()
+            self.assertIsNone(bench.latest_local_timing_snapshot(path))
+
+    def test_timing_opt_in_local_multi_validator_only(self):
+        args = ["benchmark_tps.py", "--consensus-timings", "--topologies", "3val"]
+        with patch.object(sys, "argv", args), patch.object(bench.h, "ensure_postgres") as pg:
+            with self.assertRaises(SystemExit):
+                bench.main()
+            pg.assert_not_called()
+        with patch.object(sys, "argv", args + ["--topologies", "single"]):
+            called = unittest.mock.Mock()
+            with self.assertRaises(SystemExit):
+                bench.main(called)
+            called.assert_not_called()
+        obj = object.__new__(bench.Bench)
+        obj.scratch = SimpleNamespace(name="/tmp/scratch")
+        for enabled in (True, False):
+            obj.args = SimpleNamespace(consensus_timings=enabled)
+            with patch.dict(bench.os.environ, {"ZARAX_LOCAL_CONSENSUS_TIMINGS": "1"}):
+                env = obj.node_environment("bench-3val-1")
+            self.assertEqual(env["ZARAX_LOCAL_CONSENSUS_TIMINGS"], "1" if enabled else "0")
 
     def test_scratch_mode_refuses_non_ci(self):
         with patch.dict(bench.os.environ, {}, clear=True):

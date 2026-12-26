@@ -87,3 +87,47 @@ Compare sustained workloads rather than a 200-transfer single block.
 
 The shared-host harness does not provision servers, activate DNS, test external
 bridge payouts, enable production proof-of-human enrollment or launch mainnet.
+
+## Private consensus phase diagnostics (opt-in local audit)
+
+To distinguish proposal construction, signature checks, speculative execution,
+execution-guard waits, apply serialization, transaction execution/storage, and
+local finalization attempts, use the **instrumented** release binaries with:
+
+```sh
+TPS_SENDER_POOL=1600 python3 scripts/audit_local.py --pg-bin /path/to/postgres/bin \
+  --profile release --stage tps --count 4800 --consensus-timings \
+  --label profile-local --out profile-local.json
+```
+
+The flag is accepted only for the dedicated local multi-validator audit. It is
+not enabled in ordinary CI, and must not be enabled on a deployed node. The node
+requires the explicit opt-in, exact `dev` network and `NUSA_PRODUCTION=false`,
+plus numeric loopback RPC and P2P listeners. No metrics endpoint, wire change,
+protocol configuration, guard change or altered validation path is introduced.
+The reporter is a separate thread; consensus work does not wait for diagnostic
+I/O. Counter contention skips the observation and increments `missed` rather
+than waiting. Only 14 fixed stage counters (`attempts,sum_us,max_us`) plus missed
+count are reported, at most one small snapshot every five seconds and at most
+720 opportunities per process. Logs contain no transaction contents, keys,
+addresses or labels derived from network messages in this format.
+
+The optional JSON `local_consensus_timings` contains only the most recent valid
+numeric snapshot in a bounded tail of each scratch node log, or `null` if none
+is available. Snapshots are cumulative process observations, **include warmup**,
+and may omit final work (periodic reporting ends with the process or after one
+hour). They include rejected, duplicate and cancelled attempts where a timer was
+started; neither the attempts nor their sums represent successful transactions.
+Nested phases overlap and do not sum to wall time. No p95 is inferred from sum or
+max. `local_finalize_apply` times only locally initiated application attempts;
+`apply_total` includes sync and local apply attempts. `fresh_proposal_total`
+excludes re-proposals of locked payloads. `apply_txn` includes the transaction
+wrapper and its execution/storage/commit or rollback; it is not a DB-only metric.
+
+Use this alongside (not in place of) strict receipt/convergence checks and the
+existing per-workload finalized TPS, block interval, approximate confirmation
+latencies and RPC telemetry. Missing or incomplete timing data is not a passing
+profiling result, though it cannot change correctness-gate interpretation.
+Repeat uninstrumented workloads for comparable throughput because diagnostics
+add some overhead. Do not publish the private scratch log or infer a causal
+bottleneck/production TPS from a single shared-host run.

@@ -40,6 +40,10 @@ jobs:
         run: |
           cargo build --locked --bin gen_nusa_tx
           python3 scripts/test_pq_key_recovery.py --key-tool target/debug/gen_nusa_tx
+      - name: Verify offline Rust L2 replay worker with Python protocol
+        run: |
+          cargo build --locked --bin l2_replay_worker
+          python3 scripts/test_l2_replay_worker.py --worker target/debug/l2_replay_worker
       - name: Require patched ML-DSA and no legacy Dilithium dependency
         run: |
           set -euo pipefail
@@ -135,6 +139,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
+      - name: ML-DSA-44 local wallet and SDK interoperability (fixture-only)
+        run: node wallet-app/pq-local.test.mjs
       - name: UBI staging proof verifier (fixture-only)
         run: node --test ubi-verifier/verifier.test.mjs
 
@@ -260,9 +266,9 @@ jobs:
       - name: Install pinned L3 dependencies
         run: pip install -r l3-ai/requirements.txt
       - name: Build optimized node and scratch signing helpers
-        run: cargo build --release --locked --bin nusa-node --bin gen_nusa_tx --bin sign_module_request
+        run: cargo build --release --locked --bin nusa-node --bin gen_nusa_tx --bin sign_module_request --bin l2_replay_worker
       - name: Live L1 PostgreSQL L2 Wasmtime L3 watchdog flow
-        run: python3 scripts/audit_layer_flow.py
+        run: python3 scripts/audit_layer_flow.py --require-replay-worker
       - name: Live four-validator DeFi bridge governance EVM flow
         run: python3 scripts/audit_financial_flow.py
       - name: Record CPU and memory for shared-host benchmark

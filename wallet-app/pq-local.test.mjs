@@ -1,0 +1,168 @@
+// All keys are fixed, disposable test material. Only loopback RPC fixtures.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import http from "node:http";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  addressFromHybridPubkeys, blake3, buildSignedTx, buildHybridSignedTx,
+  canonicalModulePayload, canonicalModulePqPayload, signedModuleHeaders,
+} from "./lib.mjs";
+import { loadRustHybridBackup, parseRustHybridBackup } from "./pq-local.mjs";
+import { NusaClient } from "../web3-client/index.mjs";
+
+const fixture = JSON.parse(fs.readFileSync(new URL("./fixtures/hybrid-v4-interop.json",import.meta.url),"utf8"));
+const edHex = "81".repeat(32), pqHex = "82".repeat(32);
+const sample = fixture.rustHeaders;
+const text = [
+  "NUSA_SIG_ALG=ml-dsa-44", "NUSA_PQ_SCHEME=ml-dsa-44",
+  "NUSA_PQ_PUBKEY="+sample["x-nusa-mldsa44-pubkey"],
+  "NUSA_ED25519_PUBKEY="+sample["x-nusa-pubkey"],
+  "NUSA_ED25519_ADDRESS="+fixture.ed25519Address,
+  "NUSA_HYBRID_ADDRESS="+fixture.address,
+  "NUSA_PRIVKEY=0x"+edHex,
+  "NUSA_PQ_PRIVKEY=0x"+pqHex,
+].join("\n")+"\n";
+const hybrid = parseRustHybridBackup(text);
+assert.equal(hybrid.address,fixture.address);
+assert.equal(hybrid.ed25519Address,fixture.ed25519Address);
+assert.equal(hybrid.pqSigner.scheme,"ml-dsa-44");
+assert.equal(hybrid.keypair.seed,undefined);
+assert.equal(addressFromHybridPubkeys(hybrid.keypair.publicKeyBytes,hybrid.pqSigner.publicKeyBytes),fixture.address);
+const mutatedCopy=hybrid.pqSigner.publicKeyBytes;
+mutatedCopy.fill(0);
+assert.equal(hybrid.pqSigner.publicKeyBytes.toString("hex"),sample["x-nusa-mldsa44-pubkey"].slice(2));
+
+function verifyNative(raw) {
+  const bytes=Buffer.from(raw.slice(2),"hex");
+  const unsignedLength=bytes.length-2-2420-64;
+  const unsigned=bytes.subarray(0,unsignedLength);
+  assert.equal(bytes[0],4);
+  assert.equal(bytes.readUInt32BE(1),fixture.chainId);
+  assert.equal(bytes.readUInt16BE(unsignedLength),2420);
+  assert.equal("0x"+blake3(unsigned).toString("hex"),fixture.txHash);
+  const edPub=crypto.createPublicKey(hybrid.keypair.privateKey);
+  const pqPub=crypto.createPublicKey({key:Buffer.concat([Buffer.from("30820532300b06096086480165030403110382052100","hex"),hybrid.pqSigner.publicKeyBytes]),format:"der",type:"spki"});
+  const edMsg=blake3(Buffer.concat([Buffer.from("nusa-tx-ed25519:mldsa44:v4"),unsigned]));
+  const pqMsg=blake3(Buffer.concat([Buffer.from("nusa-tx-pq:mldsa44:v4"),unsigned]));
+  const pqSig=bytes.subarray(unsignedLength+2,unsignedLength+2+2420);
+  assert.ok(crypto.verify(null,edMsg,edPub,bytes.subarray(-64)));
+  assert.ok(crypto.verify(null,pqMsg,pqPub,pqSig));
+  const tampered=Buffer.from(pqSig); tampered[0]^=1;
+  assert.equal(crypto.verify(null,pqMsg,pqPub,tampered),false);
+}
+function verifyModule(headers, body=fixture.body,nonce=fixture.nonce,timestamp=fixture.timestamp) {
+  assert.equal(headers["x-nusa-signer"],fixture.address);
+  assert.equal(headers["x-nusa-mldsa44-pubkey"],sample["x-nusa-mldsa44-pubkey"]);
+  assert.equal(headers["x-nusa-pubkey"],sample["x-nusa-pubkey"]);
+  const edPub=crypto.createPublicKey(hybrid.keypair.privateKey);
+  const pqPub=crypto.createPublicKey({key:Buffer.concat([Buffer.from("30820532300b06096086480165030403110382052100","hex"),hybrid.pqSigner.publicKeyBytes]),format:"der",type:"spki"});
+  const edMsg=Buffer.from(canonicalModulePayload("POST",fixture.path,body,String(nonce),timestamp,fixture.chainId));
+  const pqMsg=Buffer.from(canonicalModulePqPayload("POST",fixture.path,body,String(nonce),timestamp,fixture.chainId));
+  assert.ok(crypto.verify(null,edMsg,edPub,Buffer.from(headers["x-nusa-signature"].slice(2),"hex")));
+  assert.ok(crypto.verify(null,pqMsg,pqPub,Buffer.from(headers["x-nusa-mldsa44-sig"].slice(2),"hex")));
+  assert.equal(crypto.verify(null,Buffer.concat([pqMsg,Buffer.from("!")]),pqPub,Buffer.from(headers["x-nusa-mldsa44-sig"].slice(2),"hex")),false);
+}
+verifyNative(fixture.rustRaw);
+verifyNative(fixture.nodeRaw);
+verifyModule(fixture.rustHeaders);
+verifyModule(fixture.nodeHeaders);
+const txArgs={to:fixture.to,amount:BigInt(fixture.amount),fee:BigInt(fixture.fee),sequence:fixture.sequence,memo:fixture.memo,chainId:fixture.chainId};
+verifyNative(buildHybridSignedTx(hybrid.keypair,hybrid.pqSigner,txArgs).raw);
+verifyModule(signedModuleHeaders(hybrid.keypair,fixture.path,fixture.body,String(fixture.nonce),fixture.timestamp,{chainId:fixture.chainId,pqPubkey:hybrid.pqSigner.publicKeyBytes,pqSign:hybrid.pqSigner.sign,pqScheme:"ml-dsa-44"}));
+assert.throws(()=>buildSignedTx(hybrid.keypair,txArgs), /explicit ML-DSA/);
+assert.throws(()=>signedModuleHeaders(hybrid.keypair,fixture.path,fixture.body,"1",fixture.timestamp), /incomplete ML-DSA/);
+assert.throws(()=>buildHybridSignedTx(hybrid.keypair,{scheme:"ml-dsa-44",publicKeyBytes:Buffer.alloc(1312),sign:()=>Buffer.alloc(2420)},txArgs),/account mismatch/);
+
+// Non-evaluated strict metadata parser and fail-closed identity pairing.
+for(const bad of [
+  text+"NUSA_PRIVKEY=0x"+edHex+"\n",
+  text+"UNKNOWN=ignored\n",
+  text.replace("NUSA_PQ_SCHEME=ml-dsa-44","NUSA_PQ_SCHEME=dilithium2"),
+  text.replace("NUSA_PQ_PRIVKEY=0x"+pqHex,"NUSA_PQ_PRIVKEY=0x"+"83".repeat(32)),
+  text.replace("NUSA_PRIVKEY=0x"+edHex,"NUSA_PRIVKEY=0x"+"83".repeat(32)),
+  text.replace(fixture.address,fixture.ed25519Address),
+  text.replace("NUSA_PQ_PRIVKEY=0x"+pqHex,"NUSA_PQ_PRIVKEY=$(echo anything)"),
+  text+"\n",
+]) assert.throws(()=>parseRustHybridBackup(bad));
+
+const temp=fs.mkdtempSync(path.join(os.tmpdir(),"zarax-node-pq-test-"));
+const backup=path.join(temp,"hybrid.env");
+const cli=fileURLToPath(new URL("./nusa-wallet.mjs",import.meta.url));
+fs.writeFileSync(backup,text,{mode:0o600});
+const originalHash=crypto.createHash("sha256").update(fs.readFileSync(backup)).digest("hex");
+try{
+  assert.equal(loadRustHybridBackup(backup).address,fixture.address);
+  const link=path.join(temp,"link.env");fs.symlinkSync(backup,link);
+  assert.throws(()=>loadRustHybridBackup(link));
+  fs.chmodSync(backup,0o644);
+  assert.throws(()=>loadRustHybridBackup(backup),/owner-only/);
+  fs.chmodSync(backup,0o600);
+
+  // Real requests sent by SDK and CLI to a loopback-only mock RPC; no
+  // private seed or local backup path is permitted in request content.
+  const calls=[];
+  const server=http.createServer(async(req,res)=>{
+    let chunks=[];for await(const chunk of req) chunks.push(chunk);
+    const body=Buffer.concat(chunks).toString("utf8");
+    assert.ok(!body.includes(edHex)&&!body.includes(pqHex)&&!body.includes(backup));
+    res.setHeader("content-type","application/json");
+    if(req.url!=="/"){
+      calls.push({method:"module",path:req.url,headers:req.headers,body});
+      res.end(JSON.stringify({ok:true}));return;
+    }
+    const request=JSON.parse(body);calls.push(request);
+    const result={
+      eth_chainId:"0x"+fixture.chainId.toString(16),
+      nusa_getSequence:String(fixture.sequence),
+      nusa_getBalance:"100000",
+      nusa_sendRawTx:fixture.txHash,
+    }[request.method];
+    res.end(JSON.stringify({jsonrpc:"2.0",id:request.id,result}));
+  });
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  try{
+    const rpcUrl="http://127.0.0.1:"+server.address().port;
+    const client=new NusaClient({rpcUrl,expectedChainId:fixture.chainId});
+    const result=await client.sendHybridTransfer({keypair:hybrid.keypair,pqSigner:hybrid.pqSigner,to:fixture.to,amountNative:String(fixture.amount),feeNative:String(fixture.fee),memo:fixture.memo});
+    assert.equal(result.from,fixture.address);assert.equal(result.version,4);
+    assert.deepEqual(calls.find(c=>c.method==="nusa_getSequence").params,[fixture.address]);
+    verifyNative(calls.find(c=>c.method==="nusa_sendRawTx").params[0]);
+    const before=calls.length;
+    await assert.rejects(()=>client.sendTransfer({keypair:hybrid.keypair,to:fixture.to,amountNative:1}),/sendHybridTransfer/);
+    await assert.rejects(()=>client.sendHybridTransfer({keypair:hybrid.keypair,pqSigner:hybrid.pqSigner,to:fixture.to,amountNative:1,expectedChainId:fixture.chainId+1}),/chain id mismatch/);
+    assert.equal(calls.slice(before).filter(c=>c.method==="nusa_sendRawTx").length,0);
+    function runCli(...args){
+      return new Promise((resolve,reject)=>{
+        const child=spawn(process.execPath,[cli,...args,"--hybrid-backup",backup],{
+          env:{PATH:process.env.PATH,NUSA_RPC_URL:rpcUrl,NUSA_CHAIN_ID:String(fixture.chainId)},stdio:["ignore","pipe","pipe"],
+        });
+        let out="",err="";child.stdout.on("data",c=>out+=c);child.stderr.on("data",c=>err+=c);
+        child.on("error",reject);child.on("close",code=>{
+          assert.ok(!out.includes(edHex)&&!err.includes(edHex)&&!out.includes(pqHex)&&!err.includes(pqHex));
+          resolve({code,out,err});
+        });
+      });
+    }
+    let reply=await runCli("address");
+    assert.equal(reply.code,0);assert.equal(JSON.parse(reply.out).address,fixture.address);
+    calls.length=0;reply=await runCli("balance");
+    assert.equal(reply.code,0);assert.equal(JSON.parse(reply.out).address,fixture.address);
+    assert.deepEqual(calls.find(c=>c.method==="nusa_getBalance").params,[fixture.address]);
+    calls.length=0;reply=await runCli("send","--to",fixture.to,"--amount",String(fixture.amount),"--fee",String(fixture.fee),"--memo",fixture.memo);
+    assert.equal(reply.code,0);assert.equal(JSON.parse(reply.out).from,fixture.address);
+    assert.deepEqual(calls.find(c=>c.method==="nusa_getSequence").params,[fixture.address]);
+    verifyNative(calls.find(c=>c.method==="nusa_sendRawTx").params[0]);
+    calls.length=0;reply=await runCli("module","--path",fixture.path,"--body",fixture.body,"--nonce",String(fixture.nonce));
+    assert.equal(reply.code,0);
+    const request=calls.find(c=>c.method==="module");
+    verifyModule(request.headers,request.body,fixture.nonce,Number(request.headers["x-nusa-timestamp"]));
+    calls.length=0;reply=await runCli("send","--to",fixture.to,"--amount","1","--keyfile","other.json");
+    assert.notEqual(reply.code,0);assert.equal(calls.length,0);
+    assert.equal(crypto.createHash("sha256").update(fs.readFileSync(backup)).digest("hex"),originalHash);
+  }finally{await new Promise(resolve=>server.close(resolve));}
+}finally{fs.rmSync(temp,{recursive:true});}
+console.log("local PQ v4 interoperability: Rust public vectors, native Node provider, SDK/CLI loopback and rejection checks passed");

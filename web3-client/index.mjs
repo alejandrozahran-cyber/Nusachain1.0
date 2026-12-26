@@ -11,7 +11,7 @@
 //     Still no eth_sendTransaction and no unlocked-account
 //     signing; contract txs are signed locally and submitted
 //     via eth_sendRawTransaction.
-//   * Two local signing paths, both producing raw txs the node accepts:
+//   * Three local signing paths producing native/EVM raw txs:
 //       1. Ed25519 (native v1): reuses wallet-app/lib.mjs primitives
 //          (buildSignedTx) and submits via nusa_sendRawTx.
 //       2. secp256k1 (v3 wallet-compat): legacy EIP-155 or EIP-1559
@@ -22,6 +22,9 @@
 //          (HMAC-SHA256 from node:crypto) and BigInt curve arithmetic.
 //          That arithmetic is NOT constant-time; treat this like other
 //          pure-JS signers and only run it on a machine you trust.
+//       3. Hybrid native v4: explicit Ed25519 + ML-DSA-44 signer,
+//          submitted via nusa_sendRawTx. Local Rust backup loader uses
+//          a supporting Node 24+ native provider, not a JS algorithm.
 //   * Units: 1 ZRAX = 10^12 native base units. The eth_* adapter scales
 //     native base units by 10^6 into an 18-decimal "wei" representation
 //     (1 ZRAX = 10^18 wei). Amounts in this library are BigInt native
@@ -30,6 +33,7 @@ import crypto from "node:crypto";
 import {
   DEFAULT_CHAIN_ID,
   addressFromPubkey,
+  addressFromHybridPubkeys,
   addressToBytes,
   bech32Decode,
   bech32Encode,
@@ -42,6 +46,7 @@ import {
 export {
   DEFAULT_CHAIN_ID,
   addressFromPubkey,
+  addressFromHybridPubkeys,
   addressToBytes,
   bech32Decode,
   bech32Encode,
@@ -50,6 +55,8 @@ export {
   generateKeypair,
   keypairFromSeed,
 };
+
+export { createLocalMldsa44Signer, loadRustHybridBackup, parseRustHybridBackup } from "../wallet-app/pq-local.mjs";
 
 export const TESTNET_CHAIN_ID = 1313376901; // src/core/nusa_tx.rs
 export const DEFAULT_RPC_URL = "http://127.0.0.1:8545";
@@ -747,7 +754,7 @@ export class NusaClient {
   async getMempoolSize() {
     return toBigInt(await this.call("nusa_getMempoolSize"), "nusa_getMempoolSize result");
   }
-  /** Submit a signed native raw tx (v1/v2, e.g. buildSignedTx). Returns hash. */
+  /** Submit a signed native raw tx (v1/v4, e.g. buildSignedTx/buildHybridSignedTx). Returns hash. */
   async sendRawTx(rawHex) {
     return this.call("nusa_sendRawTx", [assertHexData(rawHex, "raw tx")]);
   }
@@ -814,7 +821,11 @@ export class NusaClient {
     memo = "",
     sequence,
     expectedChainId,
+    pqSigner,
   } = {}) {
+    if (pqSigner !== undefined || keypair?.hybridOnly || keypair?.pqPublicKeyBytes || keypair?.pqSign) {
+      throw new TypeError("use sendHybridTransfer for ML-DSA-44 accounts");
+    }
     const kp = keypair ?? (seed !== undefined ? keypairFromSeed(
       seed instanceof Uint8Array ? Buffer.from(seed) : seed) : null);
     if (!kp || !kp.privateKey || !kp.publicKeyBytes || !kp.address) {
@@ -834,6 +845,43 @@ export class NusaClient {
     });
     const hash = await this.sendRawTx(tx.raw);
     return { hash, txHash: tx.hash, from: kp.address, to: toNusa,
+             amountNative: amount, feeNative: fee, sequence: seq, chainId, raw: tx.raw };
+  }
+
+  /**
+   * Explicit hybrid Ed25519 + ML-DSA-44 native v4 transfer. No fallback
+   * to classical signing. Derives sequence from the hybrid address,
+   * checks the selected network before signing, then submits raw bytes.
+   * The signer can come from loadRustHybridBackup or a caller-managed
+   * synchronous ML-DSA-44 provider implementing buildHybridSignedTx's contract.
+   */
+  async sendHybridTransfer({
+    keypair, pqSigner, to, amountNative,
+    feeNative = DEFAULT_FEE_NATIVE, memo = "", sequence, expectedChainId,
+  } = {}) {
+    if (!keypair?.privateKey || !Buffer.isBuffer(keypair.publicKeyBytes) ||
+        pqSigner?.scheme !== "ml-dsa-44" || !Buffer.isBuffer(pqSigner.publicKeyBytes) ||
+        typeof pqSigner.sign !== "function") {
+      throw new TypeError("explicit Ed25519 keypair and ML-DSA-44 signer required");
+    }
+    if (expectedChainId === null || (expectedChainId === undefined && this.expectedChainId === null)) {
+      throw new TypeError("expectedChainId required for hybrid signing");
+    }
+    const from = addressFromHybridPubkeys(keypair.publicKeyBytes, pqSigner.publicKeyBytes);
+    const toNusa = toNusaAddress(to);
+    const amount = toBigInt(amountNative, "amountNative");
+    const fee = toBigInt(feeNative, "feeNative", { allowZero: false });
+    const chainId = await this.#verifiedChainId(expectedChainId);
+    const seq = sequence === undefined ? await this.getSequence(from) : toBigInt(sequence, "sequence");
+    if (seq > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError("sequence exceeds safe integer");
+    const tx = buildHybridSignedTx(keypair, pqSigner, {
+      to: toNusa, amount, fee, sequence: Number(seq), memo, chainId,
+    });
+    // Caller-managed mutable signers must not change account after the
+    // sequence lookup. A local restored signer exposes only key copies.
+    if (tx.from !== from) throw new Error("hybrid signer identity changed before submission");
+    const hash = await this.sendRawTx(tx.raw);
+    return { hash, txHash: tx.hash, version: tx.version, from, to: toNusa,
              amountNative: amount, feeNative: fee, sequence: seq, chainId, raw: tx.raw };
   }
 

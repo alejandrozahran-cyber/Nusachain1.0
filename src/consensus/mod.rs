@@ -1,4 +1,5 @@
 pub mod bft;
+mod local_timings;
 pub mod miner;
 pub mod p2p;
 pub mod producer;

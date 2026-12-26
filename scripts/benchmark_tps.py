@@ -53,6 +53,67 @@ ZRAX = 1_000_000_000_000
 SENDER_POOL = int(os.environ.get("TPS_SENDER_POOL", "200"))
 CI_PG = "postgres://zarax_ci:zarax-ci-scratch@127.0.0.1:5432"
 
+# Keep in lockstep with consensus/local_timings.rs. Only fixed numeric
+# observations are copied out of local synthetic node logs, never raw lines.
+LOCAL_TIMING_PREFIX = "ZARAX_LOCAL_CONSENSUS_TIMINGS_V1"
+LOCAL_TIMING_STAGES = (
+    "incoming_total", "incoming_prev_guard_wait", "incoming_signatures",
+    "incoming_spec_guard_wait", "incoming_spec_exec", "fresh_proposal_total",
+    "proposal_guard_wait", "proposal_spec_exec", "apply_total", "apply_lock_wait",
+    "apply_signatures", "apply_exec_guard_wait", "apply_txn", "local_finalize_apply",
+)
+LOCAL_TIMING_TAIL_BYTES = 1024 * 1024
+
+
+def latest_local_timing_snapshot(path):
+    """Bounded last valid cumulative report, or None (not zero timings)."""
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            offset = max(0, size - LOCAL_TIMING_TAIL_BYTES)
+            f.seek(offset)
+            data = f.read(LOCAL_TIMING_TAIL_BYTES)
+    except OSError:
+        return None
+    # Discard an incomplete initial line (tail read) and trailing line
+    # (the process may have been stopped during a write).
+    lines = data.split(b"\n")
+    if offset:
+        lines = lines[1:]
+    lines = lines[:-1]
+    expected = ("missed", *LOCAL_TIMING_STAGES)
+    for raw in reversed(lines):
+        if len(raw) > 4096 or not raw.startswith((LOCAL_TIMING_PREFIX + " ").encode()):
+            continue
+        try:
+            words = raw.decode("ascii").split()
+            if len(words) != len(expected) + 1 or words[0] != LOCAL_TIMING_PREFIX:
+                continue
+            parsed = {}
+            for field, word in zip(expected, words[1:]):
+                tag, value = word.split("=", 1)
+                if tag != field:
+                    raise ValueError("unexpected timing stage")
+                parts = value.split(",")
+                if len(parts) != (1 if field == "missed" else 3):
+                    raise ValueError("unexpected counter count")
+                if any(not re.fullmatch(r"[0-9]{1,20}", number) for number in parts):
+                    raise ValueError("invalid timing counter")
+                nums = [int(number) for number in parts]
+                if any(n > (1 << 64) - 1 for n in nums):
+                    raise ValueError("counter overflow")
+                if field == "missed":
+                    parsed[field] = nums[0]
+                else:
+                    count, total, maximum = nums
+                    if maximum > total or (not count and (total or maximum)):
+                        raise ValueError("inconsistent timing counters")
+                    parsed[field] = dict(attempts=count, sum_us=total, max_us=maximum)
+            return parsed
+        except (ValueError, UnicodeDecodeError):
+            continue
+    return None
+
 
 def configure_ci_postgres():
     """Use only the dedicated ephemeral GitHub Actions service; never DROP."""
@@ -169,6 +230,7 @@ class Bench:
         self.bin = os.path.abspath(args.binary_dir) if args.binary_dir else os.path.join(ROOT, "target", args.profile)
         h.BIN = self.bin
         self.results = []
+        self.local_timings = []
         self.nonce = 5000
         self.sender_keys = []
         self.sender_addrs = []
@@ -185,13 +247,30 @@ class Bench:
         return f"nusa_bench_{ns + '_' if ns else ''}{suffix}"
 
     def node_environment(self, name):
-        return {
+        env = {
             "NUSA_NETWORK": "dev",
             "NUSA_PRODUCTION": "false",
             "NUSA_CHAIN_ID": "1313376900",
             "NUSA_MIN_BLOCK_TIME_SECS": "12",
             "NUSA_UPGRADE_STATE_FILE": os.path.join(self.scratch.name, name + "-upgrade.json"),
+            # Never inherit an unrelated operator opt-in from the shell.
+            "ZARAX_LOCAL_CONSENSUS_TIMINGS": "1" if self.args.consensus_timings else "0",
         }
+        return env
+
+    def collect_local_timings(self, topo):
+        # Each benchmark process truncates its own fixed-name log at startup.
+        # Collect only after it stops, before another scenario can overwrite it.
+        count = int(topo[0])
+        reports = []
+        for i in range(1, count + 1):
+            snapshot = latest_local_timing_snapshot(f"/tmp/p4-bench-{count}val-{i}.log")
+            reports.append({"node_index": i, "snapshot": snapshot})
+        covered = sum(r["snapshot"] is not None for r in reports)
+        self.local_timings.append({"topology": topo, "nodes": reports,
+                                   "available_nodes": covered})
+        print(f"local consensus timings: {topo} snapshots={covered}/{count} "
+              "(cumulative, include warmup, last periodic snapshot)", flush=True)
 
     # ---------- signing (pre-timing) ----------
     def helper(self, name, env):
@@ -764,6 +843,8 @@ class Bench:
                                 self.run_native(topo, ports, conc, count)
                 finally:
                     self.stop_nodes()
+                if self.args.consensus_timings:
+                    self.collect_local_timings(topo)
         finally:
             self.stop_nodes()
             h.stop_postgres()
@@ -782,11 +863,17 @@ class Bench:
               f"scenarios={len(self.results)} bad={len(bad)}")
         if self.args.out:
             with open(self.args.out, "w") as f:
-                json.dump({"label": self.args.label, "profile": self.args.profile,
+                output = {"label": self.args.label, "profile": self.args.profile,
                            "sender_pool": SENDER_POOL, "native_signature": self.args.native_signature,
                            "binary_sha256": {name: sha256_file(os.path.join(self.bin, name))
                                              for name in ("nusa-node", "gen_nusa_tx", "sign_module_request")},
-                           "results": self.results}, f, indent=1)
+                           "results": self.results}
+                if self.args.consensus_timings:
+                    output["local_consensus_timings"] = {
+                        "scope": "per-process cumulative attempts including warmup/rejected/cancelled; last periodic snapshot may omit final work; nested stages overlap",
+                        "topologies": self.local_timings,
+                    }
+                json.dump(output, f, indent=1)
             print("wrote", self.args.out)
         return 1 if bad else 0
 
@@ -835,12 +922,17 @@ def main(postgres_config=None):
     ap.add_argument("--label", default="run")
     ap.add_argument("--out", default="")
     ap.add_argument("--tamper-check", action="store_true")
+    ap.add_argument("--consensus-timings", action="store_true",
+                    help="opt in to bounded private phase diagnostics on a dedicated local multi-validator audit")
     args = ap.parse_args()
     if (not set(args.topologies.split(",")) <= {"single", "3val", "4val"}
             or not set(args.kinds.split(",")) <= {"module", "native"}
             or not 1 <= SENDER_POOL <= 2500 or args.count < 0
             or any(not 1 <= int(c) <= 800 for c in args.concurrencies.split(","))):
         ap.error("invalid topology, kind, sender pool, count or concurrency")
+    if args.consensus_timings and (postgres_config is None or args.ci_postgres
+                                  or args.tamper_check or "single" in args.topologies.split(",")):
+        ap.error("--consensus-timings requires dedicated local multi-validator audit")
     if args.native_signature == "hybrid" and (args.kinds != "native" or args.tamper_check):
         ap.error("hybrid workload requires --kinds native and no tamper-check")
     if args.binary_dir:

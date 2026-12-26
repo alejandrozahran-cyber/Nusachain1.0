@@ -1,8 +1,8 @@
-"""Untrusted local replay worker wire-format draft, intentionally non-authorizing.
+"""Offline replay observation wire format, intentionally non-authorizing.
 
 This module never executes WASM, spawns a process, contacts a network service,
-or supplies fraud proof evidence. It prepares bounded inputs for a future
-isolated worker sharing pinned Rust nusa-vm code, and validates result shape.
+or supplies fraud proof evidence. It prepares bounded inputs for a local offline worker sharing Rust nusa-vm code,
+and validates result shape. The transport and operator pin are separate.
 A matching request ID/version is not attestation or proof of execution.
 """
 from __future__ import annotations

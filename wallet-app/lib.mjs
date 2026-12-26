@@ -282,6 +282,7 @@ function u128be(value, label) {
 
 export function buildSignedTx(keypair, { to, amount, fee, sequence, memo = Buffer.alloc(0),
                                          chainId = DEFAULT_CHAIN_ID }) {
+  if (keypair.hybridOnly) throw new Error("restored hybrid key requires explicit ML-DSA-44 signing");
   const memoBuf = Buffer.isBuffer(memo) ? memo : Buffer.from(String(memo), "utf8");
   if (memoBuf.length > 0xffff) throw new Error("memo too long (max 65535 bytes)");
   const head = Buffer.alloc(1 + 4 + 8);
@@ -330,10 +331,12 @@ export function buildHybridSignedTx(
   }
   const memoBuf = Buffer.isBuffer(memo) ? memo : Buffer.from(String(memo), "utf8");
   if (memoBuf.length > 0xffff) throw new Error("memo too long (max 65535 bytes)");
-  const pqPubkeyBytes = pqSigner.publicKeyBytes;
+  const pqPubkeyBytes = Buffer.from(pqSigner.publicKeyBytes);
   if (pqPubkeyBytes.length !== 1312) {
     throw new Error("ML-DSA-44 public key must be 1312 bytes");
   }
+  const from = addressFromHybridPubkeys(keypair.publicKeyBytes, pqPubkeyBytes);
+  if (keypair.hybridOnly && from !== keypair.hybridAddress) throw new Error("restored hybrid account mismatch");
   const head = Buffer.alloc(1 + 4 + 8);
   head[0] = VERSION_PQ;
   head.writeUInt32BE(chainId >>> 0, 1);
@@ -357,7 +360,6 @@ export function buildHybridSignedTx(
   if (pqSignature.length !== 2420) {
     throw new Error("ML-DSA-44 signature must be 2420 bytes");
   }
-  const from = addressFromHybridPubkeys(keypair.publicKeyBytes, pqPubkeyBytes);
   return {
     version: VERSION_PQ,
     from,
@@ -590,21 +592,23 @@ export function canonicalModulePqPayload(
 export function signedModuleHeaders(keypair, path, bodyString, nonce, timestamp, opts = {}) {
   const chainId = opts.chainId ?? DEFAULT_CHAIN_ID;
   const payload = canonicalModulePayload("POST", path, bodyString, nonce, timestamp, chainId);
-  const signature = signBytes(keypair, Buffer.from(payload, "utf8"));
   const pqPubkey = opts.pqPubkey ?? keypair.pqPublicKeyBytes;
   const pqSign = opts.pqSign ?? keypair.pqSign;
 
-  if (Boolean(pqPubkey) !== Boolean(pqSign)) throw new Error("incomplete ML-DSA signer");
+  if (Boolean(pqPubkey) !== Boolean(pqSign) || (keypair.hybridOnly && !pqSign)) throw new Error("incomplete ML-DSA signer");
   if (pqPubkey && pqSign) {
     if (opts.pqScheme !== "ml-dsa-44") throw new Error("explicit ML-DSA-44 scheme required");
     const pqPubkeyBuf = Buffer.isBuffer(pqPubkey)
-      ? pqPubkey
+      ? Buffer.from(pqPubkey)
       : Buffer.from(String(pqPubkey).replace(/^0x/i, ""), "hex");
+    const from = addressFromHybridPubkeys(keypair.publicKeyBytes, pqPubkeyBuf);
+    if (keypair.hybridOnly && from !== keypair.hybridAddress) throw new Error("restored hybrid account mismatch");
+    const signature = signBytes(keypair, Buffer.from(payload, "utf8"));
     const pqPayload = canonicalModulePqPayload("POST", path, bodyString, nonce, timestamp, chainId);
     const pqSignature = Buffer.from(pqSign(Buffer.from(pqPayload, "utf8")));
     if (pqSignature.length !== 2420) throw new Error("ML-DSA-44 signature must be 2420 bytes");
     return {
-      "x-nusa-signer": addressFromHybridPubkeys(keypair.publicKeyBytes, pqPubkeyBuf),
+      "x-nusa-signer": from,
       "x-nusa-pubkey": "0x" + keypair.publicKeyBytes.toString("hex"),
       "x-nusa-nonce": String(nonce),
       "x-nusa-timestamp": String(timestamp),
@@ -615,6 +619,7 @@ export function signedModuleHeaders(keypair, path, bodyString, nonce, timestamp,
     };
   }
 
+  const signature = signBytes(keypair, Buffer.from(payload, "utf8"));
   return {
     "x-nusa-signer": keypair.address,
     "x-nusa-pubkey": "0x" + keypair.publicKeyBytes.toString("hex"),

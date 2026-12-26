@@ -31,6 +31,7 @@ import {
   generateMnemonic, keypairFromMnemonic, normalizeMnemonic,
   nusaDerivationPath,
 } from "./lib.mjs";
+import { loadRustHybridBackup } from "./pq-local.mjs";
 
 const RPC_URL = (process.env.NUSA_RPC_URL || "http://127.0.0.1:8545").replace(/\/$/, "");
 let CHAIN_ID;
@@ -38,6 +39,7 @@ try { CHAIN_ID = parseChainId(process.env.NUSA_CHAIN_ID); }
 catch (e) { console.error(`error: ${e.message}`); process.exit(1); }
 const DEFAULT_KEYFILE = process.env.NUSA_KEYFILE || "nusa-wallet-key.json";
 let RPC_API_KEY = process.env.RPC_API_KEY || "";
+let localHybrid = null;
 
 function fail(msg) { console.error(`error: ${msg}`); process.exit(1); }
 
@@ -169,6 +171,7 @@ function keypairFromInlineKey(opts) {
 
 // Full keypair for signing commands; decrypts v2 keyfiles in memory.
 async function loadKeypair(opts) {
+  if (localHybrid) return localHybrid.keypair;
   if (opts.key) return keypairFromInlineKey(opts);
   const file = opts.keyfile || DEFAULT_KEYFILE;
   const data = readKeyfileData(file);
@@ -180,6 +183,8 @@ async function loadKeypair(opts) {
 
 // Address/pubkey only, no decryption (read-only commands).
 function loadIdentity(opts) {
+  if (localHybrid) return { address: localHybrid.address,
+    publicKeyHex: "0x" + localHybrid.keypair.publicKeyBytes.toString("hex"), encrypted: false };
   if (opts.key) {
     const kp = keypairFromInlineKey(opts);
     return { address: kp.address,
@@ -222,9 +227,19 @@ async function verifyNodeChain() {
 }
 
 function optionalPqSigner(opts) {
+  if (localHybrid) return localHybrid.pqSigner;
   const pqPubHex = opts["pq-pubkey"] || process.env.NUSA_PQ_PUBKEY;
   const pqSignCmd = opts["pq-sign-cmd"] || process.env.NUSA_PQ_SIGN_CMD;
-  if (!pqPubHex && !pqSignCmd) return null;
+  if (!pqPubHex && !pqSignCmd) {
+    if (opts["pq-scheme"] !== undefined || opts["pq-pubkey"] !== undefined ||
+        opts["pq-sign-cmd"] !== undefined || process.env.NUSA_PQ_SCHEME !== undefined ||
+        process.env.NUSA_PQ_PRIVKEY !== undefined || process.env.NUSA_PQ_PUBKEY !== undefined ||
+        process.env.NUSA_PQ_SIGN_CMD !== undefined ||
+        (process.env.NUSA_SIG_ALG !== undefined && process.env.NUSA_SIG_ALG !== "ed25519")) {
+      fail("incomplete PQ signer; refusing classical fallback");
+    }
+    return null;
+  }
   if ((opts["pq-scheme"] || process.env.NUSA_PQ_SCHEME) !== "ml-dsa-44") fail("set --pq-scheme ml-dsa-44 (legacy Dilithium retired)");
   if (!pqPubHex || !pqSignCmd) {
     fail("both --pq-pubkey (or NUSA_PQ_PUBKEY) and --pq-sign-cmd (or NUSA_PQ_SIGN_CMD) are required for hybrid PQ mode");
@@ -234,6 +249,7 @@ function optionalPqSigner(opts) {
     fail("invalid PQ public key hex");
   }
   const publicKeyBytes = Buffer.from(cleanHex, "hex");
+  if (publicKeyBytes.length !== 1312) fail("ML-DSA-44 public key must be 1312 bytes");
   const sign = (msgBuf) => {
     const res = spawnSync(pqSignCmd, {
       shell: true,
@@ -253,8 +269,18 @@ function optionalPqSigner(opts) {
 }
 
 function effectiveSignerAddress(kp, opts) {
+  if (localHybrid) return localHybrid.address;
   const pqPubHex = opts["pq-pubkey"] || process.env.NUSA_PQ_PUBKEY;
-  if (!pqPubHex) return kp.address;
+  if (!pqPubHex) {
+    if (opts["pq-sign-cmd"] !== undefined || opts["pq-pubkey"] !== undefined ||
+        opts["pq-scheme"] !== undefined || process.env.NUSA_PQ_SIGN_CMD !== undefined ||
+        process.env.NUSA_PQ_SCHEME !== undefined || process.env.NUSA_PQ_PUBKEY !== undefined ||
+        process.env.NUSA_PQ_PRIVKEY !== undefined ||
+        (process.env.NUSA_SIG_ALG !== undefined && process.env.NUSA_SIG_ALG !== "ed25519")) {
+      fail("incomplete PQ identity; refusing classical fallback");
+    }
+    return kp.address;
+  }
   if ((opts["pq-scheme"] || process.env.NUSA_PQ_SCHEME) !== "ml-dsa-44") fail("set --pq-scheme ml-dsa-44");
   const cleanHex = String(pqPubHex).trim().replace(/^0x/i, "");
   if (!/^[0-9a-fA-F]+$/.test(cleanHex) || cleanHex.length % 2 !== 0) {
@@ -288,6 +314,15 @@ async function signedModulePost(kp, pathName, bodyObj, opts) {
   console.log(JSON.stringify({ http_status: res.status, response: parsed }, null, 2));
   if (res.status !== 200) process.exit(1);
   return parsed;
+}
+
+function walletAddress(opts) {
+  const id = loadIdentity(opts);
+  if (localHybrid) return localHybrid.address;
+  return effectiveSignerAddress({
+    address: id.address,
+    publicKeyBytes: Buffer.from(id.publicKeyHex.replace(/^0x/i, ""), "hex"),
+  }, opts);
 }
 
 function print(obj) { console.log(JSON.stringify(obj, null, 2)); }
@@ -355,6 +390,11 @@ Keyfiles are encrypted by default (scrypt + AES-256-GCM). Password:
 env NUSA_WALLET_PASSWORD, or a no-echo prompt. Signing commands decrypt
 in memory; address/balance/faucet/token-balance need no password.
 
+Hybrid v4 test-only local recovery: add --hybrid-backup FILE to address,
+balance, faucet, send, token-create, token-transfer, token-balance, or module.
+Requires native ML-DSA-44 Node 24+ and an owner-only Rust backup; no fallback.
+The file remains plaintext, unchanged; no keyfile/other PQ configuration.
+
 Commands:
   create [--words 12|24] [--account N] [--out FILE] [--force] [--plaintext]
                                          generate a BIP39 mnemonic (default 24 words, shown once
@@ -391,6 +431,17 @@ async function main() {
   const { opts } = parseArgs(rest);
   if (!command || command === "--help" || command === "-h" || command === "help") {
     console.log(HELP); return;
+  }
+
+  if (opts["hybrid-backup"] !== undefined) {
+    if (!["address", "balance", "faucet", "send", "token-create", "token-transfer",
+           "token-balance", "module"].includes(command)) fail("hybrid backup not applicable to this command");
+    if (["key", "keyfile", "address", "pq-pubkey", "pq-scheme", "pq-sign-cmd"].some(k => opts[k] !== undefined) ||
+        ["NUSA_KEYFILE", "NUSA_PQ_PUBKEY", "NUSA_PQ_PRIVKEY", "NUSA_PQ_SCHEME", "NUSA_PQ_SIGN_CMD",
+         "NUSA_SIG_ALG", "NUSA_PRIVKEY"].some(k => process.env[k] !== undefined)) {
+      fail("hybrid backup must be selected without other key/PQ/address configuration");
+    }
+    localHybrid = loadRustHybridBackup(opts["hybrid-backup"]);
   }
 
   switch (command) {
@@ -507,14 +558,22 @@ async function main() {
       break;
     }
     case "address": {
+      if (localHybrid) {
+        print({ address: localHybrid.address, ed25519_address: localHybrid.ed25519Address,
+          public_key: "0x" + localHybrid.keypair.publicKeyBytes.toString("hex"),
+          pq_public_key: "0x" + localHybrid.pqSigner.publicKeyBytes.toString("hex"),
+          encrypted: false, mode: "hybrid-pq-v4-mldsa44-local-backup",
+          note: "existing owner-only plaintext backup, not an encrypted wallet; retain offline" });
+        break;
+      }
       const id = loadIdentity(opts);
       const pqPubHex = opts["pq-pubkey"] || process.env.NUSA_PQ_PUBKEY;
+      const edBytes = Buffer.from(id.publicKeyHex.replace(/^0x/i, ""), "hex");
+      const effectiveAddress = effectiveSignerAddress({address: id.address, publicKeyBytes: edBytes}, opts);
       if (pqPubHex) {
-        if ((opts["pq-scheme"] || process.env.NUSA_PQ_SCHEME) !== "ml-dsa-44") fail("set --pq-scheme ml-dsa-44");
-        const edBytes = Buffer.from(id.publicKeyHex.replace(/^0x/i, ""), "hex");
         const pqBytes = Buffer.from(String(pqPubHex).trim().replace(/^0x/i, ""), "hex");
         print({
-          address: addressFromHybridPubkeys(edBytes, pqBytes),
+          address: effectiveAddress,
           ed25519_address: id.address,
           public_key: id.publicKeyHex,
           pq_public_key: "0x" + pqBytes.toString("hex"),
@@ -528,7 +587,7 @@ async function main() {
     }
     case "balance": {
       await verifyNodeChain();
-      const address = opts.address || loadIdentity(opts).address;
+      const address = opts.address || walletAddress(opts);
       addressToBytes(address); // validate locally before asking the node
       const [balance, sequence] = await Promise.all([
         rpc("nusa_getBalance", [address]), rpc("nusa_getSequence", [address])]);
@@ -537,7 +596,7 @@ async function main() {
     }
     case "faucet": {
       await verifyNodeChain();
-      const { address } = loadIdentity(opts);
+      const address = walletAddress(opts);
       const params = opts.amount !== undefined
         ? [address, amountArg(opts.amount, "amount").toString()] : [address];
       print(await rpc("nusa_faucet", params));
@@ -554,8 +613,13 @@ async function main() {
         ? addressFromHybridPubkeys(kp.publicKeyBytes, pq.publicKeyBytes)
         : kp.address;
       await verifyNodeChain();
-      const sequence = opts.sequence !== undefined ? Number(opts.sequence)
-        : Number(await rpc("nusa_getSequence", [senderAddr]));
+      const rawSequence = opts.sequence !== undefined ? opts.sequence
+        : await rpc("nusa_getSequence", [senderAddr]);
+      if ((typeof rawSequence !== "string" && typeof rawSequence !== "number") ||
+          !/^\d+$/.test(String(rawSequence)) || !Number.isSafeInteger(Number(rawSequence))) {
+        fail("sequence is not a safe non-negative integer");
+      }
+      const sequence = Number(rawSequence);
       const txParams = {
         to: opts.to, amount, fee, sequence,
         memo: opts.memo ? Buffer.from(String(opts.memo), "utf8") : Buffer.alloc(0),
@@ -601,7 +665,7 @@ async function main() {
     case "token-balance": {
       await verifyNodeChain();
       if (!opts.token) fail("token-balance needs --token <token_address>");
-      const address = opts.address || loadIdentity(opts).address;
+      const address = opts.address || walletAddress(opts);
       const res = await fetch(`${RPC_URL}/token/balance/${encodeURIComponent(opts.token)}/${address}`);
       const text = await res.text();
       let parsed; try { parsed = JSON.parse(text); } catch { parsed = text; }

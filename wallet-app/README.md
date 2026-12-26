@@ -198,3 +198,40 @@ Keyfile v2 shape:
   native amounts are exact (BigInt → u128).
 
 Raw Ed25519 seed import now prefers `node nusa-wallet.mjs import` with a hidden terminal prompt; the BIP39 import prompt is also hidden. Legacy `--key HEX` remains available but can expose the seed in process listings and shell history. Keep existing backups and keyfiles; this change does not delete or migrate them.
+
+
+### Local hybrid v4 recovery (opt-in, pre-mainnet only)
+
+On a **supported Node 24+ build implementing native ML-DSA-44** (verified
+with Node 24.24 / OpenSSL 3.5), the CLI can consume the explicit eight-field
+backup already produced by the Rust `gen_nusa_tx` v4 helper. The native
+provider uses the standardized [RFC 9881 seed-only encoding](https://www.rfc-editor.org/rfc/rfc9881.html)
+and pure-mode ML-DSA with empty context. This is not a validated FIPS module.
+
+Use an owner-only **existing** file on Unix/WSL (mode 0600 or 0400, not a
+symlink). Do not source it into your shell, paste the seeds into commands, or
+move it onto a shared/Windows-mounted filesystem. This version's backup is
+plaintext and requires offline custody; it is NOT the encrypted Ed25519
+keyfile or a mnemonic. The loader validates both seeds against their public
+keys and both public addresses. No key generation, overwrite, deletion, or
+migration happens. Legacy Dilithium/keyfile formats are not accepted in this
+mode. If the local provider is unavailable, the command fails closed rather
+than falling back to Ed-only. JS native KeyObjects/strings cannot guarantee
+zeroization; use only a trusted local test machine.
+
+```sh
+# Test-only existing backup, no network:
+node nusa-wallet.mjs address --hybrid-backup "$HOME/private/test-hybrid.env"
+# In a controlled scratch network only (chain ID checked before signing):
+node nusa-wallet.mjs balance --hybrid-backup "$HOME/private/test-hybrid.env"
+node nusa-wallet.mjs send --hybrid-backup "$HOME/private/test-hybrid.env" --to <test-address> --amount 1000
+```
+
+Use only that explicit option; do not combine it with any other key/PQ
+configuration. Balance, native send, module requests and token commands select
+the hybrid account, not its separate classical Ed25519 address. Faucet is
+still dev-only. The default/classical wallet and external PQ signer remain
+supported; old keys are undisturbed. No encrypted hybrid keyfile or
+production migration is implemented. Consensus, browser wallets, bridge,
+Ethereum signing and the entire chain are not made quantum-resistant by
+this increment.

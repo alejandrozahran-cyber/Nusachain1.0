@@ -71,6 +71,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 
+use super::local_timings::{measure, Stage};
 use crate::consensus::bft::{
     check_equivocation, has_round_skip_quorum, proposer_for_weighted,
     sign_proposal_with_commit_and_weights, sign_vote_with_state_hash, verify_polka_votes,
@@ -3116,6 +3117,7 @@ impl P2pNode {
     }
 
     async fn on_proposal(&self, proposal: Proposal) {
+        let _timing = measure(Stage::IncomingTotal);
         self.consensus_notify.notify_waiters();
         let (active, weights, suspended) = match self.active_set_and_weights(proposal.height).await
         {
@@ -3230,7 +3232,10 @@ impl P2pNode {
         // re-acquired for speculation with a prev re-check, so
         // the speculation still observes exactly the committed
         // parent state the proposal commits to.
-        let _prev_guard = execution_guard().await;
+        let _prev_guard = {
+            let _timing = measure(Stage::IncomingPrevGuardWait);
+            execution_guard().await
+        };
         {
             for op in &proposal.module_ops {
                 let age = proposal.timestamp - op.timestamp;
@@ -3262,14 +3267,16 @@ impl P2pNode {
         }
         drop(_prev_guard);
         // Validate txs + module_ops in parallel and recompute block hash once.
-        let verified_txs =
+        let verified_txs = {
+            let _timing = measure(Stage::IncomingSignatures);
             match Self::validate_block_signatures(&proposal.txs, &proposal.module_ops) {
                 Ok(txs) => txs,
                 Err(e) => {
                     eprintln!("⚠️ Rejecting proposal h{}: {}", proposal.height, e);
                     return;
                 }
-            };
+            }
+        };
         let recomputed_hash = Self::recompute_block_hash_from_txs(&proposal, &verified_txs);
         if recomputed_hash != proposal.block_hash {
             eprintln!(
@@ -3356,7 +3363,10 @@ impl P2pNode {
                 .block_proposer
                 .as_deref()
                 .unwrap_or(&proposal.proposer);
-            let _exec_guard = execution_guard().await;
+            let _exec_guard = {
+                let _timing = measure(Stage::IncomingSpecGuardWait);
+                execution_guard().await
+            };
             // Batch 80: shed proposals that went stale while
             // queued for the guard, and re-check prev under
             // the guard (state may have advanced via an apply
@@ -3381,19 +3391,22 @@ impl P2pNode {
                     return;
                 }
             }
-            match speculative_execute_with_context(
-                &self.state,
-                dispatch.as_ref(),
-                self.restore_hook().as_ref(),
-                &txs,
-                &proposal.module_ops,
-                proposal.height,
-                proposal.timestamp,
-                Some(block_proposer),
-                liveness_ctx,
-            )
-            .await
-            {
+            let speculative = {
+                let _timing = measure(Stage::IncomingSpecExec);
+                speculative_execute_with_context(
+                    &self.state,
+                    dispatch.as_ref(),
+                    self.restore_hook().as_ref(),
+                    &txs,
+                    &proposal.module_ops,
+                    proposal.height,
+                    proposal.timestamp,
+                    Some(block_proposer),
+                    liveness_ctx,
+                )
+                .await
+            };
+            match speculative {
                 Ok(outcome)
                     if post_state_hash_matches(
                         &proposal.module_state_hash_post,
@@ -4125,7 +4138,11 @@ impl P2pNode {
                     last_commit_signers: proposal.last_commit_signers.clone(),
                     last_commit_votes: proposal.last_commit_votes.clone(),
                 };
-                match self.apply_block_payload(payload.clone(), true).await {
+                let applied = {
+                    let _timing = measure(Stage::LocalFinalizeApply);
+                    self.apply_block_payload(payload.clone(), true).await
+                };
+                match applied {
                     Ok(()) => {
                         println!(
                             "✅ Finalized block #{} {} (round {}, quorum precommits)",
@@ -4277,6 +4294,7 @@ impl P2pNode {
         round: u64,
         prev_hash: &str,
     ) -> Result<Option<Proposal>, String> {
+        let _timing = measure(Stage::FreshProposalTotal);
         let max_txs = max_txs_per_block();
         let max_ops = max_ops_per_block();
         let max_bytes = max_block_bytes();
@@ -4365,7 +4383,10 @@ impl P2pNode {
         // tx/block). Under the guard both hashes describe
         // the same committed parent state.
         let (module_state_hash_prev, module_state_hash_post) = {
-            let _guard = execution_guard().await;
+            let _guard = {
+                let _timing = measure(Stage::ProposalGuardWait);
+                execution_guard().await
+            };
             // Batch 80: if the round moved on while queueing
             // for the guard, do not spend a full speculative
             // execution on a proposal voters will shed as
@@ -4377,18 +4398,21 @@ impl P2pNode {
             if prev.is_empty() {
                 return Err("empty module_state_hash_prev".to_string());
             }
-            let outcome = speculative_execute_with_context(
-                &self.state,
-                dispatch.as_ref(),
-                self.restore_hook().as_ref(),
-                &kept_txs,
-                &kept_ops,
-                height,
-                timestamp,
-                Some(my_addr),
-                liveness_ctx,
-            )
-            .await?;
+            let outcome = {
+                let _timing = measure(Stage::ProposalSpecExec);
+                speculative_execute_with_context(
+                    &self.state,
+                    dispatch.as_ref(),
+                    self.restore_hook().as_ref(),
+                    &kept_txs,
+                    &kept_ops,
+                    height,
+                    timestamp,
+                    Some(my_addr),
+                    liveness_ctx,
+                )
+                .await?
+            };
             (prev, outcome.post_state_hash)
         };
         let module_state_hash_post = if self.config.tamper_post_state_hash {
@@ -4448,7 +4472,11 @@ impl P2pNode {
         mut payload: BlockPayload,
         require_quorum: bool,
     ) -> Result<(), String> {
-        let _guard = self.apply_lock.lock().await;
+        let _timing = measure(Stage::ApplyTotal);
+        let _guard = {
+            let _timing = measure(Stage::ApplyLockWait);
+            self.apply_lock.lock().await
+        };
         // Batch 40: corrupt tip is an error, not "no tip".
         let tip = self
             .state
@@ -4524,7 +4552,10 @@ impl P2pNode {
             }
         }
         // Decode + verify txs in parallel via rayon, recompute hash.
-        let txs = NusaTxV1::decode_and_verify_batch(&payload.txs)?;
+        let txs = {
+            let _timing = measure(Stage::ApplySignatures);
+            NusaTxV1::decode_and_verify_batch(&payload.txs)?
+        };
         crate::core::nusa_tx::validate_evm_block_gas(&txs)?;
         let block_proposer = payload
             .block_proposer
@@ -4595,7 +4626,11 @@ impl P2pNode {
         let hook_for_ops = hook.clone();
         let ops_for_rollback = payload.module_ops.clone();
         let block_proposer_owned = block_proposer.to_string();
-        let _exec_guard = execution_guard().await;
+        let _exec_guard = {
+            let _timing = measure(Stage::ApplyExecGuardWait);
+            execution_guard().await
+        };
+        let txn_timing = measure(Stage::ApplyTxn);
         let applied = with_block_tx(
             &self.state,
             hook.as_ref(),
@@ -4703,6 +4738,7 @@ impl P2pNode {
             },
         )
         .await;
+        drop(txn_timing);
         let (payload, module_receipts, txs) = applied?;
         for receipt in &module_receipts {
             println!(

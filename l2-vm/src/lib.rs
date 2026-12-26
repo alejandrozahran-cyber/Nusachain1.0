@@ -318,6 +318,62 @@ fn extract_storage_writes(output: &str) -> BTreeMap<String, String> {
     writes
 }
 
+/// Apply one transaction to an exclusively owned speculative L2 state.
+/// This is the shared existing transition used by the L1 adjudicator and
+/// the offline replay worker. On any error the caller must discard the
+/// working state; it must never publish a partially updated state.
+pub fn execute_l2_transaction(
+    vm: &NusaVM,
+    working: &mut L2State,
+    tx_hash: &str,
+    from: &str,
+    to: &str,
+    value: u128,
+    data: &[u8],
+) -> Result<(String, u64), String> {
+    if value > 0 {
+        let from_bal = working.balances.get(from).copied().unwrap_or(0);
+        if value > from_bal {
+            return Err(format!(
+                "Insufficient L2 balance in batch for {}: has {}, needs {}",
+                from, from_bal, value
+            ));
+        }
+        let remaining = from_bal - value;
+        if remaining == 0 {
+            working.balances.remove(from);
+        } else {
+            working.balances.insert(from.to_string(), remaining);
+        }
+        let to_bal = working.balances.get(to).copied().unwrap_or(0);
+        let updated_to = to_bal
+            .checked_add(value)
+            .ok_or("Recipient L2 balance overflow")?;
+        working.balances.insert(to.to_string(), updated_to);
+    }
+    if is_wasm_bytecode(data) {
+        let exec = vm.execute_with_fuel(data, DEFAULT_FUEL_LIMIT)?;
+        for (k, v) in exec.storage_writes {
+            working
+                .storage
+                .insert(format!("ns:{}:{}:{}", to, from, k), v);
+        }
+        working
+            .storage
+            .insert(format!("tx:{}:output", tx_hash), exec.output.clone());
+        Ok((exec.output, exec.fuel_consumed))
+    } else if !data.is_empty() {
+        let data_hash = blake3::hash(data).to_hex().to_string();
+        let out = format!("data:{}", data_hash);
+        working
+            .storage
+            .insert(format!("tx:{}:data", tx_hash), data_hash);
+        Ok((out, 0))
+    } else {
+        Ok((format!("transfer:{}", value), 0))
+    }
+}
+
 fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
