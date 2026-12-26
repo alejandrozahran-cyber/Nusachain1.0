@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Even an explicitly xtrace-invoked shell must not print seed material.
+set +x
 
 # ZaraX External Validator Initializer & Config Validator
 # Usage:
 #   ./init-validator.sh               # initialize keys/ + .env if missing, then validate
-#   ./init-validator.sh --check-only  # validate existing keys/ + .env without modifying files
+#   ./init-validator.sh --check-only  # validate existing keys/ + .env without rewriting either
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -32,101 +34,152 @@ rand_hex() {
   fi
 }
 
-generate_keys_with_cargo() {
-  local out_file="$1"
-  local pq_sig_out
-  local ed_priv
-  local key_out
-  ed_priv="$(rand_hex 32)"
-  command -v cargo >/dev/null 2>&1 || return 1
-  key_out="$(mktemp "${KEYS_DIR}/.keygen.XXXXXX")"
-  chmod 600 "${key_out}"
-  # Uses existing repo binary `gen_nusa_tx` to derive canonical hybrid
-  # Ed25519+ML-DSA-44 keys & nusa1 address. Private keys are written
-  # only to the 0600 NUSA_KEY_OUT temp file (never printed), parsed,
-  # then the temp file is removed.
-  if ! pq_sig_out="$(
-    cd "${REPO_ROOT}" && \
-    NUSA_SIG_ALG=ml-dsa-44 \
-    NUSA_PRIVKEY="${ed_priv}" \
-    NUSA_AMOUNT=0 \
-    NUSA_FEE=0 \
-    NUSA_KEY_OUT="${key_out}" \
-    cargo run --quiet --bin gen_nusa_tx 2>/dev/null
-  )"; then
-    rm -f "${key_out}"
-    return 1
-  fi
-  local addr pq_pub pq_priv ed_pub
-  addr="$(printf '%s\n' "${pq_sig_out}" | awk -F': ' '/^From address:/ {print $2}')"
-  pq_pub="$(printf '%s\n' "${pq_sig_out}" | awk -F': ' '/^PQ public key:/ {print $2}' | sed 's/^0x//')"
-  pq_priv="$(grep -E '^NUSA_PQ_PRIVKEY=' "${key_out}" | tail -n 1 | cut -d= -f2- | sed 's/^0x//')"
-  rm -f "${key_out}"
-  ed_pub="$(printf '%s\n' "${pq_sig_out}" | awk -F': ' '/^Ed25519 public key:/ {print $2}' | sed 's/^0x//')"
+# Check before *reading* private files. No symlink or non-regular files;
+# never "repair" permissions in place or assume a failed stat is secure.
+path_exists() { [[ -e "$1" || -L "$1" ]]; }
+require_private_file() {
+  local file="$1" perms
+  [[ ! -L "${file}" && -f "${file}" ]] || fail "Expected a regular, non-symlink private file: ${file}"
+  perms="$(stat -c '%a' "${file}" 2>/dev/null || stat -f '%Lp' "${file}" 2>/dev/null)" ||
+    fail "Cannot determine permissions of ${file}"
+  [[ "${perms}" == "600" || "${perms}" == "400" ]] ||
+    fail "Private file permissions must be 600 or 400: ${file}"
+}
 
-  # Batch 85: no placeholder identities. ML-DSA-44 public key is
-  # 1312 bytes and secret key 32-byte seed (pq-ffi/README.md).
-  if [[ ! "${addr}" =~ ^nusa1[0-9a-z]{20,}$ || ! "${ed_pub}" =~ ^[0-9a-fA-F]{64}$ || ${#pq_pub} -ne 2624 || ${#pq_priv} -ne 64 ]]; then
-    return 1
-  fi
+require_key_dir() {
+  [[ ! -L "${KEYS_DIR}" && -d "${KEYS_DIR}" ]] || fail "Expected a regular keys directory, not a symlink"
+  local perms
+  perms="$(stat -c '%a' "${KEYS_DIR}" 2>/dev/null || stat -f '%Lp' "${KEYS_DIR}" 2>/dev/null)" ||
+    fail "Cannot determine keys directory permissions"
+  [[ "${perms}" == "700" || "${perms}" == "500" ]] ||
+    fail "keys directory permissions must be 700 or 500; existing files preserved"
+}
 
+run_key_tool() {
+  command -v cargo >/dev/null 2>&1 || fail "Rust/cargo and full ZaraX checkout required for cryptographic key preflight"
+  (cd "${REPO_ROOT}" && cargo run --quiet --locked --bin gen_nusa_tx -- "$@")
+}
+
+json_field() {
+  # Strict JSON; no evaluation or source of key files. Results are used
+  # locally inside the script. Never log the extracted private field.
+  python3 -c 'import json,sys; value=json.load(open(sys.argv[1]))[sys.argv[2]]; assert isinstance(value,str); print(value)' "$1" "$2"
+}
+
+manifest_public_identity() {
+  local file="$1"
+  require_private_file "${file}"
+  if grep -qE 'REPLACE|GENERATE_WITH|placeholder' "${file}"; then
+    fail "validator-key.json contains placeholder key material; existing file preserved"
+  fi
+  # Actual Rust shared Ed25519/ML-DSA public derivation; stdin is private,
+  # stdout contains only public addresses and a legacy-format marker.
+  run_key_tool --check-validator-key < "${file}" ||
+    fail "Validator key cryptographic preflight failed; existing keys preserved"
+}
+
+identity_field() {
+  printf '%s\n' "$1" | awk -v prefix="$2: " 'index($0,prefix)==1 { print substr($0,length(prefix)+1) }'
+}
+
+# All temporary material lives in a securely-created directory on the
+# same filesystem as the final destination. A hard-link publish is
+# atomic/no-clobber (-T prevents a symlink/directory target being followed).
+# Only this invocation's temporary directory is cleaned; never rm a
+# destination key or a legacy .env, including on failures or races.
+generate_keys_with_cargo() (
   umask 077
-  cat > "${out_file}" <<EOF
-{
-  "address": "${addr}",
-  "scheme": "ed25519+ml-dsa-44",
-  "ed25519_privkey_hex": "${ed_priv}",
-  "ed25519_pubkey_hex": "${ed_pub}",
-  "mldsa44_pubkey_hex": "${pq_pub}",
-  "mldsa44_seed_hex": "${pq_priv}"
+  local out_file="$1" scratch key_out manifest
+  scratch="$(mktemp -d "${KEYS_DIR}/.keygen.XXXXXX")" || return 1
+  trap 'rm -rf -- "${scratch}"' EXIT
+  key_out="${scratch}/key.env"
+  manifest="${scratch}/validator.json"
+  # Generate fresh independent key material only for a fresh kit. Never
+  # consume inherited wallet credentials or an inherited output path.
+  (
+    unset NUSA_PRIVKEY NUSA_PQ_PRIVKEY NUSA_PQ_PUBKEY NUSA_PQ_SCHEME NUSA_TO NUSA_MEMO NUSA_CHAIN_ID NUSA_SEQUENCE
+    export NUSA_SIG_ALG=ml-dsa-44 NUSA_KEY_OUT="${key_out}" NUSA_PRINT_PRIVATE_KEY=false NUSA_AMOUNT=0 NUSA_FEE=0
+    run_key_tool
+  ) >/dev/null || return 1
+  require_private_file "${key_out}"
+  # Parse the complete, fresh recovery export without sourcing it.
+  python3 - "${key_out}" "${manifest}" <<'PY_KEY'
+import json, sys, os
+from pathlib import Path
+fields = {}
+for line in Path(sys.argv[1]).read_text().splitlines():
+    name, value = line.split("=", 1)
+    if name in fields:
+        raise SystemExit("Duplicate recovery export field")
+    fields[name] = value
+if fields.get("NUSA_SIG_ALG") != "ml-dsa-44" or fields.get("NUSA_PQ_SCHEME") != "ml-dsa-44":
+    raise SystemExit("Wrong recovery export scheme")
+def raw(name):
+    return fields[name].removeprefix("0x")
+manifest = {
+    "consensus_address": fields["NUSA_ED25519_ADDRESS"],
+    "hybrid_account_address": fields["NUSA_HYBRID_ADDRESS"],
+    "scheme": "ed25519+ml-dsa-44",
+    "ed25519_privkey_hex": raw("NUSA_PRIVKEY"),
+    "ed25519_pubkey_hex": raw("NUSA_ED25519_PUBKEY"),
+    "mldsa44_pubkey_hex": raw("NUSA_PQ_PUBKEY"),
+    "mldsa44_seed_hex": raw("NUSA_PQ_PRIVKEY"),
 }
-EOF
-  chmod 600 "${out_file}"
-  return 0
-}
+fd = os.open(sys.argv[2], os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600)
+with os.fdopen(fd, "w") as out:
+    json.dump(manifest, out, indent=2)
+    out.write("\n")
+PY_KEY
+  # Validate both keys and both address commitments before publication.
+  manifest_public_identity "${manifest}" >/dev/null || return 1
+  ln -T -- "${manifest}" "${out_file}" || return 1
+)
 
-
-init_validator_files() {
-  mkdir -p "${KEYS_DIR}"
-  chmod 700 "${KEYS_DIR}"
-
+init_validator_files() (
+  umask 077
   local key_file="${KEYS_DIR}/validator-key.json"
-  if [[ -f "${key_file}" ]]; then
-    log "Existing key file preserved: ${key_file}"
-    if ! grep -Eq '"scheme"[[:space:]]*:[[:space:]]*"ed25519\+ml-dsa-44"' "${key_file}"; then
-      fail "Legacy validator key preserved; back up and regenerate ML-DSA-44 with the original Ed25519 seed in a fresh operator kit"
-    fi
+  if path_exists "${ENV_FILE}"; then
+    require_private_file "${ENV_FILE}"
+    # A missing key alongside an existing env is not permission to
+    # generate a different identity. Restore the existing backup first.
+    path_exists "${key_file}" || fail "Existing .env but missing validator key; restore your backup, no new identity generated"
+  fi
+  if path_exists "${KEYS_DIR}"; then
+    require_key_dir
   else
-    log "Generating hybrid Ed25519 + ML-DSA-44 validator keys..."
-    if generate_keys_with_cargo "${key_file}"; then
-      log "Generated hybrid Ed25519 + ML-DSA-44 keypair at ${key_file}"
-    else
-      rm -f "${key_file}"
-      fail "Hybrid key generation failed. Install the Rust toolchain and run from a full ZaraX checkout; placeholder validator keys are never written."
-    fi
+    mkdir -m 700 -- "${KEYS_DIR}"
+  fi
+  if path_exists "${key_file}"; then
+    require_private_file "${key_file}"
+    log "Existing key file preserved: ${key_file}"
+  else
+    log "Generating fresh hybrid account keys (BFT consensus remains Ed25519)..."
+    generate_keys_with_cargo "${key_file}" ||
+      fail "Hybrid key generation failed; existing keys preserved. Run from a full ZaraX checkout with Rust and Python 3."
+    log "Generated key manifest at ${key_file}"
   fi
 
-  if [[ -f "${ENV_FILE}" ]]; then
+  if path_exists "${ENV_FILE}"; then
     log "Existing .env preserved: ${ENV_FILE}"
     return 0
   fi
 
-  local addr ed_priv pq_pub pg_pass rpc_key snapshot_mac_key
-  if command -v python3 >/dev/null 2>&1; then
-    addr="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("address",""))' "${key_file}")"
-    ed_priv="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ed25519_privkey_hex",""))' "${key_file}")"
-    pq_pub="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("mldsa44_pubkey_hex",""))' "${key_file}")"
-  else
-    addr="$(sed -n 's/.*"address": *"\([^"]*\)".*/\1/p' "${key_file}")"
-    ed_priv="$(sed -n 's/.*"ed25519_privkey_hex": *"\([^"]*\)".*/\1/p' "${key_file}")"
-    pq_pub="$(sed -n 's/.*"mldsa44_pubkey_hex": *"\([^"]*\)".*/\1/p' "${key_file}")"
-  fi
+  # Existing manifests, including recognized legacy format, are read
+  # without modification. Derive the *consensus* Ed address for NODE_ID.
+  local identity addr ed_priv pq_pub pg_pass rpc_key snapshot_mac_key temp_env
+  identity="$(manifest_public_identity "${key_file}")"
+  addr="$(identity_field "${identity}" "Consensus address")"
+  [[ "${addr}" =~ ^nusa1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{38}$ ]] ||
+    fail "Key preflight did not return a canonical consensus address"
+  ed_priv="$(json_field "${key_file}" ed25519_privkey_hex)"
+  pq_pub="$(json_field "${key_file}" mldsa44_pubkey_hex)"
   pg_pass="$(rand_hex 24)"
   rpc_key="$(rand_hex 32)"
   snapshot_mac_key="$(rand_hex 32)"
 
-  umask 077
-  cat > "${ENV_FILE}" <<EOF
+  temp_env="$(mktemp "${SCRIPT_DIR}/.env-new.XXXXXX")"
+  trap 'rm -f -- "${temp_env}"' EXIT
+  cat > "${temp_env}" <<EOF
 # Auto-generated by validator-kit/init-validator.sh — DO NOT COMMIT
 POSTGRES_USER=nusa
 POSTGRES_PASSWORD=${pg_pass}
@@ -135,8 +188,8 @@ POSTGRES_DB=nusa_validator
 RPC_API_KEY=${rpc_key}
 FAUCET_ENABLED=false
 TRUSTED_RPC=false
-# PQ default OFF everywhere: L3/web wallet sign Ed25519-only today.
-# Set true only when every client can produce ML-DSA-44 signatures.
+# PQ default OFF: BFT remains Ed25519 and client migration is incomplete.
+# This kit's preflight refuses true until a reviewed protocol activation.
 NUSA_REQUIRE_PQ=false
 # Use testnet + 1313376901 together on a separate fresh checkout/project.
 NUSA_NETWORK=mainnet
@@ -159,10 +212,12 @@ NUSA_COMMUNITY_MULTISIG_SIGNERS=
 NUSA_COMMUNITY_MULTISIG_THRESHOLD=3
 NUSA_FOUNDER_ADDRESS=
 
+# NODE_ID and VALIDATORS use the current Ed25519 consensus addresses,
+# not hybrid account addresses. PQ public metadata is not a BFT key.
 NODE_ID=${addr}
 VALIDATOR_PRIVKEY=${ed_priv}
 VALIDATOR_PQ_PUBKEY=${pq_pub}
-# Mainnet/testnet: at least four distinct canonical genesis validator addresses:
+# Mainnet/testnet: at least four distinct canonical Ed25519 consensus addresses:
 VALIDATORS=
 
 # Network peers: IP:port or hostname:port (resolved at node startup).
@@ -186,13 +241,15 @@ LIVENESS_WINDOW_BLOCKS=100
 LIVENESS_MAX_MISSED_PCT=50
 UNJAIL_COOLDOWN_BLOCKS=50
 EOF
-  chmod 600 "${ENV_FILE}"
+  ln -T -- "${temp_env}" "${ENV_FILE}" ||
+    fail "Could not publish .env without replacing an existing file"
   log "Wrote ${ENV_FILE} with permissions 600"
-}
+)
 
 validate_env_and_keys() {
-  [[ -f "${ENV_FILE}" ]] || fail "Missing ${ENV_FILE}. Run ./init-validator.sh first."
-  [[ -f "${KEYS_DIR}/validator-key.json" ]] || fail "Missing ${KEYS_DIR}/validator-key.json."
+  require_key_dir
+  require_private_file "${ENV_FILE}"
+  require_private_file "${KEYS_DIR}/validator-key.json"
 
   # Parse .env safely without executing arbitrary shell code.
   local faucet trusted pg_pass rpc_key node_id privkey req_pq pq_only priv_peers sentry chain_id validators upgrade_pubkey network snapshot_mac_key
@@ -298,13 +355,15 @@ validate_env_and_keys() {
     warn "VALIDATORS is empty — local development only; BFT and quorum state-sync are disabled."
   fi
 
-  if [[ "${req_pq}" == "true" ]]; then
-    local pq_pub
-    pq_pub="$(get_env_val VALIDATOR_PQ_PUBKEY)"
-    if [[ -z "${pq_pub}" || "${pq_pub}" == *"REPLACE"* || "${pq_pub}" == *"GENERATE"* ]]; then
-      fail "NUSA_REQUIRE_PQ=true requires a valid ML-DSA-44 key in ${KEYS_DIR}/validator-key.json and VALIDATOR_PQ_PUBKEY"
-    fi
-  fi
+  # The runtime flag governs native/module signatures, NOT BFT.
+  # Ed-only validator operations and historical replay can fail under it.
+  # This kit must never certify PQ activation before protocol migration.
+  req_pq="$(printf '%s' "${req_pq}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+  case "${req_pq}" in
+    ""|false) ;;
+    true) fail "NUSA_REQUIRE_PQ=true is not supported by the current classical consensus validator kit; separate reviewed activation is required" ;;
+    *) fail "NUSA_REQUIRE_PQ must be false or true (no silent fallback)" ;;
+  esac
 
   if [[ "${pq_only}" == "true" && -z "${priv_peers}" ]]; then
     fail "PRIVATE_PEERS_ONLY=true requires non-empty PRIVATE_PEERS (sentry node addresses)"
@@ -313,28 +372,38 @@ validate_env_and_keys() {
     warn "SENTRY_MODE=true without PRIVATE_PEERS configured; validator connections will not use reserved private slots."
   fi
 
-  # Batch 85 check-only hardening: the key file must be a real
-  # hybrid identity matching .env, never a placeholder template.
+  # Cryptographic identity, not merely matching hex lengths.
   local key_file="${KEYS_DIR}/validator-key.json"
-  local key_text key_addr key_ed_priv key_pq_pub key_pq_priv env_pq_pub seed_peers
-  key_text="$(cat "${key_file}")"
-  if [[ "${key_text}" == *"REPLACE"* || "${key_text}" == *"GENERATE_WITH"* || "${key_text}" == *"placeholder"* ]]; then
-    fail "validator-key.json contains placeholder key material; regenerate with ./init-validator.sh from a full checkout with Rust"
+  local identity consensus_addr hybrid_addr legacy_manifest key_ed_priv key_pq_pub env_pq_pub seed_peers
+  identity="$(manifest_public_identity "${key_file}")"
+  consensus_addr="$(identity_field "${identity}" "Consensus address")"
+  hybrid_addr="$(identity_field "${identity}" "Hybrid account address")"
+  legacy_manifest="$(identity_field "${identity}" "Legacy manifest")"
+  [[ "${consensus_addr}" =~ ^nusa1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{38}$ &&
+     "${hybrid_addr}" =~ ^nusa1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{38}$ &&
+     "${consensus_addr}" != "${hybrid_addr}" ]] || fail "Cryptographic preflight returned invalid or ambiguous addresses"
+  if [[ "${legacy_manifest}" == "true" ]]; then
+    warn "Legacy manifest address means the hybrid account, not BFT consensus; manifest preserved"
+  elif [[ "${legacy_manifest}" != "false" ]]; then
+    fail "Invalid key preflight response"
   fi
-  json_val() {
-    grep -E "\"$1\" *:" "${key_file}" | head -n 1 | sed -E 's/.*: *"([^"]*)".*/\1/'
-  }
-  [[ "$(json_val scheme)" == "ed25519+ml-dsa-44" ]] || fail "Legacy validator key scheme; backup and regenerate ML-DSA-44"
-  key_addr="$(json_val address)"
-  key_ed_priv="$(json_val ed25519_privkey_hex)"
-  key_pq_pub="$(json_val mldsa44_pubkey_hex)"
-  key_pq_priv="$(json_val mldsa44_seed_hex)"
+  [[ "${node_id}" == "${consensus_addr}" ]] ||
+    fail "NODE_ID must equal the derived Ed25519 consensus address ${consensus_addr}; backup .env before editing. Hybrid account ${hybrid_addr} cannot sign BFT votes"
+  local -a configured_validators=()
+  local configured_validator
+  IFS=',' read -r -a configured_validators <<< "${validators}"
+  for configured_validator in "${configured_validators[@]}"; do
+    configured_validator="$(printf '%s' "${configured_validator}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    [[ "${configured_validator}" != "${hybrid_addr}" ]] ||
+      fail "VALIDATORS contains the local hybrid account instead of the Ed25519 consensus address; coordinate the network validator list, do not change it unilaterally"
+  done
+  key_ed_priv="$(json_field "${key_file}" ed25519_privkey_hex)"
+  key_pq_pub="$(json_field "${key_file}" mldsa44_pubkey_hex)"
   env_pq_pub="$(get_env_val VALIDATOR_PQ_PUBKEY)"
-  [[ "${key_addr}" == "${node_id}" ]] || fail "validator-key.json address does not match NODE_ID in .env"
-  [[ "${key_ed_priv}" == "${privkey}" ]] || fail "validator-key.json Ed25519 private key does not match VALIDATOR_PRIVKEY in .env"
-  [[ ${#key_pq_pub} -eq 2624 && "${key_pq_pub}" =~ ^[0-9a-fA-F]+$ ]] || fail "validator-key.json ML-DSA-44 public key must be 1312 bytes hex"
-  [[ ${#key_pq_priv} -eq 64 && "${key_pq_priv}" =~ ^[0-9a-fA-F]+$ ]] || fail "validator-key.json ML-DSA-44 private key must be 32-byte seed hex"
-  if [[ -n "${env_pq_pub}" && "${env_pq_pub}" != "${key_pq_pub}" ]]; then
+  privkey="${privkey,,}"
+  [[ "${key_ed_priv,,}" == "${privkey#0x}" ]] ||
+    fail "validator-key.json Ed25519 seed does not match VALIDATOR_PRIVKEY in .env"
+  if [[ -n "${env_pq_pub}" && "${env_pq_pub,,}" != "${key_pq_pub,,}" ]]; then
     fail "VALIDATOR_PQ_PUBKEY in .env does not match validator-key.json"
   fi
   seed_peers="$(get_env_val SEED_PEERS)"
@@ -344,19 +413,12 @@ validate_env_and_keys() {
   if [[ -z "${seed_peers}" ]]; then
     warn "SEED_PEERS is empty — no public ZaraX seed is live yet; set operator-supplied peers before joining a network."
   fi
-  local key_perms
-  key_perms="$(stat -c '%a' "${key_file}" 2>/dev/null || stat -f '%Lp' "${key_file}" 2>/dev/null || echo '600')"
-  [[ "${key_perms}" == "600" || "${key_perms}" == "400" ]] || fail "validator-key.json permissions are ${key_perms}; required 600 (chmod 600 ${key_file})"
-
-  local perms
-  perms="$(stat -c '%a' "${ENV_FILE}" 2>/dev/null || stat -f '%Lp' "${ENV_FILE}" 2>/dev/null || echo '600')"
-  if [[ "${perms}" != "600" && "${perms}" != "400" ]]; then
-    warn ".env permissions are ${perms}; recommended 600 (chmod 600 ${ENV_FILE})"
-  fi
-
+  log "Consensus address (Ed25519): ${consensus_addr}"
+  log "Hybrid account address (not BFT identity): ${hybrid_addr}"
   log "Validation passed cleanly for validator ${node_id}."
 }
 
+command -v python3 >/dev/null 2>&1 || fail "Python 3 required for strict JSON key manifest handling"
 if [[ "${CHECK_ONLY}" == "false" ]]; then
   init_validator_files
 fi

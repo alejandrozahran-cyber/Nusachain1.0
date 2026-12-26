@@ -36,6 +36,10 @@ jobs:
       # Previously this ran `cargo test --locked` only, which silently
       # skipped the l2-vm and pq-ffi member test suites.
       - run: cargo test --workspace --locked
+      - name: Verify real hybrid key recovery and validator identity preflight
+        run: |
+          cargo build --locked --bin gen_nusa_tx
+          python3 scripts/test_pq_key_recovery.py --key-tool target/debug/gen_nusa_tx
       - name: Require patched ML-DSA and no legacy Dilithium dependency
         run: |
           set -euo pipefail

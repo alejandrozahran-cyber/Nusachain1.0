@@ -627,8 +627,8 @@ impl DEX {
 
     /// Batch 45: exact price impact in basis points,
     /// `1 - ((reserve_out-amount_out)/(reserve_in+amount_in))
-    ///      / (reserve_out/reserve_in)`, computed in 256-bit
-    /// integer arithmetic at any reserve magnitude. The old
+    ///      / (reserve_out/reserve_in)`, computed with exact
+    /// bounded integer arithmetic at any reserve magnitude. The old
     /// f64 form lost precision above 2^53 base units, and the
     /// quote path used a DIFFERENT formula
     /// (`amount_in/reserve_in`) than the swap path, so a quote
@@ -647,49 +647,17 @@ impl DEX {
             Some(v) => v,
             None => return 10_000,
         };
-        // ratio = num/denom as 256-bit (hi, lo) pairs.
-        let num = Self::mul_u128_to_u256(reserve_out - amount_out, reserve_in);
-        let denom = Self::mul_u128_to_u256(new_reserve_in, reserve_out);
-        // floor(num * 10_000 / denom) by decimal long division:
-        // rem < denom invariant, rem*10 needs a small carry.
-        let mut rem = num;
-        let mut ratio_bps: u128 = 0;
-        for _ in 0..4 {
-            // rem *= 10, tracking overflow beyond 256 bits.
-            let (hi, lo) = rem;
-            let lo10 = lo.wrapping_mul(10);
-            let carry_lo = Self::mul_u128_to_u256(lo, 10).0;
-            let hi10 = hi.wrapping_mul(10).wrapping_add(carry_lo);
-            let mut overflow = Self::mul_u128_to_u256(hi, 10).0;
-            rem = (hi10, lo10);
-            ratio_bps *= 10;
-            // Subtract denom while rem >= denom (digit <= 9,
-            // plus the overflow carries each worth 2^256).
-            while overflow > 0 || rem.0 > denom.0 || (rem.0 == denom.0 && rem.1 >= denom.1) {
-                if overflow > 0 {
-                    overflow -= 1;
-                    // rem += 2^256 - denom (wrapping 256-bit).
-                    let (nhi, nlo) = Self::sub_u256((0, 0), denom);
-                    rem = Self::add_u256(rem, (nhi, nlo));
-                } else {
-                    rem = Self::sub_u256(rem, denom);
-                }
-                ratio_bps += 1;
-            }
-        }
+        // Multiplying two u128s and scaling by 10,000 requires up to
+        // 270 bits. BigUint is bounded here by those fixed-width inputs;
+        // avoid lossy carry handling at the u256 boundary.
+        use num_bigint::BigUint;
+        use num_traits::ToPrimitive;
+        let numerator = BigUint::from(reserve_out - amount_out)
+            * BigUint::from(reserve_in)
+            * BigUint::from(10_000u32);
+        let denominator = BigUint::from(new_reserve_in) * BigUint::from(reserve_out);
+        let ratio_bps = (numerator / denominator).to_u128().unwrap_or(0);
         10_000u128.saturating_sub(ratio_bps.min(10_000))
-    }
-
-    fn sub_u256(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
-        let (lo, borrow) = a.1.overflowing_sub(b.1);
-        let hi = a.0.wrapping_sub(b.0).wrapping_sub(borrow as u128);
-        (hi, lo)
-    }
-
-    fn add_u256(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
-        let (lo, carry) = a.1.overflowing_add(b.1);
-        let hi = a.0.wrapping_add(b.0).wrapping_add(carry as u128);
-        (hi, lo)
     }
 
     /// Create new liquidity pool
@@ -2214,6 +2182,31 @@ mod tests {
         assert_eq!(fee_percent_string(30), "0.3%");
         assert_eq!(fee_percent_string(5), "0.05%");
         assert_eq!(fee_percent_string(250), "2.5%");
+    }
+
+    #[test]
+    fn price_impact_handles_full_width_fixed_point_products() {
+        // Products near the u256 boundary need extra bits after scaling
+        // by 10,000; neither quote nor swap may silently truncate carries.
+        let reserve = 1u128 << 127;
+        let amount = 1u128 << 126;
+        let (out, _) = DEX::swap_amount_out(amount, reserve, reserve, 30).unwrap();
+        assert_eq!(DEX::price_impact_bps(reserve, reserve, amount, out), 5552);
+        for (ri, ro, ai, ao) in [
+            (1, 1, 0, 0),
+            (u128::MAX - 1, u128::MAX, 1, 1),
+            (1u128 << 127, u128::MAX, 1_000_000, 1),
+            (10_000, 10_000, 1_000, 906),
+        ] {
+            use num_bigint::BigUint;
+            use num_traits::ToPrimitive;
+            let ratio = ((BigUint::from(ro - ao) * BigUint::from(ri) * BigUint::from(10_000u32))
+                / (BigUint::from(ri + ai) * BigUint::from(ro)))
+            .to_u128()
+            .unwrap();
+            assert_eq!(DEX::price_impact_bps(ri, ro, ai, ao), 10_000 - ratio);
+        }
+        assert_eq!(DEX::price_impact_bps(u128::MAX, 1, 1, 0), 10_000);
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use crate::core::module_log::{
 use crate::core::nusa_tx::active_chain_id;
 #[cfg(test)]
 use crate::core::nusa_tx::MAINNET_CHAIN_ID;
-use crate::core::nusa_tx::WALLET_GAS_PRICE_WEI;
+use crate::core::nusa_tx::{VERSION_ED25519, VERSION_PQ, WALLET_GAS_PRICE_WEI};
 use crate::core::{decode_eth_transfer, Mempool, NusaTxV1, WorldState};
 use crate::rpc::bridge::{
     BridgeService, BurnUnlockRequest, Chain, ExternalCheckpoint, ExternalDepositRequest,
@@ -133,7 +133,7 @@ struct BridgeFeeEstimateRequest {
 ///
 /// `RPC_API_KEY` remains the primary internal/operator key and
 /// `RPC_API_KEYS` is a comma-separated list of additional internal
-/// keys, one per compose service (explorer, L3, trading bot, Go
+/// keys, one per privileged service (explorer, trading bot, Go
 /// sidecar), so a leaked service key can be rotated without
 /// rotating every service. `RPC_PUBLIC_API_KEY` is the distinct
 /// key injected server-side by the public Caddy allowlist proxy:
@@ -146,6 +146,8 @@ struct BridgeFeeEstimateRequest {
 struct RpcApiKeys {
     internal: Vec<String>,
     public: Option<String>,
+    /// The watchdog is a constrained service, never an operator identity.
+    watchdog: Option<String>,
 }
 
 impl RpcApiKeys {
@@ -175,7 +177,36 @@ impl RpcApiKeys {
                     true
                 }
             });
-        Self { internal, public }
+        Self {
+            internal,
+            public,
+            watchdog: None,
+        }
+    }
+
+    fn with_watchdog(mut self, watchdog: Option<&str>) -> Self {
+        self.watchdog = watchdog
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        if let Some(watchdog) = self.watchdog.as_deref() {
+            // A misconfigured duplicate must never grant the restricted
+            // credential the broader role. Remove it even from the
+            // internal list, fail closed, and require a distinct admin key.
+            let before = self.internal.len();
+            self.internal.retain(|key| !ct_eq(key, watchdog));
+            let public_collision = self
+                .public
+                .as_deref()
+                .is_some_and(|key| ct_eq(key, watchdog));
+            if public_collision {
+                self.public = None;
+            }
+            if before != self.internal.len() || public_collision {
+                eprintln!("⚠️ RPC_WATCHDOG_API_KEY duplicates a broader RPC key; restricted scope takes precedence");
+            }
+        }
+        self
     }
 
     fn from_env() -> Self {
@@ -184,10 +215,45 @@ impl RpcApiKeys {
             std::env::var("RPC_API_KEYS").ok().as_deref(),
             std::env::var("RPC_PUBLIC_API_KEY").ok().as_deref(),
         )
+        .with_watchdog(std::env::var("RPC_WATCHDOG_API_KEY").ok().as_deref())
     }
 
     fn is_configured(&self) -> bool {
-        !self.internal.is_empty() || self.public.is_some()
+        !self.internal.is_empty() || self.public.is_some() || self.watchdog.is_some()
+    }
+
+    fn is_watchdog(&self, provided: Option<&str>) -> bool {
+        match (self.watchdog.as_deref(), provided) {
+            (Some(expected), Some(value)) => ct_eq(value, expected),
+            _ => false,
+        }
+    }
+
+    fn watchdog_route_allowed(method: &str, path: &str) -> bool {
+        if method == "POST" {
+            // A scoped RPC credential is never sufficient by itself:
+            // the existing signed request checks and L1 fraud re-execution
+            // still independently govern the challenge.
+            return path == "/rollups/proof/fraud";
+        }
+        if method != "GET" {
+            return false;
+        }
+        if path == "/health" || path == "/rollups" {
+            return true;
+        }
+        let segments: Vec<&str> = path.split('/').collect();
+        match segments.as_slice() {
+            ["", "rollups", id] => !id.is_empty(),
+            ["", "rollups", id, "batch", bid] => !id.is_empty() && !bid.is_empty(),
+            ["", "module", "op", id] => !id.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn accepts_post(&self, path: &str, provided: Option<&str>) -> bool {
+        self.accepts_general(provided)
+            || (self.is_watchdog(provided) && Self::watchdog_route_allowed("POST", path))
     }
 
     fn accepts_internal(&self, provided: Option<&str>) -> bool {
@@ -668,22 +734,28 @@ impl RpcServer {
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Missing sequence".to_string())?;
         let expected_chain_id = active_chain_id();
-        let default_chain_id = expected_chain_id.to_string();
-        let chain_str = tx_params
-            .get("chain_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&default_chain_id);
-        let version = match tx_params.get("version") {
+        let chain_id = match tx_params.get("chain_id") {
+            None => expected_chain_id,
             Some(v) if v.is_u64() => {
-                let raw = v.as_u64().unwrap_or(1);
+                u32::try_from(v.as_u64().unwrap()).map_err(|_| "Invalid chain_id".to_string())?
+            }
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| "Invalid chain_id".to_string())?
+                .parse::<u32>()
+                .map_err(|_| "Invalid chain_id".to_string())?,
+        };
+        let version = match tx_params.get("version") {
+            None => VERSION_ED25519,
+            Some(v) if v.is_u64() => {
+                let raw = v.as_u64().unwrap();
                 u8::try_from(raw).map_err(|_| format!("Unsupported tx version: {}", raw))?
             }
-            Some(v) if v.as_str().is_some() => {
-                let s = v.as_str().unwrap_or("1");
-                s.parse::<u8>()
-                    .map_err(|_| format!("Unsupported tx version: {}", s))?
-            }
-            _ => 1,
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| "Invalid tx version".to_string())?
+                .parse::<u8>()
+                .map_err(|_| "Invalid tx version".to_string())?,
         };
         let pubkey_hex = tx_params
             .get("pubkey")
@@ -695,14 +767,14 @@ impl RpcServer {
             .ok_or_else(|| "Missing signature".to_string())?;
         let pq_pubkey_hex = tx_params.get("pq_pubkey").and_then(|v| v.as_str());
         let pq_sig_hex = tx_params.get("pq_signature").and_then(|v| v.as_str());
-        let memo_hex = tx_params.get("memo").and_then(|v| v.as_str());
+        let memo_hex = tx_params
+            .get("memo")
+            .map(|v| v.as_str().ok_or_else(|| "Invalid memo".to_string()))
+            .transpose()?;
 
         let amount = Self::parse_decimal_u128(amount_str)?;
         let fee = Self::parse_decimal_u128(fee_str)?;
         let sequence = Self::parse_decimal_u64(seq_str)?;
-        let chain_id: u32 = chain_str
-            .parse::<u32>()
-            .map_err(|_| "Invalid chain_id".to_string())?;
         if chain_id != expected_chain_id {
             return Err(format!(
                 "Invalid chain_id: expected {}, got {}",
@@ -714,8 +786,14 @@ impl RpcServer {
             return Err(format!("Fee too low: {}, minimum {}", fee, MIN_FEE));
         }
 
-        if version != 1 && version != 2 {
+        if !matches!(version, VERSION_ED25519 | VERSION_PQ) {
             return Err(format!("Unsupported tx version: {}", version));
+        }
+        // Do not silently strip any PQ fields from an Ed-only payload.
+        if version == VERSION_ED25519
+            && (tx_params.get("pq_pubkey").is_some() || tx_params.get("pq_signature").is_some())
+        {
+            return Err("PQ fields require hybrid transaction version 4".to_string());
         }
 
         let pubkey_bytes = Self::parse_hex_bytes(pubkey_hex)?;
@@ -726,26 +804,38 @@ impl RpcServer {
         if sig_bytes.len() != 64 {
             return Err("Invalid signature length".to_string());
         }
-        let pq_pubkey = if version >= 2 {
-            let hex = pq_pubkey_hex.ok_or_else(|| "Missing pq_pubkey".to_string())?;
-            Some(Self::parse_hex_bytes(hex)?)
+        let (pq_pubkey, pq_signature) = if version == VERSION_PQ {
+            let pk = Self::parse_hex_bytes(
+                pq_pubkey_hex.ok_or_else(|| "Missing pq_pubkey".to_string())?,
+            )?;
+            let sig = Self::parse_hex_bytes(
+                pq_sig_hex.ok_or_else(|| "Missing pq_signature".to_string())?,
+            )?;
+            // Enforce the exact native wire lengths before hashing, so
+            // the structured path cannot sign/truncate the wire buffers.
+            if pk.len() != zrax_pq_signatures::ml_dsa_44::public_key_bytes() {
+                return Err("Invalid ML-DSA-44 public key length".to_string());
+            }
+            if sig.len() != zrax_pq_signatures::ml_dsa_44::signature_bytes() {
+                return Err("Invalid ML-DSA-44 signature length".to_string());
+            }
+            (Some(pk), Some(sig))
         } else {
-            None
-        };
-        let pq_signature = if version >= 2 {
-            let hex = pq_sig_hex.ok_or_else(|| "Missing pq_signature".to_string())?;
-            Some(Self::parse_hex_bytes(hex)?)
-        } else {
-            None
+            (None, None)
         };
 
         let memo = memo_hex
             .map(Self::parse_hex_bytes)
             .transpose()?
             .unwrap_or_default();
+        if memo.len() > u16::MAX as usize {
+            return Err("Memo exceeds native wire length".to_string());
+        }
 
-        if NusaTxV1::address_to_bytes(to).is_err() {
-            return Err("Invalid to address".to_string());
+        let to_bytes =
+            NusaTxV1::address_to_bytes(to).map_err(|_| "Invalid to address".to_string())?;
+        if NusaTxV1::address_from_account_bytes(&to_bytes) != to {
+            return Err("Non-canonical to address".to_string());
         }
         let mut pubkey = [0u8; 32];
         pubkey.copy_from_slice(&pubkey_bytes);
@@ -4137,7 +4227,7 @@ impl RpcServer {
                 async move {
                     if let Some(amount) = body.amount {
                         match reg
-                            .transfer_erc20(&body.token_address, &body.from, &body.to, amount)
+                            .transfer_user_erc20(&body.token_address, &body.from, &body.to, amount)
                             .await
                         {
                             Ok(result) => Ok::<_, warp::Rejection>(warp::reply::json(&result)),
@@ -6314,20 +6404,27 @@ impl RpcServer {
         impl warp::reject::Reject for Unauthorized {}
         let api_keys = self.api_keys.clone();
         let auth = warp::method()
+            .and(warp::path::full())
             .and(warp::header::optional::<String>("x-api-key"))
-            .and_then(move |method: warp::http::Method, key: Option<String>| {
-                let api_keys = api_keys.clone();
-                async move {
-                    if method == warp::http::Method::POST
-                        && api_keys.is_configured()
-                        && !api_keys.accepts_general(key.as_deref())
-                    {
-                        Err(warp::reject::custom(Unauthorized))
-                    } else {
-                        Ok::<(), warp::Rejection>(())
+            .and_then(
+                move |method: warp::http::Method,
+                      path: warp::path::FullPath,
+                      key: Option<String>| {
+                    let api_keys = api_keys.clone();
+                    async move {
+                        if (api_keys.is_watchdog(key.as_deref())
+                            && !RpcApiKeys::watchdog_route_allowed(method.as_str(), path.as_str()))
+                            || (method == warp::http::Method::POST
+                                && api_keys.is_configured()
+                                && !api_keys.accepts_post(path.as_str(), key.as_deref()))
+                        {
+                            Err(warp::reject::custom(Unauthorized))
+                        } else {
+                            Ok::<(), warp::Rejection>(())
+                        }
                     }
-                }
-            });
+                },
+            );
         // Phase 6: persist-after-request moved to the hyper layer
         // below, which knows whether the request is internal
         // loopback dispatch (persist inside the block transaction,
@@ -6575,6 +6672,11 @@ impl RpcServer {
                                         )))
                                     })
                             };
+                            if server.api_keys.is_watchdog(headers.get("x-api-key").map(|v| v.as_str()))
+                                && !RpcApiKeys::watchdog_route_allowed(&method, &path)
+                            {
+                                return Ok(json_err(403, "RPC service credential is not authorized for this route".to_string()));
+                            }
                             let content_len = headers.get("content-length").map(|s| s.as_str());
                             let body_bytes = match read_limited_body(
                                 body,
@@ -6603,8 +6705,8 @@ impl RpcServer {
                                     .unwrap_or(false);
                             if method == "POST" && !internal_dispatch {
                                 if server.api_keys.is_configured()
-                                    && !server.api_keys.accepts_general(
-                                        headers.get("x-api-key").map(|v| v.as_str()),
+                                    && !server.api_keys.accepts_post(
+                                        &path, headers.get("x-api-key").map(|v| v.as_str()),
                                     )
                                 {
                                     return Ok(json_err(
@@ -6663,8 +6765,8 @@ impl RpcServer {
                                             // NOT claimed here; execution
                                             // claims it on every node.
                                             if server.api_keys.is_configured()
-                                                && !server.api_keys.accepts_general(
-                                                    headers.get("x-api-key").map(|v| v.as_str()),
+                                                && !server.api_keys.accepts_post(
+                                                    &path, headers.get("x-api-key").map(|v| v.as_str()),
                                                 )
                                             {
                                                 return Ok(json_err(401, "unauthorized: missing or wrong x-api-key".to_string()));
@@ -8584,6 +8686,101 @@ mod eth_wallet_tests {
         assert_eq!(admitted.hash, tx.hash);
     }
 
+    #[tokio::test]
+    async fn trusted_structured_native_v4_matches_raw_and_rejects_downgrades() {
+        use crate::core::nusa_tx::sign_nusa_tx_pq;
+        let state = Arc::new(WorldState::new_in_memory());
+        let mempool = Arc::new(Mempool::new(100));
+        let producer = Arc::new(BlockProducer::new(
+            mempool.clone(),
+            state.clone(),
+            "0xValidator".to_string(),
+            500,
+            false,
+        ));
+        let mut server = RpcServer::new_with_state(state.clone(), mempool.clone(), producer);
+        let pq = zrax_pq_signatures::ml_dsa_44::SecretKey::from_bytes(&[37; 32]).unwrap();
+        let tx = sign_nusa_tx_pq(
+            &ed25519_dalek::SigningKey::from_bytes(&[13; 32]),
+            &pq.public_key(),
+            &pq,
+            NusaTxV1::address_from_pubkey(&[14; 32]),
+            10,
+            1,
+            0,
+            b"hybrid".to_vec(),
+            MAINNET_CHAIN_ID,
+        )
+        .unwrap();
+        state.create_account(tx.from.clone(), 100).await;
+        let params = json!({
+            "from": tx.from,
+            "to": tx.to,
+            "version": VERSION_PQ,
+            "amount": tx.amount.to_string(),
+            "fee": tx.fee.to_string(),
+            "sequence": tx.sequence.to_string(),
+            "chain_id": tx.chain_id.to_string(),
+            "memo": hex::encode(&tx.memo),
+            "pubkey": hex::encode(tx.pubkey),
+            "signature": hex::encode(tx.signature),
+            "pq_pubkey": hex::encode(tx.pq_pubkey.as_ref().unwrap()),
+            "pq_signature": hex::encode(tx.pq_signature.as_ref().unwrap()),
+        });
+        server.trusted_rpc = false;
+        let denied = rpc(&server, &state, "nusa_sendTx", json!([params.clone()])).await;
+        assert!(denied.error.unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .contains("disabled"));
+        server.trusted_rpc = true;
+
+        let mut invalid = Vec::new();
+        for (field, replacement) in [
+            ("version", json!(1)),
+            ("version", json!(2)),
+            ("version", json!(null)),
+            ("chain_id", json!(MAINNET_CHAIN_ID + 1)),
+            ("pq_pubkey", json!("00")),
+            ("pq_signature", json!("00")),
+            ("memo", json!(hex::encode(vec![0u8; u16::MAX as usize + 1]))),
+            ("to", json!(tx.to.to_uppercase())),
+        ] {
+            let mut bad = params.clone();
+            bad[field] = replacement;
+            invalid.push(bad);
+        }
+        let mut missing = params.clone();
+        missing.as_object_mut().unwrap().remove("pq_signature");
+        invalid.push(missing);
+        let mut changed = tx.pq_signature.clone().unwrap();
+        changed[0] ^= 1;
+        let mut tampered = params.clone();
+        tampered["pq_signature"] = json!(hex::encode(changed));
+        invalid.push(tampered);
+        for bad in invalid {
+            let rejected = rpc(&server, &state, "nusa_sendTx", json!([bad])).await;
+            assert!(rejected.error.is_some(), "bad structured payload admitted");
+            assert_eq!(mempool.size().await, 0);
+        }
+
+        let structured = rpc(&server, &state, "nusa_sendTx", json!([params.clone()])).await;
+        assert!(structured.error.is_none(), "{:?}", structured.error);
+        assert_eq!(structured.result, json!(tx.hash));
+        let duplicate = rpc(&server, &state, "nusa_sendTx", json!([params])).await;
+        assert!(duplicate.error.is_some());
+        let admitted = mempool.get_transactions(1).await.pop().unwrap();
+        assert_eq!(admitted.encode_signed(), tx.encode_signed());
+        let raw = format!("0x{}", hex::encode(tx.encode_signed()));
+        let raw_response = rpc(&server, &state, "nusa_sendRawTx", json!([raw])).await;
+        assert!(raw_response.error.is_none(), "{:?}", raw_response.error);
+        assert_eq!(raw_response.result, structured.result);
+        assert_eq!(
+            mempool.get_transactions(1).await[0].encode_signed(),
+            tx.encode_signed()
+        );
+    }
+
     /// Batch 73: full wallet flow — deploy via
     /// eth_sendRawTransaction, execute, eth_getCode /
     /// eth_call / eth_estimateGas / receipt with
@@ -9128,6 +9325,52 @@ mod wave1_surface_tests {
         let dup = RpcApiKeys::from_parts(Some("same"), None, Some("same"));
         assert!(dup.public.is_none());
         assert!(dup.accepts_internal(Some("same")));
+    }
+
+    #[test]
+    fn watchdog_rpc_key_has_narrow_post_scope_even_if_duplicated() {
+        let keys = RpcApiKeys::from_parts(
+            Some("operator-key"),
+            Some("explorer-key,watchdog-key"),
+            Some("public-key"),
+        )
+        .with_watchdog(Some("watchdog-key"));
+        assert!(keys.is_configured());
+        assert!(keys.is_watchdog(Some("watchdog-key")));
+        assert!(!keys.accepts_internal(Some("watchdog-key")));
+        assert!(!keys.accepts_general(Some("watchdog-key")));
+        assert!(keys.accepts_post("/rollups/proof/fraud", Some("watchdog-key")));
+        for path in [
+            "/",
+            "/upgrade/execute",
+            "/state/snapshot/import",
+            "/v1/control/produce_block",
+            "/token/transfer",
+            "/rollups/proof/fraud/extra",
+        ] {
+            assert!(!keys.accepts_post(path, Some("watchdog-key")));
+        }
+        assert!(keys.accepts_post("/v1/control/produce_block", Some("operator-key")));
+        assert!(keys.accepts_general(Some("public-key")));
+        assert!(RpcApiKeys::watchdog_route_allowed("GET", "/rollups"));
+        assert!(RpcApiKeys::watchdog_route_allowed(
+            "GET",
+            "/rollups/rollup_1/batch/1"
+        ));
+        assert!(RpcApiKeys::watchdog_route_allowed(
+            "GET",
+            "/module/op/example"
+        ));
+        assert!(!RpcApiKeys::watchdog_route_allowed(
+            "GET",
+            "/state/snapshot/export"
+        ));
+        assert!(!RpcApiKeys::watchdog_route_allowed("GET", "/events/ws"));
+        let duplicated =
+            RpcApiKeys::from_parts(Some("same"), None, Some("same")).with_watchdog(Some("same"));
+        assert!(!duplicated.accepts_internal(Some("same")));
+        assert!(!duplicated.accepts_general(Some("same")));
+        assert!(duplicated.accepts_post("/rollups/proof/fraud", Some("same")));
     }
 
     #[test]

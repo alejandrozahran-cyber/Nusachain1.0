@@ -376,9 +376,15 @@ class L3SecurityTests(unittest.TestCase):
             "rollup_id": "opt1",
             "rollup_type": "Optimistic",
             "active": True,
+            "state_root": "a" * 64,
+            "pruned_through_batch_id": 0,
+            "next_batch_id": 2,
             "batches": [
                 {
                     "batch_id": 1,
+                    "timestamp": 1800000000,
+                    "challenge_period_end": 1800000000 + auditor.OPTIMISTIC_CHALLENGE_SECS,
+                    "finalized": False, "reverted": False,
                     "prev_state_root": "genesis_root",
                     "state_root": "a" * 64,
                     "tx_count": 1,
@@ -437,9 +443,12 @@ class WatchdogReplayCoverageTests(unittest.TestCase):
               "value": 1, "data": []}
         expected = nusa_client.compute_l2_state_root(previous, {"alice": 9, "bob": 1},
                                                      {}, [("tx", "transfer:1")])
-        rollup = {"rollup_id": "opt", "rollup_type": "Optimistic",
+        rollup = {"rollup_id": "opt", "rollup_type": "Optimistic", "active": True,
+                  "state_root": expected, "next_batch_id": 6,
                   "pruned_through_batch_id": 4, "transactions": [tx],
                   "batches": [{"batch_id": 5, "prev_state_root": previous,
+                               "timestamp": 1800000000, "challenge_period_end": 1800000000 + auditor.OPTIMISTIC_CHALLENGE_SECS,
+                               "finalized": False, "reverted": False,
                                "state_root": expected, "tx_count": 1,
                                "pre_batch_state": pre}]}
         client.list_rollups = lambda: [rollup]
@@ -484,7 +493,7 @@ class L3HttpCompatibilityTests(unittest.IsolatedAsyncioTestCase):
                 health = await client.get("/health")
                 self.assertEqual(health.status_code, 200)
                 self.assertEqual(health.json()["status"], "healthy")
-                self.assertIn(health.json()["watchdog_status"], ("not_scanned", "covered", "limited", "stale", "scanning"))
+                self.assertIn(health.json()["watchdog_status"], ("not_scanned", "covered", "limited", "stale", "scanning", "idle", "dry_run", "anomaly"))
                 self.assertIn("last_scan_age_secs", health.json())
                 self.assertEqual(
                     (await client.get("/rollups/status")).status_code, 401

@@ -15,8 +15,11 @@ import nusa_client
 def sample(rid="r1", bid=1, claimed_root="f" * 64, previous="genesis_root"):
     return {
         "rollup_id": rid, "rollup_type": "Optimistic", "active": True,
+        "state_root": claimed_root, "pruned_through_batch_id": bid - 1, "next_batch_id": bid + 1,
         "batches": [{"batch_id": bid, "state_root": claimed_root,
                      "prev_state_root": previous, "tx_count": 1,
+                     "timestamp": 1800000000, "challenge_period_end": 1800000000 + auditor.OPTIMISTIC_CHALLENGE_SECS,
+                     "finalized": False, "reverted": False,
                      "pre_batch_state": {"balances": {"alice": 10}, "storage": {}}}],
         "transactions": [{"batch_id": bid, "tx_hash": f"tx-{bid}", "from": "alice",
                           "to": "bob", "value": 1, "data": []}],
@@ -88,10 +91,11 @@ class WatchdogReliabilityTests(unittest.TestCase):
         self.client.submit_fraud_proof.reset_mock(side_effect=True)
         deferred = self.dog.scan_and_challenge()
         self.client.submit_fraud_proof.assert_not_called()
-        self.assertIn("challenge_retry_deferred", [x["reason"] for x in deferred["coverage_limitations"]])
+        self.assertIn("challenge_outcome_unknown_no_resend", [x["reason"] for x in deferred["coverage_limitations"]])
         self.clock[0] += auditor.CHALLENGE_RETRY_BASE_SECS
         self.client.submit_fraud_proof.return_value = {"success": True}
-        self.assertEqual(self.dog.scan_and_challenge()["challenges"][0]["rollup_id"], "r1")
+        self.assertFalse(self.dog.scan_and_challenge()["challenges"])
+        self.client.submit_fraud_proof.assert_not_called()
 
     def test_attempt_budget(self):
         self.client.list_rollups = lambda: [sample(f"r{i}") for i in range(12)]
@@ -152,6 +156,7 @@ class WatchdogReliabilityTests(unittest.TestCase):
         next_batch = sample("one", bid=2, previous="f" * 64)
         r["batches"].extend(next_batch["batches"])
         r["transactions"].extend(next_batch["transactions"])
+        r["next_batch_id"] = 3
         self.client.list_rollups = lambda: [r]
         summary = self.dog.scan_and_challenge()
         self.assertEqual(len(summary["anomalies"]), 2)
@@ -199,13 +204,115 @@ class WatchdogReliabilityTests(unittest.TestCase):
             txs.extend(r["transactions"])
             batches.extend(r["batches"])
             previous = root
-        self.client.list_rollups = lambda: [{"rollup_id":"many", "rollup_type":"Optimistic",
+        self.client.list_rollups = lambda: [{"rollup_id":"many", "rollup_type":"Optimistic", "active":True,
+                                            "state_root":previous, "pruned_through_batch_id":0, "next_batch_id":51,
                                             "transactions":txs, "batches":batches}]
         result = self.dog.scan_and_challenge(dry_run=True)
         self.assertEqual(txs.iterations, 1)
         self.assertEqual(result["batches_replayed"], 50)
-        self.assertTrue(result["coverage_complete"])
+        self.assertTrue(result["replay_coverage_complete"])
+        self.assertFalse(result["coverage_complete"])  # dry run is not live global readiness
         self.assertFalse(result["anomalies"])
+
+
+    def _honest(self, rid="honest"):
+        root = nusa_client.compute_l2_state_root(
+            "genesis_root", {"alice": 9, "bob": 1}, {}, [("tx-1", "transfer:1")])
+        return sample(rid, claimed_root=root)
+
+    def test_no_empty_subset_or_dry_run_can_claim_global_coverage(self):
+        self.client.list_rollups = lambda: []
+        empty = self.dog.scan_and_challenge()
+        self.assertFalse(empty["coverage_complete"])
+        self.assertEqual(self.dog.status()["watchdog_status"], "idle")
+        with self.assertRaises(ValueError):
+            self.dog.scan_and_challenge(rollup_ids=[])
+        with self.assertRaises(ValueError):
+            auditor.ScanRequest(rollup_ids=[])
+        self.client.list_rollups = lambda: [self._honest()]
+        targeted = self.dog.scan_and_challenge(rollup_ids=["honest"])
+        self.assertTrue(targeted["replay_coverage_complete"])
+        self.assertEqual(targeted["scope"], "targeted")
+        self.assertFalse(targeted["coverage_complete"])
+        self.assertEqual(self.dog.status()["watchdog_status"], "idle")
+        preview = self.dog.scan_and_challenge(dry_run=True)
+        self.assertTrue(preview["replay_coverage_complete"])
+        self.assertFalse(preview["coverage_complete"])
+        self.assertEqual(self.dog.status()["watchdog_status"], "dry_run")
+        self.assertIsNone(self.dog.status()["last_successful_global_scan_at"])
+        self.client.submit_fraud_proof.assert_not_called()
+
+    def test_last_successful_global_not_refreshed_by_subset_or_outage(self):
+        self.dog._wall_clock = lambda: 1800000000
+        self.client.list_rollups = lambda: [self._honest()]
+        good = self.dog.scan_and_challenge()
+        self.assertTrue(good["coverage_complete"])
+        self.assertFalse(good["independent_da_verified"])
+        before = self.dog.status(poll_secs=15)
+        self.assertEqual(before["watchdog_status"], "covered")
+        self.assertEqual(before["last_successful_global_scan_at"], 1800000000)
+        self.clock[0] += 46
+        subset = self.dog.scan_and_challenge(rollup_ids=["honest"])
+        self.assertTrue(subset["replay_coverage_complete"])
+        stale = self.dog.status(poll_secs=15)
+        self.assertEqual(stale["watchdog_status"], "stale")
+        self.assertEqual(stale["last_global_scan_age_secs"], 46)
+        self.assertEqual(stale["last_successful_global_scan_age_secs"], 46)
+        self.client.list_rollups = mock.Mock(side_effect=RuntimeError("offline"))
+        self.dog.scan_and_challenge()
+        limited = self.dog.status(poll_secs=15)
+        self.assertEqual(limited["watchdog_status"], "limited")
+        self.assertEqual(limited["last_global_scan_age_secs"], 0)
+        self.assertEqual(limited["last_successful_global_scan_age_secs"], 46)
+
+    def test_malformed_flags_missing_tail_or_dangling_tx_never_sign(self):
+        variants = [
+            lambda r: r.update(active="false"),
+            lambda r: r.update(rollup_type="Unknown"),
+            lambda r: r.update(rollup_type=[]),
+            lambda r: r.pop("next_batch_id"),
+            lambda r: r.update(next_batch_id=3),
+            lambda r: r["batches"][0].update(finalized="false"),
+            lambda r: r["batches"][0].update(finalized=True, reverted=True),
+            lambda r: r["batches"][0].pop("reverted"),
+            lambda r: r["batches"][0].update(tx_count=0),
+            lambda r: r["batches"][0].update(challenge_period_end=1),
+            lambda r: r["batches"][0].update(batch_id=2),
+            lambda r: r["transactions"][0].update(batch_id=99),
+            lambda r: r["transactions"].append(dict(r["transactions"][0])),
+            lambda r: r.update(state_root="a"*64),
+        ]
+        malformed = []
+        for i, change in enumerate(variants):
+            r = sample(f"bad{i}")
+            change(r)
+            malformed.append(r)
+        self.client.list_rollups = lambda: malformed + [self._honest("good")]
+        result = self.dog.scan_and_challenge()
+        self.assertEqual(result["rollups_checked"], 1)
+        self.assertEqual(result["challengeable_batches"], 1)
+        self.assertEqual(len(result["coverage_limitations"]), len(variants))
+        self.assertFalse(result["coverage_complete"])
+        self.client.submit_fraud_proof.assert_not_called()
+
+    def test_deadline_observation_is_earliest_finalization_not_auto_expiry(self):
+        r = self._honest()
+        deadline = r["batches"][0]["challenge_period_end"]
+        self.dog._wall_clock = lambda: deadline + 1
+        self.client.list_rollups = lambda: [r]
+        result = self.dog.scan_and_challenge()
+        self.assertEqual(result["earliest_finalization_at"], deadline)
+        self.assertEqual(result["near_or_past_earliest_finalization"], 1)
+        self.assertEqual(result["challengeable_batches"], 1)  # still unfinalized
+        self.assertEqual(self.dog.status()["global_earliest_finalization_at"], deadline)
+
+    def test_unsupported_rollup_count_is_not_optimistic_coverage(self):
+        self.client.list_rollups = lambda: [{"rollup_id":"zk1", "rollup_type":"ZkRollup","active":True}]
+        result = self.dog.scan_and_challenge()
+        self.assertEqual(result["rollups_out_of_scope"], 1)
+        self.assertEqual(result["rollups_checked"], 0)
+        self.assertFalse(result["coverage_complete"])
+        self.assertEqual(result["coverage_domain"], "observed_optimistic_unfinalized_batches")
 
 
 class SnapshotTransportTests(unittest.TestCase):

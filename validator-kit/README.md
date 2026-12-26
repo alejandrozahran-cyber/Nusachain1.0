@@ -5,7 +5,7 @@ This profile intentionally excludes dev services (`faucet`, `l3-ai`, public Post
 
 ## 1. Prerequisites
 
-- Linux host with Docker Engine & Docker Compose v2 (`docker compose`)
+- Linux host with Docker Engine & Docker Compose v2 (`docker compose`), Python 3, and Rust/cargo in a trusted full checkout for local key derivation/preflight.
 - At least 4 CPU cores, 8 GB RAM, 100 GB SSD
 - Ports:
   - `30303/tcp` open to peers (or restricted to sentries if `PRIVATE_PEERS_ONLY=true`)
@@ -20,13 +20,18 @@ chmod +x init-validator.sh
 ```
 
 This creates:
-- `validator-kit/keys/validator-key.json` (`0600`) with your hybrid **Ed25519 + ML-DSA-44** validator identity (`nusa1...`).
+- `validator-kit/keys/validator-key.json` (`0600`) with two independent keys and **two distinct public addresses**:
+  - `consensus_address`: the actual current **Ed25519-only BFT validator** identity. Use this for `NODE_ID`, `VALIDATORS`, staking, voting and unjail.
+  - `hybrid_account_address`: the native v4 Ed25519 + ML-DSA-44 receiving account. It cannot sign BFT votes or substitute for the consensus address.
+  - The manifest stores both seeds locally. Back it up securely. `VALIDATOR_PQ_PUBKEY` in the environment is only public metadata; the current consensus runtime does not use it for signing.
+
+The initializer never overwrites keys or an existing `.env`. The local cryptographic preflight recomputes **both** public keys and addresses from the seeds without printing them. An existing legacy manifest's `address` field meant the hybrid account, not the BFT identity; the file is preserved and an incorrect hybrid `NODE_ID` is refused. After reviewing backups, manually use the reported Ed25519 consensus address in the local config; coordinate any change to the network-wide `VALIDATORS` list with the other operators. Do not regenerate, rename or delete working keys. If `.env` exists and the key file is missing, restore the backup; the initializer will refuse to generate a replacement. A fresh kit requires a secure non-symlink key directory and private file modes.
 - `validator-kit/.env` (`0600`) with randomized `POSTGRES_PASSWORD`, `RPC_API_KEY`, and `NUSA_SNAPSHOT_MAC_KEY`.
 
 Edit `validator-kit/.env` to set:
 - `NUSA_NETWORK` and `NUSA_CHAIN_ID`: for the independent testnet use **testnet / 1313376901** together and an agreed canonical `NUSA_GENESIS_HASH` from the test-only network specification. The existing mainnet pair is mainnet / 1313376900; do not run it before launch approval. The initializer refuses a crossed pair. Use a new checkout with distinct Compose project/volumes, fresh test-only addresses and credentials, never mainnet/dev database files or real keys.
 - `NUSA_UPGRADE_ADMIN_PUBKEY` (**required before first boot**): the canonical 64-hex Ed25519 admin public key from the Founder/network operator — the node refuses to start in production (mainnet default) without it; `--check-only` validates the format
-- `VALIDATORS` (**required before production boot**): the identical ordered list of at least four distinct canonical genesis validator addresses from independent operators. The shell preflight checks shape and uniqueness; the node also checks the checksum and configured validator limit. Do not use dummy addresses.
+- `VALIDATORS` (**required before production boot**): the identical ordered list of at least four distinct canonical **Ed25519 consensus** genesis validator addresses from independent operators, not hybrid v4 account addresses. The shell preflight checks shape and uniqueness; the node also checks the checksum and configured validator limit. Do not use dummy addresses.
 - `NUSA_DEV_FUND_MULTISIG_SIGNERS`, `NUSA_FOUNDER_MULTISIG_SIGNERS`, `NUSA_COMMUNITY_MULTISIG_SIGNERS`, corresponding thresholds (2–128, default 3), and `NUSA_FOUNDER_ADDRESS`: agree on test-only public addresses/thresholds before genesis; the node refuses production/testnet boot without complete configs. The kit validates shape, distinctness and sufficiency; Rust validates checksums. Never share private signing keys.
 - `NUSA_SNAPSHOT_MAC_KEY`: independent random 32-byte hex backup key generated locally by the initializer; must not be shared across operators.
 - `SEED_PEERS` / `P2P_PEERS`: operator-supplied comma-separated numeric `IP:30303` or `hostname:30303` list. DNS is resolved only at startup and distinct A/AAAA addresses are used, bounded to eight results per hostname. Unresolvable or malformed explicitly configured endpoints cause a startup error; fix DNS/config rather than silently starting disconnected.
@@ -48,11 +53,13 @@ Postgres, private RPC, or signing keys. Do not change the existing wallet
 subdomain or root domain records for this work. Canonical `nusa1…` addresses,
 chain IDs, signatures, and other existing protocol namespaces remain unchanged.
 
-Re-validate configuration before starting:
+Re-validate configuration before starting (runs the actual local Rust key verifier; no network or on-chain transaction):
 
 ```bash
 ./init-validator.sh --check-only
 ```
+
+The current validator kit deliberately refuses `NUSA_REQUIRE_PQ=true`. This flag governs native/module signatures, not BFT. Existing Ed25519 validator operations, legacy transaction history, and equivocation evidence need a reviewed versioned activation and compatible clients before enforcing it. Hybrid v4 transactions are supported with the default policy; do not switch the flag on merely because a manifest contains a PQ key.
 
 For release evidence, plan at least ten independently administered validators with separate hosts, credentials and backups. Four is the protocol's minimum bootstrap threshold, not sufficient proof of a decentralized production deployment. Use [the readiness gate](../docs/pre-testnet-hardening-13.md) before any launch.
 

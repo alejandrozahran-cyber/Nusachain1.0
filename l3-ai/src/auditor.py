@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -28,6 +29,7 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from nusa_client import NusaClient, compute_l2_state_root, hash_unsigned_tx  # noqa: E402
+from challenge_journal import ChallengeJournal  # noqa: E402
 from security import (  # noqa: E402
     ApiKeyAuthMiddleware,
     AuditRequest,
@@ -44,6 +46,16 @@ MAX_CHALLENGES_PER_SCAN = 8
 CHALLENGE_RETRY_BASE_SECS = 30
 CHALLENGE_RETRY_MAX_SECS = 300
 MAX_BATCH_TXS = 1000  # src/rpc/rollups.rs
+OPTIMISTIC_CHALLENGE_SECS = 604_800
+WATCHDOG_DEADLINE_ALERT_SECS = 300
+KNOWN_ROLLUP_TYPES = {"Optimistic", "ZkRollup", "Sovereign"}
+
+
+def _watchdog_poll_seconds() -> float:
+    value = float(os.getenv("AUDITOR_POLL_SECS", "15"))
+    if not math.isfinite(value) or not 0 <= value <= 3600:
+        raise ValueError("AUDITOR_POLL_SECS must be finite and in 0..3600")
+    return value
 
 
 class ScanBusy(RuntimeError):
@@ -2609,8 +2621,15 @@ def _extract_kv_writes(output: str) -> Dict[str, str]:
 class RollupWatchdogAuditor:
     """Monitors L1 Optimistic Rollup batches and challenges anomalous state roots."""
 
-    def __init__(self, client: NusaClient) -> None:
+    def __init__(self, client: NusaClient, journal: Optional[ChallengeJournal] = None) -> None:
         self.client = client
+        if journal is not None and (journal.chain_id != client.chain_id or journal.signer != client.keypair.address):
+            raise ValueError("challenge journal does not match client scope")
+        self.journal = journal
+        # Direct test/development clients can omit durable journal. Even
+        # there, ambiguous submission results must never trigger an automatic
+        # re-sign in the same process. Stop signing if this bound is reached.
+        self._unknown_challenges: Set[Tuple[str, int]] = set()
         self._lock = threading.Lock()
         self._scan_lock = threading.Lock()
         self.challenged_batches: Deque[Tuple[str, int]] = deque(
@@ -2619,6 +2638,12 @@ class RollupWatchdogAuditor:
         self._challenged_index: Set[Tuple[str, int]] = set()
         self._retry_after: OrderedDict[Tuple[str, int], Tuple[int, float]] = OrderedDict()
         self._clock = time.monotonic
+        self._wall_clock = time.time
+        self._scan_scope: Optional[str] = None
+        self._last_global_scan: Optional[Dict[str, Any]] = None
+        self._last_global_at: Optional[float] = None
+        self._last_successful_global_at: Optional[float] = None
+        self._last_successful_global_wall: Optional[int] = None
         self.last_scan: Dict[str, Any] = {
             "scanned_at": 0,
             "rollups_checked": 0,
@@ -2640,9 +2665,73 @@ class RollupWatchdogAuditor:
         if len(self._retry_after) > MAX_CHALLENGED_BATCHES:
             self._retry_after.popitem(last=False)
 
-    def status(self) -> Dict[str, Any]:
+    def _remember_unknown(self, key: Tuple[str, int]) -> None:
+        if len(self._unknown_challenges) < MAX_CHALLENGED_BATCHES:
+            self._unknown_challenges.add(key)
+
+    def _reconcile_entry(self, entry: Dict[str, Any]) -> str:
+        # Query only the already-configured node (existing GET endpoints),
+        # never a URL or operation ID extracted from remote free-form data.
+        receipt = batch = None
+        try:
+            receipt = self.client.get_journaled_module_receipt(entry["op_id"])
+        except Exception:
+            pass
+        try:
+            batch = self.client.get_journaled_rollup_batch(entry["rollup_id"], int(entry["batch_id"]))
+        except Exception:
+            pass
+        return self.journal.observe(entry["op_id"], receipt, batch)
+
+    def _record_scan(self, summary: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
-            return {**self.last_scan, "scan_in_progress": self._scan_lock.locked()}
+            self.last_scan = summary
+            if summary["scope"] == "global":
+                # Preserve the last global attempt independently of manual
+                # subset previews. Only successful live full-scope replay
+                # advances the last successful global coverage timestamp.
+                self._last_global_scan = summary
+                self._last_global_at = self._clock()
+                if summary.get("coverage_complete"):
+                    self._last_successful_global_at = self._last_global_at
+                    self._last_successful_global_wall = summary["scanned_at"]
+        return summary
+
+    def status(self, poll_secs: Optional[float] = None) -> Dict[str, Any]:
+        if poll_secs is None:
+            poll_secs = _watchdog_poll_seconds()
+        with self._lock:
+            now = self._clock()
+            age = (max(0, int(now - self._last_global_at))
+                   if self._last_global_at is not None else None)
+            good_age = (max(0, int(now - self._last_successful_global_at))
+                        if self._last_successful_global_at is not None else None)
+            global_scan = self._last_global_scan
+            readiness = ("scanning" if self._scan_scope == "global" else
+                         "not_scanned" if global_scan is None else
+                         "stale" if age is not None and age > max(30, poll_secs * 3) else
+                         "limited" if global_scan.get("error") or global_scan.get("coverage_limitations") else
+                         "anomaly" if global_scan.get("anomalies") else
+                         "idle" if not global_scan.get("challengeable_batches") else
+                         "dry_run" if global_scan.get("dry_run") else
+                         "covered" if global_scan.get("coverage_complete") else "limited")
+            # Latest result is retained for API compatibility. These global
+            # fields are explicit and cannot be overwritten by subset scans.
+            return {
+                **self.last_scan,
+                "scan_in_progress": self._scan_lock.locked(),
+                "scan_in_progress_scope": self._scan_scope,
+                "watchdog_status": readiness,
+                "last_global_scan_at": global_scan["scanned_at"] if global_scan else None,
+                "last_global_scan_source": global_scan.get("scan_source") if global_scan else None,
+                "global_coverage_current": readiness == "covered",
+                "last_global_scan_age_secs": age,
+                "last_global_coverage_complete": bool(global_scan and global_scan.get("coverage_complete")),
+                "last_successful_global_scan_at": self._last_successful_global_wall,
+                "last_successful_global_scan_age_secs": good_age,
+                "global_earliest_finalization_at": (global_scan.get("earliest_finalization_at")
+                                                    if global_scan else None),
+            }
 
     def _is_challenged(self, key: Tuple[str, int]) -> bool:
         with self._lock:
@@ -2847,21 +2936,32 @@ class RollupWatchdogAuditor:
         self,
         dry_run: Optional[bool] = None,
         rollup_ids: Optional[List[str]] = None,
+        *,
+        source: str = "manual",
     ) -> Dict[str, Any]:
+        if source not in ("manual", "scheduled"):
+            raise ValueError("invalid watchdog scan source")
         # Never queue unbounded HTTP worker threads behind a slow scan.
         # The lock also guarantees challenge submissions remain serialized.
         if not self._scan_lock.acquire(blocking=False):
             raise ScanBusy("watchdog scan already running")
         started = time.monotonic()
+        scope = "global" if rollup_ids is None else "targeted"
+        with self._lock:
+            self._scan_scope = scope
         try:
-            return self._scan(dry_run, rollup_ids, started)
+            return self._scan(dry_run, rollup_ids, started, source)
         finally:
-            self._scan_lock.release()
+            with self._lock:
+                self._scan_scope = None
+                self._scan_lock.release()
 
-    def _scan(self, dry_run, rollup_ids, started):
+    def _scan(self, dry_run, rollup_ids, started, source):
         effective_dry_run = self.client.dry_run or bool(dry_run)
         target_ids: Optional[Set[str]] = None
         if rollup_ids is not None:
+            if not isinstance(rollup_ids, list) or not 1 <= len(rollup_ids) <= 100:
+                raise ValueError("rollup_ids must contain 1..100 IDs or be omitted")
             target_ids = set()
             for rid in rollup_ids:
                 sanitize_path_segment(rid, "rollup_id")
@@ -2873,6 +2973,10 @@ class RollupWatchdogAuditor:
         batches_replayed = 0
         rollups_checked = 0
         challenge_attempts = 0
+        challengeable_batches = 0
+        out_of_scope_rollups = 0
+        earliest_finalization_at: Optional[int] = None
+        near_finalization = 0
         error = None
         try:
             rollups = self.client.list_rollups()
@@ -2884,6 +2988,14 @@ class RollupWatchdogAuditor:
             error = "rollup_snapshot_unavailable"
             limitations.append({"reason": error})
 
+        if self.journal is not None and not effective_dry_run and target_ids is None:
+            try:
+                for entry in self.journal.pending():
+                    self._reconcile_entry(entry)
+                if self.journal.pending_count():
+                    limitations.append({"reason": "journal_receipts_unresolved"})
+            except Exception:
+                limitations.append({"reason": "journal_reconciliation_unavailable"})
         selected_ids = set()
         ids = Counter(r.get("rollup_id") for r in rollups
                       if isinstance(r, dict) and isinstance(r.get("rollup_id"), str))
@@ -2891,44 +3003,106 @@ class RollupWatchdogAuditor:
             if not isinstance(rollup, dict):
                 limitations.append({"reason": "malformed_rollup_snapshot"})
                 continue
-            if rollup.get("rollup_type") != "Optimistic" or not rollup.get("active", True):
-                continue
             rollup_id = rollup.get("rollup_id")
             if target_ids is not None and isinstance(rollup_id, str) and rollup_id not in target_ids:
                 continue
+            safe_id = None
             try:
                 sanitize_path_segment(rollup_id, "rollup_id")
+                safe_id = rollup_id
                 if ids[rollup_id] != 1:
                     raise ValueError("duplicate rollup")
-                selected_ids.add(rollup_id)
-                watermark = _bounded_uint(rollup.get("pruned_through_batch_id", 0))
+                if rollup.get("rollup_type") not in KNOWN_ROLLUP_TYPES or type(rollup.get("active")) is not bool:
+                    raise ValueError("malformed rollup type/activity")
+                if rollup["rollup_type"] != "Optimistic" or not rollup["active"]:
+                    out_of_scope_rollups += 1
+                    continue
+                watermark = _bounded_uint(rollup["pruned_through_batch_id"])
+                next_id = _bounded_uint(rollup["next_batch_id"])
                 batches = rollup.get("batches")
                 transactions = rollup.get("transactions")
-                if not isinstance(batches, list) or not isinstance(transactions, list):
+                tip_root = rollup.get("state_root")
+                if not isinstance(batches, list) or not isinstance(transactions, list) or not isinstance(tip_root, str):
                     raise ValueError("missing history")
-                # Build one index instead of walking all transactions for each
-                # batch. Retain original transaction order and pending txs
-                # remain excluded. Skip indexing finalized/reverted batches.
+                # Build one index, retaining original transaction order. A
+                # pruned chain only removes a contiguous prefix. Gaps, bad
+                # flags, an omitted tail or dangling tx IDs indicate an
+                # incomplete/invalid snapshot rather than safe zero work.
                 active_batch_ids = set()
+                retained = {}
                 last_id = watermark
+                last_nonreverted_root = None
+                finalized_seen_after_pending = False
+                pending_seen = False
+                deadlines = []
                 for batch in batches:
                     bid = _bounded_uint(batch["batch_id"])
-                    if bid <= last_id:
-                        raise ValueError("nonmonotonic batch history")
+                    if bid != last_id + 1:
+                        raise ValueError("noncontiguous retained history")
                     last_id = bid
-                    if not batch.get("finalized") and not batch.get("reverted"):
-                        active_batch_ids.add(bid)
+                    flags = (batch.get("finalized"), batch.get("reverted"))
+                    if any(type(v) is not bool for v in flags) or all(flags):
+                        raise ValueError("invalid batch status flags")
+                    root = batch.get("state_root")
+                    count = _bounded_uint(batch["tx_count"])
+                    timestamp = _bounded_uint(batch["timestamp"])
+                    deadline = _bounded_uint(batch["challenge_period_end"])
+                    if not isinstance(root, str) or not 1 <= count <= MAX_BATCH_TXS:
+                        raise ValueError("invalid retained batch metadata")
+                    if deadline != timestamp + OPTIMISTIC_CHALLENGE_SECS:
+                        raise ValueError("invalid challenge deadline")
+                    retained[bid] = batch
+                    if not batch["reverted"]:
+                        last_nonreverted_root = root
+                        if batch["finalized"] and pending_seen:
+                            finalized_seen_after_pending = True
+                        elif not batch["finalized"]:
+                            pending_seen = True
+                            active_batch_ids.add(bid)
+                            deadlines.append(deadline)
+                if next_id != last_id + 1 or finalized_seen_after_pending:
+                    raise ValueError("inconsistent rollup tail or finalization order")
+                if last_nonreverted_root is not None:
+                    if tip_root != last_nonreverted_root:
+                        raise ValueError("tip root inconsistent with retained history")
+                elif watermark or tip_root != "genesis_root":
+                    raise ValueError("missing retained state anchor")
                 by_batch: Dict[int, List[Dict[str, Any]]] = {}
+                tx_counts: Dict[int, int] = {}
+                hashes = set()
                 for tx in transactions:
                     bid = _bounded_uint(tx["batch_id"])
-                    if bid in active_batch_ids:
-                        bucket = by_batch.setdefault(bid, [])
-                        if len(bucket) >= MAX_BATCH_TXS:
+                    tx_hash = tx.get("tx_hash")
+                    if not isinstance(tx_hash, str) or not tx_hash or tx_hash in hashes:
+                        raise ValueError("invalid or duplicate transaction identity")
+                    hashes.add(tx_hash)
+                    if bid and (bid not in retained or retained[bid]["reverted"]):
+                        raise ValueError("dangling transaction batch")
+                    if bid:
+                        tx_counts[bid] = tx_counts.get(bid, 0) + 1
+                        if tx_counts[bid] > MAX_BATCH_TXS:
                             raise ValueError("oversized batch tx history")
-                        bucket.append(tx)
+                    if bid in active_batch_ids:
+                        by_batch.setdefault(bid, []).append(tx)
+                # Active count mismatches are surfaced by the existing
+                # batch inspector, never signed. Missing finalized history
+                # also prevents global completeness, even if not actionable.
+                if any(batch["finalized"] and tx_counts.get(bid, 0) != _bounded_uint(batch["tx_count"])
+                       for bid, batch in retained.items()):
+                    raise ValueError("incomplete finalized history")
+                selected_ids.add(rollup_id)
             except (TypeError, ValueError, KeyError, AttributeError):
-                limitations.append({"reason": "malformed_rollup_history"})
+                limitation = {"reason": "malformed_rollup_history"}
+                if safe_id is not None:
+                    limitation["rollup_id"] = safe_id
+                limitations.append(limitation)
                 continue
+            challengeable_batches += len(active_batch_ids)
+            for deadline in deadlines:
+                earliest_finalization_at = (deadline if earliest_finalization_at is None
+                                            else min(earliest_finalization_at, deadline))
+                if deadline <= int(self._wall_clock()) + WATCHDOG_DEADLINE_ALERT_SECS:
+                    near_finalization += 1
             rollups_checked += 1
             if watermark:
                 limitations.append({"rollup_id": rollup_id,
@@ -2974,6 +3148,22 @@ class RollupWatchdogAuditor:
                     limitations.append({"rollup_id": rollup_id, "batch_id": bid,
                                         "reason": "fresh_snapshot_required_after_challenge"})
                     continue
+                if not effective_dry_run:
+                    if key in self._unknown_challenges or len(self._unknown_challenges) >= MAX_CHALLENGED_BATCHES:
+                        limitations.append({"rollup_id": rollup_id, "batch_id": bid,
+                                            "reason": "challenge_outcome_unknown_no_resend"})
+                        continue
+                    if self.journal is not None:
+                        try:
+                            reserved = self.journal.reserved(rollup_id, bid)
+                        except Exception:
+                            limitations.append({"rollup_id": rollup_id, "batch_id": bid,
+                                                "reason": "challenge_journal_unavailable"})
+                            continue
+                        if reserved:
+                            limitations.append({"rollup_id": rollup_id, "batch_id": bid,
+                                                "reason": "challenge_journal_attempt_reserved"})
+                            continue
                 if not effective_dry_run and not self._can_retry(key):
                     limitations.append({"rollup_id": rollup_id, "batch_id": bid,
                                         "reason": "challenge_retry_deferred"})
@@ -2989,12 +3179,32 @@ class RollupWatchdogAuditor:
                     separators=(",", ":"),
                 ).encode("utf-8")
                 try:
-                    challenge_res = self.client.submit_fraud_proof(
-                        rollup_id=rollup_id, batch_id=bid, proof_bytes=evidence,
-                        dry_run=effective_dry_run,
-                    )
+                    if self.journal is not None and not effective_dry_run:
+                        root_digest = (anomaly.get("claimed_state_root_sha256")
+                                       or hashlib.sha256(anomaly["claimed_state_root"].encode("utf-8")).hexdigest())
+                        challenge_res = self.client.submit_journaled_fraud_proof(
+                            rollup_id=rollup_id, batch_id=bid, proof_bytes=evidence,
+                            before_send=lambda op_id: self.journal.reserve(rollup_id, bid, root_digest, op_id))
+                        entry = self.journal.get(rollup_id, bid)
+                        if entry is None:
+                            raise RuntimeError("missing durable challenge reservation")
+                        observed = self._reconcile_entry(entry)
+                        # Never call a challenge successful solely because
+                        # the POST returned success. Require the exact receipt
+                        # and fresh reverted batch observation as well.
+                        challenge_res = {
+                            "success": observed == "receipt_and_reversion_observed",
+                            "pending": observed in ("prepared", "receipt_success_pending_state"),
+                            "journal_status": observed,
+                        }
+                    else:
+                        challenge_res = self.client.submit_fraud_proof(
+                            rollup_id=rollup_id, batch_id=bid, proof_bytes=evidence,
+                            dry_run=effective_dry_run,
+                        )
                     # Dry run is monotonic even if an upstream result lies.
-                    if not effective_dry_run and not challenge_res.get("dry_run") and challenge_res.get("success") is True:
+                    if (not effective_dry_run and not challenge_res.get("dry_run")
+                            and not challenge_res.get("pending") and challenge_res.get("success") is True):
                         self._mark_challenged(key)
                         self._retry_after.pop(key, None)
                     # Expose only the outcome, never arbitrary returned
@@ -3003,10 +3213,19 @@ class RollupWatchdogAuditor:
                         k: challenge_res[k] for k in ("success", "dry_run", "unsigned", "payload_redacted")
                         if type(challenge_res.get(k)) is bool
                     }
+                    if challenge_res.get("pending") is True:
+                        safe_result["pending"] = True
+                        safe_result["success"] = False
+                    if self.journal is not None and isinstance(challenge_res.get("journal_status"), str):
+                        safe_result["journal_status"] = challenge_res["journal_status"]
                     if effective_dry_run:
                         safe_result["dry_run"] = True
                     elif safe_result.get("success") is not True or safe_result.get("dry_run"):
-                        self._defer_retry(key)
+                        if (challenge_res.get("pending") is True or challenge_res.get("dry_run") is True
+                                or type(challenge_res.get("success")) is not bool):
+                            self._remember_unknown(key)
+                        else:
+                            self._defer_retry(key)
                         limitations.append({"rollup_id": rollup_id, "batch_id": bid,
                                             "reason": "challenge_not_confirmed"})
                 except Exception:
@@ -3015,7 +3234,7 @@ class RollupWatchdogAuditor:
                     # before considering a fresh signed challenge.
                     safe_result = {"success": False, "error": "challenge_submission_unconfirmed"}
                     if not effective_dry_run:
-                        self._defer_retry(key)
+                        self._remember_unknown(key)
                     limitations.append({"rollup_id": rollup_id, "batch_id": bid,
                                         "reason": "challenge_submission_unconfirmed"})
                 challenges.append({"rollup_id": rollup_id, "batch_id": bid, "result": safe_result})
@@ -3023,8 +3242,23 @@ class RollupWatchdogAuditor:
         if target_ids is not None:
             for missing in sorted(target_ids - selected_ids):
                 limitations.append({"rollup_id": missing, "reason": "target_not_observed"})
+        full_scope = target_ids is None
+        replay_coverage_complete = (challengeable_batches > 0
+                                    and batches_replayed == challengeable_batches
+                                    and not limitations)
         summary = {
-            "scanned_at": int(time.time()),
+            "scanned_at": int(self._wall_clock()),
+            "scope": "global" if full_scope else "targeted",
+            "scan_source": source,
+            "durable_challenge_journal_enabled": self.journal is not None,
+            "coverage_domain": "observed_optimistic_unfinalized_batches",
+            "independent_da_verified": False,
+            "rollups_observed": len(rollups),
+            "rollups_out_of_scope": out_of_scope_rollups,
+            "challengeable_batches": challengeable_batches,
+            "earliest_finalization_at": earliest_finalization_at,
+            "near_or_past_earliest_finalization": near_finalization,
+            "replay_coverage_complete": replay_coverage_complete,
             "duration_ms": round((time.monotonic() - started) * 1000, 2),
             "dry_run": effective_dry_run,
             "rollups_checked": rollups_checked,
@@ -3034,20 +3268,29 @@ class RollupWatchdogAuditor:
             "anomalies": anomalies,
             "challenges": challenges,
             "coverage_limitations": limitations,
-            "coverage_complete": not limitations,
+            "coverage_complete": (full_scope and not effective_dry_run
+                                  and replay_coverage_complete and not anomalies),
             "error": error,
         }
-        with self._lock:
-            self.last_scan = summary
-        return summary
+        return self._record_scan(summary)
 
 
 def _create_default_client() -> NusaClient:
     return NusaClient()
 
 
+def _create_default_journal(client: NusaClient) -> Optional[ChallengeJournal]:
+    if client.dry_run:
+        return None
+    path = os.getenv("AUDITOR_CHALLENGE_JOURNAL_PATH", "")
+    fingerprint = os.getenv("AUDITOR_CHAIN_FINGERPRINT", "")
+    if not path or not fingerprint or not client.nonce_file:
+        raise RuntimeError("live auditor requires private durable journal, chain fingerprint and nonce path")
+    return ChallengeJournal(path, client.chain_id, client.keypair.address, fingerprint)
+
+
 nusa_client = _create_default_client()
-watchdog = RollupWatchdogAuditor(nusa_client)
+watchdog = RollupWatchdogAuditor(nusa_client, _create_default_journal(nusa_client))
 _stop_event = threading.Event()
 
 
@@ -3055,22 +3298,24 @@ def _watchdog_loop(poll_secs: float) -> None:
     failures = 0
     while not _stop_event.is_set():
         try:
-            summary = watchdog.scan_and_challenge()
+            summary = watchdog.scan_and_challenge(source="scheduled")
             failures = min(failures + 1, 5) if summary["error"] else 0
         except ScanBusy:
             pass
         except Exception:  # pragma: no cover - background resilience
             failures = min(failures + 1, 5)
-            with watchdog._lock:
-                watchdog.last_scan = {
+            watchdog._record_scan({
                     "scanned_at": int(time.time()),
+                    "scope": "global",
+                    "scan_source": "scheduled",
+                    "dry_run": watchdog.client.dry_run,
                     "rollups_checked": 0,
                     "batches_checked": 0,
                     "anomalies": [],
                     "challenges": [],
                     "error": "watchdog_scan_failed",
                     "coverage_complete": False,
-                }
+                })
         # Back off unavailable node reads; don't hammer the node during
         # sustained outages. Event wait remains interruptible on shutdown.
         _stop_event.wait(min(max(poll_secs, 300), poll_secs * 2 ** failures))
@@ -3079,7 +3324,7 @@ def _watchdog_loop(poll_secs: float) -> None:
 if FastAPI is not None:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        poll_secs = float(os.getenv("AUDITOR_POLL_SECS", "15"))
+        poll_secs = _watchdog_poll_seconds()
         thread: Optional[threading.Thread] = None
         if poll_secs > 0:
             _stop_event.clear()
@@ -3103,23 +3348,19 @@ if FastAPI is not None:
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
-        status = watchdog.status()
-        scanned_at = status.get("scanned_at", 0)
-        age = max(0, int(time.time()) - scanned_at) if scanned_at else None
-        poll_secs = float(os.getenv("AUDITOR_POLL_SECS", "15"))
-        # "healthy" remains process liveness; expressly separate last scan
-        # readiness so an alive HTTP service is not mistaken for full coverage.
-        readiness = ("scanning" if status["scan_in_progress"] else
-                     "not_scanned" if not scanned_at else
-                     "stale" if poll_secs > 0 and age > max(30, poll_secs * 3) else
-                     "covered" if status.get("coverage_complete") else "limited")
+        poll_secs = _watchdog_poll_seconds()
+        status = watchdog.status(poll_secs)
+        # "healthy" is process liveness, independent of actual watchdog
+        # readiness. Last successful global scan uses a monotonic age.
         return {
             "status": "healthy",
             "service": "nusa-l3-auditor",
             "dry_run": nusa_client.dry_run,
-            "watchdog_status": readiness,
-            "last_scan_age_secs": age,
+            "watchdog_status": status["watchdog_status"],
+            "last_scan_age_secs": status["last_global_scan_age_secs"],
+            "last_successful_global_scan_age_secs": status["last_successful_global_scan_age_secs"],
             "watchdog_poll_enabled": poll_secs > 0,
+            "durable_challenge_journal_enabled": watchdog.journal is not None,
         }
 
     @app.post("/audit")

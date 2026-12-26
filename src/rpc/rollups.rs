@@ -392,9 +392,12 @@ pub struct RollupService {
     total_transactions: Arc<Mutex<u128>>,
     state: Arc<WorldState>,
     vm: Arc<NusaVM>,
-    /// Serializes value-moving operations (deposit/withdraw) across their
-    /// validate -> transfer -> mutate sequence.
-    value_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes *all* rollup mutations. Value-moving operations may await
+    /// an L1 transfer while holding this async gate, but never hold a sync
+    /// collection lock across that await. Sync mutators fail busy rather
+    /// than block a Tokio worker or mutate the checked state mid-transfer.
+    /// The production module execution guard also serializes committed ops.
+    mutation_lock: Arc<tokio::sync::Mutex<()>>,
     experimental_zk: bool,
     history_retention: RollupHistoryRetention,
 }
@@ -409,7 +412,7 @@ impl Clone for RollupService {
             total_transactions: self.total_transactions.clone(),
             state: self.state.clone(),
             vm: self.vm.clone(),
-            value_lock: self.value_lock.clone(),
+            mutation_lock: self.mutation_lock.clone(),
             experimental_zk: self.experimental_zk,
             history_retention: self.history_retention,
         }
@@ -431,6 +434,26 @@ struct RollupSnapshot {
 }
 
 impl RollupService {
+    fn try_mutation_guard(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        self.mutation_lock
+            .try_lock()
+            .map_err(|_| "Rollup mutation busy; retry after current action".to_string())
+    }
+
+    fn checked_balance_total(
+        balances: Option<&BTreeMap<String, u128>>,
+        label: &str,
+    ) -> Result<u128, String> {
+        balances
+            .into_iter()
+            .flat_map(|map| map.values())
+            .try_fold(0u128, |total, amount| {
+                total
+                    .checked_add(*amount)
+                    .ok_or_else(|| format!("{} total overflow", label))
+            })
+    }
+
     pub fn new(state: Arc<WorldState>) -> Self {
         Self::with_vm(state, Arc::new(NusaVM::new()))
     }
@@ -444,7 +467,7 @@ impl RollupService {
             total_transactions: Arc::new(Mutex::new(0)),
             state,
             vm,
-            value_lock: Arc::new(tokio::sync::Mutex::new(())),
+            mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             experimental_zk: crate::rpc::privacy::experimental_zk_enabled(),
             history_retention: RollupHistoryRetention::from_env(),
         }
@@ -463,7 +486,8 @@ impl RollupService {
     }
 
     /// Snapshot all internal state as versioned JSON (`{"v":1,...}`).
-    /// Synchronous; call only while no deposit/withdraw is in flight.
+    /// Synchronous; caller must hold the outer committed execution guard or
+    /// otherwise guarantee no service mutation is in flight.
     pub fn snapshot(&self) -> serde_json::Value {
         // Lock order: rollups -> deposits -> l2_states -> total_rollups -> total_transactions.
         let rollups = self.rollups.lock().unwrap();
@@ -505,6 +529,7 @@ impl RollupService {
     /// rollback/state-sync paths use this; plain `restore`
     /// remains the ledger-unchecked variant for tests/local use.
     pub async fn restore_checked(&self, v: serde_json::Value) -> Result<(), String> {
+        let _mutation_guard = self.mutation_lock.lock().await;
         // Parse deposit totals first to know which escrows to read.
         let deposits = v
             .get("deposits")
@@ -526,9 +551,10 @@ impl RollupService {
     /// Restore a snapshot produced by `snapshot`, fully replacing all
     /// internal state. Parses and validates everything before touching
     /// live state, so a bad snapshot leaves the service unchanged.
-    /// Synchronous; call only while no deposit/withdraw is in flight.
+    /// Synchronous; returns busy if another service mutation is in flight.
     /// Ledger-unchecked: production paths use `restore_checked`.
     pub fn restore(&self, v: serde_json::Value) -> Result<(), String> {
+        let _mutation_guard = self.try_mutation_guard()?;
         self.restore_inner(v, None)
     }
 
@@ -878,6 +904,7 @@ impl RollupService {
         rollup_type: RollupType,
         operator: String,
     ) -> Result<String, String> {
+        let _mutation_guard = self.try_mutation_guard()?;
         if matches!(rollup_type, RollupType::ZkRollup) && !self.experimental_zk {
             return Err(
                 "ZkRollup is disabled by default until full L2 STF STARK circuits are enabled (set NUSA_ENABLE_EXPERIMENTAL_ZK=true for local testing)"
@@ -888,7 +915,11 @@ impl RollupService {
         let mut rollups = self.rollups.lock().unwrap();
         let mut l2_states = self.l2_states.lock().unwrap();
         let mut total = self.total_rollups.lock().unwrap();
-        let rollup_id = format!("rollup_{}", *total + 1);
+        let next_total = total.checked_add(1).ok_or("Rollup id exhausted")?;
+        let rollup_id = format!("rollup_{}", next_total);
+        if rollups.contains_key(&rollup_id) {
+            return Err("Rollup id would reuse an existing rollup".to_string());
+        }
 
         let rollup = Rollup {
             rollup_id: rollup_id.clone(),
@@ -907,7 +938,7 @@ impl RollupService {
 
         rollups.insert(rollup_id.clone(), rollup);
         l2_states.insert(rollup_id.clone(), L2State::default());
-        *total += 1;
+        *total = next_total;
 
         println!("🚀 Rollup deployed: {} ({:?})", name, rollup_type);
 
@@ -923,6 +954,7 @@ impl RollupService {
         value: u128,
         data: Vec<u8>,
     ) -> Result<String, String> {
+        let _mutation_guard = self.try_mutation_guard()?;
         // Lock order: rollups -> l2_states -> total_transactions.
         let mut rollups = self.rollups.lock().unwrap();
         let rollup = rollups.get_mut(&rollup_id).ok_or("Rollup not found")?;
@@ -991,7 +1023,10 @@ impl RollupService {
         };
 
         let mut total_tx = self.total_transactions.lock().unwrap();
-        let tx_hash = format!("tx_{}", *total_tx + 1);
+        let next_total = total_tx
+            .checked_add(1)
+            .ok_or("Rollup transaction id exhausted")?;
+        let tx_hash = format!("tx_{}", next_total);
 
         let tx = RollupTransaction {
             tx_hash: tx_hash.clone(),
@@ -1006,7 +1041,7 @@ impl RollupService {
         };
 
         rollup.transactions.push(tx);
-        *total_tx += 1;
+        *total_tx = next_total;
 
         println!("📝 Transaction submitted to rollup: {}", rollup_id);
 
@@ -1033,6 +1068,7 @@ impl RollupService {
         new_state_root: String,
         operator: Option<&str>,
     ) -> Result<u128, String> {
+        let _mutation_guard = self.try_mutation_guard()?;
         // Lock order: rollups -> l2_states.
         let mut rollups = self.rollups.lock().unwrap();
         let rollup = rollups.get_mut(&rollup_id).ok_or("Rollup not found")?;
@@ -1157,6 +1193,7 @@ impl RollupService {
         batch_id: u128,
         fraud_proof: Vec<u8>,
     ) -> Result<String, String> {
+        let _mutation_guard = self.try_mutation_guard()?;
         if fraud_proof.is_empty() {
             return Err("Invalid fraud proof: proof payload cannot be empty".to_string());
         }
@@ -1237,11 +1274,35 @@ impl RollupService {
         };
 
         if fraud_detected {
+            // Compute and validate the complete rollback before changing
+            // the proof, transaction reservations, flags, or live state.
+            // The service gate excludes all other rollup mutations. Preserve
+            // the original replay ordering and adjudication above.
+            let deposits = self.deposits.lock().unwrap();
+            let recorded_total =
+                Self::checked_balance_total(deposits.get(&rollup_id), "Recorded deposits")?;
+            let mut l2_states = self.l2_states.lock().unwrap();
+            let current_state = l2_states.get(&rollup_id).ok_or("Rollup L2 state missing")?;
+            if Self::checked_balance_total(Some(&current_state.balances), "L2 balance")?
+                != recorded_total
+            {
+                return Err(
+                    "Cannot revert: current L2 balances do not match recorded deposits".into(),
+                );
+            }
+            Self::stage_bridge_log_replay(rollup, batch_id, &mut working_restore)?;
+            if Self::checked_balance_total(Some(&working_restore.balances), "Restored L2 balance")?
+                != recorded_total
+            {
+                return Err(
+                    "Cannot revert: restored L2 balances do not match recorded deposits".into(),
+                );
+            }
+
             println!(
                 "🚨 FRAUD DETECTED! Cascade-reverting batches >= {}",
                 batch_id
             );
-            let mut l2_states = self.l2_states.lock().unwrap();
             rollup.batches[batch_idx].proof = Some(fraud_proof);
             for b in rollup.batches.iter_mut() {
                 if b.batch_id >= batch_id && !b.reverted {
@@ -1262,38 +1323,6 @@ impl RollupService {
                     tx.reverted_pending = true;
                 }
             }
-            // Replay L1 deposits that occurred at or after the reverted batch so
-            // post-batch depositor L2 balances are preserved across state rollback.
-            for ev in &rollup.deposit_log {
-                if ev.after_batch_id >= batch_id {
-                    let cur = working_restore
-                        .balances
-                        .get(&ev.address)
-                        .copied()
-                        .unwrap_or(0);
-                    working_restore
-                        .balances
-                        .insert(ev.address.clone(), cur.saturating_add(ev.amount));
-                }
-            }
-            // Replay withdrawals symmetrically (batch 52): funds
-            // already paid out on L1 after the reverted batch must
-            // not resurrect in the restored L2 balance.
-            for ev in &rollup.withdraw_log {
-                if ev.after_batch_id >= batch_id {
-                    let cur = working_restore
-                        .balances
-                        .get(&ev.address)
-                        .copied()
-                        .unwrap_or(0);
-                    let next = cur.saturating_sub(ev.amount);
-                    if next == 0 {
-                        working_restore.balances.remove(&ev.address);
-                    } else {
-                        working_restore.balances.insert(ev.address.clone(), next);
-                    }
-                }
-            }
             Self::prune_replay_logs(rollup);
             Self::prune_history(rollup, self.history_retention, Self::current_timestamp());
             rollup.state_root = prev_state_root;
@@ -1302,6 +1331,63 @@ impl RollupService {
         } else {
             Err("Invalid fraud proof: re-execution matches claimed state_root".to_string())
         }
+    }
+
+    /// Stage the historical bridge effects onto an isolated pre-batch state.
+    /// Bridge logs store batch ids, not a shared cross-log sequence number;
+    /// preserve the existing deposit-then-withdraw replay (within each log,
+    /// insertion order). No claim that this authenticates a restored snapshot.
+    fn stage_bridge_log_replay(
+        rollup: &Rollup,
+        batch_id: u128,
+        working: &mut L2State,
+    ) -> Result<(), String> {
+        let last_batch_id = Self::last_batch_id(rollup);
+        let mut last_event = 0;
+        for ev in &rollup.deposit_log {
+            // The live bridge always appends at the monotonically assigned
+            // last batch id; equal ids are valid between successive batches.
+            if ev.after_batch_id < last_event
+                || ev.after_batch_id > last_batch_id
+                || ev.address.is_empty()
+                || is_system_address(&ev.address)
+                || ev.amount == 0
+            {
+                return Err("Cannot revert: invalid deposit replay log".into());
+            }
+            last_event = ev.after_batch_id;
+            if ev.after_batch_id >= batch_id {
+                let cur = working.balances.get(&ev.address).copied().unwrap_or(0);
+                let new = cur
+                    .checked_add(ev.amount)
+                    .ok_or("Cannot revert: deposit replay overflow")?;
+                working.balances.insert(ev.address.clone(), new);
+            }
+        }
+        let mut last_event = 0;
+        for ev in &rollup.withdraw_log {
+            if ev.after_batch_id < last_event
+                || ev.after_batch_id > last_batch_id
+                || ev.address.is_empty()
+                || is_system_address(&ev.address)
+                || ev.amount == 0
+            {
+                return Err("Cannot revert: invalid withdrawal replay log".into());
+            }
+            last_event = ev.after_batch_id;
+            if ev.after_batch_id >= batch_id {
+                let cur = working.balances.get(&ev.address).copied().unwrap_or(0);
+                let new = cur
+                    .checked_sub(ev.amount)
+                    .ok_or("Cannot revert: withdrawal replay underflow")?;
+                if new == 0 {
+                    working.balances.remove(&ev.address);
+                } else {
+                    working.balances.insert(ev.address.clone(), new);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Generate a real Winterfell STARK validity proof for a ZK rollup batch
@@ -1331,6 +1417,7 @@ impl RollupService {
         batch_id: u128,
         validity_proof: Vec<u8>,
     ) -> Result<String, String> {
+        let _mutation_guard = self.try_mutation_guard()?;
         // Batch 64: explicit size cap before any lock/verify/store
         // work, mirroring submit_fraud_proof.
         if validity_proof.is_empty() {
@@ -1400,6 +1487,7 @@ impl RollupService {
         batch_id: u128,
         operator: Option<&str>,
     ) -> Result<String, String> {
+        let _mutation_guard = self.try_mutation_guard()?;
         let mut rollups = self.rollups.lock().unwrap();
         let rollup = rollups.get_mut(&rollup_id).ok_or("Rollup not found")?;
         Self::authorize_rollup_operator(rollup, operator)?;
@@ -1480,79 +1568,103 @@ impl RollupService {
         if from.is_empty() || is_system_address(&from) {
             return Err("Invalid from address".to_string());
         }
-        let _value_guard = self.value_lock.lock().await;
+        let _mutation_guard = self.mutation_lock.lock().await;
 
-        // Validate (guards dropped before the await below).
-        // Lock order: rollups -> deposits -> l2_states.
-        let (rollup_name, new_deposit_total) = {
+        // Stage all fallible arithmetic and identifiers while no other rollup
+        // mutation (including fraud reversion or restore) can interleave.
+        let (rollup_name, after_batch_id, recorded_total, new_deposit, new_l2, tx_hash, next_tx) = {
             let rollups = self.rollups.lock().unwrap();
             let rollup = rollups.get(&rollup_id).ok_or("Rollup not found")?;
             if !rollup.active {
                 return Err("Rollup not active".to_string());
             }
             let deposits = self.deposits.lock().unwrap();
-            let current = deposits
-                .get(&rollup_id)
-                .and_then(|per_addr| per_addr.get(&from))
+            let per_addr = deposits.get(&rollup_id);
+            let recorded_total = Self::checked_balance_total(per_addr, "Recorded deposits")?;
+            recorded_total
+                .checked_add(amount)
+                .ok_or("Recorded deposits total overflow")?;
+            let new_deposit = per_addr
+                .and_then(|balances| balances.get(&from))
                 .copied()
-                .unwrap_or(0);
-            let new_total = current
+                .unwrap_or(0)
                 .checked_add(amount)
                 .ok_or("Deposit total overflow")?;
 
             let l2_states = self.l2_states.lock().unwrap();
-            let current_l2 = l2_states
-                .get(&rollup_id)
-                .and_then(|st| st.balances.get(&from))
+            let l2 = l2_states.get(&rollup_id).ok_or("Rollup L2 state missing")?;
+            if Self::checked_balance_total(Some(&l2.balances), "L2 balance")? != recorded_total {
+                return Err("Rollup L2 balance total does not match recorded deposits".to_string());
+            }
+            let new_l2 = l2
+                .balances
+                .get(&from)
                 .copied()
-                .unwrap_or(0);
-            // Overflow pre-check only; the credited balance is recomputed
-            // at mutation time (see below), never inserted from this
-            // snapshot.
-            current_l2
+                .unwrap_or(0)
                 .checked_add(amount)
                 .ok_or("L2 balance overflow")?;
 
-            (rollup.name.clone(), new_total)
+            let total_tx = self.total_transactions.lock().unwrap();
+            let next_tx = total_tx
+                .checked_add(1)
+                .ok_or("Rollup transaction id exhausted")?;
+            (
+                rollup.name.clone(),
+                Self::last_batch_id(rollup),
+                recorded_total,
+                new_deposit,
+                new_l2,
+                format!("deposit_{}", *total_tx),
+                next_tx,
+            )
         };
 
-        // Real balance effect: user -> rollup escrow.
+        let escrow = rollup_escrow(&rollup_id);
+        let escrow_balance = self.state.try_get_balance(&escrow).await?.unwrap_or(0);
+        if escrow_balance < recorded_total {
+            return Err("Native rollup escrow does not cover recorded deposits".to_string());
+        }
+        escrow_balance
+            .checked_add(amount)
+            .ok_or("Native rollup escrow overflow")?;
         self.state
-            .transfer_balance(&from, &rollup_escrow(&rollup_id), amount)
-            .await?;
+            .try_get_nonce(&from)
+            .await?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("Native source nonce exhausted")?;
 
-        // Mutate bookkeeping and L2 balance only after the transfer succeeded.
-        // Lock order: rollups -> deposits -> l2_states -> total_transactions.
-        let tx_hash = {
+        // No sync collection guard is held across this await. The mutation
+        // gate still holds our staged values stable. Production dispatch
+        // persists this effect and the service snapshot in the ambient block
+        // transaction; a failed native transfer leaves the plan unapplied.
+        self.state.transfer_balance(&from, &escrow, amount).await?;
+
+        {
             let mut rollups = self.rollups.lock().unwrap();
-            if let Some(rollup) = rollups.get_mut(&rollup_id) {
-                let after_batch_id = Self::last_batch_id(rollup);
-                rollup.deposit_log.push(RollupDepositEvent {
+            let mut deposits = self.deposits.lock().unwrap();
+            let mut l2_states = self.l2_states.lock().unwrap();
+            let mut total_tx = self.total_transactions.lock().unwrap();
+            rollups
+                .get_mut(&rollup_id)
+                .expect("rollup held by mutation gate")
+                .deposit_log
+                .push(RollupDepositEvent {
                     address: from.clone(),
                     amount,
                     after_batch_id,
                 });
-            }
-            let mut deposits = self.deposits.lock().unwrap();
             deposits
                 .entry(rollup_id.clone())
                 .or_default()
-                .insert(from.clone(), new_deposit_total);
-            // Recompute from the CURRENT L2 balance, not the validation
-            // snapshot: a fraud-proof revert or batch creation may have
-            // landed while the L1 transfer was in flight (Postgres path
-            // yields at the await), and inserting the stale snapshot
-            // would resurrect reverted balances / erase batch effects.
-            // Crediting exactly `amount` onto current state cannot mint.
-            let mut l2_states = self.l2_states.lock().unwrap();
-            let balances = &mut l2_states.entry(rollup_id.clone()).or_default().balances;
-            let cur = balances.get(&from).copied().unwrap_or(0);
-            balances.insert(from.clone(), cur.saturating_add(amount));
-            let mut total_tx = self.total_transactions.lock().unwrap();
-            let tx_hash = format!("deposit_{}", *total_tx);
-            *total_tx += 1;
-            tx_hash
-        };
+                .insert(from.clone(), new_deposit);
+            l2_states
+                .get_mut(&rollup_id)
+                .expect("L2 state held by mutation gate")
+                .balances
+                .insert(from.clone(), new_l2);
+            *total_tx = next_tx;
+        }
 
         println!(
             "🌉 Deposit: {} base units → rollup {} by {}",
@@ -1576,35 +1688,38 @@ impl RollupService {
         if to.is_empty() || is_system_address(&to) {
             return Err("Invalid to address".to_string());
         }
-        let _value_guard = self.value_lock.lock().await;
+        let _mutation_guard = self.mutation_lock.lock().await;
 
-        // Validate (guards dropped before the await below).
-        // Lock order: rollups -> deposits -> l2_states.
-        let rollup_name = {
+        // Plan exact debits before the native transfer. Preserve the existing
+        // exit gates and deterministic deposit debit order: recipient's own
+        // deposits first, then other addresses in BTreeMap order.
+        let (
+            rollup_name,
+            after_batch_id,
+            recorded_total,
+            deposit_updates,
+            new_l2,
+            tx_hash,
+            next_tx,
+        ) = {
             let rollups = self.rollups.lock().unwrap();
             let rollup = rollups.get(&rollup_id).ok_or("Rollup not found")?;
 
-            // Fresh pending txs block exits until batched+finalized (as
-            // before). Txs re-pended by a fraud-proof cascade revert do
-            // not block other users' exits — otherwise a fake-root batch
-            // would lock everyone's funds — but they encumber their
-            // sender: the withdrawable amount is capped below by
-            // balance minus reverted-pending outgoing.
             if rollup
                 .transactions
                 .iter()
                 .any(|tx| tx.batch_id == 0 && !tx.reverted_pending)
             {
-                return Err(
-                    "Cannot withdraw: pending unbatched L2 transactions must be batched and finalized"
-                        .to_string(),
-                );
+                return Err("Cannot withdraw: pending unbatched L2 transactions must be batched and finalized".to_string());
             }
-            let reverted_pending_outgoing: u128 = rollup
+            let reverted_pending_outgoing = rollup
                 .transactions
                 .iter()
                 .filter(|tx| tx.batch_id == 0 && tx.reverted_pending && tx.from == to)
-                .fold(0u128, |acc, tx| acc.saturating_add(tx.value));
+                .try_fold(0u128, |acc, tx| {
+                    acc.checked_add(tx.value)
+                        .ok_or("Pending outgoing L2 value overflow")
+                })?;
             if rollup.batches.iter().any(|b| !b.reverted && !b.finalized) {
                 return Err(
                     "Cannot withdraw: unfinalized non-reverted batches must be finalized first"
@@ -1613,33 +1728,28 @@ impl RollupService {
             }
 
             let deposits = self.deposits.lock().unwrap();
-            let total_escrow: u128 = deposits
-                .get(&rollup_id)
-                .map(|per_addr| {
-                    per_addr
-                        .values()
-                        .fold(0u128, |acc, amt| acc.saturating_add(*amt))
-                })
-                .unwrap_or(0);
-            if amount > total_escrow {
+            let per_addr = deposits.get(&rollup_id);
+            let recorded_total = Self::checked_balance_total(per_addr, "Recorded deposits")?;
+            if amount > recorded_total {
                 return Err(format!(
                     "Withdrawal exceeds recorded deposits: has {}, needs {}",
-                    total_escrow, amount
+                    recorded_total, amount
                 ));
             }
 
             let l2_states = self.l2_states.lock().unwrap();
-            let l2_balance = l2_states
-                .get(&rollup_id)
-                .and_then(|st| st.balances.get(&to))
-                .copied()
-                .unwrap_or(0);
-            if amount > l2_balance {
-                return Err(format!(
+            let l2 = l2_states.get(&rollup_id).ok_or("Rollup L2 state missing")?;
+            if Self::checked_balance_total(Some(&l2.balances), "L2 balance")? != recorded_total {
+                return Err("Rollup L2 balance total does not match recorded deposits".to_string());
+            }
+            let l2_balance = l2.balances.get(&to).copied().unwrap_or(0);
+            let new_l2 = l2_balance.checked_sub(amount).ok_or_else(|| {
+                format!(
                     "Withdrawal exceeds L2 balance: has {}, needs {}",
                     l2_balance, amount
-                ));
-            }
+                )
+            })?;
+            // An underfunded reservation leaves no withdrawable balance.
             let withdrawable = l2_balance.saturating_sub(reverted_pending_outgoing);
             if amount > withdrawable {
                 return Err(format!(
@@ -1648,72 +1758,102 @@ impl RollupService {
                 ));
             }
 
-            rollup.name.clone()
+            let per_addr = per_addr.ok_or("Rollup deposit bookkeeping missing")?;
+            let mut remaining = amount;
+            let mut updates = Vec::new();
+            // Debit the recipient's deposit first, if present.
+            if let Some(own) = per_addr.get(&to) {
+                let take = (*own).min(remaining);
+                updates.push((to.clone(), *own - take));
+                remaining -= take;
+            }
+            for (address, balance) in per_addr {
+                if remaining == 0 {
+                    break;
+                }
+                if address == &to {
+                    continue;
+                }
+                let take = (*balance).min(remaining);
+                updates.push((address.clone(), *balance - take));
+                remaining -= take;
+            }
+            if remaining != 0 {
+                return Err("Rollup deposit bookkeeping cannot fund withdrawal".to_string());
+            }
+            let total_tx = self.total_transactions.lock().unwrap();
+            let next_tx = total_tx
+                .checked_add(1)
+                .ok_or("Rollup transaction id exhausted")?;
+            (
+                rollup.name.clone(),
+                Self::last_batch_id(rollup),
+                recorded_total,
+                updates,
+                new_l2,
+                format!("withdraw_{}", *total_tx),
+                next_tx,
+            )
         };
 
-        // Real balance effect: rollup escrow -> user.
+        let escrow = rollup_escrow(&rollup_id);
+        let escrow_balance = self.state.try_get_balance(&escrow).await?.unwrap_or(0);
+        if escrow_balance < recorded_total {
+            return Err("Native rollup escrow does not cover recorded deposits".to_string());
+        }
         self.state
-            .transfer_balance(&rollup_escrow(&rollup_id), &to, amount)
-            .await?;
+            .try_get_balance(&to)
+            .await?
+            .unwrap_or(0)
+            .checked_add(amount)
+            .ok_or("Native withdrawal destination overflow")?;
+        self.state
+            .try_get_nonce(&escrow)
+            .await?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("Native escrow nonce exhausted")?;
 
-        // Mutate bookkeeping and L2 balance only after the transfer succeeded.
-        // Lock order: rollups -> deposits -> l2_states -> total_transactions.
-        let tx_hash = {
-            {
-                let mut rollups = self.rollups.lock().unwrap();
-                if let Some(rollup) = rollups.get_mut(&rollup_id) {
-                    let after_batch_id = Self::last_batch_id(rollup);
-                    rollup.withdraw_log.push(RollupWithdrawEvent {
-                        address: to.clone(),
-                        amount,
-                        after_batch_id,
-                    });
-                }
-            }
+        // Only apply the already-checked plan if the L1 transfer succeeds.
+        // The async mutation gate prevents a direct service call from adding
+        // a reservation, batching, reverting or restoring meanwhile.
+        self.state.transfer_balance(&escrow, &to, amount).await?;
+
+        {
+            let mut rollups = self.rollups.lock().unwrap();
             let mut deposits = self.deposits.lock().unwrap();
-            if let Some(per_addr) = deposits.get_mut(&rollup_id) {
-                let mut remaining = amount;
-                if let Some(own_amt) = per_addr.get_mut(&to) {
-                    let take = (*own_amt).min(remaining);
-                    *own_amt -= take;
-                    remaining -= take;
-                    if *own_amt == 0 {
-                        per_addr.remove(&to);
-                    }
-                }
-                if remaining > 0 {
-                    let keys: Vec<String> = per_addr.keys().cloned().collect();
-                    for k in keys {
-                        if remaining == 0 {
-                            break;
-                        }
-                        if let Some(entry) = per_addr.get_mut(&k) {
-                            let take = (*entry).min(remaining);
-                            *entry -= take;
-                            remaining -= take;
-                            if *entry == 0 {
-                                per_addr.remove(&k);
-                            }
-                        }
-                    }
-                }
-            }
-
             let mut l2_states = self.l2_states.lock().unwrap();
-            if let Some(st) = l2_states.get_mut(&rollup_id) {
-                if let Some(bal) = st.balances.get_mut(&to) {
-                    *bal = bal.saturating_sub(amount);
-                    if *bal == 0 {
-                        st.balances.remove(&to);
-                    }
+            let mut total_tx = self.total_transactions.lock().unwrap();
+            rollups
+                .get_mut(&rollup_id)
+                .expect("rollup held by mutation gate")
+                .withdraw_log
+                .push(RollupWithdrawEvent {
+                    address: to.clone(),
+                    amount,
+                    after_batch_id,
+                });
+            let per_addr = deposits
+                .get_mut(&rollup_id)
+                .expect("deposits held by mutation gate");
+            for (address, new_balance) in deposit_updates {
+                if new_balance == 0 {
+                    per_addr.remove(&address);
+                } else {
+                    per_addr.insert(address, new_balance);
                 }
             }
-
-            let mut total_tx = self.total_transactions.lock().unwrap();
-            let tx_hash = format!("withdraw_{}", *total_tx);
-            *total_tx += 1;
-            tx_hash
-        };
+            let l2 = &mut l2_states
+                .get_mut(&rollup_id)
+                .expect("L2 state held by mutation gate")
+                .balances;
+            if new_l2 == 0 {
+                l2.remove(&to);
+            } else {
+                l2.insert(to.clone(), new_l2);
+            }
+            *total_tx = next_tx;
+        }
 
         println!(
             "🌉 Withdraw: {} base units ← rollup {} to {}",
@@ -2815,6 +2955,192 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_wide_gate_blocks_all_sync_mutations_and_queues_bridge() {
+        let (state, svc, rid) = gate3_setup().await;
+        let before = svc.snapshot();
+        let escrow = rollup_escrow(&rid);
+        let escrow_before = state.get_balance(&escrow).await;
+        // The same gate is held across every bridge transfer await. Verify
+        // cloned handles cannot mutate or restore even on independent tasks.
+        let gate = svc.mutation_lock.lock().await;
+        let other = svc.clone();
+        let busy = [
+            other
+                .deploy_rollup("new".into(), RollupType::Sovereign, "seq".into())
+                .unwrap_err(),
+            other
+                .submit_transaction(rid.clone(), "alice".into(), "bob".into(), 1, vec![])
+                .unwrap_err(),
+            other
+                .create_batch(rid.clone(), 1, String::new(), Some("seq"))
+                .unwrap_err(),
+            other
+                .submit_fraud_proof(rid.clone(), 1, b"proof".to_vec())
+                .unwrap_err(),
+            other
+                .submit_validity_proof(rid.clone(), 1, b"proof".to_vec())
+                .unwrap_err(),
+            other
+                .finalize_batch(rid.clone(), 1, Some("seq"))
+                .unwrap_err(),
+            other.restore(before.clone()).unwrap_err(),
+        ];
+        assert!(busy.iter().all(|err| err.contains("Rollup mutation busy")));
+        let queued = svc.clone();
+        let queued_rid = rid.clone();
+        let withdrawal = tokio::spawn(async move {
+            queued
+                .bridge_withdraw(queued_rid, "alice".into(), 100)
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!withdrawal.is_finished());
+        assert_eq!(svc.snapshot(), before);
+        assert_eq!(state.get_balance(&escrow).await, escrow_before);
+        drop(gate);
+        assert!(withdrawal.await.unwrap().is_ok());
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 900);
+        assert_eq!(state.get_balance(&escrow).await, Some(900));
+        assert_eq!(svc.get_stats()["total_deposits"], 900);
+        assert!(svc
+            .submit_transaction(rid, "alice".into(), "bob".into(), 1, vec![])
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn staged_withdrawal_preserves_recipient_first_sorted_escrow_accounting() {
+        let state = Arc::new(WorldState::new_in_memory());
+        for address in ["alice", "bob", "carol"] {
+            state.set_balance(address, 1_000).await;
+        }
+        let svc = RollupService::new(state.clone());
+        let rid = svc
+            .deploy_rollup("test".into(), RollupType::Sovereign, "seq".into())
+            .unwrap();
+        // Intentionally deposit out of lexical order. Withdrawal still
+        // debits own deposit first, then remaining depositors in map order.
+        for address in ["carol", "bob", "alice"] {
+            svc.bridge_deposit(rid.clone(), address.into(), 100)
+                .await
+                .unwrap();
+        }
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
+            .unwrap();
+        svc.submit_transaction(rid.clone(), "carol".into(), "bob".into(), 50, vec![])
+            .unwrap();
+        assert!(svc
+            .bridge_withdraw(rid.clone(), "bob".into(), 180)
+            .await
+            .is_err());
+        let batch = svc
+            .create_batch(rid.clone(), 0, String::new(), Some("seq"))
+            .unwrap();
+        assert!(svc
+            .bridge_withdraw(rid.clone(), "bob".into(), 180)
+            .await
+            .is_err());
+        svc.finalize_batch(rid.clone(), batch, Some("seq")).unwrap();
+        assert_eq!(
+            svc.bridge_withdraw(rid.clone(), "bob".into(), 180)
+                .await
+                .unwrap(),
+            "withdraw_5"
+        );
+        let snap = svc.snapshot();
+        assert_eq!(
+            snap["deposits"][&rid],
+            serde_json::json!({"alice":"20","carol":"100"})
+        );
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 0);
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 70);
+        assert_eq!(svc.get_l2_balance(&rid, "carol"), 50);
+        assert_eq!(state.get_balance(&rollup_escrow(&rid)).await, Some(120));
+        assert_eq!(state.get_balance("bob").await, Some(1_080));
+        assert_eq!(svc.get_stats()["total_deposits"], 120);
+        // Production-style checked restoration preserves the staged ledger.
+        let restored = RollupService::new(state.clone());
+        restored.restore_checked(snap).await.unwrap();
+        assert_eq!(restored.get_l2_balance(&rid, "bob"), 70);
+    }
+
+    #[tokio::test]
+    async fn failed_bridge_plans_and_native_transfer_leave_every_rollup_value_unchanged() {
+        let (state, svc, rid) = gate3_setup().await;
+        let good = svc.snapshot();
+        let escrow = rollup_escrow(&rid);
+        // All accounting is valid, so the unfunded source reaches the
+        // actual native transfer; a failure leaves the staged plan unapplied.
+        assert!(svc
+            .bridge_deposit(rid.clone(), "unfunded".into(), 1)
+            .await
+            .unwrap_err()
+            .contains("Insufficient balance"));
+        assert_eq!(svc.snapshot(), good);
+        assert_eq!(state.get_balance(&escrow).await, Some(1_000));
+        assert_eq!(state.get_balance("unfunded").await, None);
+
+        // A corrupted native escrow may not be made worse by paying an
+        // arbitrary holder or quietly covered by a newly arriving deposit.
+        state.set_balance(&escrow, 999).await;
+        let bob_before = state.get_balance("bob").await;
+        assert!(svc
+            .bridge_withdraw(rid.clone(), "alice".into(), 1)
+            .await
+            .unwrap_err()
+            .contains("does not cover"));
+        assert!(svc
+            .bridge_deposit(rid.clone(), "bob".into(), 1)
+            .await
+            .unwrap_err()
+            .contains("does not cover"));
+        assert_eq!(svc.snapshot(), good);
+        assert_eq!(state.get_balance(&escrow).await, Some(999));
+        assert_eq!(state.get_balance("bob").await, bob_before);
+        state.set_balance(&escrow, 1_000).await;
+
+        // Destination overflow and counter exhaustion are checked BEFORE
+        // moving native value, preventing a later saturating/partial debit.
+        let alice_before = state.get_balance("alice").await.unwrap();
+        state.set_balance("alice", u128::MAX).await;
+        assert!(svc
+            .bridge_withdraw(rid.clone(), "alice".into(), 1)
+            .await
+            .unwrap_err()
+            .contains("destination overflow"));
+        assert_eq!(svc.snapshot(), good);
+        assert_eq!(state.get_balance("alice").await, Some(u128::MAX));
+        assert_eq!(state.get_balance(&escrow).await, Some(1_000));
+        state.set_balance("alice", alice_before).await;
+
+        let mut exhausted = good.clone();
+        exhausted["total_transactions"] = serde_json::json!(u128::MAX.to_string());
+        svc.restore(exhausted).unwrap();
+        let before = svc.snapshot();
+        assert!(svc
+            .bridge_withdraw(rid.clone(), "alice".into(), 1)
+            .await
+            .unwrap_err()
+            .contains("transaction id exhausted"));
+        assert!(svc
+            .bridge_deposit(rid.clone(), "bob".into(), 1)
+            .await
+            .unwrap_err()
+            .contains("transaction id exhausted"));
+        assert_eq!(svc.snapshot(), before);
+        assert_eq!(state.get_balance("alice").await, Some(alice_before));
+        assert_eq!(state.get_balance("bob").await, bob_before);
+        assert_eq!(state.get_balance(&escrow).await, Some(1_000));
+
+        svc.restore(good).unwrap();
+        svc.bridge_withdraw(rid.clone(), "alice".into(), 100)
+            .await
+            .unwrap();
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 900);
+        assert_eq!(state.get_balance(&escrow).await, Some(900));
+        assert_eq!(state.get_balance("alice").await, Some(alice_before + 100));
+    }
+
+    #[tokio::test]
     async fn borrowed_batch_keeps_order_roots_payload_and_fuel() {
         let (_state, svc, rid) = gate3_setup().await;
         let original = svc.get_l2_state(&rid).unwrap();
@@ -3239,6 +3565,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fraud_rollback_rejects_bad_bridge_replay_without_mutation() {
+        let (state, svc, rid) = gate3_setup().await;
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 100, vec![])
+            .unwrap();
+        let bad = svc
+            .create_batch(rid.clone(), 1, "fake_root".into(), Some("seq"))
+            .unwrap();
+        svc.bridge_deposit(rid.clone(), "carol".into(), 10)
+            .await
+            .unwrap();
+        let valid = svc.snapshot();
+        let escrow = rollup_escrow(&rid);
+        let native_before = state.get_balance(&escrow).await;
+        let alice_native = state.get_balance("alice").await;
+        let carol_native = state.get_balance("carol").await;
+
+        // Each snapshot still passes live escrow and balance totals;
+        // historical inputs/logs alone are corrupted. A failed challenge
+        // must preserve the entire snapshot, including flags/proof/tx ids,
+        // pending reservations, state root, logs and L2 balances.
+        let mut overflow = valid.clone();
+        overflow["rollups"][&rid]["batches"][0]["pre_batch_state"]["balances"]["carol"] =
+            serde_json::json!(u128::MAX.to_string());
+        let mut underflow = valid.clone();
+        underflow["rollups"][&rid]["withdraw_log"] = serde_json::json!([{
+            "address": "bob", "amount": 1, "after_batch_id": bad
+        }]);
+        let mut missing_deposit = valid.clone();
+        missing_deposit["rollups"][&rid]["deposit_log"] = serde_json::json!([]);
+        let mut future = valid.clone();
+        future["rollups"][&rid]["deposit_log"][0]["after_batch_id"] = serde_json::json!(bad + 1);
+        let mut unordered = valid.clone();
+        unordered["rollups"][&rid]["deposit_log"] = serde_json::json!([
+            {"address":"carol", "amount":10, "after_batch_id":bad},
+            {"address":"alice", "amount":1, "after_batch_id":0}
+        ]);
+        let mut system_address = valid.clone();
+        system_address["rollups"][&rid]["deposit_log"][0]["address"] =
+            serde_json::json!("system:rollup:fake");
+        let mut zero_amount = valid.clone();
+        zero_amount["rollups"][&rid]["deposit_log"][0]["amount"] = serde_json::json!(0);
+
+        for (corrupt, expected_error) in [
+            (overflow, "deposit replay overflow"),
+            (underflow, "withdrawal replay underflow"),
+            (missing_deposit, "restored L2 balances do not match"),
+            (future, "invalid deposit replay log"),
+            (unordered, "invalid deposit replay log"),
+            (system_address, "invalid deposit replay log"),
+            (zero_amount, "invalid deposit replay log"),
+        ] {
+            svc.restore_checked(corrupt).await.unwrap();
+            let before = svc.snapshot();
+            let error = svc
+                .submit_fraud_proof(rid.clone(), bad, b"proof".to_vec())
+                .unwrap_err();
+            assert!(
+                error.contains(expected_error),
+                "expected {expected_error}, got {error}"
+            );
+            assert_eq!(svc.snapshot(), before);
+            assert_eq!(state.get_balance(&escrow).await, native_before);
+            assert_eq!(state.get_balance("alice").await, alice_native);
+            assert_eq!(state.get_balance("carol").await, carol_native);
+            let batch = svc.get_batch(rid.clone(), bad).unwrap();
+            assert!(!batch.reverted);
+            assert!(batch.proof.is_none());
+        }
+
+        // The exact same challenge on coherent history still works, including
+        // the post-batch deposit, re-pending the valid transfer in order.
+        svc.restore_checked(valid).await.unwrap();
+        assert_eq!(
+            svc.submit_fraud_proof(rid.clone(), bad, b"proof".to_vec())
+                .unwrap(),
+            "Fraud proven, batch reverted"
+        );
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 1_000);
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 0);
+        assert_eq!(svc.get_l2_balance(&rid, "carol"), 10);
+        assert_eq!(svc.get_stats()["total_deposits"], 1_010);
+        let rollup = svc.get_rollup(rid.clone()).unwrap();
+        assert!(rollup.batches[0].reverted);
+        assert!(rollup.batches[0].proof.is_some());
+        assert_eq!(rollup.transactions[0].batch_id, 0);
+        assert!(rollup.transactions[0].reverted_pending);
+        assert_eq!(state.get_balance(&escrow).await, native_before);
+    }
+
+    #[tokio::test]
     async fn batch52_pending_data_caps_and_withdraw_log_replay() {
         let (state, svc, rid) = gate3_setup().await;
 
@@ -3277,7 +3693,7 @@ mod tests {
         // after it (injected via snapshot, as a racing/restored
         // withdrawal would appear) must be debited back on revert,
         // not resurrect for a second exit.
-        let (_s2, svc2, rid2) = gate3_setup().await;
+        let (s2, svc2, rid2) = gate3_setup().await;
         svc2.submit_transaction(rid2.clone(), "alice".into(), "bob".into(), 100, vec![])
             .unwrap();
         let bad = svc2
@@ -3287,7 +3703,15 @@ mod tests {
         snap["rollups"][&rid2]["withdraw_log"] = serde_json::json!([{
             "address": "alice", "amount": 200, "after_batch_id": bad
         }]);
-        svc2.restore(snap).unwrap();
+        // Model a completed historical withdrawal consistently across
+        // the native escrow, recorded deposits and current L2 balances.
+        // Normal live withdrawal admission remains blocked by this batch.
+        s2.transfer_balance(&rollup_escrow(&rid2), "alice", 200)
+            .await
+            .unwrap();
+        snap["deposits"][&rid2]["alice"] = serde_json::json!("800");
+        snap["l2_states"][&rid2]["balances"]["alice"] = serde_json::json!("700");
+        svc2.restore_checked(snap).await.unwrap();
         svc2.submit_fraud_proof(rid2.clone(), bad, b"proof".to_vec())
             .unwrap();
         // Alice deposited 1_000, tx re-pended, withdrawal of 200
@@ -3360,11 +3784,9 @@ mod tests {
 
     #[tokio::test]
     async fn gate3_deposit_racing_fraud_revert_preserves_invariant() {
-        // Deposit mutation recomputes from current L2 state, so a deposit
-        // landing around a fraud revert can neither resurrect reverted
-        // balances nor lose the deposit. Final state is deterministic
-        // under either interleaving: alice restored, bob keeps only his
-        // own deposit, sum(L2) == total deposits.
+        // The shared mutation gate serializes the deposit and challenge.
+        // A sync challenge encountering a busy native transfer can retry
+        // afterwards. Alice is restored; Bob keeps only his own deposit.
         let (_state, svc, rid) = gate3_setup().await;
         svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 200, vec![])
             .unwrap();
@@ -3380,7 +3802,11 @@ mod tests {
         let challenge =
             tokio::spawn(async move { s2.submit_fraud_proof(r2, bad, b"proof".to_vec()) });
         deposit.await.unwrap().unwrap();
-        challenge.await.unwrap().unwrap();
+        if let Err(err) = challenge.await.unwrap() {
+            assert!(err.contains("Rollup mutation busy"), "{err}");
+            svc.submit_fraud_proof(rid.clone(), bad, b"proof".to_vec())
+                .unwrap();
+        }
         assert_eq!(svc.get_l2_balance(&rid, "alice"), 1_000);
         assert_eq!(svc.get_l2_balance(&rid, "bob"), 10);
         assert_eq!(svc.get_stats()["total_deposits"], 1_010);

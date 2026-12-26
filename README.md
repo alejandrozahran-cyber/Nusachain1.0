@@ -160,6 +160,14 @@ DRY_RUN=true
 FAUCET_ENABLED=false
 ```
 
+The L3 service key `L3_RPC_API_KEY` is mapped to the node's
+`RPC_WATCHDOG_API_KEY`, separate from the internal/operator key list.
+Only signed fraud submission and the designated read endpoints are allowed.
+Default watchdog remains dry-run; a live watchdog requires a separately
+reviewed persistent private challenge journal, nonce file and verified
+chain fingerprint (see [L3 maturity notes](l3-ai/WATCHDOG-MATURITY.md)).
+This does not deploy a public network or activate real-value fraud challenges.
+
 | Service | Binding | Purpose |
 | --- | --- | --- |
 | `nusa-node` | `127.0.0.1:8545`, `0.0.0.0:30303` | L1 JSON-RPC/REST + P2P/BFT |
