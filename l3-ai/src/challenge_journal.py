@@ -217,9 +217,11 @@ class ChallengeJournal:
                     raw_id = batch.get("batch_id")
                     # The Rust flexible integer serializer emits decimal
                     # strings; reject noncanonical or bool coercions.
-                    if ((type(raw_id) is int or (isinstance(raw_id, str) and raw_id.isascii()
-                                                and raw_id.isdecimal() and len(raw_id) <= 39))
-                            and int(raw_id) == int(row["batch_id"])
+                    # The reserved ID is already a canonical decimal u128.
+                    # Compare text exactly instead of coercing remote strings
+                    # (e.g. "01") to the same integer as the reservation.
+                    if (((type(raw_id) is int and raw_id == int(row["batch_id"]))
+                         or (type(raw_id) is str and raw_id == row["batch_id"]))
                             and isinstance(batch.get("state_root"), str)
                             and hashlib.sha256(batch["state_root"].encode("utf-8")).hexdigest() == row["root_digest"]
                             and type(batch.get("reverted")) is bool
