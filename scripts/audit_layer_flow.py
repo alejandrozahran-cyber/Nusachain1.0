@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Live L1/Pg + L2 VM + L3 watchdog smoke test, only dedicated CI scratch."""
+import json
 import os
 import pathlib
 import sys
@@ -103,6 +104,29 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres):
             require(repaired > dishonest, "re-batch gets a new ID")
             require(not dog.scan_and_challenge(dry_run=True)["anomalies"],
                     "repaired L2 batch root matches L3 replay")
+            # A historical optimistic claim may contain a malformed string.
+            # The watchdog must detect a complete deterministic mismatch
+            # without copying arbitrary claimed text into signed evidence.
+            submit(5, b"")
+            malformed_claim = "malformed-scratch-root-" * 128
+            malformed = batch(malformed_claim)
+            preview = dog.scan_and_challenge(dry_run=True)
+            anomaly = next((a for a in preview["anomalies"] if a["batch_id"] == malformed), None)
+            require(anomaly is not None and anomaly.get("challenge_eligible") is True
+                    and "malformed_non_hex_state_root" in anomaly["reasons"]
+                    and anomaly.get("claimed_state_root") is None
+                    and anomaly.get("claimed_state_root_length_bytes") == len(malformed_claim.encode("utf-8"))
+                    and malformed_claim not in json.dumps(preview),
+                    "L3 detects and redacts malformed historical claimed root")
+            malformed_actual = dog.scan_and_challenge()
+            require(any(c["batch_id"] == malformed and c["result"].get("success") is True
+                        for c in malformed_actual["challenges"])
+                    and operator.get_rollup_batch(rid, malformed)["reverted"]
+                    and not operator.get_rollup_batch(rid, repaired)["reverted"],
+                    "bounded malformed-root challenge reverted by L1, predecessor intact")
+            repaired_again = batch("auto")
+            require(repaired_again > malformed and not dog.scan_and_challenge(dry_run=True)["anomalies"],
+                    "repaired malformed-root batch converges to honest replay")
             print("PASS live L1/L2/L3 scratch flow (no external network or assets)", flush=True)
         finally:
             for _, proc in reversed(h.procs):

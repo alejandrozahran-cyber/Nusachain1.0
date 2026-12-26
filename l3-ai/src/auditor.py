@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter, OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -2555,7 +2556,7 @@ def audit_api(contract_code: str, address: str) -> Dict[str, Any]:
 
 
 def _is_hex_root(value: str) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 def _extract_kv_writes(output: str) -> Dict[str, str]:
@@ -2672,12 +2673,25 @@ class RollupWatchdogAuditor:
         batch_id = _bounded_uint(batch["batch_id"])
         claimed_root = batch.get("state_root", "")
         prev_root = batch.get("prev_state_root", "")
-        # Neither fabricate absent predecessors nor echo arbitrary strings
-        # from an untrusted snapshot into publicly stored challenge evidence.
-        if not isinstance(claimed_root, str) or len(claimed_root) > 64:
-            raise ValueError("invalid claimed root encoding")
-        if not isinstance(prev_root, str) or len(prev_root) > 64:
-            raise ValueError("invalid predecessor encoding")
+        # Historical optimistic batches may contain malformed commitments.
+        # A bounded/redacted observation must not hide an otherwise exact
+        # deterministic mismatch. Never copy arbitrary root text into the
+        # summary or signed proof evidence.
+        if not isinstance(claimed_root, str):
+            raise ValueError("invalid claimed root type")
+        if not isinstance(prev_root, str):
+            raise ValueError("invalid predecessor type")
+        claimed_well_formed = _is_hex_root(claimed_root)
+        root_observation = {"claimed_state_root": claimed_root if claimed_well_formed else None}
+        if not claimed_well_formed:
+            raw_root = claimed_root.encode("utf-8")
+            root_observation.update({
+                "claimed_state_root_sha256": hashlib.sha256(raw_root).hexdigest(),
+                "claimed_state_root_length_bytes": len(raw_root),
+            })
+        prev_well_formed = prev_root == "genesis_root" or _is_hex_root(prev_root)
+        expected_well_formed = (not prev_expected_root or prev_expected_root == "genesis_root"
+                                or _is_hex_root(prev_expected_root))
         tx_count = _bounded_uint(batch["tx_count"])
         if tx_count > MAX_BATCH_TXS:
             raise ValueError("batch tx_count out of range")
@@ -2685,13 +2699,13 @@ class RollupWatchdogAuditor:
 
         if not claimed_root or (tx_count > 0 and claimed_root == "genesis_root"):
             reasons.append("missing_or_unchanged_state_root")
-        elif claimed_root != "genesis_root" and not _is_hex_root(claimed_root):
+        elif not claimed_well_formed:
             reasons.append("malformed_non_hex_state_root")
 
         if prev_expected_root and prev_root != prev_expected_root:
-            reasons.append(
-                f"prev_state_root_mismatch(expected={prev_expected_root},got={prev_root})"
-            )
+            # Roots are shown separately only when well-formed; don't
+            # propagate arbitrary predecessor strings from older snapshots.
+            reasons.append("prev_state_root_mismatch")
 
         if batch_txs is None:
             batch_txs = [
@@ -2705,6 +2719,7 @@ class RollupWatchdogAuditor:
 
         pre_snap = batch.get("pre_batch_state")
         replay_complete = True
+        deterministic_mismatch = False
 
         def note_limit(reason):
             nonlocal replay_complete
@@ -2713,21 +2728,25 @@ class RollupWatchdogAuditor:
                 limitations.append({"rollup_id": rollup.get("rollup_id"),
                                     "batch_id": batch_id, "reason": reason})
 
-        if prev_root != "genesis_root" and not _is_hex_root(prev_root):
+        if not prev_well_formed:
             note_limit("invalid_predecessor_encoding")
+        if not expected_well_formed:
+            note_limit("invalid_retained_predecessor_anchor")
         if not replay_complete:
             pass
         elif pre_snap is not None and len(batch_txs) == tx_count:
             try:
                 recomputed = self._recompute_batch_root(prev_root, pre_snap, batch_txs)
             except BatchExecutionAnomaly as anomaly:
+                deterministic_mismatch = True
                 reasons.append(anomaly.reason)
             except ReplayCoverageLimit as limit:
                 note_limit(str(limit))
             else:
                 if recomputed is not None and recomputed != claimed_root:
+                    deterministic_mismatch = True
                     reasons.append(
-                        f"deterministic_root_mismatch(expected={recomputed},claimed={claimed_root})"
+                        f"deterministic_root_mismatch(expected={recomputed},claimed={claimed_root if claimed_well_formed else 'malformed'})"
                     )
             if any((tx.get("data") or [])[:4] == [0, 97, 115, 109] for tx in batch_txs):
                 note_limit("wasm_execution_output_used_not_independent_vm")
@@ -2742,12 +2761,12 @@ class RollupWatchdogAuditor:
         return {
             "rollup_id": rollup.get("rollup_id"),
             "batch_id": batch_id,
-            "claimed_state_root": claimed_root,
-            "prev_state_root": prev_root,
+            **root_observation,
+            "prev_state_root": prev_root if prev_well_formed else None,
             "reasons": reasons,
             # Only a complete, deterministic replay may trigger a signed
             # challenge. Structural observations remain visible to operators.
-            "challenge_eligible": replay_complete,
+            "challenge_eligible": replay_complete and deterministic_mismatch,
         }
 
     def _recompute_batch_root(

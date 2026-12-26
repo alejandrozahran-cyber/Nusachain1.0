@@ -1,4 +1,5 @@
 """Layer-3 watchdog regression tests with isolated synthetic node responses."""
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -100,6 +101,51 @@ class WatchdogReliabilityTests(unittest.TestCase):
         self.assertEqual(len([x for x in result["coverage_limitations"] if x["reason"] == "challenge_budget_exhausted"]), 4)
         second = self.dog.scan_and_challenge()
         self.assertEqual(second["challenge_attempts"], 4)
+
+    def test_historical_oversized_claim_detected_with_bounded_redacted_evidence(self):
+        secret = "arbitrary historical root that must not be echoed"
+        raw = secret * 2000
+        r = sample(claimed_root=raw)
+        self.client.list_rollups = lambda: [r]
+        summary = self.dog.scan_and_challenge()
+        self.assertEqual(summary["challenge_attempts"], 1)
+        self.assertEqual(len(summary["anomalies"]), 1)
+        anomaly = summary["anomalies"][0]
+        self.assertTrue(anomaly["challenge_eligible"])
+        self.assertIn("malformed_non_hex_state_root", anomaly["reasons"])
+        self.assertIsNone(anomaly["claimed_state_root"])
+        self.assertEqual(anomaly["claimed_state_root_length_bytes"], len(raw.encode("utf-8")))
+        self.assertEqual(anomaly["claimed_state_root_sha256"], hashlib.sha256(raw.encode("utf-8")).hexdigest())
+        evidence = self.client.submit_fraud_proof.call_args.kwargs["proof_bytes"]
+        self.assertLess(len(evidence), 1024)
+        self.assertNotIn(secret.encode("utf-8"), evidence)
+        self.assertNotIn(secret, json.dumps(summary))
+
+    def test_malformed_predecessor_and_missing_prestate_fail_closed_without_raw_text(self):
+        raw = "private arbitrary malformed text" * 100
+        bad_prev = sample("badprev", claimed_root=raw, previous=raw)
+        missing = sample("missing", claimed_root=raw)
+        del missing["batches"][0]["pre_batch_state"]
+        nonstring = sample("nonstring", claimed_root={"private": raw})
+        wasm = sample("wasm", claimed_root=raw)
+        wasm["transactions"][0]["data"] = [0, 97, 115, 109]
+        wasm["transactions"][0]["execution_output"] = "ok:42"
+        self.client.list_rollups = lambda: [bad_prev, missing, nonstring, wasm]
+        summary = self.dog.scan_and_challenge()
+        self.assertFalse(summary["coverage_complete"])
+        self.assertFalse(summary["challenges"])
+        self.assertTrue(all(not a["challenge_eligible"] for a in summary["anomalies"]))
+        self.assertNotIn(raw, json.dumps(summary))
+        self.client.submit_fraud_proof.assert_not_called()
+
+    def test_valid_predecessor_structure_mismatch_alone_does_not_submit_challenge(self):
+        prev = "a" * 64
+        root = nusa_client.compute_l2_state_root(prev, {"alice": 9, "bob": 1}, {}, [("tx-1", "transfer:1")])
+        self.client.list_rollups = lambda: [sample(claimed_root=root, previous=prev)]
+        summary = self.dog.scan_and_challenge()
+        self.assertEqual(summary["anomalies"][0]["reasons"], ["prev_state_root_mismatch"])
+        self.assertFalse(summary["anomalies"][0]["challenge_eligible"])
+        self.client.submit_fraud_proof.assert_not_called()
 
     def test_single_live_challenge_per_rollup_snapshot(self):
         r = sample("one")
