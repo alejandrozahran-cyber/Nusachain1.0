@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,8 @@ def require(condition, label):
     print("PASS " + label, flush=True)
 
 
-def main(profile="release", postgres_config=bench.configure_ci_postgres, require_replay_worker=False):
+def main(profile="release", postgres_config=bench.configure_ci_postgres, require_replay_worker=False,
+         recovery_rehearsal=None):
     postgres_config()
     h.BIN = str(ROOT / "target" / profile)
     h.ensure_postgres()
@@ -65,7 +67,7 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres, require
         }
         journal = None
         try:
-            h.start_node("audit-layer-flow", port, "nusa_bench_layer_flow", env)
+            node = h.start_node("audit-layer-flow", port, "nusa_bench_layer_flow", env)
             operator = NusaClient(rpc_url=url, api_key=operator_rpc, chain_id=1313376900,
                                   keypair=NusaKeypair.from_hex(h.KEYS["alice"]),
                                   dry_run=False, timeout=85,
@@ -332,6 +334,82 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres, require
             repaired_again = batch("auto")
             require(repaired_again > malformed and not dog.scan_and_challenge(dry_run=True)["anomalies"],
                     "repaired malformed-root batch converges to honest replay")
+            if recovery_rehearsal is not None:
+                # Only audit_local's fresh private cluster may supply this
+                # optional database-only recovery drill. No live keys or
+                # write/signing operations after the backup point.
+                def read_recovery_observation():
+                    status, root, _ = h.http(port, "GET", "/module/state-hash",
+                                             headers={"x-api-key":operator_rpc})
+                    tip = operator.get_latest_block()
+                    require(status == 200 and root["height"] == tip["height"]
+                            and root["tip_hash"] == tip["hash"]
+                            and root["merkle_root_committed"] is True
+                            and root["stored_module_state_hash"] == root["module_state_hash"]
+                            and root["height"] > 0, "recovery observe exact committed scratch tip")
+                    receipts = [watchdog.get_journaled_module_receipt(row["op_id"])
+                                for row in (record, malformed_record)]
+                    require(all(r.get("success") is True and r.get("op_id") == row["op_id"]
+                                for r, row in zip(receipts, (record, malformed_record))),
+                            "recovery observe both actual committed fraud-proof receipts")
+                    return {"tip": tip, "root": root,
+                            "balances": [operator.get_balance(a) for a in (alice,bob)],
+                            "sequences": [operator.get_sequence(a) for a in (alice,bob)],
+                            "rollup": operator.get_rollup(rid), "receipts": receipts}
+                recovery_rehearsal(node, env, port, read_recovery_observation)
+                # Separate local watchdog-journal backup rehearsal. The
+                # original exclusive journal is closed, then copied by the
+                # SQLite backup API into a new private scratch file. No
+                # client, signing, challenge, or live watchdog uses the copy.
+                saved = [journal.get(rid, batch_id) for batch_id in (dishonest, malformed)]
+                require(saved == [record, malformed_record]
+                        and journal.reserved(rid, dishonest)
+                        and journal.reserved(rid, malformed),
+                        "scratch journal retains both exact original reservations")
+                journal.close()
+                journal = None
+                restored_path = pathlib.Path(temp) / "watchdog-restored.db"
+                fd = os.open(restored_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.close(fd)
+                src_db = sqlite3.connect(pathlib.Path(journal_path).as_uri() + "?mode=ro", uri=True)
+                try:
+                    dst_db = sqlite3.connect(restored_path)
+                    try:
+                        src_db.backup(dst_db)
+                    finally:
+                        dst_db.close()
+                finally:
+                    src_db.close()
+                recovered = ChallengeJournal(str(restored_path), watchdog.chain_id,
+                                             watchdog.keypair.address, journal_scope)
+                try:
+                    require([recovered.get(rid, batch_id) for batch_id in (dishonest, malformed)] == saved
+                            and all(recovered.reserved(rid, batch_id) for batch_id in (dishonest, malformed)),
+                            "restored scratch watchdog journal retains exact receipts and reservations")
+                    # This is only a local SQLite constraint check, NOT a
+                    # signing operation or resubmission of a challenge.
+                    try:
+                        recovered.reserve(rid, dishonest, record["root_digest"], record["op_id"])
+                    except sqlite3.IntegrityError:
+                        require(recovered.get(rid, dishonest) == record,
+                                "restored scratch journal refuses duplicate local reservation")
+                    else:
+                        raise RuntimeError("restored scratch journal accepted duplicate reservation")
+                finally:
+                    recovered.close()
+                try:
+                    wrong = ChallengeJournal(str(restored_path), watchdog.chain_id,
+                                             watchdog.keypair.address, "0" * 64)
+                except RuntimeError as exc:
+                    require(str(exc) == "journal scope mismatch",
+                            "restored scratch journal refuses different network fingerprint")
+                else:
+                    wrong.close()
+                    raise RuntimeError("restored scratch journal accepted different network fingerprint")
+                journal = ChallengeJournal(journal_path, watchdog.chain_id,
+                                           watchdog.keypair.address, journal_scope)
+                require([journal.get(rid, batch_id) for batch_id in (dishonest, malformed)] == saved,
+                        "original scratch watchdog journal unchanged after backup")
             print("PASS live L1/L2/L3 scratch flow (no external network or assets)", flush=True)
         finally:
             if journal is not None:

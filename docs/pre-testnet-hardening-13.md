@@ -25,3 +25,44 @@ Base PR #14: merged 13/13 CI, 917 Rust tests passed (15 ignored by the workspace
 | Operational release | Build provenance, immutable image digests, signed artifacts/spec, restore rehearsals, operator security, monitoring/incident response, independent audit and remediation sign-off. Not yet verified. |
 
 Run the existing mesh tool only on the explicitly agreed testnet, using the documented private manifest and expected hashes from that spec. Do not run fault injection against production or a publicly exposed RPC. Audit closure is based on verified evidence, not test count. Mainnet remains NO-GO.
+
+
+### Local logical database and watchdog-journal recovery rehearsal
+
+In a clean development checkout with no inherited live configuration or
+`.env`, build the scratch node and replay worker and use the existing
+isolated local audit wrapper:
+
+```bash
+cargo build --release --locked --bins
+python3 scripts/audit_local.py --pg-bin /path/to/postgres/bin --profile release --stage recovery
+```
+
+This explicit stage creates a fresh password-authenticated loopback-only
+PostgreSQL cluster, runs the existing synthetic L1/L2/L3 audit, records the
+committed tip and state root, native balances/sequences, full retained L2
+rollup and two actual finalized fraud-proof receipts, stops the source
+scratch node, and creates a private logical PostgreSQL archive. The
+archive is restored in a single transaction into a new empty database
+inside that same disposable cluster; the target must be empty and report
+the exact temporary data directory, loopback port and database name. No
+restore-over-existing, drop,
+or production database option is provided. The restored node is booted
+and the same evidence is compared exactly. It is stopped, and the
+original scratch database is booted and checked again. Separately, the
+closed synthetic watchdog journal is copied to a new private SQLite
+file using the SQLite backup API. The copy must retain both exact real
+scratch challenge reservations and receipt observations, reject a
+duplicate local reservation and a different chain fingerprint, and leave
+the original journal unchanged. No client or live watchdog signs from
+the restored journal. All credentials,
+temporary database content and the archive are synthetic and the scratch
+cluster is removed by the wrapper. Never point this test at a running
+network or reuse real keys.
+
+This is a local, clean-shutdown rehearsal for the database and synthetic
+watchdog journal. It is not crash-consistent WAL/PITR verification,
+independent-host recovery, encrypted offsite backup evidence, production
+operator key/upgrade-state/journal recovery, recovery of a live watchdog's
+pending submission or nonce state, cross-operator snapshot authentication
+or applicable mainnet approval. These require separate reviewed exercises and evidence.
