@@ -33,7 +33,7 @@ def sanitize_path_segment(value: str, label: str = "param") -> str:
         raise ValueError(f"{label} must be a string")
     if value in (".", "..") or ".." in value:
         raise ValueError(f"{label} contains forbidden traversal sequence")
-    if not PATH_SEGMENT_RE.match(value):
+    if not PATH_SEGMENT_RE.fullmatch(value):
         raise ValueError(
             f"{label} must match ^[A-Za-z0-9._-]{{1,64}}$, got invalid value"
         )

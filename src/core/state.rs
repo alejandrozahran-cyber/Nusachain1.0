@@ -4639,6 +4639,75 @@ async fn apply_nusa_tx_pg(
     amount: u128,
     fee: u128,
 ) -> Result<(), String> {
+    // Common successful native transfer: one SQL statement rather than a
+    // locked SELECT followed by a debit/credit statement. The UPDATE locks the
+    // sender and re-checks its predicates under that lock. The credit is
+    // conditional on a debit and is never run for a self-transfer.
+    //
+    // The surrounding db unit still has its savepoint/transaction, including
+    // on SQL errors. Only try this fast path when both numeric conversions
+    // succeed. The WHERE conditions enforce the same Rust u128 balance checks
+    // (Postgres NUMERIC is wider) and the signed i64 sequence domain. Exclude
+    // special nonce values that the old AccountRow decoder cannot represent.
+    // Ordinary finite nonces are untouched; native transfers use sequence.
+    if let (Some(total), Ok(stored_seq), Ok(next_seq)) = (
+        amount.checked_add(fee),
+        pg_i64("accounts.sequence", sequence),
+        pg_next_sequence_i64(sequence),
+    ) {
+        let applied: bool = sqlx::query_scalar(
+            r#"
+            WITH debit AS (
+                UPDATE accounts
+                SET balance = balance - CASE WHEN $1 = $2 THEN $5 ELSE $4 END,
+                    sequence = $8
+                WHERE address = $1
+                  AND sequence = $3
+                  AND balance = trunc(balance)
+                  AND balance <= $6
+                  AND balance >= $4
+                  AND nonce NOT IN ('NaN'::numeric, 'Infinity'::numeric, '-Infinity'::numeric)
+                RETURNING address
+            ),
+            credit AS (
+                INSERT INTO accounts (address, balance, nonce, sequence)
+                SELECT $2, $7, 0, 0 FROM debit WHERE $1 <> $2
+                ON CONFLICT (address) DO UPDATE
+                SET balance = accounts.balance + EXCLUDED.balance
+                RETURNING address
+            )
+            SELECT EXISTS (SELECT 1 FROM debit)
+            "#,
+        )
+        .bind(&from)
+        .bind(&to)
+        .bind(stored_seq)
+        .bind(BigDecimal::from(total))
+        .bind(BigDecimal::from(fee))
+        .bind(BigDecimal::from(u128::MAX))
+        .bind(BigDecimal::from(amount))
+        .bind(next_seq)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
+        if applied {
+            return Ok(());
+        }
+    }
+    // No debit means no writes. Run the original locked path for exact failure
+    // precedence/messages, or to handle a concurrent external writer that
+    // changed the sender between the failed UPDATE and SELECT.
+    apply_nusa_tx_pg_checked(conn, from, to, sequence, amount, fee).await
+}
+
+async fn apply_nusa_tx_pg_checked(
+    conn: &mut PgConnection,
+    from: String,
+    to: String,
+    sequence: u64,
+    amount: u128,
+    fee: u128,
+) -> Result<(), String> {
     let sender: Option<AccountRow> = sqlx::query_as::<_, AccountRow>(
         r#"SELECT balance, nonce, sequence FROM accounts WHERE address = $1 FOR UPDATE"#,
     )
@@ -13069,6 +13138,141 @@ mod phase5_state_tests {
         state.set_balance("nusa1pgtx", 4900).await;
         state.commit_ambient_tx().await.unwrap();
         assert_eq!(state.get_balance("nusa1pgtx").await, Some(4900));
+
+        // This existing integration test runs in the CI scratch database.
+        // Compare the optimized native transfer path with the original
+        // locked-read/write reference, including receipt error classification,
+        // read-your-writes, and savepoint rollback after actual SQL errors.
+        pg_native_transfer_fast_path_matches_checked(&state).await;
+    }
+
+    async fn pg_native_transfer_fast_path_matches_checked(state: &WorldState) {
+        let cases = [
+            ("pg-native-a", "pg-native-b", 0, 12, 3),
+            ("pg-native-a", "pg-native-b", 0, 12, 3), // replay
+            ("pg-native-b", "pg-native-b", 4, 20, 2), // self
+            ("pg-native-b", "pg-native-new", 5, 10, 1),
+            ("pg-native-new", "pg-native-a", 0, 9, 1), // read own writes
+            ("pg-native-a", "pg-native-a", 1, 900, 8),
+            ("pg-native-a", "pg-native-absent", 2, 100_000, 0),
+            ("pg-native-a", "pg-native-absent", 999, u128::MAX, 1),
+            ("pg-native-missing", "pg-native-absent", 0, u128::MAX, 1),
+            ("pg-native-a", "pg-native-absent", 2, u128::MAX, 1),
+            ("pg-native-a", "pg-native-absent", u64::MAX, 0, 0),
+            ("pg-native-max", "pg-native-absent", 0, u128::MAX, 0),
+            ("pg-native-over", "pg-native-absent", 0, 0, 0),
+            ("pg-native-neg", "pg-native-absent", 0, 0, 0),
+            (
+                "pg-native-exhausted",
+                "pg-native-absent",
+                i64::MAX as u64,
+                1,
+                1,
+            ),
+            ("pg-native-negseq", "pg-native-absent", 0, 0, 0),
+            ("pg-native-nanbalance", "pg-native-absent", 0, 0, 0),
+            ("pg-native-nannonce", "pg-native-absent", 0, 0, 0),
+            ("pg-native-a", "pg-native-sql-overflow", 2, 1, 0),
+            ("pg-native-a", "pg-native-zero", 2, 0, 0),
+        ];
+        let before = state.module_state_hash().await.unwrap();
+        let mut reference = None;
+        for fast in [false, true] {
+            state.begin_ambient_tx().await.unwrap();
+            state
+                .with_db_unit(|conn| {
+                    Box::pin(async move {
+                        // Corrupt/extreme rows are confined to this rollback-only
+                        // fixture. The last row triggers a real numeric field
+                        // overflow when credited, after the sender debit.
+                        sqlx::query(
+                            r#"INSERT INTO accounts (address, balance, nonce, sequence) VALUES
+                            ('pg-native-a', 1000, 42, 0),
+                            ('pg-native-b', 200, 77, 4),
+                            ('pg-native-max', 340282366920938463463374607431768211455, 0, 0),
+                            ('pg-native-over', 340282366920938463463374607431768211456, 0, 0),
+                            ('pg-native-neg', -1, 0, 0),
+                            ('pg-native-exhausted', 99, 0, 9223372036854775807),
+                            ('pg-native-negseq', 5, 0, -1),
+                            ('pg-native-nanbalance', 'NaN', 0, 0),
+                            ('pg-native-nannonce', 5, 'NaN', 0),
+                            ('pg-native-sql-overflow', repeat('9', 78)::numeric, 0, 0)"#,
+                        )
+                        .execute(conn)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                    })
+                })
+                .await
+                .unwrap();
+            let mut outcomes = Vec::new();
+            for (from, to, sequence, amount, fee) in cases {
+                let result = if fast {
+                    state.apply_nusa_tx(from, to, sequence, amount, fee).await
+                } else {
+                    state
+                        .with_db_unit(move |conn| {
+                            Box::pin(apply_nusa_tx_pg_checked(
+                                conn,
+                                from.to_string(),
+                                to.to_string(),
+                                sequence,
+                                amount,
+                                fee,
+                            ))
+                        })
+                        .await
+                };
+                let rows: Vec<(String, String, String, i64)> = state
+                    .with_db_unit(|conn| {
+                        Box::pin(async move {
+                            sqlx::query_as(
+                                r#"SELECT address, balance::text, nonce::text, sequence
+                                FROM accounts WHERE address LIKE 'pg-native-%'
+                                ORDER BY address"#,
+                            )
+                            .fetch_all(conn)
+                            .await
+                            .map_err(|e| e.to_string())
+                        })
+                    })
+                    .await
+                    .unwrap();
+                outcomes.push((result, rows));
+            }
+            state.rollback_ambient_tx().await.unwrap();
+            assert_eq!(state.module_state_hash().await.unwrap(), before);
+            if let Some(checked) = &reference {
+                assert_eq!(&outcomes, checked);
+            } else {
+                // Confirm the intended paths really ran and succeeded/failed
+                // before accepting differential equality.
+                assert_eq!(
+                    outcomes.iter().map(|(r, _)| r.is_ok()).collect::<Vec<_>>(),
+                    vec![
+                        true, false, true, true, true, true, false, false, false, false, false,
+                        true, false, false, false, false, false, false, false, true,
+                    ],
+                );
+                // Failed SQL credit must roll back the debit; the next
+                // zero-value transfer creates its recipient at sequence 0.
+                let last = &outcomes.last().unwrap().1;
+                assert!(last.contains(&(
+                    "pg-native-a".to_string(),
+                    "986".to_string(),
+                    "42".to_string(),
+                    3,
+                )));
+                assert!(last.contains(&(
+                    "pg-native-zero".to_string(),
+                    "0".to_string(),
+                    "0".to_string(),
+                    0,
+                )));
+                reference = Some(outcomes);
+            }
+        }
     }
 
     /// Latency comparison, ignored by default. Run against scratch

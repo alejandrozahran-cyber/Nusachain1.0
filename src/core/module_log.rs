@@ -749,6 +749,13 @@ impl ModuleMempool {
         }
     }
 
+    /// Local gossip duplicate rejection only. The id is not evidence of
+    /// signature validity or finality. Admission still checks the pending
+    /// index under its mutation lock and persists new operations.
+    pub async fn contains_pending_id(&self, id: &str) -> bool {
+        self.inner.lock().await.pending_ids.contains(id)
+    }
+
     pub async fn peek(&self, count: usize) -> Vec<ModuleOp> {
         let inner = self.inner.lock().await;
         inner.pending.iter().take(count).cloned().collect()

@@ -265,7 +265,85 @@ jobs:
         run: |
           lscpu
           free -m
+      - name: Preserve audited candidate binaries for same-host performance comparison
+        if: startsWith(github.head_ref, 'audit/perf-')
+        run: |
+          mkdir -p "$RUNNER_TEMP/zarax-candidate-bin"
+          for name in nusa-node gen_nusa_tx sign_module_request; do
+            install -m 755 "target/release/$name" "$RUNNER_TEMP/zarax-candidate-bin/$name"
+          done
+          git rev-parse HEAD > "$RUNNER_TEMP/zarax-candidate-bin/SOURCE_COMMIT"
+          git rev-parse HEAD^{tree} > "$RUNNER_TEMP/zarax-candidate-bin/SOURCE_TREE"
+          (
+            cd "$RUNNER_TEMP/zarax-candidate-bin"
+            sha256sum nusa-node gen_nusa_tx sign_module_request SOURCE_COMMIT SOURCE_TREE > SHA256SUMS
+          )
+          git rev-parse HEAD HEAD^{tree}
+      - name: Check out exact base for paired performance benchmark
+        if: startsWith(github.head_ref, 'audit/perf-')
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: perf-baseline
+          persist-credentials: false
+      - name: Build exact baseline binaries
+        if: startsWith(github.head_ref, 'audit/perf-')
+        working-directory: perf-baseline
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          git rev-parse HEAD HEAD^{tree}
+          cargo build --release --locked --bin nusa-node --bin gen_nusa_tx --bin sign_module_request
+      - name: Paired finalized TPS for Ed25519 and hybrid ML-DSA workloads
+        if: startsWith(github.head_ref, 'audit/perf-')
+        run: |
+          set -euo pipefail
+          export TPS_SENDER_POOL=800
+          python3 scripts/benchmark_tps.py --ci-postgres --skip-build --strict \
+            --binary-dir target/release --db-namespace baseline \
+            --topologies 3val,4val --kinds native --concurrencies 100 --count 2400 \
+            --label baseline-ed25519 --out "$RUNNER_TEMP/zarax-baseline.json"
+          python3 scripts/benchmark_tps.py --ci-postgres --skip-build --strict \
+            --binary-dir "$RUNNER_TEMP/zarax-candidate-bin" --db-namespace candidate \
+            --topologies 3val,4val --kinds native --concurrencies 100 --count 2400 \
+            --label candidate-ed25519 --out "$RUNNER_TEMP/zarax-candidate.json"
+          cat "$RUNNER_TEMP/zarax-baseline.json" "$RUNNER_TEMP/zarax-candidate.json"
+          python3 scripts/compare_tps.py "$RUNNER_TEMP/zarax-baseline.json" "$RUNNER_TEMP/zarax-candidate.json"
+          # Hybrid raw transactions are much larger; use a separate, identical
+          # load shape in both releases. Do not report it as Ed25519 TPS.
+          export TPS_SENDER_POOL=200
+          python3 scripts/benchmark_tps.py --ci-postgres --skip-build --strict \
+            --binary-dir target/release --db-namespace baseline_pq --native-signature hybrid \
+            --topologies 3val,4val --kinds native --concurrencies 100 --count 600 \
+            --label baseline-hybrid --out "$RUNNER_TEMP/zarax-baseline-pq.json"
+          python3 scripts/benchmark_tps.py --ci-postgres --skip-build --strict \
+            --binary-dir "$RUNNER_TEMP/zarax-candidate-bin" --db-namespace candidate_pq --native-signature hybrid \
+            --topologies 3val,4val --kinds native --concurrencies 100 --count 600 \
+            --label candidate-hybrid --out "$RUNNER_TEMP/zarax-candidate-pq.json"
+          cat "$RUNNER_TEMP/zarax-baseline-pq.json" "$RUNNER_TEMP/zarax-candidate-pq.json"
+          python3 scripts/compare_tps.py "$RUNNER_TEMP/zarax-baseline-pq.json" "$RUNNER_TEMP/zarax-candidate-pq.json"
+      - name: Candidate higher-load native transfer stress
+        if: startsWith(github.head_ref, 'audit/perf-')
+        env:
+          TPS_SENDER_POOL: "1600"
+        run: |
+          python3 scripts/benchmark_tps.py --ci-postgres --skip-build --strict \
+            --binary-dir "$RUNNER_TEMP/zarax-candidate-bin" --db-namespace candidate_stress \
+            --topologies 3val,4val --kinds native --concurrencies 100 --count 4800 \
+            --label candidate-stress --out "$RUNNER_TEMP/zarax-stress.json"
+          cat "$RUNNER_TEMP/zarax-stress.json"
+      - name: Preserve exact tested candidate for local replay
+        if: startsWith(github.head_ref, 'audit/perf-')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zarax-performance-runtime
+          path: ${{ runner.temp }}/zarax-candidate-bin/
+          if-no-files-found: error
+          retention-days: 1
       - name: Native finalized TPS with three and four validators
+        if: ${{ !startsWith(github.head_ref, 'audit/perf-') }}
         env:
           TPS_SENDER_POOL: "800"
         run: |
@@ -343,6 +421,6 @@ jobs:
       - name: Testnet mesh verification unit tests
         run: python3 -m unittest scripts.test_verify_testnet_mesh -v
       - name: Benchmark accounting and scratch safety unit tests
-        run: python3 -m unittest scripts.test_benchmark_tps scripts.test_audit_financial_flow scripts.test_audit_local -v
+        run: python3 -m unittest scripts.test_benchmark_tps scripts.test_compare_tps scripts.test_audit_financial_flow scripts.test_audit_local -v
       - name: Verify PQ default is explicit opt-in
         run: python3 scripts/test_pq_defaults.py

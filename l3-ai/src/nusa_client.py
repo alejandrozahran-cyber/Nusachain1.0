@@ -47,6 +47,7 @@ PUBKEY_LEN = 32
 SIG_LEN = 64
 NUSA_CHAIN_ID = 1_313_376_900
 BASE_UNITS_PER_NUSA = 1_000_000_000_000
+MAX_ROLLUP_RESPONSE_BYTES = 32 * 1024 * 1024
 
 _BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 _BECH32_GEN = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
@@ -641,16 +642,35 @@ class NusaClient:
             raise RuntimeError(f"JSON-RPC error ({method}): {data['error']}")
         return data.get("result") if isinstance(data, dict) else data
 
-    def get_json(self, path: str) -> Any:
+    def get_json(self, path: str, max_bytes: Optional[int] = None) -> Any:
         _require_http()
         normalized = path if path.startswith("/") else f"/{path}"
         headers: Dict[str, str] = {}
         if self.api_key:
             headers["x-api-key"] = self.api_key
         with httpx.Client(timeout=self.timeout) as client:
-            resp = client.get(f"{self.rpc_url}{normalized}", headers=headers)
-            resp.raise_for_status()
-            return resp.json()
+            if max_bytes is None:
+                resp = client.get(f"{self.rpc_url}{normalized}", headers=headers)
+                resp.raise_for_status()
+                return resp.json()
+            # Enforce the limit on decoded bytes, not just Content-Length:
+            # a compressed or chunked response can exceed declared size.
+            deadline = time.monotonic() + self.timeout
+            buffer = bytearray()
+            # The local rollup node serves plain JSON. Reject compressed
+            # bodies so a decompression bomb cannot allocate ahead of the cap.
+            headers["accept-encoding"] = "identity"
+            with client.stream("GET", f"{self.rpc_url}{normalized}", headers=headers) as resp:
+                resp.raise_for_status()
+                if resp.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise RuntimeError("rollup response encoding unsupported")
+                for chunk in resp.iter_bytes(chunk_size=64 * 1024):
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("rollup response exceeded time budget")
+                    if len(buffer) + len(chunk) > max_bytes:
+                        raise RuntimeError("rollup response exceeded size budget")
+                    buffer.extend(chunk)
+            return json.loads(buffer)
 
     def post_signed(
         self,
@@ -763,8 +783,11 @@ class NusaClient:
     # ----- L2 Rollups REST helpers -----
 
     def list_rollups(self) -> List[Dict[str, Any]]:
-        res = self.get_json("/rollups")
-        return list(res.get("data") or [])
+        res = self.get_json("/rollups", max_bytes=MAX_ROLLUP_RESPONSE_BYTES)
+        if (not isinstance(res, dict) or res.get("success") is not True
+                or res.get("error") is not None or not isinstance(res.get("data"), list)):
+            raise RuntimeError("rollup snapshot unavailable or malformed")
+        return res["data"]
 
     def get_rollup(self, rollup_id: str) -> Dict[str, Any]:
         safe_id = sanitize_path_segment(rollup_id, "rollup_id")

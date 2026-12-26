@@ -42,7 +42,7 @@ post-state hash (NUSA_TAMPER_POST_STATE_HASH=1) and submits a batch of
 module ops concurrently: they must still finalize exactly once via
 honest proposers, with mismatch rejections in the honest logs.
 """
-import argparse, concurrent.futures, json, os, re, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, hashlib, json, os, re, subprocess, sys, tempfile, time
 import urllib.request, urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -84,8 +84,16 @@ def receipt_matches(row, tx_hash, sender, recipient, last_height):
     return (isinstance(row, dict) and row.get("hash") == tx_hash
             and row.get("from") == sender and row.get("to") == recipient
             and str(row.get("amount")) == "1" and str(row.get("fee")) == "1"
-            and row.get("status") == "success" and isinstance(row.get("height"), int)
+            and row.get("status") == "success" and type(row.get("height")) is int
             and 0 < row["height"] <= last_height)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def pct(values, q):
@@ -158,14 +166,23 @@ def committed_latest(port):
 class Bench:
     def __init__(self, args):
         self.args = args
-        self.bin = os.path.join(ROOT, "target", args.profile)
+        self.bin = os.path.abspath(args.binary_dir) if args.binary_dir else os.path.join(ROOT, "target", args.profile)
         h.BIN = self.bin
         self.results = []
         self.nonce = 5000
         self.sender_keys = []
         self.sender_addrs = []
+        self.sender_pq = []
         self.sender_seq = {}
         self.scratch = tempfile.TemporaryDirectory(prefix="zarax-bench-")
+
+    def db_name(self, suffix):
+        # Explicit, fixed scratch namespaces let paired benchmarks share
+        # a disposable CI Postgres service without dropping/reusing state.
+        ns = self.args.db_namespace
+        if ns not in ("", "baseline", "candidate", "baseline_pq", "candidate_pq", "candidate_stress"):
+            raise ValueError("invalid benchmark database namespace")
+        return f"nusa_bench_{ns + '_' if ns else ''}{suffix}"
 
     def node_environment(self, name):
         return {
@@ -186,11 +203,34 @@ class Bench:
         return out.stdout
 
     def address_of(self, key_hex):
-        out = self.helper("gen_nusa_tx", {"NUSA_PRIVKEY": key_hex})
+        out = self.helper("gen_nusa_tx", {"NUSA_PRIVKEY": key_hex, "NUSA_SIG_ALG": "ed25519"})
         for line in out.splitlines():
             if line.startswith("From address:"):
                 return line.split(":", 1)[1].strip()
         raise RuntimeError("no address: " + out)
+
+    def hybrid_sender(self, item):
+        """Generate a disposable ML-DSA+Ed25519 sender in the mode-0700
+        scenario directory. Never print keys or pass a real wallet key."""
+        idx, key_hex = item
+        key_path = os.path.join(self.scratch.name, f"pq-sender-{idx}.env")
+        out = self.helper("gen_nusa_tx", {
+            "NUSA_PRIVKEY": key_hex, "NUSA_SIG_ALG": "hybrid",
+            "NUSA_KEY_OUT": key_path, "NUSA_PRINT_PRIVATE_KEY": "false"})
+        try:
+            with open(key_path) as f:
+                keys = dict(line.rstrip("\n").split("=", 1) for line in f)
+            addr = next((line.split(":", 1)[1].strip() for line in out.splitlines()
+                         if line.startswith("From address:")), None)
+            pq_pub = next((line.split(":", 1)[1].strip() for line in out.splitlines()
+                           if line.startswith("PQ public key:")), None)
+            pq_secret = keys.get("NUSA_PQ_PRIVKEY")
+            if not addr or not pq_pub or not pq_secret:
+                raise RuntimeError("hybrid scratch sender generation was incomplete")
+            return addr, {"NUSA_SIG_ALG": "hybrid", "NUSA_PQ_SCHEME": "ml-dsa-44",
+                          "NUSA_PQ_PUBKEY": pq_pub, "NUSA_PQ_PRIVKEY": pq_secret}
+        finally:
+            os.unlink(key_path)
 
     def presign_module_ops(self, count):
         """count signed /token/transfer alice->bob amount=1, parallel."""
@@ -237,10 +277,11 @@ class Bench:
 
         def one(job):
             idx, seq = job
+            signing = self.sender_pq[idx] if self.args.native_signature == "hybrid" else {"NUSA_SIG_ALG": "ed25519"}
             out = self.helper("gen_nusa_tx", {
                 "NUSA_PRIVKEY": self.sender_keys[idx],
                 "NUSA_TO": h.ADDR["bob"], "NUSA_AMOUNT": "1",
-                "NUSA_FEE": "1", "NUSA_SEQUENCE": str(seq)})
+                "NUSA_FEE": "1", "NUSA_SEQUENCE": str(seq), **signing})
             for line in out.splitlines():
                 if line.startswith("0x") and len(line.strip()) > 100:
                     return idx, line.strip()
@@ -270,8 +311,8 @@ class Bench:
     def wait_converged(self, ports, min_height, timeout=120):
         """Poll tip heights (50ms) until all >= min_height and equal,
         then one full snapshot check. Returns (snapshot, ok, secs)."""
-        t0 = time.time()
-        while time.time() - t0 < timeout:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
             try:
                 heights = [committed_latest(p)["height"] for p in ports]
                 if min(heights) >= min_height and len(set(heights)) == 1:
@@ -287,11 +328,11 @@ class Bench:
                           and len(set(snap["native"])) == 1
                           and len(set(snap["demo"])) == 1)
                     if ok:
-                        return snap, True, time.time() - t0
+                        return snap, True, time.monotonic() - t0
             except Exception:
                 pass
             time.sleep(0.05)
-        return self.snapshot(ports), False, time.time() - t0
+        return self.snapshot(ports), False, time.monotonic() - t0
 
     # ---------- scenarios ----------
     def run_module(self, topo, ports, conc, count):
@@ -304,23 +345,23 @@ class Bench:
         def submit(i):
             body, headers = presigned[i]
             port = ports[i % len(ports)]
-            t0 = time.time()
+            t0 = time.monotonic()
             try:
                 code, resp, hdrs = http_raw(port, "POST", "/token/transfer", body, headers)
                 err = resp.get("error") if isinstance(resp, dict) else str(resp)
-                results[i] = {"t0": t0, "t1": time.time(), "code": code,
+                results[i] = {"t0": t0, "t1": time.monotonic(), "code": code,
                               "error": err,
                               "height": int(hdrs["x-nusa-block-height"]) if hdrs.get("x-nusa-block-height") else None}
             except Exception as e:
-                results[i] = {"t0": t0, "t1": time.time(), "code": 0, "error": str(e), "height": None}
+                results[i] = {"t0": t0, "t1": time.monotonic(), "code": 0, "error": str(e), "height": None}
 
-        t_start = time.time()
+        t_start = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
             list(ex.map(submit, range(count)))
-        t_submitted = time.time()
+        t_submitted = time.monotonic()
         target_h = max([r["height"] or h0 for r in results] + [h0])
         snap, converged, conv_secs = self.wait_converged(ports, target_h)
-        t_end = time.time()
+        t_end = time.monotonic()
         bob1 = snap["demo"][0][1]
         finalized_success = bob1 - bob0
         resp_ok = sum(1 for r in results if r["code"] == 200 and not r["error"])
@@ -343,6 +384,14 @@ class Bench:
         results = [None] * count
         admitted = [0]
         lock = __import__("threading").Lock()
+        # Track every timed attempt rather than hiding transient RPC errors
+        # behind the final retry. Per-index data has a single writer at a
+        # time because each retry wave waits for its predecessors to finish.
+        attempts = [0] * count
+        first_submit = [None] * count
+        first_failed = [False] * count
+        rpc_durations = [[] for _ in range(count)]
+        wave_metrics = []
 
         def submit(i):
             idx, raw = presigned[i]
@@ -352,19 +401,28 @@ class Bench:
             # Sustained waves also admit via one node: peers lag
             # the sequence bump and would reject valid next txs.
             port = ports[0] if conc == 1 or count > SENDER_POOL else ports[i % len(ports)]
-            t0 = time.time()
+            t0 = time.monotonic()
+            attempts[i] += 1
+            if first_submit[i] is None:
+                first_submit[i] = t0
             try:
                 body = h.rpc(port, "nusa_sendRawTx", [raw])
                 ok = bool(body.get("result")) and not body.get("error")
-                results[i] = {"t0": t0, "t1": time.time(), "ok": ok,
+                t1 = time.monotonic()
+                results[i] = {"t0": first_submit[i], "t1": t1, "ok": ok,
                               "hash": body.get("result") if ok else None,
                               "error": body.get("error"), "sender": idx}
                 if ok:
                     with lock:
                         admitted[0] += 1
             except Exception as e:
-                results[i] = {"t0": t0, "t1": time.time(), "ok": False,
+                t1 = time.monotonic()
+                results[i] = {"t0": first_submit[i], "t1": t1, "ok": False,
                               "error": str(e), "sender": idx}
+            finally:
+                rpc_durations[i].append((t1 - t0) * 1000)
+                if attempts[i] == 1:
+                    first_failed[i] = not results[i]["ok"]
 
         # Finalization monitor: bob balance crossing times (50ms poll).
         crossings = []
@@ -376,14 +434,14 @@ class Bench:
                 try:
                     delta = committed_balance(ports[0], h.ADDR["bob"]) - bob0
                     if delta > last:
-                        crossings.append((time.time(), delta))
+                        crossings.append((time.monotonic(), delta))
                         last = delta
                 except Exception:
                     pass
                 time.sleep(0.05)
 
         mon = __import__("threading").Thread(target=monitor, daemon=True)
-        t_start = time.time()
+        t_start = time.monotonic()
         mon.start()
         if conc == 1:
             # Sequential-finalized: submit one, wait until bob's
@@ -404,8 +462,8 @@ class Bench:
                     if admitted[0] > before_admitted:
                         break
                     time.sleep(0.05)
-                deadline = time.time() + 60
-                while time.time() < deadline:
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
                     if committed_balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
                         break
                     time.sleep(0.02)
@@ -420,6 +478,7 @@ class Bench:
             for wave_start in range(0, count, SENDER_POOL):
                 wave = range(wave_start, min(count, wave_start + SENDER_POOL))
                 wave_height0 = committed_latest(ports[0])["height"]
+                wave_start_time = time.monotonic()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
                     list(ex.map(submit, wave))
                 # Balance can observe finalization before the
@@ -438,9 +497,10 @@ class Bench:
                 # livelock view changes. Wait for an actual new
                 # converged height plus the balance delta before
                 # admitting the next wave.
-                deadline = time.time() + 240
+                admission_done = time.monotonic()
+                deadline = admission_done + 240
                 converged_wave = False
-                while time.time() < deadline:
+                while time.monotonic() < deadline:
                     if committed_balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
                         _, converged_wave, _ = self.wait_converged(
                             ports, wave_height0 + 1, timeout=5)
@@ -451,16 +511,23 @@ class Bench:
                     stop.set()
                     mon.join(timeout=1)
                     raise RuntimeError(f"{topo} wave {wave_start} did not reach a committed converged height")
-        t_submitted = time.time()
+                wave_metrics.append({
+                    "wave": len(wave_metrics) + 1, "submitted": len(wave),
+                    "admitted": sum(bool(results[i]["ok"]) for i in wave),
+                    "attempts": sum(attempts[i] for i in wave),
+                    "admission_wall_s": round(admission_done - wave_start_time, 3),
+                    "post_admission_convergence_s": round(time.monotonic() - admission_done, 3),
+                })
+        t_submitted = time.monotonic()
         # Wait until bob delta == admitted (all admitted finalized) or timeout.
-        deadline = time.time() + 180
-        while time.time() < deadline:
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
             if committed_balance(ports[0], h.ADDR["bob"]) - bob0 >= admitted[0]:
                 break
             time.sleep(0.05)
         snap, converged, conv_secs = self.wait_converged(
             ports, committed_latest(ports[0])["height"])
-        t_end = time.time()
+        t_end = time.monotonic()
         stop.set()
         mon.join(timeout=1)
         finalized_success = snap["native"][0][1] - bob0
@@ -497,16 +564,29 @@ class Bench:
         for k, r in enumerate(ok_sorted):
             for tc, delta in crossings:
                 if delta > k:
-                    lat.append((tc - r["t0"]) * 1000)
+                    if tc >= r["t0"]:
+                        lat.append((tc - r["t0"]) * 1000)
                     break
+        durations = [d for samples in rpc_durations for d in samples]
+        details = {
+            "sender_pool": SENDER_POOL,
+            "native_signature": self.args.native_signature,
+            "rpc_attempts": sum(attempts),
+            "rpc_retries": sum(max(0, n - 1) for n in attempts),
+            "first_attempt_failures": sum(first_failed),
+            "rpc_latency_p95_ms": round(pct(durations, .95), 1) if durations else None,
+            "finalization_latency_samples": len(lat),
+            "finalization_latency_method": "approximate_ordered_balance_crossings_from_first_attempt",
+            "waves": wave_metrics,
+        }
         return self.record(topo, "native", conc, count, finalized_success,
                            0, rejected, unresolved, t_start, t_end, h0,
                            snap["tips"][0]["height"], lat, converged, 0,
-                           submit_secs=t_submitted - t_start)
+                           submit_secs=t_submitted - t_start, details=details)
 
     def record(self, topo, kind, conc, submitted, finalized, failed_receipt,
                rejected, unresolved, t_start, t_end, h0, h1, lat_ms,
-               converged, resp_pending, submit_secs):
+               converged, resp_pending, submit_secs, details=None):
         elapsed = t_end - t_start
         blocks = max(0, h1 - h0)
         rec = {
@@ -529,6 +609,13 @@ class Bench:
                               and submitted == finalized + failed_receipt
                               + rejected + unresolved),
         }
+        if details is not None:
+            rec.update(details)
+            print(f"admission telemetry: {details['rpc_attempts']} attempts, "
+                  f"{details['rpc_retries']} retries, "
+                  f"{details['first_attempt_failures']} first-attempt failures, "
+                  f"p95 RPC {details['rpc_latency_p95_ms']}ms, "
+                  f"latency samples {details['finalization_latency_samples']}/{finalized}", flush=True)
         self.results.append(rec)
         print(f"{topo:6} {kind:6} conc={conc:<4} sub={submitted:<4} "
               f"fin={finalized:<4} rej={rejected} unres={unresolved} "
@@ -549,10 +636,10 @@ class Bench:
         return ",".join(parts)
 
     def boot_single(self):
-        h.fresh_dbs(["nusa_bench_single"])
+        h.fresh_dbs([self.db_name("single")])
         self.nonce = 5000
         self.sender_seq = {}
-        h.start_node("bench-single", 18660, "nusa_bench_single", {
+        h.start_node("bench-single", 18660, self.db_name("single"), {
             **self.node_environment("bench-single"),
             "GENESIS_ALLOCATIONS": self.genesis(),
             "MODULE_OP_WAIT_SECS": "60",
@@ -565,7 +652,7 @@ class Bench:
         if count not in (3, 4):
             raise ValueError("unsupported validator count")
         indices = range(1, count + 1)
-        h.fresh_dbs([f"nusa_bench_{count}val_{i}" for i in indices])
+        h.fresh_dbs([self.db_name(f"{count}val_{i}") for i in indices])
         self.nonce = 5000
         self.sender_seq = {}
         ports = [18660 + i for i in indices]
@@ -592,7 +679,7 @@ class Bench:
             }
             if tamper_val1 and i == 1:
                 env["NUSA_TAMPER_POST_STATE_HASH"] = "1"
-            h.start_node(f"bench-{count}val-{i}", ports[i-1], f"nusa_bench_{count}val_{i}", env)
+            h.start_node(f"bench-{count}val-{i}", ports[i-1], self.db_name(f"{count}val_{i}"), env)
         time.sleep(3)
         return ports
 
@@ -653,7 +740,12 @@ class Bench:
         self.sender_keys = [(bytes([100 + (i % 100)]) * 31 + bytes([i // 100 + 7])).hex()
                             for i in range(SENDER_POOL)]
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-            self.sender_addrs = list(ex.map(self.address_of, self.sender_keys))
+            if self.args.native_signature == "hybrid":
+                senders = list(ex.map(self.hybrid_sender, enumerate(self.sender_keys)))
+                self.sender_addrs = [item[0] for item in senders]
+                self.sender_pq = [item[1] for item in senders]
+            else:
+                self.sender_addrs = list(ex.map(self.address_of, self.sender_keys))
         assert len(set(self.sender_addrs)) == SENDER_POOL
         h.ensure_postgres()
         try:
@@ -691,6 +783,9 @@ class Bench:
         if self.args.out:
             with open(self.args.out, "w") as f:
                 json.dump({"label": self.args.label, "profile": self.args.profile,
+                           "sender_pool": SENDER_POOL, "native_signature": self.args.native_signature,
+                           "binary_sha256": {name: sha256_file(os.path.join(self.bin, name))
+                                             for name in ("nusa-node", "gen_nusa_tx", "sign_module_request")},
                            "results": self.results}, f, indent=1)
             print("wrote", self.args.out)
         return 1 if bad else 0
@@ -722,8 +817,13 @@ def main(postgres_config=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--profile", default="release", choices=["release", "debug"])
     ap.add_argument("--skip-build", action="store_true")
+    ap.add_argument("--binary-dir", default="", help="explicit prebuilt scratch binary directory (requires --skip-build)")
+    ap.add_argument("--db-namespace", choices=("", "baseline", "candidate", "baseline_pq", "candidate_pq", "candidate_stress"), default="",
+                    help="isolate paired scratch databases; no existing database is dropped")
     ap.add_argument("--ci-postgres", action="store_true",
                     help="use fixed dedicated scratch Actions service (no DROP)")
+    ap.add_argument("--native-signature", choices=("ed25519", "hybrid"), default="ed25519",
+                    help="native transfer signature family; hybrid uses disposable Ed25519+ML-DSA-44 keys")
     ap.add_argument("--strict", action="store_true",
                     help="require every submitted transaction to finalize successfully")
     ap.add_argument("--quick", action="store_true")
@@ -741,6 +841,17 @@ def main(postgres_config=None):
             or not 1 <= SENDER_POOL <= 2500 or args.count < 0
             or any(not 1 <= int(c) <= 800 for c in args.concurrencies.split(","))):
         ap.error("invalid topology, kind, sender pool, count or concurrency")
+    if args.native_signature == "hybrid" and (args.kinds != "native" or args.tamper_check):
+        ap.error("hybrid workload requires --kinds native and no tamper-check")
+    if args.binary_dir:
+        if not args.skip_build:
+            ap.error("--binary-dir requires --skip-build")
+        if any(not os.path.isfile(os.path.join(args.binary_dir, name))
+               or not os.access(os.path.join(args.binary_dir, name), os.X_OK)
+               for name in ("nusa-node", "gen_nusa_tx", "sign_module_request")):
+            ap.error("missing executable in --binary-dir")
+    if args.db_namespace and (postgres_config is None and not args.ci_postgres):
+        ap.error("--db-namespace requires isolated scratch Postgres")
     if postgres_config is not None:
         if args.ci_postgres:
             ap.error("cannot combine CI and dedicated local cluster")
