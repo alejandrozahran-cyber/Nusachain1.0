@@ -23,9 +23,9 @@ def require(condition, label):
     print("PASS " + label, flush=True)
 
 
-def main():
-    bench.configure_ci_postgres()
-    h.BIN = str(ROOT / "target" / "release")
+def main(profile="release", postgres_config=bench.configure_ci_postgres):
+    postgres_config()
+    h.BIN = str(ROOT / "target" / profile)
     h.ensure_postgres()
     h.fresh_dbs(["nusa_bench_layer_flow"])
     for name in ("alice", "bob"):

@@ -124,6 +124,19 @@ export function formatNusaUnits(rawUnits, decimals = NUSA_DECIMALS, maxFrac = 4)
   return `${neg ? "-" : ""}${wholeFormatted}.${fracPadded}`;
 }
 
+// Render only the chain-reported claim preview (no guessed 5-ZRAX payout).
+export function formatUbiClaim(ubi) {
+  const raw = ubi?.claim_amount_preview ?? ubi?.daily_claim_amount;
+  if (raw === null || raw === undefined ||
+      (typeof raw === "number" && !Number.isSafeInteger(raw)) ||
+      !/^\d+$/.test(String(raw))) return UNKNOWN_LABEL;
+  const isPreview = ubi.claim_amount_preview !== null && ubi.claim_amount_preview !== undefined;
+  const qualifier = isPreview
+    ? (ubi.claim_amount_locked_today === true ? "locked today" : "estimate")
+    : "last reported; not guaranteed";
+  return `${formatNusaUnits(raw, NUSA_DECIMALS, NUSA_DECIMALS)} ZRAX / 24h (${qualifier})`;
+}
+
 export function formatWholeNusaNumber(num) {
   const n = Number(num);
   if (!Number.isFinite(n)) return "0";
@@ -381,6 +394,7 @@ export const EXPLORER_TABS = Object.freeze([
   "validators",
   "tokenomics",
   "airdrop",
+  "ecosystem",
 ]);
 
 /**
@@ -392,7 +406,8 @@ export function parseHashRoute(hash) {
   const raw = String(hash ?? "").replace(/^#\/?/, "");
   if (!raw) return null;
   const [kind, ...rest] = raw.split("/");
-  const value = decodeURIComponent(rest.join("/"));
+  let value;
+  try { value = decodeURIComponent(rest.join("/")); } catch { return null; }
   if (kind === "block" && /^\d+$/.test(value)) return { kind: "block", value };
   if (kind === "tx" && /^0x[0-9a-fA-F]{64}$/.test(value)) return { kind: "tx", value };
   if (
@@ -530,7 +545,9 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     txShown: 60,
     validatorQuery: "",
     blocks: [],
-    blockDetailsCache: new Map(), // height -> block detail JSON
+    drawerGeneration: 0,
+    endpointGeneration: 0,
+    airdropGeneration: 0,
     recentTxs: [],
     supply: null,
     ubiPool: null,
@@ -796,28 +813,16 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     });
   }
 
-  // ---- Block Detail Caching & Aggregated Recent Txs ----
-  async function getBlockDetailCached(height) {
-    const key = Number(height);
-    if (state.blockDetailsCache.has(key)) {
-      return state.blockDetailsCache.get(key);
-    }
-    const detail = await fetchJsonStrict(`${state.apiBase}/api/blocks/${key}/txs`);
-    // Cache if not at very mutable tip, or keep tip short-lived
-    if (state.lastStatus && key < Number(state.lastStatus.tip_height)) {
-      if (state.blockDetailsCache.size > 120) {
-        const firstKey = state.blockDetailsCache.keys().next().value;
-        state.blockDetailsCache.delete(firstKey);
-      }
-      state.blockDetailsCache.set(key, detail);
-    }
-    return detail;
+  // ---- Fresh Block Details & Aggregated Recent Txs ----
+  async function getBlockDetail(height) {
+    const key = String(height);
+    // Heights are not immutable across reorgs or endpoint changes.
+    return fetchJsonStrict(`${state.apiBase}/api/blocks/${key}/txs`);
   }
 
   async function aggregateRecentTransactions(blocks) {
     if (!Array.isArray(blocks) || blocks.length === 0) {
-      state.recentTxs = [];
-      return;
+      return [];
     }
     // Prioritize blocks with tx_count > 0 plus top 6 recent blocks so module_ops are also captured.
     const candidates = [];
@@ -836,7 +841,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     }
     const toFetch = candidates.slice(0, 12);
     const details = await Promise.all(
-      toFetch.map((b) => getBlockDetailCached(b.height).catch(() => null))
+      toFetch.map(async (b) => {
+        const d = await getBlockDetail(b.height).catch(() => null);
+        return d && Number(d.height) === Number(b.height) && d.hash === b.hash ? d : null;
+      })
     );
 
     const items = [];
@@ -883,7 +891,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       }
     }
     items.sort((a, b) => b.height - a.height);
-    state.recentTxs = items;
+    return items;
   }
 
   // ---- Rendering KPIs, Chart & Feeds ----
@@ -958,8 +966,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       $("kpiUbiClaims").textContent = ubi.can_fund_claims !== undefined && ubi.can_fund_claims !== null ? String(ubi.can_fund_claims) : "—";
     } else if (sup?.ubi_pool_balance !== undefined) {
       kpiUbi.textContent = `${formatNusaUnits(sup.ubi_pool_balance, NUSA_DECIMALS, 2)} ZRAX`;
-      const claimsReady = BigInt(sup.ubi_pool_balance || "0") / (5n * NUSA_UNIT);
-      $("kpiUbiClaims").textContent = claimsReady.toString();
+      $("kpiUbiClaims").textContent = UNKNOWN_LABEL;
     } else {
       kpiUbi.textContent = "RPC Offline";
       $("kpiUbiClaims").textContent = "—";
@@ -1448,11 +1455,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
     if (ubi) {
       $("tokUbiBalance").textContent = `${formatNusaUnits(ubi.pool_balance || "0", NUSA_DECIMALS, 2)} ZRAX`;
-      $("tokUbiDaily").textContent = ubi.daily_claim_amount !== undefined ? `${formatNusaUnits(ubi.daily_claim_amount, NUSA_DECIMALS, 0)} ZRAX / 24h` : UNKNOWN_LABEL;
+      $("tokUbiDaily").textContent = formatUbiClaim(ubi);
       $("tokUbiVerified").textContent = ubi.verified_accounts !== undefined && ubi.verified_accounts !== null ? String(ubi.verified_accounts) : "—";
       $("tokUbiDistributed").textContent = `${formatNusaUnits(ubi.total_distributed || "0", NUSA_DECIMALS, 2)} ZRAX`;
-    } else if (sup) {
-      $("tokUbiBalance").textContent = `${formatNusaUnits(sup.ubi_pool_balance || "0", NUSA_DECIMALS, 2)} ZRAX`;
+    } else {
+      $("tokUbiBalance").textContent = sup?.ubi_pool_balance !== undefined ? `${formatNusaUnits(sup.ubi_pool_balance, NUSA_DECIMALS, 2)} ZRAX` : UNKNOWN_LABEL;
+      $("tokUbiDaily").textContent = UNKNOWN_LABEL;
+      $("tokUbiVerified").textContent = UNKNOWN_LABEL;
+      $("tokUbiDistributed").textContent = UNKNOWN_LABEL;
     }
 
     const activeEpoch = Math.floor(Math.max(0, tipHeight) / HALVING_INTERVAL);
@@ -1528,6 +1538,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   async function checkAirdropAddress(rawAddress) {
     const resultBox = $("airdropCheckResult");
+    const requestId = ++state.airdropGeneration;
     const address = String(rawAddress ?? "").trim();
     const preliminary = airdropEligibilityVerdict(address, null);
     if (preliminary.status === "invalid-address") {
@@ -1542,6 +1553,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       fetchJsonStrict(`${state.apiBase}/api/address/${enc}`).catch(() => null),
       fetchJsonStrict(`${state.apiBase}/api/address/${enc}/history`).catch(() => null),
     ]);
+    if (requestId !== state.airdropGeneration) return;
     const lookup = {
       balance: acct?.balance ?? historyResp?.balance ?? null,
       historyCount: Array.isArray(historyResp?.history) ? historyResp.history.length : undefined,
@@ -1551,6 +1563,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   // ---- Interactive Detail Drawer ----
   function openDrawer(kindLabel, pillVariant, titleText, copyValue = "") {
+    const requestId = ++state.drawerGeneration;
     $("drawerKindPill").className = `pill pill-${pillVariant}`;
     $("drawerKindPill").textContent = kindLabel;
     $("drawerTitle").textContent = titleText;
@@ -1561,9 +1574,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     $("drawerBody").appendChild(el("div", { className: "skeleton-row" }));
     $("drawerBackdrop").classList.remove("hidden");
     $("detailDrawer").classList.remove("hidden");
+    return requestId;
   }
 
   function closeDrawer() {
+    state.drawerGeneration++;
     $("drawerBackdrop").classList.add("hidden");
     $("detailDrawer").classList.add("hidden");
     setHashRoute(buildHashRoute("tab", state.activeTab));
@@ -1578,13 +1593,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   async function openBlockDrawer(height) {
     setHashRoute(buildHashRoute("block", height));
-    openDrawer("Block", "rose", `Block #${height}`, String(height));
+    const requestId = openDrawer("Block", "rose", `Block #${height}`, String(height));
     const body = $("drawerBody");
     try {
-      const data = await getBlockDetailCached(height);
-      const summaryBlock = state.blocks.find((b) => Number(b.height) === Number(height));
+      const data = await getBlockDetail(height);
+      if (requestId !== state.drawerGeneration) return;
+      const summaryBlock = state.blocks.find((b) => Number(b.height) === Number(height) && b.hash === data.hash);
       const proposer = data.proposer || resolveProposerLabel({ height, ...summaryBlock });
-      const stateRoot = data.module_state_hash || data.state_root || summaryBlock?.state_root || null;
+      const stateRoot = data.state_root || (summaryBlock?.hash === data.hash ? summaryBlock.state_root : null) || null;
       const reward = computeBlockRewardNusa(height);
 
       clearNode(body);
@@ -1710,6 +1726,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       }
       body.appendChild(opsSection);
     } catch (err) {
+      if (requestId !== state.drawerGeneration) return;
       clearNode(body);
       body.appendChild(el("div", { className: "alert-banner", textContent: `Failed to load Block #${height}: ${err.message}` }));
     }
@@ -1717,10 +1734,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   async function openTxDrawer(hash) {
     setHashRoute(buildHashRoute("tx", hash));
-    openDrawer("Transaction", "cyan", truncateHash(hash, 14, 10), hash);
+    const requestId = openDrawer("Transaction", "cyan", truncateHash(hash, 14, 10), hash);
     const body = $("drawerBody");
     try {
       const tx = await fetchJsonStrict(`${state.apiBase}/api/tx/${encodeURIComponent(hash)}`);
+      if (requestId !== state.drawerGeneration) return;
       clearNode(body);
       const txStatus = honestTxStatus(tx.status);
       const deflation = Boolean(state.supply?.deflation_active);
@@ -1785,6 +1803,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         ])
       );
     } catch (err) {
+      if (requestId !== state.drawerGeneration) return;
       // Fallback: check if this ID is a recent module op in memory
       const opMatch = state.recentTxs.find((x) => x.kind === "module_op" && x.hash === hash);
       if (opMatch) {
@@ -1833,19 +1852,20 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   async function openAddressDrawer(addr) {
     setHashRoute(buildHashRoute("address", addr));
-    openDrawer("Address", "emerald", truncateHash(addr, 14, 10), addr);
+    const requestId = openDrawer("Address", "emerald", truncateHash(addr, 14, 10), addr);
     const body = $("drawerBody");
     try {
       const enc = encodeURIComponent(addr);
       const [acct, historyResp, nusdResp, usdcResp, wzraxResp, ubiResp] = await Promise.all([
         fetchJsonStrict(`${state.apiBase}/api/address/${enc}`),
-        fetchJsonStrict(`${state.apiBase}/api/address/${enc}/history`).catch(() => ({ history: [] })),
+        fetchJsonStrict(`${state.apiBase}/api/address/${enc}/history`).catch(() => null),
         fetchWithRpcFallback(`/api/token/balance/0xTOKEN_ZRAXD/${enc}`, `/token/balance/0xTOKEN_ZRAXD/${enc}`).catch(() => null),
         fetchWithRpcFallback(`/api/token/balance/0xTOKEN_USDC/${enc}`, `/token/balance/0xTOKEN_USDC/${enc}`).catch(() => null),
         fetchWithRpcFallback(`/api/token/balance/0xTOKEN_WZRAX/${enc}`, `/token/balance/0xTOKEN_WZRAX/${enc}`).catch(() => null),
         fetchWithRpcFallback(`/api/ubi/status/${enc}`, `/ubi/status/${enc}`).catch(() => null),
       ]);
 
+      if (requestId !== state.drawerGeneration) return;
       clearNode(body);
 
       // Account Identity & Sequence
@@ -1856,7 +1876,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
           "UBI Status",
           ubiResp?.verified
             ? makePill(`Verified (${ubiResp.provider || "registry"}) · ${ubiResp.claim_count ?? 0} claims`, "emerald")
-            : makePill("Not Verified", "chrome")
+            : makePill(ubiResp?.verified === false ? "Not Verified" : UNKNOWN_LABEL, "chrome")
         ),
       ]);
       body.appendChild(el("section", { className: "detail-section" }, [el("h3", { textContent: "Account Overview" }), headerKv]));
@@ -1902,9 +1922,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       // History Table
       const history = Array.isArray(historyResp?.history) ? historyResp.history : [];
       const histSection = el("section", { className: "detail-section" }, [
-        el("h3", { textContent: `Activity History (${history.length})` }),
+        el("h3", { textContent: Array.isArray(historyResp?.history) ? `Activity History (${history.length})` : "Activity History (unavailable)" }),
       ]);
-      if (history.length === 0) {
+      if (!Array.isArray(historyResp?.history)) {
+        histSection.appendChild(el("p", { className: "section-sub", textContent: "Activity history unavailable. Please retry." }));
+      } else if (history.length === 0) {
         histSection.appendChild(el("p", { className: "section-sub", textContent: "No transactions or module ops recorded for this address yet." }));
       } else {
         const tbody = el("tbody");
@@ -1970,6 +1992,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       }
       body.appendChild(histSection);
     } catch (err) {
+      if (requestId !== state.drawerGeneration) return;
       clearNode(body);
       body.appendChild(el("div", { className: "alert-banner", textContent: `Failed to load address ${addr}: ${err.message}` }));
     }
@@ -1995,6 +2018,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   async function refreshAll() {
     if (state.isRefreshing) return;
     state.isRefreshing = true;
+    const requestId = state.endpointGeneration;
     const banner = $("connectionBanner");
     const bannerText = $("connectionBannerText");
 
@@ -2007,19 +2031,25 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         fetchWithRpcFallback("/api/validators", "/p2p/status").catch(() => null),
       ]);
 
+      if (requestId !== state.endpointGeneration) return;
+      if (!statusData || !Array.isArray(blocksData?.blocks)) throw new Error("Invalid explorer status or blocks response");
+      const recentTxs = await aggregateRecentTransactions(blocksData.blocks);
+      if (requestId !== state.endpointGeneration) return;
       state.lastStatus = statusData;
       state.blocks = Array.isArray(blocksData?.blocks) ? blocksData.blocks : [];
       state.supply = supplyData;
       state.ubiPool = ubiData;
       state.validators = valData;
 
-      await aggregateRecentTransactions(state.blocks);
+      state.recentTxs = recentTxs;
 
       setNetworkStatus(
-        "online",
+        statusData.stale ? "connecting" : "online",
+        statusData.stale ? "Index incomplete / stale" :
         valData && valData.enabled === false ? "Terhubung · single-node" : "Terhubung ke node"
       );
-      banner.classList.add("hidden");
+      bannerText.textContent = statusData.stale ? "Indexer is behind or disconnected; displayed data may be stale." : "";
+      banner.classList.toggle("hidden", !statusData.stale);
 
       renderKpis();
       renderActivityChart();
@@ -2030,16 +2060,50 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       renderTokenomicsTab();
       renderAirdropTab();
     } catch (err) {
+      if (requestId !== state.endpointGeneration) return;
       setNetworkStatus("offline", "Offline");
       bannerText.textContent = `Cannot reach Explorer API (${state.apiBase || "same-origin"}): ${err.message}`;
       banner.classList.remove("hidden");
       renderKpis();
     } finally {
       state.isRefreshing = false;
+      if (requestId !== state.endpointGeneration) refreshAll();
     }
   }
 
   // ---- Event Wiring ----
+  const ecosystemModules = {
+    tokens: "Token registry", nfts: "NFT collections", dex: "DEX pools",
+    lending: "Lending pools", stablecoin: "Stablecoin", bridge: "Bridge",
+    wasm: "WASM contracts", governance: "Governance", rollups: "L2 rollups", gamefi: "GameFi",
+  };
+  let moduleRequest = 0;
+  function initEcosystem() {
+    for (const [key, label] of Object.entries(ecosystemModules)) {
+      $("ecosystemModules").appendChild(el("button", {
+        type: "button", className: "btn-ghost-sm", textContent: label,
+        onClick: async () => {
+          const requestId = ++moduleRequest;
+          const endpoint = state.endpointGeneration;
+          $("ecosystemDataTitle").textContent = label;
+          $("ecosystemData").textContent = "Loading public data…";
+          try {
+            const response = await fetch(`${state.apiBase}/api/modules/${key}`, {signal: AbortSignal.timeout(6000)});
+            const raw = await response.text();
+            const result = JSON.parse(raw);
+            if (requestId !== moduleRequest || endpoint !== state.endpointGeneration) return;
+            if (!response.ok || !result || result.error || result.success === false) throw new Error("Module data unavailable");
+            // Preserve exact raw numeric values; JSON.parse/stringify could round u128 amounts.
+            $("ecosystemData").textContent = raw;
+          } catch {
+            if (requestId !== moduleRequest || endpoint !== state.endpointGeneration) return;
+            $("ecosystemData").textContent = "Module data unavailable. No values inferred.";
+          }
+        },
+      }));
+    }
+  }
+
   function wireEvents() {
     $("brandHomeBtn").addEventListener("click", () => {
       switchTab("overview");
@@ -2139,6 +2203,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       if (e.target === $("settingsModal")) closeModal();
     });
     $("resetSettingsBtn").addEventListener("click", () => {
+      state.endpointGeneration++;
+      state.airdropGeneration++;
+      $("ecosystemData").textContent = "Endpoint changed. Select a module to reload." ;
+      closeDrawer();
       state.apiBase = DEFAULT_API_BASE;
       state.rpcBase = DEFAULT_RPC_BASE;
       safeStorageSet(STORAGE_KEYS.apiBase, DEFAULT_API_BASE);
@@ -2167,6 +2235,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         errEl.classList.remove("hidden");
         return;
       }
+      state.endpointGeneration++;
+      state.airdropGeneration++;
+      $("ecosystemData").textContent = "Endpoint changed. Select a module to reload." ;
+      closeDrawer();
       state.apiBase = nextApi;
       state.rpcBase = nextRpc;
       safeStorageSet(STORAGE_KEYS.apiBase, nextApi);
@@ -2333,6 +2405,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   initEndpoints();
   loadRecentSearches();
   wireEvents();
+  initEcosystem();
   renderTokenomicsTab();
   renderAirdropTab();
   window.addEventListener("hashchange", applyHashRoute);

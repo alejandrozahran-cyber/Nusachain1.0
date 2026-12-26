@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Run real audit flows on a fresh loopback-only PostgreSQL cluster.
+
+No Docker, admin credentials, production databases or CI env spoofing needed.
+Build the scratch binaries first with cargo build --locked --bins (optionally
+--release). Only use deterministic test keys, never a production checkout's
+.env. The cluster and all its synthetic data are removed after the run.
+"""
+import argparse
+import os
+import pathlib
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+
+import benchmark_tps as bench
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def available_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--pg-bin", type=pathlib.Path, required=True,
+                    help="directory containing initdb, pg_ctl and psql")
+    ap.add_argument("--profile", choices=("debug", "release"), default="debug")
+    ap.add_argument("--stage", choices=("layer", "financial", "tps"), required=True)
+    ap.add_argument("--count", type=int, default=200)
+    ap.add_argument("--out", default="")
+    args = ap.parse_args()
+    if os.getuid() == 0:
+        ap.error("run as a non-root user")
+    if any((directory / ".env").exists() for directory in (ROOT, *ROOT.parents)):
+        ap.error("use a clean test-only checkout without .env in it or its parents")
+    unsafe = [key for key in os.environ if re.match(
+        r"^(NUSA_|ZRAX_|DATABASE_URL$|VALIDATOR|GENESIS_|BRIDGE_|P2P_|RPC_|GO_EVENT_|OPERATOR_|ORACLE_|FAUCET_|CONSENSUS_|MODULE_|EPOCH_|PG)", key)]
+    if unsafe:
+        ap.error("unset live configuration variables before local audit: " + ", ".join(sorted(unsafe)))
+    for tool in ("initdb", "pg_ctl", "psql"):
+        if not (args.pg_bin / tool).is_file():
+            ap.error(f"missing {tool} in --pg-bin")
+    for name in ("nusa-node", "gen_nusa_tx", "sign_module_request"):
+        if not (ROOT / "target" / args.profile / name).is_file():
+            ap.error(f"missing {name}; build the selected profile first")
+    if args.count < 1:
+        ap.error("--count must be positive")
+    # Child processes inherit only ordinary execution settings; don't let
+    # unrelated API credentials or hidden node configuration leak to them.
+    env = {key: value for key, value in os.environ.items()
+           if key in {"PATH", "HOME", "LANG", "TZ", "LD_LIBRARY_PATH", "TMPDIR", "TPS_SENDER_POOL"}
+           or key.startswith("LC_")}
+    os.environ.clear()
+    os.environ.update(env)
+    pg_bin = args.pg_bin.resolve()
+    with tempfile.TemporaryDirectory(prefix="zarax-local-pg-") as tmp:
+        path = pathlib.Path(tmp)
+        data = path / "data"
+        password = secrets.token_hex(24)
+        password_file = path / "password"
+        password_file.write_text(password + "\n")
+        password_file.chmod(0o600)
+        subprocess.run([str(pg_bin / "initdb"), "-D", str(data), "-U", "zarax_local",
+                        "--auth=scram-sha-256", f"--pwfile={password_file}",
+                        "--locale=C", "--encoding=UTF8"], check=True, timeout=120)
+        password_file.unlink()
+        port = available_port()
+        ctl = [str(pg_bin / "pg_ctl"), "-D", str(data)]
+        startup = [*ctl, "-l", str(path / "postgres.log"), "-o",
+                   f"-p {port} -h 127.0.0.1 -k {path}", "-w", "-t", "30", "start"]
+        try:
+            subprocess.run(startup, check=True, timeout=45)
+            pg = f"postgres://zarax_local:{password}@127.0.0.1:{port}"
+            def configure():
+                bench.configure_scratch_postgres(pg, str(pg_bin / "psql"))
+            if args.stage == "layer":
+                import audit_layer_flow
+                return audit_layer_flow.main(args.profile, configure)
+            if args.stage == "financial":
+                import audit_financial_flow
+                return audit_financial_flow.main(args.profile, configure)
+            sys.argv = [sys.argv[0], "--skip-build", "--strict", "--profile", args.profile,
+                        "--topologies", "3val,4val", "--kinds", "native",
+                        "--concurrencies", "100", "--count", str(args.count),
+                        "--label", "local-audit"] + (["--out", args.out] if args.out else [])
+            return bench.main(configure)
+        finally:
+            # Stop only our private cluster. No command can drop an arbitrary DB.
+            subprocess.run([*ctl, "-w", "-t", "20", "stop", "-m", "fast"], check=False, timeout=30)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

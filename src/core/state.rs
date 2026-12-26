@@ -4487,12 +4487,27 @@ fn read_fail_closed<T>(what: &str, r: Result<Option<T>, String>) -> Option<T> {
     }
 }
 
+/// Internal balance-movement reference, not a native transaction ID. Use
+/// the sender's committed pre-transfer nonce (read under the same lock as
+/// the debit), so speculative apply and every replica get the same value.
+fn internal_transfer_reference(from: &str, to: &str, amount: u128, nonce: u128) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"nusa/internal-transfer-reference/v1");
+    for address in [from, to] {
+        hash.update((address.len() as u64).to_be_bytes());
+        hash.update(address.as_bytes());
+    }
+    hash.update(amount.to_be_bytes());
+    hash.update(nonce.to_be_bytes());
+    format!("0x{}", hex::encode(hash.finalize()))
+}
+
 async fn transfer_balance_pg(
     conn: &mut PgConnection,
     from: String,
     to: String,
     amount: u128,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let from_row: Option<AccountRow> = sqlx::query_as::<_, AccountRow>(
         r#"SELECT balance, nonce, sequence FROM accounts WHERE address=$1 FOR UPDATE"#,
     )
@@ -4501,7 +4516,7 @@ async fn transfer_balance_pg(
     .await
     .map_err(|e| e.to_string())?;
 
-    let (from_balance, _from_nonce) = match from_row {
+    let (from_balance, from_nonce) = match from_row {
         Some(r) => (
             pg_u128_dec("accounts.balance", &r.balance)?,
             pg_u128_dec("accounts.nonce", &r.nonce)?,
@@ -4535,7 +4550,7 @@ async fn transfer_balance_pg(
         .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
-        return Ok(());
+        return Ok(internal_transfer_reference(&from, &to, amount, from_nonce));
     }
     sqlx::query(r#"UPDATE accounts SET balance=$1, nonce = nonce + 1 WHERE address=$2"#)
         .bind(BigDecimal::from(from_balance))
@@ -4543,7 +4558,7 @@ async fn transfer_balance_pg(
         .execute(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(internal_transfer_reference(&from, &to, amount, from_nonce))
 }
 
 async fn apply_transaction_with_fee_pg(
@@ -6808,11 +6823,29 @@ impl WorldState {
     }
 
     pub async fn ubi_pool_info(&self) -> Result<serde_json::Value, String> {
+        self.ubi_pool_info_at(chrono::Utc::now().timestamp()).await
+    }
+
+    async fn ubi_pool_info_at(&self, now_ts: i64) -> Result<serde_json::Value, String> {
         let ubi = self.load_ubi_state().await?;
         let tok = self.load_tokenomics_state().await?;
         let pool_bal = self.try_get_balance(UBI_POOL_ACCOUNT).await?.unwrap_or(0);
         let est_daily = ubi_daily_amount(pool_bal, ubi.verified_identities.len());
-        let can_fund_claims = pool_bal.checked_div(est_daily).unwrap_or(0);
+        // The payout is locked on the first claim of a UTC day. Do not
+        // confuse tomorrow's estimate with the amount payable today, or
+        // report fundable claims below the minimum payout.
+        let epoch = now_ts.div_euclid(UBI_COOLDOWN_SECS);
+        let locked_today = ubi.daily_epoch == Some(epoch);
+        let preview = if locked_today {
+            ubi.daily_amount
+        } else {
+            est_daily
+        };
+        let can_fund_claims = if preview >= UBI_MIN_CLAIM_AMOUNT {
+            pool_bal / preview
+        } else {
+            0
+        };
         Ok(serde_json::json!({
             "pool_account": UBI_POOL_ACCOUNT,
             "pool_balance": pool_bal.to_string(),
@@ -6824,6 +6857,8 @@ impl WorldState {
             "daily_epoch": ubi.daily_epoch,
             "daily_claims": ubi.daily_claims,
             "estimated_next_daily_amount": est_daily.to_string(),
+            "claim_amount_preview": preview.to_string(),
+            "claim_amount_locked_today": locked_today,
             "claim_cap": UBI_CLAIM_AMOUNT.to_string(),
             "claim_cap_nusa": (UBI_CLAIM_AMOUNT as f64) / (NUSA_UNIT as f64),
             "min_claim_amount": UBI_MIN_CLAIM_AMOUNT.to_string(),
@@ -8644,7 +8679,11 @@ impl WorldState {
     ) -> Result<String, String> {
         if let Some(db) = self.mem() {
             let mut db = db.lock().unwrap();
-            let from_balance = db.accounts.get(from).map(|a| a.balance).unwrap_or(0);
+            let (from_balance, from_nonce) = db
+                .accounts
+                .get(from)
+                .map(|a| (a.balance, a.nonce))
+                .unwrap_or((0, 0));
             if from_balance < amount {
                 return Err(format!(
                     "Insufficient balance: has {}, needs {}",
@@ -8659,28 +8698,15 @@ impl WorldState {
             to_acc.balance += amount;
             drop(db);
             self.invalidate_cache_if_not_ambient();
-            return Ok(format!(
-                "0x{}",
-                hex::encode(Sha256::digest(
-                    format!("{}:{}:{}", from, to, amount).as_bytes(),
-                ))
-            ));
+            return Ok(internal_transfer_reference(from, to, amount, from_nonce));
         }
         let from = from.to_string();
         let to = to.to_string();
-        self.with_db_unit(move |conn| Box::pin(transfer_balance_pg(conn, from, to, amount)))
+        let reference = self
+            .with_db_unit(move |conn| Box::pin(transfer_balance_pg(conn, from, to, amount)))
             .await?;
         self.invalidate_cache_if_not_ambient();
-
-        use rand::Rng;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos();
-        let r = rand::rng().random::<u32>();
-        Ok(format!("0x{:x}{:x}", ts, r))
+        Ok(reference)
     }
 
     /// Apply transaction with fee and nonce check in a single DB transaction.
@@ -12930,6 +12956,25 @@ mod phase5_state_tests {
         assert!(state.rollback_ambient_tx().await.is_err());
     }
 
+    #[tokio::test]
+    async fn internal_transfer_reference_is_replay_deterministic_and_nonce_scoped() {
+        let a = WorldState::new_in_memory();
+        let b = WorldState::new_in_memory();
+        for state in [&a, &b] {
+            state.create_account("alice".to_string(), 10).await;
+        }
+        let first = a.transfer_balance("alice", "bob", 1).await.unwrap();
+        assert_eq!(first, b.transfer_balance("alice", "bob", 1).await.unwrap());
+        assert_eq!(first, internal_transfer_reference("alice", "bob", 1, 0));
+        let second = a.transfer_balance("alice", "bob", 1).await.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second, b.transfer_balance("alice", "bob", 1).await.unwrap());
+        assert_ne!(
+            internal_transfer_reference("a:b", "c", 1, 0),
+            internal_transfer_reference("a", "b:c", 1, 0)
+        );
+    }
+
     /// Postgres ambient-transaction integration test. Ignored by
     /// default; run against a scratch DB:
     /// NUSA_TEST_DATABASE_URL=postgres://... \
@@ -12983,7 +13028,7 @@ mod phase5_state_tests {
             .transfer_balance("nusa1pgtx", "nusa1other", 999_999)
             .await
             .is_err());
-        state
+        let speculative_transfer = state
             .transfer_balance("nusa1pgtx", "nusa1other", 1)
             .await
             .unwrap();
@@ -13016,6 +13061,11 @@ mod phase5_state_tests {
             .await
             .unwrap();
         assert_eq!(applied_id, speculative_id);
+        let applied_transfer = state
+            .transfer_balance("nusa1pgtx", "nusa1other", 1)
+            .await
+            .unwrap();
+        assert_eq!(applied_transfer, speculative_transfer);
         state.set_balance("nusa1pgtx", 4900).await;
         state.commit_ambient_tx().await.unwrap();
         assert_eq!(state.get_balance("nusa1pgtx").await, Some(4900));
@@ -14342,6 +14392,45 @@ mod phase6_state_tests {
             serde_json::json!((5 * NUSA_UNIT).to_string())
         );
         assert_eq!(state.get_balance("nusa1sybil").await, Some(5 * NUSA_UNIT));
+    }
+
+    /// Read-only preview uses the active day amount, not a new split.
+    #[tokio::test]
+    async fn ubi_public_pool_capacity_uses_locked_daily_amount_and_floor() {
+        let state = WorldState::new_in_memory();
+        state.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
+        let now = chrono::Utc::now().timestamp();
+        state
+            .ubi_verify_identity("nusa1a", "registry", "test-a", now)
+            .await
+            .unwrap();
+        state
+            .ubi_verify_identity("nusa1b", "registry", "test-b", now)
+            .await
+            .unwrap();
+        state
+            .add_balance(UBI_POOL_ACCOUNT, 2 * NUSA_UNIT)
+            .await
+            .unwrap();
+        state.ubi_claim("nusa1a", None, None, now, 1).await.unwrap();
+        state
+            .add_balance(UBI_POOL_ACCOUNT, 8 * NUSA_UNIT)
+            .await
+            .unwrap();
+        let info = state.ubi_pool_info_at(now).await.unwrap();
+        assert_eq!(info["claim_amount_preview"], NUSA_UNIT.to_string());
+        assert_eq!(info["claim_amount_locked_today"], true);
+        assert_eq!(info["can_fund_claims"], 9);
+        let poor = WorldState::new_in_memory();
+        poor.create_account(UBI_POOL_ACCOUNT.to_string(), 0).await;
+        poor.ubi_verify_identity("nusa1poor", "registry", "test-poor", now)
+            .await
+            .unwrap();
+        poor.add_balance(UBI_POOL_ACCOUNT, UBI_MIN_CLAIM_AMOUNT - 1)
+            .await
+            .unwrap();
+        let low = poor.ubi_pool_info_at(now).await.unwrap();
+        assert_eq!(low["can_fund_claims"], 0);
     }
 
     /// Batch 72: dynamic UBI equal split — more verified

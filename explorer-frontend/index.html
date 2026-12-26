@@ -39,6 +39,7 @@
         <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="transactions">Transactions</button>
         <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="validators">Validators</button>
         <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="tokenomics">Tokenomics &amp; UBI</button>
+        <button type="button" class="nav-tab" role="tab" aria-selected="false" data-tab="ecosystem">Ecosystem</button>
         <button type="button" class="nav-tab nav-tab-airdrop" role="tab" aria-selected="false" data-tab="airdrop">Airdrop</button>
       </nav>
 
@@ -592,6 +593,16 @@
           <li><strong>Klaim dibuka bertahap mengikuti vesting.</strong> Bucket komunitas terikat cliff 6 bulan + 24 rilis bulanan dan rilis multisig, jadi distribusi tidak bisa sekaligus di hari pertama.</li>
           <li><strong>Verifikasi di explorer.</strong> Setiap rilis tercatat on-chain dari <code class="mono">system:community-airdrop</code> dan bisa diaudit siapa pun di ZaraX Scan.</li>
         </ol>
+      </article>
+    </section>
+    <section class="tab-panel hidden" id="panel-ecosystem" data-panel="ecosystem">
+      <article class="glass-card">
+        <div class="section-header"><div><h2>Explore ZaraX ecosystem</h2>
+          <p class="section-sub">Public read-only data from the connected chain. Availability is checked on demand; this does not certify mainnet readiness or enable transactions. Use your wallet to sign supported actions.</p></div></div>
+        <div id="ecosystemModules" class="metric-pair-row"></div>
+        <p class="section-sub">UBI pool and verified account status are available in Tokenomics &amp; UBI and the address drawer. Identity verification is operator-controlled; claim amounts depend on chain state. Bridge withdrawals may be queued, not externally paid.</p>
+        <h3 id="ecosystemDataTitle">Select a module</h3>
+        <pre id="ecosystemData" class="raw-json mono" role="status" aria-live="polite">No module loaded.</pre>
       </article>
     </section>
   </main>

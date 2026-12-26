@@ -22,6 +22,16 @@ a zero-dependency CLI wallet.
 > validators. Do not deploy with real value. Current state and
 > remaining work: [`ROADMAP.md`](ROADMAP.md).
 
+## Public branding and planned network endpoint
+
+The public brand is **ZaraX** (ZRAX). `zahran.live` is the chosen domain
+namespace; `wallet.zahran.live` remains the existing wallet CNAME.
+`validator.zahran.live:30303` is reserved in the plan for a public testnet
+sentry/seed, **not a live node**. No DNS record or validator deployment has
+been confirmed. See [validator kit configuration](validator-kit/README.md).
+Canonical protocol addresses (`nusa1…`), chain IDs and signatures are not
+renamed by the branding decision.
+
 ## Tokenomics (locked)
 
 Hard cap **19,000,000 ZRAX** = dev fund 2,000,000 + Founder
@@ -65,6 +75,16 @@ runner, 4 logical CPUs, 15.7 GB reported RAM, separate Postgres databases,
 | --- | --- | --- | --- |
 | 3 | 2,400/2,400 | 41.84 s | 57.36 |
 | 4 | 2,400/2,400 | 40.72 s | 58.94 |
+
+PR #17 repeated the same strict release scenarios on a shared 4-vCPU
+AMD EPYC 9V74 Actions runner with separate PostgreSQL databases:
+
+| Validators | Finalized | Elapsed | Finalized TPS |
+| --- | --- | --- | --- |
+| 3 | 2,400/2,400 | 42.923 s | 55.91 |
+| 4 | 2,400/2,400 | 42.214 s | 56.85 |
+
+[PR #17 CI evidence](https://github.com/alejandrozahran-cyber/Nusachain1.0/actions/runs/51847856185).
 
 Zero rejected, failed or unresolved; every committed receipt matched on
 every node. These are same-host native-transfer measurements, not a

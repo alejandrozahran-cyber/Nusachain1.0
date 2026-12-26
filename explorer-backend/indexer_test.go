@@ -331,3 +331,56 @@ func TestCORSAllowlist(t *testing.T) {
 		t.Errorf("disallowed origin: ACAO = %q, want empty", got)
 	}
 }
+
+func TestRPCRejectsInvalidHTTPAndOversizedResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		wantError bool
+	}{
+		{"ok", 200, `{"result":"5"}`, false},
+		{"explicit null", 200, `{"result":null}`, false},
+		{"missing", 200, `{}`, true},
+		{"non-200", 503, `{"result":"5"}`, true},
+		{"oversized", 200, `{"result":"5"}` + strings.Repeat(" ", 4<<20), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer node.Close()
+			_, err := newRPCClient(node.URL, "").callCtx(context.Background(), "nusa_getBalance", []interface{}{})
+			if (err != nil) != tc.wantError {
+				t.Fatalf("error=%v wantError=%v", err, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestModuleReadAllowlist(t *testing.T) {
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/bridge/stats" {
+			t.Errorf("unexpected upstream route %s %s", r.Method, r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"queued":1}`))
+	}))
+	defer node.Close()
+	s := &server{rpc: newRPCClient(node.URL, "")}
+	h := cors(s.routes())
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{
+		{"GET", "/api/modules/bridge", 200},
+		{"GET", "/api/modules/admin", 404},
+		{"POST", "/api/modules/bridge", 405},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != tc.status {
+			t.Errorf("%s %s: got %d want %d", tc.method, tc.path, w.Code, tc.status)
+		}
+	}
+}

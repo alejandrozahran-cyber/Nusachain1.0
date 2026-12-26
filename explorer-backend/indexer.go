@@ -181,9 +181,15 @@ func (c *rpcClient) callCtx(ctx context.Context, method string, params interface
 		return nil, fmt.Errorf("node RPC unreachable at %s: %w", c.base, err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(body) > 4<<20 {
+		return nil, fmt.Errorf("node RPC response too large")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("node RPC returned HTTP %d", resp.StatusCode)
 	}
 	var decoded rpcResponse
 	if err := json.Unmarshal(body, &decoded); err != nil {
@@ -192,7 +198,10 @@ func (c *rpcClient) callCtx(ctx context.Context, method string, params interface
 	if decoded.Error != nil {
 		return nil, fmt.Errorf("%s: %s", method, decoded.Error.Message)
 	}
-	if string(decoded.Result) == "null" || len(decoded.Result) == 0 {
+	if len(decoded.Result) == 0 {
+		return nil, fmt.Errorf("node RPC response missing result")
+	}
+	if string(decoded.Result) == "null" {
 		return nil, nil
 	}
 	return decoded.Result, nil
@@ -470,7 +479,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if s.indexer != nil {
 			st := s.indexer.status()
 			body["last_poll_error"] = st.LastError
-			body["stale"] = st.LastError != "" ||
+			body["stale"] = st.LastError != "" || st.LastSuccessAt.IsZero() ||
 				(st.NodeTip != nil && stats.TipHeight < st.NodeTip.Height)
 			if st.NodeTip != nil {
 				body["node_tip_height"] = st.NodeTip.Height
@@ -736,6 +745,30 @@ func (s *server) handleUbiStatus(w http.ResponseWriter, r *http.Request) {
 	s.proxyExplorer(w, r, "/ubi/status/"+url.PathEscape(addr))
 }
 
+// Public read-only module catalogue. Never proxy an arbitrary user-supplied route.
+var moduleReadPaths = map[string]string{
+	"tokens":     "/token/list",
+	"nfts":       "/nft/collections",
+	"dex":        "/dex/pools",
+	"lending":    "/lending/pools",
+	"stablecoin": "/stablecoin/stats",
+	"bridge":     "/bridge/stats",
+	"wasm":       "/wasm/stats",
+	"governance": "/governance/proposals",
+	"rollups":    "/rollups/stats",
+	"gamefi":     "/gamefi/stats",
+}
+
+func (s *server) handleModuleRead(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimPrefix(r.URL.Path, "/api/modules/")
+	nodePath, ok := moduleReadPaths[key]
+	if !ok {
+		writeError(w, http.StatusNotFound, "unknown public module")
+		return
+	}
+	s.proxyExplorer(w, r, nodePath)
+}
+
 func (s *server) handleValidators(w http.ResponseWriter, r *http.Request) {
 	s.proxyExplorer(w, r, "/p2p/status")
 }
@@ -917,6 +950,7 @@ func (s *server) routes() *http.ServeMux {
 	mux.HandleFunc("/api/ubi/pool", s.handleUbiPool)
 	mux.HandleFunc("/api/ubi/status/", s.handleUbiStatus)
 	mux.HandleFunc("/api/validators", s.handleValidators)
+	mux.HandleFunc("/api/modules/", s.handleModuleRead)
 	mux.HandleFunc("/api/token/balance/", s.handleTokenBalance)
 	return mux
 }

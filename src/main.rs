@@ -38,7 +38,13 @@ async fn async_main() {
 
     // Production cannot fall back to the local single-node producer.
     // Check before opening state or applying any genesis allocations.
-    let consensus_config = ConsensusConfig::from_env();
+    let consensus_config = match ConsensusConfig::from_env() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("❌ P2P endpoint config refused: {e}");
+            std::process::exit(1);
+        }
+    };
     if let Err(e) = consensus_config.validate_production_boot(core::auth::production_env()) {
         eprintln!("❌ Consensus config refused: {e}");
         std::process::exit(1);
