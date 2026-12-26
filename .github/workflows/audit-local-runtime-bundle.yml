@@ -1,0 +1,39 @@
+name: ZaraX isolated runtime bundle
+# Temporary audit-only branch. Not a release, deploy or mainnet workflow.
+on:
+  push:
+    branches:
+      - 'audit/local-runtime-bundle-0112766'
+permissions:
+  contents: read
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '0112766d2422599c723b93e0fee9f100aabaefb4'
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+      - name: Verify exact source and build test binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '0112766d2422599c723b93e0fee9f100aabaefb4'
+          test "$(git rev-parse 'HEAD^{tree}')" = '5c7ab927ef91efea466d80908e61d6187d8637d6'
+          cargo build --release --locked --bin nusa-node --bin gen_nusa_tx --bin sign_module_request
+          mkdir -p "$RUNNER_TEMP/zarax-runtime"
+          install -m 0755 target/release/nusa-node target/release/gen_nusa_tx target/release/sign_module_request "$RUNNER_TEMP/zarax-runtime/"
+          cd "$RUNNER_TEMP/zarax-runtime"
+          printf '%s\n' '0112766d2422599c723b93e0fee9f100aabaefb4' > SOURCE_COMMIT
+          printf '%s\n' '5c7ab927ef91efea466d80908e61d6187d8637d6' > SOURCE_TREE
+          sha256sum nusa-node gen_nusa_tx sign_module_request SOURCE_COMMIT SOURCE_TREE > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zarax-runtime-0112766d2422
+          path: ${{ runner.temp }}/zarax-runtime/
+          if-no-files-found: error
+          retention-days: 1
