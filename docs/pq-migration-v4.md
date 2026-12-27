@@ -54,6 +54,14 @@ still required. This is not an assertion of a validated FIPS module.
   there is no silent downgrade, automatic migration, file rewrite, or
   encrypted hybrid wallet. The backup remains plaintext and test-only. Consensus, Ethereum tx, L3, bridge and
   browser wallet are not end-to-end quantum-resistant.
+  The CLI honors an explicitly configured local `NUSA_REQUIRE_PQ=true`:
+  wallet identity selection and signing require explicit ML-DSA-44
+  configuration or the owner-private hybrid backup; classical keyfile
+  create/import/migrate refuses required or conflicting hybrid policy
+  before reading keys, prompting or writing output. Invalid boolean
+  policy fails closed. Public address-only balance queries remain
+  available without a signer. The local setting does not authenticate
+  the remote node's PQ policy or enable PQ support in other clients.
 - L3's Python signer is classical-only: both compose services inherit
   the node PQ policy, and the client refuses startup (including dry-run
   and injected keys) for required PQ, unsupported schemes or any hybrid

@@ -161,7 +161,7 @@ try{
     function runCli(...args){
       return new Promise((resolve,reject)=>{
         const child=spawn(process.execPath,[cli,...args,"--hybrid-backup",backup],{
-          env:{PATH:process.env.PATH,NUSA_RPC_URL:rpcUrl,NUSA_CHAIN_ID:String(fixture.chainId)},stdio:["ignore","pipe","pipe"],
+          env:{PATH:process.env.PATH,NUSA_RPC_URL:rpcUrl,NUSA_CHAIN_ID:String(fixture.chainId),NUSA_REQUIRE_PQ:"true"},stdio:["ignore","pipe","pipe"],
         });
         let out="",err="";child.stdout.on("data",c=>out+=c);child.stderr.on("data",c=>err+=c);
         child.on("error",reject);child.on("close",code=>{
@@ -170,6 +170,72 @@ try{
         });
       });
     }
+    // CLI policy must stop classical key generation, identity selection
+    // and signing before any file access, RPC or output when PQ is required.
+    // Use only disposable fixture paths and a loopback fake RPC.
+    function runPolicy(env, ...args) {
+      return new Promise((resolve,reject)=>{
+        const child=spawn(process.execPath,[cli,...args],{
+          env:{PATH:process.env.PATH,NUSA_RPC_URL:rpcUrl,NUSA_CHAIN_ID:String(fixture.chainId),...env},
+          stdio:["ignore","pipe","pipe"],
+        });
+        let out="",err="";child.stdout.on("data",c=>out+=c);child.stderr.on("data",c=>err+=c);
+        child.on("error",reject);child.on("close",code=>resolve({code,out,err}));
+      });
+    }
+    const policyStart=calls.length;
+    const missing=path.join(temp,"must-not-read.json");
+    const newFile=path.join(temp,"must-not-create.json");
+    for (const policy of ["true"," TRUE ","malformed"]) {
+      const env={NUSA_REQUIRE_PQ:policy};
+      for (const args of [
+        ["address","--key",edHex],
+        ["address","--keyfile",missing],
+        ["send","--keyfile",missing,"--to",fixture.to,"--amount","1"],
+        ["module","--keyfile",missing,"--path",fixture.path,"--body",fixture.body],
+        ["token-create","--keyfile",missing,"--name","T","--symbol","T","--supply","1"],
+        ["token-transfer","--keyfile",missing,"--token",fixture.to,"--to",fixture.to,"--amount","1"],
+        ["create","--out",newFile,"--no-mnemonic","--plaintext"],
+        ["import","--out",newFile],
+        ["import-mnemonic","--out",newFile],
+        ["migrate","--keyfile",missing,"--out",newFile],
+      ]) {
+        const result=await runPolicy(env,...args);
+        assert.notEqual(result.code,0);
+        assert.match(result.err,/PQ policy|PQ-required/);
+        assert.equal(result.out,"");
+        assert.equal(fs.existsSync(newFile),false);
+      }
+    }
+    for (const env of [
+      {NUSA_SIG_ALG:"ml-dsa-44"}, {NUSA_PQ_SCHEME:"ml-dsa-44"},
+      {NUSA_PQ_PRIVKEY:"synthetic-ignored"}, {NUSA_HYBRID_BACKUP:"synthetic-ignored"},
+    ]) {
+      const result=await runPolicy(env,"create","--out",newFile,"--no-mnemonic","--plaintext");
+      assert.notEqual(result.code,0);
+      assert.match(result.err,/classical keyfile/);
+      assert.equal(fs.existsSync(newFile),false);
+    }
+    const publicConfig={NUSA_REQUIRE_PQ:"true",NUSA_PQ_SCHEME:"ml-dsa-44",
+      NUSA_PQ_PUBKEY:sample["x-nusa-mldsa44-pubkey"]};
+    const derived=await runPolicy(publicConfig,"address","--key",edHex);
+    assert.equal(derived.code,0);
+    assert.equal(JSON.parse(derived.out).address,fixture.address);
+    for (const env of [publicConfig,{...publicConfig,NUSA_SIG_ALG:"ed25519"},
+      {...publicConfig,NUSA_PQ_PUBKEY:"00"},{...publicConfig,NUSA_PQ_PRIVKEY:"synthetic-ignored"}]) {
+      const result=await runPolicy(env,"send","--keyfile",missing,"--amount","1","--to",fixture.to);
+      assert.notEqual(result.code,0);
+      assert.match(result.err,/PQ-required/);
+      assert.equal(result.out,"");
+    }
+    const requiredIdentity=await runPolicy({NUSA_REQUIRE_PQ:"true"},"address","--hybrid-backup",backup);
+    assert.equal(requiredIdentity.code,0);
+    assert.equal(JSON.parse(requiredIdentity.out).address,fixture.address);
+    assert.equal(calls.length,policyStart);
+    const publicRead=await runPolicy({NUSA_REQUIRE_PQ:"true"},"balance","--address",fixture.address);
+    assert.equal(publicRead.code,0);
+    assert.equal(JSON.parse(publicRead.out).address,fixture.address);
+    calls.length=policyStart;
     const beforeIdentityCheck=calls.length;
     let reply=await runCli("address");
     assert.equal(reply.code,0);
