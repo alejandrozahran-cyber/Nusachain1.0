@@ -23,15 +23,180 @@ fn main() {
         .block_on(async_main());
 }
 
+// Reject malformed security policy inputs before any state, signer or
+// listener can be initialized. Keep the existing effective policy for
+// every valid configuration; this guard does not enable PQ or ZK.
+fn validate_boot_security_settings(
+    get: &impl Fn(&str) -> Result<Option<String>, String>,
+) -> Result<(), String> {
+    let network = get("NUSA_NETWORK")?;
+    let production = get("NUSA_PRODUCTION")?;
+    let pq = get("NUSA_REQUIRE_PQ")?;
+    let experimental = get("NUSA_ENABLE_EXPERIMENTAL_ZK")?;
+
+    fn check(
+        name: &str,
+        raw: Option<&str>,
+        allowed: &[&str],
+        expected: &str,
+    ) -> Result<(), String> {
+        if let Some(raw) = raw {
+            if !allowed.iter().any(|v| raw.trim().eq_ignore_ascii_case(v)) {
+                return Err(format!("{name} must be {expected} when set"));
+            }
+        }
+        Ok(())
+    }
+
+    // Unset remains the legacy isolated dev default. Compose already
+    // supplies an explicit network, and empty/unknown names are ambiguous.
+    check(
+        "NUSA_NETWORK",
+        network.as_deref(),
+        &["dev", "testnet", "mainnet"],
+        "dev, testnet or mainnet",
+    )?;
+    // Both Compose stacks deliberately pass an empty production marker.
+    check(
+        "NUSA_PRODUCTION",
+        production.as_deref(),
+        &["", "false", "0", "true", "1"],
+        "empty, false, 0, true or 1",
+    )?;
+    // Match the existing Rust resolver and strict wallet/KMS clients.
+    // In particular "1" or a typo must not quietly disable PQ policy.
+    check(
+        "NUSA_REQUIRE_PQ",
+        pq.as_deref(),
+        &["false", "true"],
+        "false or true",
+    )?;
+    // Preserve recognized local aliases; reject unknown inputs.
+    check(
+        "NUSA_ENABLE_EXPERIMENTAL_ZK",
+        experimental.as_deref(),
+        &["", "false", "0", "no", "true", "1", "yes"],
+        "empty, false, 0, no, true, 1 or yes",
+    )?;
+
+    let is_production = consensus::p2p::production_network(&|name| match name {
+        "NUSA_NETWORK" => network.clone(),
+        "NUSA_PRODUCTION" => production.clone(),
+        _ => None,
+    });
+    if is_production && rpc::privacy::resolve_experimental_zk(experimental.as_deref()) {
+        return Err("NUSA_ENABLE_EXPERIMENTAL_ZK is local-development-only; production/testnet boot refused".into());
+    }
+    Ok(())
+}
+
+fn read_boot_env(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        // Never echo malformed environment bytes or secret values.
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid Unicode")),
+    }
+}
+
+fn validate_boot_network_settings() -> Result<(), String> {
+    validate_boot_security_settings(&read_boot_env)?;
+    core::nusa_tx::validate_network_chain_id(
+        read_boot_env("NUSA_NETWORK")?.as_deref(),
+        read_boot_env("NUSA_CHAIN_ID")?.as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod boot_security_policy_tests {
+    use super::*;
+
+    fn validate(settings: &[(&str, &str)]) -> Result<(), String> {
+        validate_boot_security_settings(&|key| {
+            Ok(settings
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.to_string()))
+        })
+    }
+
+    #[test]
+    fn valid_security_configuration_preserves_existing_policy() {
+        assert!(validate(&[]).is_ok());
+        for network in ["dev", " mainnet ", "TESTNET"] {
+            for marker in ["", "false", "0", "true", "1"] {
+                for pq in ["false", " TRUE "] {
+                    for zk in ["", "false", "0", "no"] {
+                        assert!(validate(&[
+                            ("NUSA_NETWORK", network),
+                            ("NUSA_PRODUCTION", marker),
+                            ("NUSA_REQUIRE_PQ", pq),
+                            ("NUSA_ENABLE_EXPERIMENTAL_ZK", zk)
+                        ])
+                        .is_ok());
+                    }
+                }
+            }
+        }
+        for local_alias in ["true", "1", " YES "] {
+            assert!(validate(&[
+                ("NUSA_NETWORK", "dev"),
+                ("NUSA_PRODUCTION", "false"),
+                ("NUSA_ENABLE_EXPERIMENTAL_ZK", local_alias)
+            ])
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn malformed_security_configuration_is_refused_not_reinterpreted() {
+        for (name, values) in [
+            ("NUSA_NETWORK", &["", "mainnett", "production", "local"][..]),
+            ("NUSA_PRODUCTION", &["treu", "yes", "2"][..]),
+            ("NUSA_REQUIRE_PQ", &["", "1", "yes", "ture", "0"][..]),
+            ("NUSA_ENABLE_EXPERIMENTAL_ZK", &["ture", "2", "on"][..]),
+        ] {
+            for value in values {
+                assert!(validate(&[(name, value)]).unwrap_err().contains(name));
+            }
+        }
+        let err =
+            validate_boot_security_settings(&|name| Err(format!("{name} is not valid Unicode")))
+                .unwrap_err();
+        assert!(err.contains("NUSA_NETWORK"));
+    }
+
+    #[test]
+    fn production_or_testnet_refuses_experimental_zk_aliases() {
+        for enabled in ["true", "1", " YES "] {
+            for network in ["mainnet", "testnet"] {
+                assert!(validate(&[
+                    ("NUSA_NETWORK", network),
+                    ("NUSA_ENABLE_EXPERIMENTAL_ZK", enabled)
+                ])
+                .unwrap_err()
+                .contains("local-development-only"));
+            }
+            for production in ["true", "1"] {
+                assert!(validate(&[
+                    ("NUSA_NETWORK", "dev"),
+                    ("NUSA_PRODUCTION", production),
+                    ("NUSA_ENABLE_EXPERIMENTAL_ZK", enabled)
+                ])
+                .unwrap_err()
+                .contains("local-development-only"));
+            }
+        }
+    }
+}
+
 async fn async_main() {
     // ✅ LOAD .env PERTAMA
     dotenv().ok();
 
-    // An explicit network must not silently use the other network's ID.
-    if let Err(e) = core::nusa_tx::validate_network_chain_id(
-        std::env::var("NUSA_NETWORK").ok().as_deref(),
-        std::env::var("NUSA_CHAIN_ID").ok().as_deref(),
-    ) {
+    // Refuse malformed security settings and crossed network/chain
+    // IDs before even attempting state or consensus initialization.
+    if let Err(e) = validate_boot_network_settings() {
         eprintln!("❌ Network config refused: {e}");
         std::process::exit(1);
     }
@@ -294,7 +459,10 @@ async fn async_main() {
         ));
         server.set_p2p(p2p.clone()).await;
         p2p.set_module_state_restore_hook(restore_hook);
-        p2p.start().await;
+        if let Err(e) = p2p.start().await {
+            eprintln!("❌ P2P/consensus startup refused: {}", e);
+            std::process::exit(1);
+        }
     }
 
     // Start execution/network tasks only after all persisted module and

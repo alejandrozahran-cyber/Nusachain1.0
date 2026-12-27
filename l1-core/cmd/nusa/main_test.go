@@ -27,21 +27,42 @@ func TestSidecarConfigDefaultsLocalhostNoCORS(t *testing.T) {
 }
 
 func TestSidecarConfigDBRequiresTokenFailClosed(t *testing.T) {
+	for _, values := range []map[string]string{
+		{"DATABASE_URL": "postgres://example/db"},
+		{"DATABASE_URL": "postgres://example/db", "NUSA_GO_EVENT_TOKEN": "test-token"},
+		{"DATABASE_URL": "postgres://example/db", "NUSA_GO_DATABASE_URL": "postgres://example/mirror", "NUSA_GO_EVENT_TOKEN": "test-token"},
+	} {
+		_, err := loadSidecarConfig(getenvFrom(values))
+		if err == nil || !strings.Contains(err.Error(), "generic DATABASE_URL") {
+			t.Fatal("generic DATABASE_URL must be refused, not inherited")
+		}
+	}
 	_, err := loadSidecarConfig(getenvFrom(map[string]string{
-		"DATABASE_URL": "postgres://example/db",
+		"NUSA_GO_DATABASE_URL": "postgres://example/mirror",
 	}))
-	if err == nil {
-		t.Fatal("DATABASE_URL without event token must fail closed")
+	if err == nil || !strings.Contains(err.Error(), "NUSA_GO_EVENT_TOKEN") {
+		t.Fatal("dedicated mirror DSN without event token must fail closed")
 	}
 	cfg, err := loadSidecarConfig(getenvFrom(map[string]string{
-		"DATABASE_URL":        "postgres://example/db",
-		"NUSA_GO_EVENT_TOKEN": "s3cret-token",
+		"NUSA_GO_DATABASE_URL": "postgres://example/mirror",
+		"NUSA_GO_EVENT_TOKEN":  "test-token",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.eventToken != "s3cret-token" || !cfg.dbConfigured {
-		t.Fatalf("unexpected cfg %+v", cfg)
+	if cfg.eventToken != "test-token" || !cfg.dbConfigured || cfg.dbURL != "postgres://example/mirror" {
+		t.Fatal("dedicated mirror configuration not preserved")
+	}
+}
+
+func TestSidecarDBDisabledByDefault(t *testing.T) {
+	cfg, err := loadSidecarConfig(getenvFrom(map[string]string{}))
+	if err != nil || cfg.dbConfigured || cfg.dbURL != "" {
+		t.Fatal("default sidecar must not configure a database")
+	}
+	db, err := initDB(cfg.dbURL)
+	if err != nil || db != nil {
+		t.Fatal("disabled mirror must not open a database")
 	}
 }
 

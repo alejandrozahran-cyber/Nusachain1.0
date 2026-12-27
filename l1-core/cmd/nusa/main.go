@@ -30,7 +30,7 @@ const (
 ╔═══════════════════════════════════════════╗
 ║                                           ║
 ║           🔥 ZRAX CHAIN 🔥                ║
-║   Dual-Core Consensus Controller (Go)     ║
+║   Non-authoritative Event Sidecar (Go)    ║
 ║                                           ║
 ║          Version: %s                  ║
 ║                                           ║
@@ -57,15 +57,15 @@ var pqSchemesNotImplemented = []string{
 
 // sidecarConfig is the Go sidecar's network/auth posture
 // (batch 24): localhost bind by default, CORS allowlist (never
-// "*"), and a shared event-ingestion token. When DATABASE_URL is
-// configured the token is REQUIRED (fail-closed at startup):
-// unauthenticated event ingestion must never be able to overwrite
-// canonical DB rows.
+// "*"), and a shared event-ingestion token. The optional sidecar-only
+// mirror DB requires an explicitly named DSN and a token. Never inherit
+// the Rust node's generic DATABASE_URL; the mirror is not canonical state.
 type sidecarConfig struct {
 	bindAddr     string
 	port         string
 	eventToken   string
 	corsOrigins  []string
+	dbURL        string
 	dbConfigured bool
 }
 
@@ -87,11 +87,13 @@ func loadSidecarConfig(getenv func(string) string) (sidecarConfig, error) {
 	if cfg.eventToken == "" {
 		cfg.eventToken = strings.TrimSpace(getenv("GO_EVENT_TOKEN"))
 	}
-	cfg.dbConfigured = strings.TrimSpace(getenv("DATABASE_URL")) != ""
+	if strings.TrimSpace(getenv("DATABASE_URL")) != "" {
+		return cfg, fmt.Errorf("generic DATABASE_URL is not supported by the Go sidecar; use a dedicated mirror database via NUSA_GO_DATABASE_URL or leave persistence disabled")
+	}
+	cfg.dbURL = strings.TrimSpace(getenv("NUSA_GO_DATABASE_URL"))
+	cfg.dbConfigured = cfg.dbURL != ""
 	if cfg.dbConfigured && cfg.eventToken == "" {
-		return cfg, fmt.Errorf(
-			"DATABASE_URL is set but NUSA_GO_EVENT_TOKEN/GO_EVENT_TOKEN is empty: " +
-				"refusing to start unauthenticated event ingestion against a database (fail-closed)")
+		return cfg, fmt.Errorf("NUSA_GO_DATABASE_URL requires NUSA_GO_EVENT_TOKEN/GO_EVENT_TOKEN; refusing unauthenticated mirror ingestion")
 	}
 	for _, origin := range strings.Split(getenv("NUSA_GO_CORS_ORIGINS"), ",") {
 		origin = strings.TrimSpace(origin)
@@ -293,7 +295,7 @@ func (s *EventStore) handleLatestBlock(w http.ResponseWriter, _ *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	row := s.db.QueryRowContext(ctx, "SELECT height, hash, prev_hash, ts, tx_count FROM blocks ORDER BY height DESC LIMIT 1")
+	row := s.db.QueryRowContext(ctx, "SELECT height, hash, prev_hash, ts, tx_count FROM zarax_sidecar_events.blocks ORDER BY height DESC LIMIT 1")
 	var height int64
 	var hash, prevHash string
 	var ts int64
@@ -325,7 +327,7 @@ func (s *EventStore) handleListBlocks(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT height, hash, prev_hash, ts, tx_count
-		FROM blocks
+		FROM zarax_sidecar_events.blocks
 		ORDER BY height DESC
 		LIMIT $1 OFFSET $2
 	`, limit, offset)
@@ -378,7 +380,7 @@ func (s *EventStore) handleGetBlock(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	row := s.db.QueryRowContext(ctx, "SELECT height, hash, prev_hash, ts, tx_count FROM blocks WHERE height=$1", height)
+	row := s.db.QueryRowContext(ctx, "SELECT height, hash, prev_hash, ts, tx_count FROM zarax_sidecar_events.blocks WHERE height=$1", height)
 	var hash, prevHash string
 	var ts int64
 	var txCount int
@@ -409,7 +411,7 @@ func (s *EventStore) handleListTxs(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT hash, height, from_addr, to_addr, amount::text, fee::text, sequence, status, ts
-		FROM transactions
+		FROM zarax_sidecar_events.transactions
 		ORDER BY ts DESC
 		LIMIT $1 OFFSET $2
 	`, limit, offset)
@@ -461,7 +463,7 @@ func (s *EventStore) handleGetTx(w http.ResponseWriter, r *http.Request) {
 
 	row := s.db.QueryRowContext(ctx, `
 		SELECT hash, height, from_addr, to_addr, amount::text, fee::text, sequence, status, ts
-		FROM transactions WHERE hash=$1
+		FROM zarax_sidecar_events.transactions WHERE hash=$1
 	`, hash)
 	var height int64
 	var from, to, amount, fee, status string
@@ -504,7 +506,7 @@ func (s *EventStore) handleLatestTxs(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT hash, height, from_addr, to_addr, amount::text, fee::text, sequence, status, ts
-		FROM transactions ORDER BY ts DESC LIMIT $1
+		FROM zarax_sidecar_events.transactions ORDER BY ts DESC LIMIT $1
 	`, limit)
 	if err != nil {
 		http.Error(w, "query failed", http.StatusInternalServerError)
@@ -647,7 +649,7 @@ func (s *EventStore) handleMempoolSubmit(w http.ResponseWriter, r *http.Request)
 func main() {
 	fmt.Printf(banner, version)
 	fmt.Println()
-	log.Println("🚀 ZRAX Go Core starting (event receiver)...")
+	log.Println("🚀 ZaraX Go sidecar starting (event receiver)...")
 
 	cfg, err := loadSidecarConfig(os.Getenv)
 	if err != nil {
@@ -655,8 +657,11 @@ func main() {
 	}
 
 	store := &EventStore{}
+	store.db, err = initDB(cfg.dbURL)
+	if err != nil {
+		log.Fatalf("sidecar mirror database: %v", err)
+	}
 	rustRPC := getEnv("RUST_RPC_URL", defaultRustRPC)
-	blockInterval := getEnvDurationMs("GO_BLOCK_INTERVAL_MS", 500)
 	logPath := getEnv("NUSA_GO_EVENT_LOG", "./go-events.jsonl")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
@@ -664,7 +669,6 @@ func main() {
 	}
 	store.logFile = logFile
 	store.logPath = logPath
-	store.db = initDB()
 	store.rustRPC = rustRPC
 	store.idemMap = make(map[string]time.Time)
 	store.mempool = mempool.NewMempoolWithNonceProvider(mempool.NewRustRPCNonceProvider(rustRPC))
@@ -769,19 +773,17 @@ func main() {
 		if cfg.eventToken == "" {
 			authState = "no event token (no DB; localhost bind is the boundary)"
 		}
-		log.Printf("📡 Go Core listening on http://%s:%s (%s)", cfg.bindAddr, cfg.port, authState)
+		log.Printf("📡 Go sidecar listening on http://%s:%s (%s)", cfg.bindAddr, cfg.port, authState)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}
 	}()
 
-	go startConsensusLoop(rustRPC, blockInterval)
-
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 
-	log.Println("🛑 Shutting down Go Core...")
+	log.Println("🛑 Shutting down Go sidecar...")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
@@ -966,7 +968,7 @@ func (s *EventStore) persistBlock(event BlockProducedEvent) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO blocks (height, hash, prev_hash, ts, tx_count)
+		INSERT INTO zarax_sidecar_events.blocks (height, hash, prev_hash, ts, tx_count)
 		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (height)
 		DO UPDATE SET hash=EXCLUDED.hash, prev_hash=EXCLUDED.prev_hash, ts=EXCLUDED.ts, tx_count=EXCLUDED.tx_count
@@ -983,7 +985,7 @@ func (s *EventStore) persistTx(event TxAppliedEvent) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO transactions (hash, height, from_addr, to_addr, amount, fee, sequence, status, ts)
+		INSERT INTO zarax_sidecar_events.transactions (hash, height, from_addr, to_addr, amount, fee, sequence, status, ts)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (hash)
 		DO UPDATE SET height=EXCLUDED.height, from_addr=EXCLUDED.from_addr, to_addr=EXCLUDED.to_addr,
@@ -994,32 +996,61 @@ func (s *EventStore) persistTx(event TxAppliedEvent) {
 	}
 }
 
-func initDB() *sql.DB {
-	dsn := os.Getenv("DATABASE_URL")
+// The schema name is hardcoded and every read/write query is qualified.
+// Refuse a populated ledger/legacy mirror database instead of migrating or
+// modifying it in place. Operators must provision an independent database
+// and a dedicated least-privilege role; never copy a Rust node's DSN.
+func initDB(dsn string) (*sql.DB, error) {
 	if dsn == "" {
-		log.Println("DATABASE_URL not set; Go core DB persistence disabled")
-		return nil
+		log.Println("NUSA_GO_DATABASE_URL not set; sidecar mirror persistence disabled")
+		return nil, nil
 	}
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
-		log.Printf("db open failed: %v", err)
-		return nil
+		return nil, fmt.Errorf("could not open configured mirror database")
 	}
+	// Do not log raw driver errors, which can contain connection details.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	ready := false
+	defer func() {
+		if !ready {
+			_ = db.Close()
+		}
+	}()
 	if err := db.PingContext(ctx); err != nil {
-		log.Printf("db ping failed: %v", err)
-		return nil
+		return nil, fmt.Errorf("could not connect to configured mirror database")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("could not begin mirror schema initialization")
+	}
+	defer tx.Rollback()
+	var foreignLedger bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_class c
+			JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname <> 'zarax_sidecar_events'
+			  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+			  AND c.relname IN ('blocks', 'transactions', 'accounts', 'block_data', 'consensus_wal')
+		)
+	`).Scan(&foreignLedger); err != nil {
+		return nil, fmt.Errorf("could not verify mirror database isolation")
+	}
+	if foreignLedger {
+		return nil, fmt.Errorf("database contains ledger or legacy mirror relations outside the dedicated schema; use a new independent sidecar database")
 	}
 	schema := []string{
-		`CREATE TABLE IF NOT EXISTS blocks (
+		`CREATE SCHEMA IF NOT EXISTS zarax_sidecar_events`,
+		`CREATE TABLE IF NOT EXISTS zarax_sidecar_events.blocks (
 			height BIGINT PRIMARY KEY,
 			hash TEXT NOT NULL,
 			prev_hash TEXT NOT NULL,
 			ts BIGINT NOT NULL,
 			tx_count INT NOT NULL
 		)`,
-		`CREATE TABLE IF NOT EXISTS transactions (
+		`CREATE TABLE IF NOT EXISTS zarax_sidecar_events.transactions (
 			hash TEXT PRIMARY KEY,
 			height BIGINT NOT NULL,
 			from_addr TEXT NOT NULL,
@@ -1032,12 +1063,16 @@ func initDB() *sql.DB {
 		)`,
 	}
 	for _, stmt := range schema {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			log.Printf("db schema init failed: %v", err)
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return nil, fmt.Errorf("could not initialize dedicated mirror schema")
 		}
 	}
-	log.Println("Go core DB persistence enabled")
-	return db
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("could not commit mirror schema initialization")
+	}
+	ready = true
+	log.Println("Go sidecar mirror persistence enabled (non-authoritative)")
+	return db, nil
 }
 
 type rpcResponse struct {
@@ -1116,54 +1151,9 @@ func validateTxEvent(event *TxAppliedEvent) error {
 	return nil
 }
 
-func startConsensusLoop(rustRPC string, interval time.Duration) {
-	client := &http.Client{Timeout: 3 * time.Second}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	log.Printf("🧭 Consensus loop: trigger Rust produce_block every %s", interval)
-
-	for range ticker.C {
-		req, err := http.NewRequest(http.MethodPost, rustRPC+"/v1/control/produce_block", nil)
-		if err != nil {
-			log.Printf("consensus: build request failed: %v", err)
-			continue
-		}
-		// produce_block is fail-closed API-key gated on the Rust side:
-		// RPC_API_KEY must be set (same value) on both processes.
-		if key := os.Getenv("RPC_API_KEY"); key != "" {
-			req.Header.Set("x-api-key", key)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			log.Printf("consensus: Rust control unreachable: %v", err)
-			continue
-		}
-		_ = resp.Body.Close()
-	}
-}
-
 func getEnv(key, fallback string) string {
 	if val := os.Getenv(key); val != "" {
 		return val
 	}
 	return fallback
-}
-
-func getEnvDurationMs(key string, fallbackMs int) time.Duration {
-	// Clamp: a zero/negative interval panics time.NewTicker, and a
-	// huge one silently stalls block production (batch 50).
-	const minMs, maxMs = 50, 60000
-	ms := fallbackMs
-	if val := os.Getenv(key); val != "" {
-		if parsed, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
-			ms = parsed
-		}
-	}
-	if ms < minMs {
-		ms = minMs
-	}
-	if ms > maxMs {
-		ms = maxMs
-	}
-	return time.Duration(ms) * time.Millisecond
 }

@@ -492,6 +492,8 @@ class Node:
             "RPC_CORS_ORIGINS": WALLET_ORIGIN,
             "NUSA_NETWORK": "dev",
             "NUSA_CHAIN_ID": str(CHAIN_ID),
+            "NUSA_REQUIRE_PQ": "false",
+            "NUSA_ENABLE_EXPERIMENTAL_ZK": "false",
             "TRUSTED_RPC": "false",
             "NUSA_ALLOW_UNVERIFIED_SNAPSHOT_IMPORT": "false",
             "NUSA_SNAPSHOT_MAC_KEY": "11" * 32,
@@ -797,15 +799,47 @@ def verify_rpc_policy(node, workdir, caddy_bin):
 # ---------------------------------------------------------------- test
 
 def verify_network_boot_refusal(binary, workdir):
-    for network, chain_id in (("testnet", 1313376900), ("mainnet", 1313376901)):
-        env = dict(os.environ, NUSA_NETWORK=network, NUSA_CHAIN_ID=str(chain_id),
-                   DATABASE_URL="postgres://invalid:invalid@127.0.0.1:1/never-open")
-        result = subprocess.run([str(binary)], cwd=workdir, env=env, capture_output=True,
-                                text=True, timeout=15)
-        if result.returncode != 1 or "Network config refused:" not in result.stderr:
-            raise Failure("node did not fail closed before state access on crossed network/chain ID")
-    log("crossed network/chain IDs refused before database access")
-
+    # Explicit isolated fixture settings: never use a working database or
+    # derive invalid-config cases from the caller's current security policy.
+    base = dict(os.environ, NUSA_NETWORK="dev", NUSA_CHAIN_ID="1313376900",
+                NUSA_PRODUCTION="false", NUSA_REQUIRE_PQ="false",
+                NUSA_ENABLE_EXPERIMENTAL_ZK="false",
+                DATABASE_URL="postgres://invalid:invalid@127.0.0.1:1/never-open")
+    cases = [
+        ({"NUSA_NETWORK": "testnet"}, "NUSA_CHAIN_ID"),
+        ({"NUSA_NETWORK": "mainnet", "NUSA_CHAIN_ID": "1313376901"}, "NUSA_CHAIN_ID"),
+        ({"NUSA_NETWORK": ""}, "NUSA_NETWORK"),
+        ({"NUSA_NETWORK": "mainnett"}, "NUSA_NETWORK"),
+        ({"NUSA_PRODUCTION": "treu"}, "NUSA_PRODUCTION"),
+        ({"NUSA_REQUIRE_PQ": "1"}, "NUSA_REQUIRE_PQ"),
+        ({"NUSA_REQUIRE_PQ": ""}, "NUSA_REQUIRE_PQ"),
+        ({"NUSA_ENABLE_EXPERIMENTAL_ZK": "ture"}, "NUSA_ENABLE_EXPERIMENTAL_ZK"),
+        ({"NUSA_NETWORK": "mainnet", "NUSA_ENABLE_EXPERIMENTAL_ZK": "true"},
+         "NUSA_ENABLE_EXPERIMENTAL_ZK"),
+        ({"NUSA_NETWORK": "testnet", "NUSA_CHAIN_ID": "1313376901",
+          "NUSA_ENABLE_EXPERIMENTAL_ZK": "yes"}, "NUSA_ENABLE_EXPERIMENTAL_ZK"),
+        ({"NUSA_PRODUCTION": "1", "NUSA_ENABLE_EXPERIMENTAL_ZK": "1"},
+         "NUSA_ENABLE_EXPERIMENTAL_ZK"),
+    ]
+    for changes, field in cases:
+        result = subprocess.run([str(binary)], cwd=workdir, env=dict(base, **changes),
+                                capture_output=True, text=True, timeout=15)
+        if (result.returncode != 1 or "Network config refused:" not in result.stderr
+                or field not in result.stderr
+                or "Storage backend:" in result.stdout or "Block producer service starting" in result.stdout):
+            raise Failure(f"node did not fail closed before state access for {field}")
+    # Unix subprocesses can carry non-UTF-8 values; those must not silently
+    # become indistinguishable from unset settings.
+    if os.supports_bytes_environ:
+        for field in ("NUSA_NETWORK", "NUSA_CHAIN_ID", "NUSA_REQUIRE_PQ"):
+            raw_env = {os.fsencode(k): os.fsencode(v) for k, v in base.items()}
+            raw_env[os.fsencode(field)] = b"\xff"
+            result = subprocess.run([str(binary)], cwd=workdir, env=raw_env,
+                                    capture_output=True, text=True, timeout=15)
+            if (result.returncode != 1 or "Network config refused:" not in result.stderr
+                    or field not in result.stderr or "not valid Unicode" not in result.stderr):
+                raise Failure(f"non-Unicode {field} did not fail closed")
+    log("crossed networks and malformed/unsupported security policies refused before database access")
 
 def run_boot_test(binary: Path, pg: Postgres, workdir: Path, caddy_bin=None) -> None:
     _signer_self_check()

@@ -62,7 +62,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -132,6 +132,39 @@ impl GossipBudget {
         self.messages += 1;
         self.bytes = total;
         true
+    }
+}
+
+// Local transport bounds only; not part of replicated block validation.
+// A queued/in-flight response owns one global slot until socket drain or
+// disconnect. Per connection, permit at most one such response and one
+// database read attempt per second (status retries normally arrive every 2s).
+const MAX_OUTBOUND_SYNC_RESPONSES: usize = 4;
+const SYNC_REQUEST_COOLDOWN: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct SyncResponseBudget {
+    last_attempt: Option<Instant>,
+    in_flight: Option<Weak<OwnedSemaphorePermit>>,
+}
+
+impl SyncResponseBudget {
+    fn try_admit(
+        &mut self,
+        now: Instant,
+        slots: &Arc<Semaphore>,
+    ) -> Option<Arc<OwnedSemaphorePermit>> {
+        if self.in_flight.as_ref().and_then(Weak::upgrade).is_some()
+            || self
+                .last_attempt
+                .is_some_and(|last| now.saturating_duration_since(last) < SYNC_REQUEST_COOLDOWN)
+        {
+            return None;
+        }
+        self.last_attempt = Some(now);
+        let permit = Arc::new(slots.clone().try_acquire_owned().ok()?);
+        self.in_flight = Some(Arc::downgrade(&permit));
+        Some(permit)
     }
 }
 
@@ -379,6 +412,143 @@ fn parse_sync_payloads(
         }
     }
     (blocks, None)
+}
+
+/// Incrementally encode the same Blocks JSON as serde's enum encoding,
+/// subject to the receiver's existing byte and count limits. The terminating
+/// newline is not counted by read_bounded_line. Serialize at most one next
+/// row under the remaining byte budget, not a full oversized response.
+struct SyncFrameBuilder {
+    bytes: Vec<u8>,
+    cap: usize,
+    count: usize,
+}
+
+struct BoundedSyncRow {
+    bytes: Vec<u8>,
+    remaining: usize,
+}
+
+impl std::io::Write for BoundedSyncRow {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > self.remaining {
+            return Err(std::io::Error::other(
+                "sync row exceeds remaining frame budget",
+            ));
+        }
+        self.bytes.extend_from_slice(data);
+        self.remaining -= data.len();
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SyncFrameBuilder {
+    const PREFIX: &'static [u8] = b"{\"type\":\"blocks\",\"blocks\":[";
+    const SUFFIX: &'static [u8] = b"]}";
+
+    fn new(cap: usize) -> Result<Self, String> {
+        if cap < Self::PREFIX.len() + Self::SUFFIX.len() {
+            return Err("sync frame cap cannot contain envelope".into());
+        }
+        Ok(Self {
+            bytes: Self::PREFIX.to_vec(),
+            cap,
+            count: 0,
+        })
+    }
+
+    /// Ok(false) is an ordinary full prefix, not a corrupt row. If even
+    /// the first row cannot fit, report it instead of emitting an empty
+    /// response or silently skipping it.
+    fn push(&mut self, block: &BlockPayload) -> Result<bool, String> {
+        if self.count >= MAX_SYNC_BLOCKS_PER_MSG {
+            return Ok(false);
+        }
+        let comma = usize::from(self.count != 0);
+        let remaining = self
+            .cap
+            .saturating_sub(self.bytes.len() + comma + Self::SUFFIX.len());
+        let mut row = BoundedSyncRow {
+            bytes: Vec::new(),
+            remaining,
+        };
+        if let Err(e) = serde_json::to_writer(&mut row, block) {
+            if self.count == 0 || !e.is_io() {
+                return Err(e.to_string());
+            }
+            return Ok(false);
+        }
+        if comma != 0 {
+            self.bytes.push(b',');
+        }
+        self.bytes.extend_from_slice(&row.bytes);
+        self.count += 1;
+        Ok(true)
+    }
+
+    fn finish(mut self) -> Result<Option<String>, String> {
+        if self.count == 0 {
+            return Ok(None);
+        }
+        self.bytes.extend_from_slice(Self::SUFFIX);
+        String::from_utf8(self.bytes)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Read exact contiguous heights one at a time. This bounds retained DB rows
+/// to one plus the wire-sized prefix, avoids cloning up to 100 large payloads,
+/// and never advances past a missing/corrupt/non-fitting block. Catch-up uses
+/// the existing periodic GetBlocks with the receiver's next height.
+async fn build_sync_frame(
+    state: &WorldState,
+    from_height: u64,
+    cap: usize,
+) -> (Option<String>, Option<(u128, String)>) {
+    let mut builder = match SyncFrameBuilder::new(cap) {
+        Ok(value) => value,
+        Err(e) => return (None, Some((from_height as u128, e))),
+    };
+    let mut issue = None;
+    let mut height = from_height;
+    while builder.count < MAX_SYNC_BLOCKS_PER_MSG {
+        let value = match state.load_block_payload(height as u128).await {
+            Ok(Some(value)) => value,
+            Ok(None) => break,
+            Err(e) => {
+                issue = Some((height as u128, e));
+                break;
+            }
+        };
+        let (mut blocks, corrupt) = parse_sync_payloads(vec![(height as u128, value)]);
+        if let Some(e) = corrupt {
+            issue = Some(e);
+            break;
+        }
+        let Some(block) = blocks.pop() else {
+            break;
+        };
+        match builder.push(&block) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                issue = Some((height as u128, e));
+                break;
+            }
+        }
+        let Some(next) = height.checked_add(1) else {
+            break;
+        };
+        height = next;
+    }
+    match builder.finish() {
+        Ok(frame) => (frame, issue),
+        Err(e) => (None, Some((height as u128, e))),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1357,14 +1527,15 @@ struct PendingSnapshot {
     slot: OwnedSemaphorePermit,
 }
 
-/// Snapshot frames share a permit until the socket writer drains them.
-/// Normal peer messages do not consume a snapshot export slot.
+/// Bulk-response frames retain their permit until the socket writer drains
+/// them. Snapshots and block sync have independent global slot pools;
+/// ordinary peer messages do not consume either pool.
 struct PeerFrame {
     // One immutable, newline-terminated encoding per broadcast, shared by
     // all bounded peer queues. Slow peers no longer retain full copies of
     // the same proposal/block/transaction; the wire bytes are unchanged.
     line: Arc<String>,
-    _snapshot_slot: Option<Arc<OwnedSemaphorePermit>>,
+    _bulk_slot: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 impl From<String> for PeerFrame {
@@ -1372,7 +1543,7 @@ impl From<String> for PeerFrame {
         line.push('\n');
         Self {
             line: Arc::new(line),
-            _snapshot_slot: None,
+            _bulk_slot: None,
         }
     }
 }
@@ -1428,6 +1599,7 @@ pub struct P2pNode {
     snapshot_assemblers: Mutex<HashMap<u64, PendingSnapshot>>,
     snapshot_receive_slots: Arc<Semaphore>,
     snapshot_export_slots: Arc<Semaphore>,
+    sync_response_slots: Arc<Semaphore>,
     consensus: Mutex<ConsensusState>,
     /// Serializes block application (finalize vs sync) so heights never race.
     apply_lock: Mutex<()>,
@@ -1478,6 +1650,7 @@ impl P2pNode {
             snapshot_assemblers: Mutex::new(HashMap::new()),
             snapshot_receive_slots: Arc::new(Semaphore::new(MAX_INBOUND_SNAPSHOT_TRANSFERS)),
             snapshot_export_slots: Arc::new(Semaphore::new(MAX_OUTBOUND_SNAPSHOT_TRANSFERS)),
+            sync_response_slots: Arc::new(Semaphore::new(MAX_OUTBOUND_SYNC_RESPONSES)),
             consensus: Mutex::new(ConsensusState::default()),
             apply_lock: Mutex::new(()),
             module_mempool: std::sync::Mutex::new(Arc::new(ModuleMempool::new())),
@@ -2211,7 +2384,7 @@ impl P2pNode {
             }
             let _ = tx.try_send(PeerFrame {
                 line: Arc::clone(&frame.line),
-                _snapshot_slot: None,
+                _bulk_slot: None,
             });
         }
     }
@@ -2224,15 +2397,28 @@ impl P2pNode {
         &self,
         conn: u64,
         msg: &P2pMessage,
-        snapshot_slot: Option<Arc<OwnedSemaphorePermit>>,
+        bulk_slot: Option<Arc<OwnedSemaphorePermit>>,
     ) -> bool {
-        if let Ok(line) = serde_json::to_string(msg) {
-            let mut frame = PeerFrame::from(line);
-            frame._snapshot_slot = snapshot_slot;
-            let peers = self.peers.lock().await;
-            if let Some(tx) = peers.get(&conn) {
-                return tx.try_send(frame).is_ok();
+        match serde_json::to_string(msg) {
+            Ok(line) => {
+                self.queue_serialized_peer_frame(conn, line, bulk_slot)
+                    .await
             }
+            Err(_) => false,
+        }
+    }
+
+    async fn queue_serialized_peer_frame(
+        &self,
+        conn: u64,
+        line: String,
+        bulk_slot: Option<Arc<OwnedSemaphorePermit>>,
+    ) -> bool {
+        let mut frame = PeerFrame::from(line);
+        frame._bulk_slot = bulk_slot;
+        let peers = self.peers.lock().await;
+        if let Some(tx) = peers.get(&conn) {
+            return tx.try_send(frame).is_ok();
         }
         false
     }
@@ -2267,10 +2453,14 @@ impl P2pNode {
         Ok(false)
     }
 
-    pub async fn start(self: Arc<Self>) {
-        if let Err(e) = self.recover_consensus_wal().await {
-            eprintln!("⚠️ Consensus WAL recovery failed: {}", e);
-        }
+    pub async fn start(self: Arc<Self>) -> Result<(), String> {
+        // A corrupt/unreadable WAL is not a fresh node. Starting consensus
+        // with lost round/lock/vote state could allow signing twice after
+        // restart. Refuse before spawning ANY node tasks; preserve the WAL
+        // and require operator recovery rather than silently resetting it.
+        self.recover_consensus_wal()
+            .await
+            .map_err(|e| format!("consensus WAL recovery refused: {}", e))?;
         println!(
             "🌐 P2P/consensus: node_id={} validator={:?} is_validator={} validators={} quorum={}",
             self.config.node_id,
@@ -2421,6 +2611,7 @@ impl P2pNode {
                 }
             });
         }
+        Ok(())
     }
 
     fn dial_peer_loop(self: &Arc<Self>, peer: SocketAddr) {
@@ -2683,6 +2874,7 @@ impl P2pNode {
         }
 
         let mut gossip_budget = GossipBudget::new(Instant::now());
+        let mut sync_budget = SyncResponseBudget::default();
         loop {
             let line =
                 match read_bounded_line(&mut reader, MAX_P2P_FRAME_BYTES, P2P_READ_TIMEOUT).await {
@@ -2759,37 +2951,26 @@ impl P2pNode {
                     self.on_vote(vote).await;
                 }
                 P2pMessage::GetBlocks { from_height } => {
-                    // Batch 37: load errors and corrupt stored
-                    // payloads are logged, never silently
-                    // skipped; only the contiguous intact
-                    // prefix is served (see parse_sync_payloads).
-                    let rows = match self
-                        .state
-                        .load_block_payloads(from_height as u128, MAX_SYNC_BLOCKS_PER_MSG as u32)
-                        .await
-                    {
-                        Ok(rows) => rows,
-                        Err(e) => {
-                            eprintln!(
-                                "⛔ GetBlocks from {}: load_block_payloads({}) failed: {}",
-                                remote, from_height, e
-                            );
-                            Vec::new()
-                        }
+                    // A busy connection can retry from the same local tip
+                    // on the next Status. Never queuing extra large frames
+                    // is preferable to building a response we cannot serve.
+                    let Some(slot) =
+                        sync_budget.try_admit(Instant::now(), &self.sync_response_slots)
+                    else {
+                        continue;
                     };
-                    let (blocks, corrupt) = parse_sync_payloads(rows);
-                    if let Some((height, e)) = corrupt {
+                    let (frame, issue) =
+                        build_sync_frame(&self.state, from_height, MAX_P2P_FRAME_BYTES).await;
+                    if let Some((height, error)) = issue {
                         eprintln!(
-                            "⛔ GetBlocks from {}: stored payload at height {} corrupt ({}); \
-                             serving {} intact block(s) before it",
-                            remote,
-                            height,
-                            e,
-                            blocks.len()
+                            "⛔ GetBlocks from {}: stopped at height {} ({})",
+                            remote, height, error
                         );
                     }
-                    if !blocks.is_empty() {
-                        self.send_to(conn_id, &P2pMessage::Blocks { blocks }).await;
+                    if let Some(line) = frame {
+                        let _ = self
+                            .queue_serialized_peer_frame(conn_id, line, Some(slot))
+                            .await;
                     }
                 }
                 P2pMessage::Blocks { blocks } => {
@@ -5489,6 +5670,31 @@ mod wave2_p0_regression_tests {
     }
 
     #[tokio::test]
+    async fn startup_refuses_malformed_consensus_wal_without_clearing_it() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let vals = vec![val_addr(1), val_addr(2), val_addr(3)];
+        let node = Arc::new(mk_node(
+            state.clone(),
+            vals,
+            Some(val_key(1)),
+            "wal-refusal",
+        ));
+        let malformed = serde_json::json!({"height": 1, "round": "invalid"});
+        state
+            .save_consensus_wal("wal-refusal", 1, 0, &malformed)
+            .await
+            .unwrap();
+        let err = node.clone().start().await.unwrap_err();
+        assert!(err.contains("consensus WAL recovery refused"), "{err}");
+        assert!(err.contains("corrupt consensus WAL"), "{err}");
+        assert_eq!(
+            state.load_consensus_wal("wal-refusal").await.unwrap(),
+            Some(malformed)
+        );
+        assert!(node.peers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn c1_2_wal_recovery_and_finalize_failure_advances_round() {
         let state = Arc::new(WorldState::new_in_memory());
         let vals = vec![val_addr(1), val_addr(2), val_addr(3)];
@@ -6942,6 +7148,73 @@ mod wave2_p0_regression_tests {
     }
 
     #[tokio::test]
+    async fn queued_sync_frames_hold_bounded_slots_and_release_on_drain_or_rejection() {
+        let node = mk_node(
+            Arc::new(WorldState::new_in_memory()),
+            vec![val_addr(1)],
+            None,
+            "sync-response-budget",
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        node.peers.lock().await.insert(1, tx);
+        let slots = &node.sync_response_slots;
+        let now = Instant::now();
+        let mut budget = SyncResponseBudget::default();
+        let permit = budget.try_admit(now, slots).unwrap();
+        assert!(
+            node.queue_serialized_peer_frame(1, "{}".into(), Some(permit))
+                .await
+        );
+        // One peer cannot retain two queued/in-flight responses even when
+        // its cooldown has elapsed. Other peers may consume remaining slots.
+        assert!(budget
+            .try_admit(now + SYNC_REQUEST_COOLDOWN, slots)
+            .is_none());
+        let remaining: Vec<_> = (1..MAX_OUTBOUND_SYNC_RESPONSES)
+            .map(|_| SyncResponseBudget::default().try_admit(now, slots).unwrap())
+            .collect();
+        assert_eq!(slots.available_permits(), 0);
+        let mut waiting = SyncResponseBudget::default();
+        assert!(waiting.try_admit(now, slots).is_none());
+        // A rejected queue or drained frame releases its permit; no global
+        // counter is leaked, even if a peer disconnects before queueing.
+        drop(rx.recv().await.unwrap());
+        assert_eq!(slots.available_permits(), 1);
+        assert!(budget.try_admit(now, slots).is_none());
+        assert!(waiting.try_admit(now, slots).is_none());
+        let dropped = waiting
+            .try_admit(now + SYNC_REQUEST_COOLDOWN, slots)
+            .unwrap();
+        assert!(
+            !node
+                .queue_serialized_peer_frame(999, "{}".into(), Some(dropped))
+                .await
+        );
+        assert_eq!(slots.available_permits(), 1);
+        let retry = budget
+            .try_admit(now + SYNC_REQUEST_COOLDOWN, slots)
+            .unwrap();
+        assert!(
+            node.queue_serialized_peer_frame(1, "{}".into(), Some(retry))
+                .await
+        );
+        drop(remaining);
+        let full_queue = SyncResponseBudget::default().try_admit(now, slots).unwrap();
+        assert!(
+            !node
+                .queue_serialized_peer_frame(1, "{}".into(), Some(full_queue))
+                .await
+        );
+        assert_eq!(slots.available_permits(), MAX_OUTBOUND_SYNC_RESPONSES - 1);
+        drop(rx);
+        assert_eq!(slots.available_permits(), MAX_OUTBOUND_SYNC_RESPONSES);
+        assert_eq!(
+            node.snapshot_export_slots.available_permits(),
+            MAX_OUTBOUND_SNAPSHOT_TRANSFERS
+        );
+    }
+
+    #[tokio::test]
     async fn queued_snapshot_frames_hold_export_slot_until_drained() {
         let node = mk_node(
             Arc::new(WorldState::new_in_memory()),
@@ -7560,6 +7833,107 @@ mod batch37_sync_payload_tests {
         let (blocks, corrupt) = parse_sync_payloads(rows);
         assert!(blocks.is_empty());
         assert_eq!(corrupt.expect("reported").0, 5);
+    }
+
+    #[tokio::test]
+    async fn bounded_sync_frame_serves_prefix_and_next_request_uses_same_wire() {
+        let state = WorldState::new_in_memory();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../wallet-app/fixtures/hybrid-v4-interop.json"
+        ))
+        .unwrap();
+        let raw = fixture["rustRaw"].as_str().unwrap();
+        let mut blocks = Vec::new();
+        for height in 1..=3u64 {
+            let mut value = payload_json(height);
+            // Serialization shape only: repeated disposable raw bytes do not
+            // constitute valid committed blocks. No signing or execution.
+            value["txs"] = serde_json::json!(vec![raw; 402]);
+            state
+                .save_block_payload(height as u128, &value)
+                .await
+                .unwrap();
+            blocks.push(serde_json::from_value::<BlockPayload>(value).unwrap());
+        }
+        let (first, issue) = build_sync_frame(&state, 1, MAX_P2P_FRAME_BYTES).await;
+        assert!(issue.is_none());
+        let first = first.unwrap();
+        assert_eq!(
+            first,
+            serde_json::to_string(&P2pMessage::Blocks {
+                blocks: blocks[..2].to_vec()
+            })
+            .unwrap()
+        );
+        assert!(first.len() <= MAX_P2P_FRAME_BYTES);
+        let frame = PeerFrame::from(first.clone());
+        let mut reader = BufReader::new(frame.line.as_bytes());
+        assert_eq!(
+            read_bounded_line(&mut reader, MAX_P2P_FRAME_BYTES, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            Some(first)
+        );
+        let (tail, issue) = build_sync_frame(&state, 3, MAX_P2P_FRAME_BYTES).await;
+        assert!(issue.is_none());
+        assert_eq!(
+            tail.unwrap(),
+            serde_json::to_string(&P2pMessage::Blocks {
+                blocks: blocks[2..].to_vec()
+            })
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_sync_frame_stops_at_gap_or_corrupt_row() {
+        let state = WorldState::new_in_memory();
+        state.save_block_payload(1, &payload_json(1)).await.unwrap();
+        state.save_block_payload(3, &payload_json(3)).await.unwrap();
+        let (line, issue) = build_sync_frame(&state, 1, MAX_P2P_FRAME_BYTES).await;
+        assert!(issue.is_none());
+        assert_eq!(
+            line.unwrap(),
+            serde_json::to_string(&P2pMessage::Blocks {
+                blocks: vec![serde_json::from_value(payload_json(1)).unwrap()]
+            })
+            .unwrap()
+        );
+        state.save_block_payload(2, &payload_json(9)).await.unwrap();
+        let (line, issue) = build_sync_frame(&state, 1, MAX_P2P_FRAME_BYTES).await;
+        assert!(line.is_some());
+        assert_eq!(issue.unwrap().0, 2);
+        let (line, issue) = build_sync_frame(&state, 2, MAX_P2P_FRAME_BYTES).await;
+        assert!(line.is_none());
+        assert_eq!(issue.unwrap().0, 2);
+    }
+
+    #[tokio::test]
+    async fn bounded_sync_frame_exact_cap_and_count() {
+        let state = WorldState::new_in_memory();
+        for height in 1..=101u64 {
+            state
+                .save_block_payload(height as u128, &payload_json(height))
+                .await
+                .unwrap();
+        }
+        let one = serde_json::to_string(&P2pMessage::Blocks {
+            blocks: vec![serde_json::from_value(payload_json(1)).unwrap()],
+        })
+        .unwrap();
+        let (line, issue) = build_sync_frame(&state, 1, one.len()).await;
+        assert!(issue.is_none());
+        assert_eq!(line, Some(one.clone()));
+        let (line, issue) = build_sync_frame(&state, 1, one.len() - 1).await;
+        assert!(line.is_none());
+        assert_eq!(issue.unwrap().0, 1);
+        let (line, issue) = build_sync_frame(&state, 1, MAX_P2P_FRAME_BYTES).await;
+        assert!(issue.is_none());
+        let P2pMessage::Blocks { blocks } = serde_json::from_str(&line.unwrap()).unwrap() else {
+            panic!("expected blocks")
+        };
+        assert_eq!(blocks.len(), MAX_SYNC_BLOCKS_PER_MSG);
+        assert_eq!(blocks.last().unwrap().height, 100);
     }
 
     #[test]
