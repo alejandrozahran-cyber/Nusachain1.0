@@ -149,15 +149,28 @@ try{
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
   try{
     const rpcUrl="http://127.0.0.1:"+server.address().port;
-    const client=new NusaClient({rpcUrl,expectedChainId:fixture.chainId});
+    const client=new NusaClient({rpcUrl,expectedChainId:fixture.chainId,requirePq:true});
     const result=await client.sendHybridTransfer({keypair:hybrid.keypair,pqSigner:hybrid.pqSigner,to:fixture.to,amountNative:String(fixture.amount),feeNative:String(fixture.fee),memo:fixture.memo});
     assert.equal(result.from,fixture.address);assert.equal(result.version,4);
     assert.deepEqual(calls.find(c=>c.method==="nusa_getSequence").params,[fixture.address]);
     verifyNative(calls.find(c=>c.method==="nusa_sendRawTx").params[0]);
     const before=calls.length;
     await assert.rejects(()=>client.sendTransfer({keypair:hybrid.keypair,to:fixture.to,amountNative:1}),/sendHybridTransfer/);
-    await assert.rejects(()=>client.sendHybridTransfer({keypair:hybrid.keypair,pqSigner:hybrid.pqSigner,to:fixture.to,amountNative:1,expectedChainId:fixture.chainId+1}),/chain id mismatch/);
+    await assert.rejects(()=>client.sendHybridTransfer({keypair:hybrid.keypair,pqSigner:hybrid.pqSigner,to:fixture.to,amountNative:1,expectedChainId:fixture.chainId+1}),/pinned expectedChainId/);
+    assert.equal(calls.length,before,"required PQ mismatch must not reach RPC");
+    const unpinnedPolicy=new NusaClient({rpcUrl,expectedChainId:fixture.chainId});
+    await assert.rejects(()=>unpinnedPolicy.sendHybridTransfer({keypair:hybrid.keypair,pqSigner:hybrid.pqSigner,to:fixture.to,amountNative:1,expectedChainId:fixture.chainId+1}),/chain id mismatch/);
     assert.equal(calls.slice(before).filter(c=>c.method==="nusa_sendRawTx").length,0);
+    const rawBefore=calls.length;
+    const altered=Buffer.from(fixture.rustRaw.slice(2),"hex");
+    altered.writeUInt32BE(fixture.chainId+1,1);
+    await assert.rejects(()=>client.sendRawTx("0x"+altered.toString("hex")),/PQ-required/);
+    assert.equal(calls.length,rawBefore);
+    // Existing public fixture is only submitted to the loopback fake RPC;
+    // the policy does not claim to validate signatures itself.
+    assert.equal(await client.sendRawTx(fixture.rustRaw),fixture.txHash);
+    assert.equal(calls.at(-1).method,"nusa_sendRawTx");
+    verifyNative(calls.at(-1).params[0]);
     function runCli(...args){
       return new Promise((resolve,reject)=>{
         const child=spawn(process.execPath,[cli,...args,"--hybrid-backup",backup],{
