@@ -4,6 +4,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { keypairFromSeed } from "../wallet-app/lib.mjs";
 import {
   bridgeClaimMessage,
@@ -426,5 +428,49 @@ describe("batch 51 relayer continuity + restart", () => {
     const forged = mockCfg({ checkpointHeight: 101, checkpointHash: "0x" + "99".repeat(32), startBlock: 102 });
     assert.throws(() => loadRelayerState(statePath, forged));
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+
+describe("relayer CLI explicit PQ policy", () => {
+  const cli = fileURLToPath(new URL("./relayer.mjs", import.meta.url));
+  it("refuses classical startup before seed parsing or state access in both modes", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relayer-pq-test-"));
+    try {
+      const statePath = path.join(dir, "fixture.json");
+      const sentinel = "synthetic state sentinel: not valid JSON";
+      fs.writeFileSync(statePath, sentinel, { mode: 0o600 });
+      for (const value of ["true", " TRUE ", "", "yes", "0"]) {
+        for (const dryRun of ["true", "false"]) {
+          for (const seed of ["invalid seed", "11".repeat(32)]) {
+            // Do not inherit RPC URLs, credentials, or external configuration.
+            const env = { PATH: process.env.PATH || "", NUSA_REQUIRE_PQ: value,
+              DRY_RUN: dryRun, OPERATOR_SEED_HEX: seed,
+              COMMITTEE_SEEDS_HEX: "22".repeat(32),
+              EVM_BRIDGE_CONTRACTS: "0x" + "aa".repeat(20) + "=USDC",
+              DEPOSIT_EVENT_TOPIC0: "0x" + "bb".repeat(32),
+              EVM_RPC_URL: "http://127.0.0.1:1", NUSA_RPC_URL: "http://127.0.0.1:1",
+              RELAYER_STATE_PATH: statePath };
+            const result = spawnSync(process.execPath, [cli], { env, cwd: dir,
+              encoding: "utf8", timeout: 2000 });
+            assert.equal(result.status, 1, String(result.error || result.stderr));
+            assert.match(result.stderr, /NUSA_REQUIRE_PQ/);
+            assert.doesNotMatch(result.stderr, /Ed25519 seed must|Poll error|fixture.json/);
+            assert.doesNotMatch(result.stdout, /Starting|Resuming/);
+            assert.equal(fs.readFileSync(statePath, "utf8"), sentinel);
+          }
+        }
+      }
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("retains classical configuration parsing only when absent or explicit false", () => {
+    for (const policy of [undefined, "false", " FALSE "]) {
+      const env = { PATH: process.env.PATH || "", OPERATOR_SEED_HEX: "invalid seed" };
+      if (policy !== undefined) env.NUSA_REQUIRE_PQ = policy;
+      const result = spawnSync(process.execPath, [cli], { env, encoding: "utf8", timeout: 2000 });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /Ed25519 seed must be 32-byte hex/);
+      assert.doesNotMatch(result.stdout, /Starting|Resuming/);
+    }
   });
 });
