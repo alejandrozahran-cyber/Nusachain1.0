@@ -52,7 +52,7 @@ sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plug
 ```bash
 sudo mkdir -p /opt/nusachain
 sudo chown "$USER":"$USER" /opt/nusachain
-git clone https://github.com/alejandrozahran-cyber/Nusachain1.0.git /opt/nusachain
+git clone https://github.com/alejandrozahran-cyber/ZaraX-Chain.git /opt/nusachain
 cd /opt/nusachain
 cp deploy/vps/.env.mainnet.example .env
 chmod 600 .env

@@ -1,31 +1,44 @@
-# ZaraX
+# ZaraX Chain
 
-Pre-mainnet Layer-1 blockchain in Rust: Tendermint-style BFT
-consensus, multi-VM execution (EVM + WASM), replicated DeFi/UBI
-modules, a Go block explorer with a real indexer, a web wallet and
-a zero-dependency CLI wallet.
+<p align="center"><img src="assets/tokens/png-wallet/ZRAX.png" width="96" alt="ZRAX native coin"></p>
 
-- Native coin **ZRAX**, stablecoin **ZRAXD**, wrapped **WZRAX**.
-- Chain ID `1313376900`. Legacy protocol identifiers (`nusa1...`
-  addresses, `NUSA_*` env vars, crate names) predate the ZaraX name
-  and are kept for compatibility; the repository has not been
-  renamed yet.
+<p align="center"><strong>An open-source, Rust-based blockchain built in Indonesia.</strong><br>Layer 1 consensus · Layer 2 rollups · Layer 3 verification and monitoring</p>
 
-> **Status (25 Dec 2026, batch 85): not a live mainnet, not
-> production-hardened.** The public testnet is **OFF**, the public
-> RPC is not live, seed peers / the independent validator set are
-> operator-supplied (none live yet), and there has been **no external security audit**
-> (internal audits only — see [`AUDIT.md`](AUDIT.md)). Publication
-> gates 1–2 (10 validators with identical state roots; safety with
-> offline/equivocating validators) are proven **in-process only**;
-> multi-machine proof requires a public testnet with independent
-> validators. Do not deploy with real value. Current state and
-> remaining work: [`ROADMAP.md`](ROADMAP.md).
+<p align="center"><a href="LICENSE">MIT License</a> · <a href="https://github.com/alejandrozahran-cyber/ZaraX-Chain/issues/34">Join the worldwide developer &amp; validator call</a> · <a href="ROADMAP.md">Roadmap</a> · <a href="SECURITY.md">Security</a></p>
+
+<p align="center"><a href="https://wallet.zahran.live/">Wallet UI</a> · <a href="https://wallet.zahran.live/explorer-frontend/">ZaraX Scan UI</a> <em>(static frontends; no live mainnet RPC)</em></p>
+
+> **Pre-mainnet · 28 Dec 2026.** Experimental codebase with internal CI and scratch-network evidence. Public testnet and RPC are not live; no external security audit has been completed. **Do not use real assets.** Independent multi-host testing, external audit/remediation and operational recovery sign-off are required before launch.
+
+## Three protocol assets
+
+| <img src="assets/tokens/png-wallet/ZRAX.png" width="64" alt="ZRAX"> | <img src="assets/tokens/png-wallet/ZRAXD.png" width="64" alt="ZRAXD"> | <img src="assets/tokens/png-wallet/WZRAX.png" width="64" alt="WZRAX"> |
+| :---: | :---: | :---: |
+| **ZRAX** | **ZRAXD** | **WZRAX** |
+| Native gas and staking coin | Stablecoin targeting USD 1 | Wrapped native coin |
+
+There is no verified public market price for these assets. Asset icons are presentation, not a token offering or proof of liquidity or collateral value.
+
+## Explore ZaraX
+
+| Area | Implemented / exercised | Important boundary |
+| --- | --- | --- |
+| **L1 consensus** | Rust BFT, peer networking, Merkle state, validator rotation, staking, slashing, PostgreSQL and restart testing | Independent operator network still required |
+| **L2 contracts and rollups** | EVM and WASM execution, optimistic batches, withdrawal escrow and fraud proofs | Independent data availability, authenticated full replay and safe forced exits remain release gates |
+| **L3 watchdog** | Scoped Python monitoring, replay checks, challenge journal and signed observation verification | Dry-run by default; not an independent proof of finality or availability |
+| **Post-quantum** | Ed25519 + ML-DSA-44 hybrid native/module requests; client interoperability fixtures and fail-closed policies | Not end-to-end; BFT identity/signers, transport, web wallet and bridge still need migration |
+| **DeFi and assets** | DEX/AMM, lending, stablecoin, oracle, tokens, NFT marketplace and governance | Internal tests are not an economic safety certification; review liquidation, bad debt, collateral and oracle behavior |
+| **Products** | Go explorer/indexer, web wallet, CLI wallet, validator kit, monitoring | Static UI is not a live chain; public RPC and independent mainnet launch are not operational |
+| **Experimental** | Custom Winterfell STARK proof VM, privacy/ZK research, committee-attested one-way bridge | Not a general-purpose zkVM or full validity-rollup proof; no trustless bridge withdrawal |
+
+**Protocol compatibility:** chain ID `1313376900`. Legacy addresses (`nusa1...`),
+`NUSA_*` configuration identifiers and crate names predate the ZaraX brand and
+remain unchanged for compatibility.
 
 ## Public branding and planned network endpoint
 
 The public brand is **ZaraX** (ZRAX). `zahran.live` is the chosen domain
-namespace; `wallet.zahran.live` remains the existing wallet CNAME.
+namespace; `wallet.zahran.live` is the wallet site namespace. Static frontend availability does not establish a live blockchain.
 `validator.zahran.live:30303` is reserved in the plan for a public testnet
 sentry/seed, **not a live node**. No DNS record or validator deployment has
 been confirmed. See [validator kit configuration](validator-kit/README.md).
@@ -84,7 +97,24 @@ AMD EPYC 9V74 Actions runner with separate PostgreSQL databases:
 | 3 | 2,400/2,400 | 42.923 s | 55.91 |
 | 4 | 2,400/2,400 | 42.214 s | 56.85 |
 
-[PR #17 CI evidence](https://github.com/alejandrozahran-cyber/Nusachain1.0/actions/runs/51847856185).
+[PR #17 CI evidence](https://github.com/alejandrozahran-cyber/ZaraX-Chain/actions/runs/51847856185).
+
+Recent comparative evidence (27 Dec 2026):
+
+| Validators | Ed25519 finalized TPS | Hybrid Ed25519 + ML-DSA-44 finalized TPS |
+| :---: | ---: | ---: |
+| 3 | 58.71 | 28.41 |
+| 4 | 55.97 | 32.89 |
+
+All four paired scenarios finalized 2,400/2,400 synthetic transfers with no
+admission rejection, failed receipt or unresolved submission. See the [paired
+benchmark method, latency and limitations](docs/benchmarks/2026-12-27-paired-pq.md).
+Latest internal full-runtime audit (PR #35): 2,400/2,400 native transfers
+finalized in each same-host topology at **57.81 TPS (3 validators)** and
+**56.16 TPS (4 validators)**, with matching committed state
+([CI evidence](https://github.com/alejandrozahran-cyber/ZaraX-Chain/actions/runs/52159574068)).
+The previous PR #33 run achieved 56.11 and 51.30 TPS respectively
+([CI evidence](https://github.com/alejandrozahran-cyber/ZaraX-Chain/actions/runs/52153064495)).
 
 Zero rejected, failed or unresolved; every committed receipt matched on
 every node. These are same-host native-transfer measurements, not a
@@ -95,13 +125,28 @@ chain throughput — do not quote them.
 
 ## Architecture
 
+```mermaid
+flowchart TB
+    W[Web and CLI wallets] -->|Signed requests| R[RPC gateway]
+    R --> L1["Layer 1 · Rust BFT<br/>Consensus / execution / committed state"]
+    L1 <-->|Replicated rollup module| L2["Layer 2 · WASM<br/>Optimistic batches / escrow / fraud proofs"]
+    L3["Layer 3 · Python watchdog<br/>Replay / monitoring / scoped challenges"] -->|Scoped reads of observed batch evidence| R
+    L3 -.->|Optional signed challenge; dry-run default| R
+    L1 -->|Finalized blocks and receipts| E[Go indexer and ZaraX Scan]
+    L1 --> P[(PostgreSQL or redb)]
+```
+
+The diagram shows code-level integration, not a deployed independent network.
+The watchdog observes the configured RPC and is not a replacement for L1
+adjudication, independent data availability, or consensus finality.
+
 | Layer | Where | What |
 | --- | --- | --- |
 | L1 node | `src/` (Rust) | BFT consensus + P2P (port 30303), JSON-RPC/REST (8545), replicated modules (token, DEX, lending, ZRAXD, oracle, governance, committee bridge, GameFi, UBI), Merkle-committed state, embedded KV (redb) or Postgres storage with per-entity module-state rows |
 | EVM | `src/vm/evm.rs`, `src/core/evm_state.rs`, `src/rpc/eth.rs` | Wired into replicated state: deploy/call via `eth_sendRawTransaction`, CREATE/CALL family, precompiles incl. BN254 pairing `0x08`; KZG `0x0a` and BLS12-381 `0x0b..=0x11` fail closed. `eth_call`, `eth_estimateGas`, `eth_createAccessList`, receipts/logs over per-tx rows |
 | WASM | `src/vm/wasm.rs`, `l2-vm/` | WASM contracts with host storage (replicated deploy/execute) + Wasmtime rollup VM with escrow bridge and optimistic fraud proofs |
 | L3 agents | `l3-ai/` (Python) | Rollup watchdog auditor (default stack); trading bot is profile-gated and dry-run by default |
-| Explorer | `explorer-backend/` (Go) + `explorer-frontend/` | Indexer + JSON API + static UI (ZaraX Scan) on `127.0.0.1:8090`; not publicly deployed |
+| Explorer | `explorer-backend/` (Go) + `explorer-frontend/` | Indexer + JSON API + static UI (ZaraX Scan) on `127.0.0.1:8090`; no verified public backend |
 | Wallets | `web-wallet/`, `wallet-app/` | Browser wallet (local keys, QR receive, EIP-3085 add-network) and Node.js CLI wallet (BIP39, encrypted keyfiles) |
 | Bridge | `bridge-relayer/` | One-way EVM→ZaraX committee-attested deposit relayer. **Not** a trustless light client; no withdraw relayer / Solidity vault yet |
 | Validator kit | `validator-kit/` | External operator compose + hybrid keygen (fail-closed, no placeholder keys); seed/validator values are operator-supplied, none live yet |
@@ -177,10 +222,27 @@ This does not deploy a public network or activate real-value fraud challenges.
 | `nusa-go-sidecar` | `127.0.0.1:8081` | Go module-registry sidecar (token-required) |
 | `prometheus` / `grafana` | `127.0.0.1:9090` / `127.0.0.1:3001` | Metrics + dashboard |
 
-The compose stack is statically verified
-(`scripts/verify_compose_static.py`) and CI-covered; a live Docker
-build/up on a deployment host and a live Postgres-backed
-multi-node run outside the TPS harness are not yet verified.
+The compose stack is statically verified (`scripts/verify_compose_static.py`)
+and CI covers image builds, node boot and PostgreSQL restart persistence.
+Scratch-network runtime audits exercise L1/L2/L3, recovery and financial
+flows; independent multi-host deployment and production operation remain unverified.
+
+## Contribute to the network
+
+We welcome independent protocol engineers, Rust/Go/Python maintainers,
+security reviewers, frontend developers and Linux node operators worldwide.
+Start with [the open call for contributors and validators](https://github.com/alejandrozahran-cyber/ZaraX-Chain/issues/34)
+and [contribution guidelines](CONTRIBUTING.md). Do not post private keys,
+seed phrases, access tokens or server credentials in comments or issues.
+Report vulnerabilities via [SECURITY.md](SECURITY.md), not public exploit details.
+No payment, token purchase or investment is required to express interest.
+
+The [validator kit](validator-kit/README.md) specifies at least 4 CPU cores,
+8 GB RAM and 100 GB SSD per operator. A four-address bootstrap minimum is
+not decentralization: release evidence requires ten independently administered
+hosts with separate credentials, key custody, and recovery backups. Until a
+reviewed test-only network specification, genesis, peers and signed release
+are available, run only isolated local development tests without real funds.
 
 ## Development
 
@@ -201,6 +263,8 @@ history (see [`docs/archive/README.md`](docs/archive/README.md)).
 
 - [`TOKENOMICS.md`](TOKENOMICS.md) — cap, allocation, vesting, emission, UBI math.
 - [`ROADMAP.md`](ROADMAP.md) — honest current state, publication gates, open decisions.
+- [Pre-testnet hardening and release gates](docs/pre-testnet-hardening.md)
+- [ZKVM maturity boundary](docs/ZKVM-MATURITY.md) and [L3 watchdog maturity](l3-ai/WATCHDOG-MATURITY.md)
 - [Full-system internal audit (26 Dec)](docs/full-system-audit-2026-12-26.md) — all layers, measured evidence, remaining risks.
 - [`AUDIT.md`](AUDIT.md) — earlier internal audit and known gaps.
 - [`SECURITY.md`](SECURITY.md) — how to report vulnerabilities.
