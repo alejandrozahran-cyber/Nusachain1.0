@@ -14,6 +14,7 @@ Zero-dependency Node.js (>= 18) relayer service for bridging verified canonical 
 
 | Variable | Description | Default |
 |---|---|---|
+| `NUSA_REQUIRE_PQ` | Explicit local PQ-required policy: `true` refuses startup (even dry-run); malformed values refuse; absent or `false` retains existing classical configuration | *(unset)* |
 | `DRY_RUN` | Logs deposits without broadcasting unless `"false"` | `true` |
 | `EVM_RPC_URL` | EVM JSON-RPC endpoint (Sepolia/Mainnet/Anvil) | `http://127.0.0.1:8546` |
 | `EVM_BRIDGE_CONTRACTS` | Comma-separated `<0xContract>=<SYMBOL>` pairs (e.g. `0x...=USDC,0x...=WETH`) | *(empty)* |
@@ -32,6 +33,12 @@ Zero-dependency Node.js (>= 18) relayer service for bridging verified canonical 
 | `OPERATOR_SEED_HEX` | 32-byte Ed25519 seed of submitting operator (`OPERATOR_ADDRESSES`) | *(required)* |
 | `COMMITTEE_SEEDS_HEX` | Comma-separated 32-byte Ed25519 seeds of the bridge committee (committee-attested bridge, not a trustless light client; seeds currently on one host) | *(required)* |
 | `CLAIM_COSIGNER_SEEDS_HEX` | Optional comma-separated co-signer seeds (defaults to `COMMITTEE_SEEDS_HEX`) | *(committee)* |
+
+### Post-quantum migration boundary
+
+The existing relayer uses Ed25519 for the external header committee, bridge claim co-signers, and operator module envelope. With explicit `NUSA_REQUIRE_PQ=true` the CLI refuses before reading seed/state configuration or contacting RPC; dry-run also constructs classical signatures, so it is not exempt. This is a local startup guard, not a hybrid signing implementation, network policy, or authorization mechanism for imported library helpers. Unset or explicit false preserves existing classical behavior. Existing keys and state are not changed by the guard.
+
+An actual migration needs separately reviewed, versioned header/claim/envelope formats, independently administered committee keys, compatible validator verification and activation/recovery tests; do not interpret this guard as completion or use it to alter the current checkpoint, quorum, or chain ID.
 
 ## Usage & Verification
 

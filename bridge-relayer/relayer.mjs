@@ -722,6 +722,19 @@ export async function pollOnce(cfg, state) {
 }
 
 function loadConfigFromEnv() {
+  // CLI-only opt-in downgrade guard. All three existing signature
+  // roles are classical, including dry runs which still sign headers
+  // and claims. Refuse before parsing seeds or loading restart state.
+  const requirePq = process.env.NUSA_REQUIRE_PQ;
+  if (requirePq !== undefined) {
+    const policy = requirePq.trim().toLowerCase();
+    if (policy !== "true" && policy !== "false") {
+      throw new Error("NUSA_REQUIRE_PQ must be true or false when set");
+    }
+    if (policy === "true") {
+      throw new Error("NUSA_REQUIRE_PQ=true: bridge relayer signing is classical-only; refusing startup");
+    }
+  }
   const parseSeeds = (raw) =>
     String(raw || "")
       .split(",")
