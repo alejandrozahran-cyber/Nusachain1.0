@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 664 664" role="img" aria-label="ZRAX">
+<title>ZRAX</title>
+<desc>ZaraX • Gas dan staking</desc>
+<defs>
+<linearGradient id="s-zrax-rim" gradientUnits="userSpaceOnUse" x1="133" y1="95" x2="598" y2="604"><stop offset="0%" stop-color="#8e4132"/><stop offset="5%" stop-color="#ffb998"/><stop offset="12%" stop-color="#ffeedd"/><stop offset="22%" stop-color="#e39676"/><stop offset="30%" stop-color="#fff6e1"/><stop offset="41%" stop-color="#de906f"/><stop offset="51%" stop-color="#804338"/><stop offset="61%" stop-color="#ffddc9"/><stop offset="70%" stop-color="#fffbea"/><stop offset="83%" stop-color="#bc6d53"/><stop offset="95%" stop-color="#ffe7d2"/><stop offset="100%" stop-color="#aa4a36"/></linearGradient>
+</defs>
+<g transform="translate(-28 -28)">
+<circle cx="360" cy="360" r="330" fill="url(#s-zrax-rim)"/>
+<circle cx="360" cy="360" r="308" fill="#0f0d10"/>
+<g transform="translate(360 360) scale(0.94) translate(-358 -356)">
+<path d="M185 144H444L225 414H287C341 414 365 395 390 364L366 445H119L340 174H262Q205 174 161 235Z" fill="#ffcfb4"/>
+<path d="M324 266H456V278C421 284 431 303 446 329L549 512Q563 538 595 550V562H449V550Q483 543 459 501L354 310C346 294 336 282 314 281Z" fill="#ffcfb4"/>
+<path d="M496 266H600V278Q576 283 552 315L398 514Q374 543 403 550V562H275V550Q312 544 348 506L497 311Q520 280 496 278Z" fill="#ffcfb4"/>
+</g>
+</g>
+</svg>

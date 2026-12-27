@@ -216,8 +216,8 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
     assert.equal(isMainnetNetwork(1313376900), true);
     assert.equal(isMainnetNetwork(20260106, "testnet"), false);
 
-    // Batch 82: rejected logo SVGs are gone (clean text wordmark,
-    // no external CDN); receive/QR/history/airdrop landmarks exist.
+    // The previously rejected logo SVGs remain absent; only the new
+    // founder-provided token assets are used, locally and without a CDN.
     assert.ok(!fs.existsSync(path.join(__dirname, "assets/nusa.svg")));
     assert.ok(!fs.existsSync(path.join(__dirname, "assets/nusd.svg")));
 
@@ -236,7 +236,13 @@ describe("web-wallet/crypto.js compatibility with wallet-app/lib.mjs", () => {
     assert.ok(html.includes("Minimum 12 karakter"), "password fields must state the 12-char minimum");
     assert.ok(!/style="/.test(html), "HTML must not contain inline style attributes");
     assert.ok(!/<script(?![^>]*src=)/.test(html), "HTML must not contain inline scripts");
-    assert.ok(!html.includes("assets/"), "HTML must not reference removed logo assets");
+    const tokenAssets = ["ZRAX", "ZRAXD", "WZRAX"].map(sym => `assets/tokens/${sym}.svg`);
+    assert.deepEqual([...new Set([...html.matchAll(/<img[^>]+src="([^"]+)"/g)].map(m => m[1]))].sort(), [...tokenAssets].sort());
+    for (const asset of tokenAssets) {
+      const svg = fs.readFileSync(path.join(__dirname, asset), "utf8");
+      assert.match(svg, /^<svg[\s>]/);
+      assert.doesNotMatch(svg, /<script|<foreignObject|<!DOCTYPE|<!ENTITY|\son[a-z]+\s*=|javascript:/i);
+    }
     assert.ok(!html.includes("Zarax"), "brand is ZaraX with capital X");
     assert.ok(html.includes('id="receiveQrCanvas"'), "receive QR canvas must exist");
     assert.ok(html.includes('id="localActivityList"'), "local activity history must exist");

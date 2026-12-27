@@ -1559,3 +1559,14 @@ kbd {
     padding: 16px 14px 44px;
   }
 }
+
+/* Token assets are local, fixed-path images beside readable asset names. */
+.coin-badge.token-logo { display: inline-block; object-fit: contain; border: 0; background: transparent; }
+
+.token-asset-strip { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; margin-bottom: 16px; }
+.token-asset-card { min-width: 0; display: flex; gap: 13px; align-items: center; padding: 16px; border: 1px solid var(--border-subtle, rgba(255,255,255,.12)); border-radius: 14px; background: rgba(255,255,255,.025); }
+.token-asset-card .token-logo { width: 46px; height: 46px; flex-shrink: 0; object-fit: contain; }
+.token-asset-card strong, .token-asset-card span { display: block; overflow-wrap: anywhere; }
+.token-asset-card strong { font-size: .95rem; }
+.token-asset-card span { color: var(--text-secondary); font-size: .77rem; margin-top: 4px; }
+@media (max-width: 640px) { .token-asset-strip { grid-template-columns: minmax(0,1fr); gap: 8px; } .token-asset-card { padding: 12px; } }

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 664 664" role="img" aria-label="ZRAXD">
+<title>ZRAXD</title>
+<desc>ZaraX Dollar • Stablecoin dengan target 1 USD</desc>
+<defs>
+<linearGradient id="s-zraxd-rim" gradientUnits="userSpaceOnUse" x1="133" y1="95" x2="598" y2="604"><stop offset="0%" stop-color="#784614"/><stop offset="7%" stop-color="#ffc56e"/><stop offset="18%" stop-color="#fff7d8"/><stop offset="31%" stop-color="#c58c40"/><stop offset="39%" stop-color="#fff0b5"/><stop offset="50%" stop-color="#91521d"/><stop offset="59%" stop-color="#f4c47b"/><stop offset="70%" stop-color="#fff9e5"/><stop offset="81%" stop-color="#bb8138"/><stop offset="93%" stop-color="#ffe2a0"/><stop offset="100%" stop-color="#8c4c1e"/></linearGradient>
+</defs>
+<g transform="translate(-28 -28)">
+<circle cx="360" cy="360" r="330" fill="url(#s-zraxd-rim)"/>
+<circle cx="360" cy="360" r="313" fill="#fff3dc"/>
+<path d="M147 192C103 226 61 284 61 360C61 436 103 494 147 528C122 481 105 423 105 360C105 297 122 239 147 192Z" fill="#be853a"/>
+<g transform="rotate(180 360 360)">
+<path d="M147 192C103 226 61 284 61 360C61 436 103 494 147 528C122 481 105 423 105 360C105 297 122 239 147 192Z" fill="#be853a"/>
+</g>
+<g transform="translate(360 360) scale(0.85) translate(-358 -356)">
+<path d="M185 144H444L225 414H287C341 414 365 395 390 364L366 445H119L340 174H262Q205 174 161 235Z" fill="#161113"/>
+<path d="M324 266H456V278C421 284 431 303 446 329L549 512Q563 538 595 550V562H449V550Q483 543 459 501L354 310C346 294 336 282 314 281Z" fill="#161113"/>
+<path d="M496 266H600V278Q576 283 552 315L398 514Q374 543 403 550V562H275V550Q312 544 348 506L497 311Q520 280 496 278Z" fill="#161113"/>
+</g>
+</g>
+</svg>

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 664 664" role="img" aria-label="WZRAX">
+<title>WZRAX</title>
+<desc>Wrapped ZaraX • Interoperabilitas</desc>
+<defs>
+<linearGradient id="s-wzrax-rim" gradientUnits="userSpaceOnUse" x1="133" y1="95" x2="598" y2="604"><stop offset="0%" stop-color="#857371"/><stop offset="8%" stop-color="#fffcf7"/><stop offset="21%" stop-color="#bfaeaa"/><stop offset="27%" stop-color="#f8f1ea"/><stop offset="36%" stop-color="#fffcf8"/><stop offset="48%" stop-color="#96847c"/><stop offset="55%" stop-color="#64544e"/><stop offset="67%" stop-color="#f8eee7"/><stop offset="78%" stop-color="#fffefe"/><stop offset="92%" stop-color="#b9aba4"/><stop offset="100%" stop-color="#7b6965"/></linearGradient>
+</defs>
+<g transform="translate(-28 -28)">
+<circle cx="360" cy="360" r="330" fill="url(#s-wzrax-rim)"/>
+<circle cx="360" cy="360" r="293" fill="#570817"/>
+<path d="M214 65C370 11 489 44 595 165C443 80 379 38 214 65Z" fill="#776260"/>
+<path d="M178 87C310 9 480 7 596 168C438 57 341 40 178 87Z" fill="#fffaf3"/>
+<g transform="rotate(180 360 360)">
+<path d="M214 65C370 11 489 44 595 165C443 80 379 38 214 65Z" fill="#776260"/>
+<path d="M178 87C310 9 480 7 596 168C438 57 341 40 178 87Z" fill="#fffaf3"/>
+</g>
+<g transform="translate(360 360) scale(0.9) translate(-358 -356)">
+<path d="M185 144H444L225 414H287C341 414 365 395 390 364L366 445H119L340 174H262Q205 174 161 235Z" fill="#fff6f1"/>
+<path d="M324 266H456V278C421 284 431 303 446 329L549 512Q563 538 595 550V562H449V550Q483 543 459 501L354 310C346 294 336 282 314 281Z" fill="#fff6f1"/>
+<path d="M496 266H600V278Q576 283 552 315L398 514Q374 543 403 550V562H275V550Q312 544 348 506L497 311Q520 280 496 278Z" fill="#fff6f1"/>
+</g>
+</g>
+</svg>
