@@ -93,6 +93,23 @@ def verify_oracle_fixture(view, expected, sample_start, sample_end):
         invalid()
 
 
+def verify_stablecoin_fixture(stats, position, *, user, collateral, debt, balance):
+    """Exact base-unit accounting for one fresh, synthetic native position."""
+    expected_stats = {"total_supply": debt, "nusd_supply": debt,
+                      "nusa_reserves": collateral, "bad_debt": 0}
+    expected_position = {"nusa_deposited": collateral, "collateral_amount": collateral,
+                         "nusd_minted": debt, "nusd_balance": balance, "bad_debt": 0}
+    if (type(stats) is not dict or type(position) is not dict
+            or stats.get("nusd_token_address") != "0xTOKEN_ZRAXD"
+            or stats.get("paused") is not False
+            or position.get("user") != user
+            or position.get("collateral_asset") != "ZRAX"
+            or any(stats.get(name) != str(value) for name, value in expected_stats.items())
+            or any(position.get(name) != str(value) for name, value in expected_position.items())
+            or balance != debt):
+        raise RuntimeError("invalid exact synthetic stablecoin accounting")
+
+
 def fixture(*args):
     p = subprocess.run(["node", str(ROOT / "scripts/audit_financial_fixtures.mjs"), *args],
                        text=True, capture_output=True, check=True, timeout=30)
@@ -308,25 +325,65 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres):
                                   sample_start, sample_end)
             require(True, "three distinct scratch signers form exact fresh oracle median")
             s("alice", "/lending/pool/create", {"operator": alice, "asset": "ZRAX", "collateral_factor": .75})
+            supplier_start, borrower_start = flow.balance(alice), flow.balance(bob)
             s("alice", "/lending/supply", {"user": alice, "asset": "ZRAX", "amount": str(2*UNIT)})
             s("bob", "/lending/collateral/deposit", {"user": bob, "asset": "ZRAX", "amount": str(2*UNIT)})
+            require(flow.balance(alice) == supplier_start - 2*UNIT
+                    and flow.balance(bob) == borrower_start - 2*UNIT,
+                    "lending supply and collateral debit exact native units")
             s("bob", "/lending/borrow", {"user": bob, "asset": "ZRAX", "amount": str(3*UNIT)}, False)
+            require(flow.balance(bob) == borrower_start - 2*UNIT, "over-limit borrow leaves balance unchanged")
             borrowed, _ = s("bob", "/lending/borrow", {"user": bob, "asset": "ZRAX", "amount": str(UNIT//2)})
-            require(int(borrowed["total_borrowed"]) == UNIT//2, "lending permitted debt recorded")
+            require(int(borrowed["total_borrowed"]) == UNIT//2
+                    and flow.balance(bob) == borrower_start - 2*UNIT + UNIT//2,
+                    "lending permitted debt and native payout recorded exactly")
+            before_denied = flow.balance(bob)
             s("bob", "/lending/collateral/withdraw", {"user": bob, "asset": "ZRAX", "amount": str(2*UNIT)}, False)
+            require(flow.balance(bob) == before_denied, "unsafe collateral withdrawal leaves balance unchanged")
+            partial, _ = s("bob", "/lending/repay", {"user": bob, "asset": "ZRAX", "amount": str(UNIT//4)})
+            require(int(partial["amount"]) == UNIT//4 and int(partial["new_balance"]) >= UNIT//4
+                    and flow.balance(bob) == before_denied - UNIT//4,
+                    "partial repayment debits exact units with remaining debt including accrued interest")
+            before_repay = flow.balance(bob)
             repay, _ = s("bob", "/lending/repay", {"user": bob, "asset": "ZRAX", "amount": str(2*UNIT)})
-            require(int(repay["new_balance"]) == 0, "lending full debt repayment")
+            paid = int(repay["amount"])
+            require(int(repay["new_balance"]) == 0 and UNIT//4 <= paid < 2*UNIT
+                    and flow.balance(bob) == before_repay - paid,
+                    "overpayment request capped to accrued debt, full repayment exact")
+            before_exit = flow.balance(bob)
             s("bob", "/lending/collateral/withdraw", {"user": bob, "asset": "ZRAX", "amount": str(2*UNIT)})
+            require(flow.balance(bob) == before_exit + 2*UNIT and flow.balance(bob) == borrower_start - (paid - UNIT//4),
+                    "lending exit returns all deposited collateral and accounts for paid interest")
 
+            stable_start = flow.balance(alice)
             stable, _ = s("alice", "/stablecoin/mint", {"user": alice, "nusa_amount": str(UNIT), "nusa_price": 999.0})
             minted = int(stable["nusd_minted"])
-            require(minted > 0 and abs(float(stable["price_used"]) - 1.25) < 1e-9
-                    and stable["price_source"] == "oracle:median" and flow.token("0xTOKEN_ZRAXD", alice) == minted,
-                    "stablecoin uses oracle, real minted token balance")
+            require(minted > 1 and abs(float(stable["price_used"]) - 1.25) < 1e-9
+                    and stable["price_source"] == "oracle:median" and flow.balance(alice) == stable_start - UNIT,
+                    "stablecoin uses oracle and debits exact native collateral")
+            def stable_evidence(collateral, debt):
+                stats = flow.get("/stablecoin/stats")
+                position = flow.get(f"/stablecoin/position/{alice}")
+                verify_stablecoin_fixture(stats, position, user=alice, collateral=collateral,
+                                          debt=debt, balance=flow.token("0xTOKEN_ZRAXD", alice))
+            stable_evidence(UNIT, minted)
+            require(True, "minted stablecoin exact position, supply, reserve and user balance")
             s("alice", "/stablecoin/burn", {"user": alice, "nusd_amount": str(minted+1)}, False)
-            burned, _ = s("alice", "/stablecoin/burn", {"user": alice, "nusd_amount": str(minted)})
-            require(int(burned["collateral_returned"]) == UNIT and flow.token("0xTOKEN_ZRAXD", alice) == 0,
-                    "stablecoin full exit returns collateral and burns all issued units")
+            stable_evidence(UNIT, minted)
+            require(flow.balance(alice) == stable_start - UNIT, "over-burn leaves debt, supply and collateral unchanged")
+            part = minted//3
+            returned = UNIT*part//minted
+            burned, _ = s("alice", "/stablecoin/burn", {"user": alice, "nusd_amount": str(part)})
+            require(int(burned["collateral_returned"]) == returned
+                    and flow.balance(alice) == stable_start - UNIT + returned,
+                    "partial burn returns exact floor-rounded collateral units")
+            stable_evidence(UNIT-returned, minted-part)
+            require(True, "partial burn preserves remaining exact debt, supply and collateral")
+            burned, _ = s("alice", "/stablecoin/burn", {"user": alice, "nusd_amount": str(minted-part)})
+            require(int(burned["collateral_returned"]) == UNIT-returned and flow.balance(alice) == stable_start,
+                    "stablecoin final exit returns exact remainder without collateral dust")
+            stable_evidence(0, 0)
+            require(True, "stablecoin final exit zero issued units, debt, collateral and bad debt")
 
             nft_body = {"collection": "audit", "name": "Test",
                         "description": "Synthetic CI item", "image_uri": "ipfs://audit",

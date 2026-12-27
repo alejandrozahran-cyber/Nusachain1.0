@@ -56,8 +56,13 @@ unrecoverable wallet (neither `--out` nor `--show-mnemonic`).
 
 ## Honest limits
 
-- This KMS is Ed25519-only, not an ML-DSA provider. It cannot restore,
-  encrypt, sign or migrate Rust hybrid v4 backups. Do not import a
+- This KMS is Ed25519-only, not an ML-DSA provider. The CLI honors
+  explicit local `NUSA_REQUIRE_PQ=true` by refusing all classical
+  operational commands (including verification) before derivation,
+  prompts or opening keyfiles; unset or `false` preserves classical
+  compatibility. Invalid values fail closed. Help remains available.
+  This is a CLI guard, not enforcement by the library or remote node.
+  KMS cannot restore, encrypt, sign or migrate Rust hybrid v4 backups. Do not import a
   hybrid account's separate Ed component as though it were the hybrid
   identity. For explicit offline test-only ML-DSA backup preflight use
   the Node 24+ `wallet-app/nusa-wallet.mjs address --hybrid-backup FILE`
