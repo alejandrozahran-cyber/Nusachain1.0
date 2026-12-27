@@ -222,6 +222,26 @@ This does not deploy a public network or activate real-value fraud challenges.
 | `nusa-go-sidecar` | `127.0.0.1:8081` | Go module-registry sidecar (token-required) |
 | `prometheus` / `grafana` | `127.0.0.1:9090` / `127.0.0.1:3001` | Metrics + dashboard |
 
+**Go sidecar authority boundary:** Rust L1 is the only canonical chain state.
+The Go service mirrors events and exposes module statistics; it does not finalize
+blocks or mint assets. It no longer polls the Rust block-production control
+endpoint; the Rust producer or BFT consensus drives block production. Optional
+PostgreSQL mirror persistence is disabled in
+the default Compose stack. If running the sidecar separately, use
+`NUSA_GO_DATABASE_URL` with a dedicated database and role, alongside the event
+token. Never give it the Rust node's `DATABASE_URL`. Reads and writes are
+confined to the `zarax_sidecar_events` schema, and startup refuses a database
+containing ledger or legacy mirror relations outside that schema. Existing
+legacy mirror data is not automatically migrated or deleted; retain it
+separately and rebuild the new mirror from trusted event data if needed.
+
+To reproduce the sidecar isolation drill locally (requires Go and PostgreSQL
+binaries; uses a new disposable loopback database cluster):
+```bash
+(cd l1-core && go build -buildvcs=false -o /tmp/zarax-sidecar ./cmd/nusa)
+python3 scripts/audit_go_sidecar_isolation.py --sidecar-bin /tmp/zarax-sidecar --pg-bin /path/to/postgresql/bin
+```
+
 The compose stack is statically verified (`scripts/verify_compose_static.py`)
 and CI covers image builds, node boot and PostgreSQL restart persistence.
 Scratch-network runtime audits exercise L1/L2/L3, recovery and financial
