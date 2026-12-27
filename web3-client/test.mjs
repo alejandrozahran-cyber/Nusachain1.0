@@ -286,6 +286,36 @@ const baseHandlers = {
   ok("sendEthTransfer signs + submits via eth_sendRawTransaction");
 }
 
+// Explicit local PQ policy must reject classical helpers and raw RPC
+// submission paths before network activity. No actual funds or signer used.
+{
+  const { requests, fetchImpl } = mockNode(baseHandlers);
+  const client = new NusaClient({fetchImpl, requirePq:true});
+  const classic = buildSignedTx(kp, {to:kp.address, amount:1n, fee:1000n,
+    sequence:7, chainId:DEFAULT_CHAIN_ID});
+  const classicalCalls = [
+    () => client.sendTransfer({keypair:kp,to:kp.address,amountNative:1n}),
+    () => client.sendEthTransfer({privateKey:"0x"+"00".repeat(31)+"01",to:kp.address,amountNative:1n}),
+    () => client.sendRawTx(classic.raw),
+    () => client.sendRawTransaction("0x01"),
+    () => client.sendTx({version:4}),
+    () => client.call("nusa_sendRawTx",[classic.raw]),
+    () => client.call("eth_sendRawTransaction",["0x01"]),
+    () => client.call("nusa_sendTx",[{version:4}]),
+    () => client.call("eth_sendTransaction",[]),
+    () => client.call("nusa_sendRawTx",["0x04"]),
+    () => client.call("nusa_sendRawTx",["0x04"+TESTNET_CHAIN_ID.toString(16).padStart(8,"0")]),
+    () => client.call("nusa_sendRawTx",{0:"0x04"}),
+  ];
+  for(const attempt of classicalCalls) await assert.rejects(attempt,/PQ-required/);
+  assert.equal(requests.length,0);
+  assert.throws(() => new NusaClient({fetchImpl, requirePq:"true"}), /requirePq/);
+  assert.throws(() => new NusaClient({fetchImpl, requirePq:true, expectedChainId:null}), /expectedChainId/);
+  assert.equal(await client.getChainId(),DEFAULT_CHAIN_ID);
+  assert.equal(await client.getBalanceNative(kp.address),BALANCE_NATIVE);
+  ok("explicit PQ policy rejects classical signing and raw RPC locally");
+}
+
 // Chain-id mismatch: refusal before signing, nothing submitted.
 {
   const handlers = { ...baseHandlers, eth_chainId: () => toHexQuantity(TESTNET_CHAIN_ID) };

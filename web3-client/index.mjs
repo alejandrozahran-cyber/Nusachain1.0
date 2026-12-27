@@ -569,6 +569,9 @@ function blockTagParam(tag, label = "blockTag") {
 }
 
 export class NusaClient {
+  // Optional local policy, fixed for this client instance. This is not
+  // node policy discovery or a security boundary against arbitrary code.
+  #pqChainId = null;
   /**
    * @param {object} [opts]
    * @param {string} [opts.rpcUrl] node JSON-RPC URL (default local node)
@@ -579,16 +582,22 @@ export class NusaClient {
    *   pinned — not recommended).
    * @param {Function} [opts.fetchImpl] fetch implementation (tests)
    * @param {number} [opts.timeoutMs] per-request timeout, 0 = none
+   * @param {boolean} [opts.requirePq=false] local hybrid native-v4-only
+   *   transaction policy; requires a pinned expected chain id
    */
   constructor({
     rpcUrl = DEFAULT_RPC_URL,
     expectedChainId = DEFAULT_CHAIN_ID,
     fetchImpl = globalThis.fetch,
     timeoutMs = 15000,
+    requirePq = false,
   } = {}) {
+    if (typeof requirePq !== "boolean") throw new TypeError("requirePq must be boolean");
+    if (requirePq && expectedChainId === null) throw new TypeError("expectedChainId required for PQ policy");
     if (typeof fetchImpl !== "function") throw new TypeError("fetch is not available (Node >= 18 required)");
     this.rpcUrl = String(rpcUrl).replace(/\/$/, "");
     this.expectedChainId = expectedChainId === null ? null : toChainId(expectedChainId, "expectedChainId");
+    if (requirePq) this.#pqChainId = this.expectedChainId;
     this.fetchImpl = fetchImpl;
     this.timeoutMs = timeoutMs;
     this.nextId = 1;
@@ -596,6 +605,22 @@ export class NusaClient {
 
   /** Raw JSON-RPC call. Throws RpcError preserving the node's code/message. */
   async call(method, params = []) {
+    if (this.#pqChainId !== null) {
+      if (["eth_sendRawTransaction", "eth_sendTransaction", "nusa_sendTx"].includes(method)) {
+        throw new TypeError("PQ-required client accepts only native hybrid v4 raw transactions");
+      }
+      if (method === "nusa_sendRawTx") {
+        // Check the existing version/chain header only. The node remains
+        // responsible for decoding and verifying both signatures.
+        const raw = Array.isArray(params) && params.length === 1 ? params[0] : null;
+        const header = "04" + this.#pqChainId.toString(16).padStart(8, "0");
+        if (typeof raw !== "string" || !/^0x(?:[0-9a-f]{2})+$/i.test(raw) ||
+            !raw.slice(2).toLowerCase().startsWith(header) ||
+            raw.length <= 2 + header.length) {
+          throw new TypeError("PQ-required raw transaction must use native v4 on the pinned chain");
+        }
+      }
+    }
     let response;
     try {
       response = await this.fetchImpl(this.rpcUrl, {
@@ -796,6 +821,9 @@ export class NusaClient {
     const expected = expectedOverride === undefined
       ? this.expectedChainId
       : expectedOverride === null ? null : toChainId(expectedOverride, "expectedChainId");
+    if (this.#pqChainId !== null && expected !== this.#pqChainId) {
+      throw new TypeError("PQ-required client cannot change its pinned expectedChainId");
+    }
     const actual = await this.getChainId();
     if (expected !== null && actual !== expected) throw new ChainIdMismatchError(expected, actual);
     return actual;
@@ -823,6 +851,7 @@ export class NusaClient {
     expectedChainId,
     pqSigner,
   } = {}) {
+    if (this.#pqChainId !== null) throw new TypeError("PQ-required client must use sendHybridTransfer");
     if (pqSigner !== undefined || keypair?.hybridOnly || keypair?.pqPublicKeyBytes || keypair?.pqSign) {
       throw new TypeError("use sendHybridTransfer for ML-DSA-44 accounts");
     }
@@ -905,6 +934,7 @@ export class NusaClient {
     maxPriorityFeePerGas,
     expectedChainId,
   } = {}) {
+    if (this.#pqChainId !== null) throw new TypeError("PQ-required client cannot sign EVM transfers");
     if (privateKey === undefined) throw new TypeError("privateKey is required");
     const account = secp256k1Account(privateKey);
     const chainId = await this.#verifiedChainId(expectedChainId);

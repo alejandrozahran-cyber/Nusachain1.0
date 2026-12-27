@@ -1,0 +1,125 @@
+{
+ "label": "phase28-paired-hybrid",
+ "profile": "release",
+ "sender_pool": 800,
+ "native_signature": "hybrid",
+ "binary_sha256": {
+  "nusa-node": "738cf5b75af97fefceef85ce1d42efd15accd8c90d4b95b81f3c80c117e1e22e",
+  "gen_nusa_tx": "1588ac93d4bb62ab73b13d4f434a43727fc1738335a0415240664c94b01805bf",
+  "sign_module_request": "ea0e910443618e2b5f074e463d8eb1af1f101cd962503f2c07581b35c16a464e"
+ },
+ "results": [
+  {
+   "topology": "3val",
+   "kind": "native",
+   "concurrency": 100,
+   "submitted": 2400,
+   "finalized": 2400,
+   "finalized_failed_receipt": 0,
+   "admission_rejected": 0,
+   "unresolved": 0,
+   "pending_202": 0,
+   "elapsed_s": 84.488,
+   "submit_phase_s": 84.408,
+   "finalized_tps": 28.41,
+   "blocks": 7,
+   "ops_per_block": 342.86,
+   "block_interval_s": 12.07,
+   "latency_p50_ms": 14693.0,
+   "latency_p95_ms": 32830.4,
+   "latency_p99_ms": 32918.8,
+   "converged_all_nodes": true,
+   "accounting_ok": true,
+   "sender_pool": 800,
+   "native_signature": "hybrid",
+   "rpc_attempts": 2400,
+   "rpc_retries": 0,
+   "first_attempt_failures": 0,
+   "rpc_latency_p95_ms": 335.2,
+   "finalization_latency_samples": 2400,
+   "finalization_latency_method": "approximate_ordered_balance_crossings_from_first_attempt",
+   "waves": [
+    {
+     "wave": 1,
+     "submitted": 800,
+     "admitted": 800,
+     "attempts": 800,
+     "admission_wall_s": 0.864,
+     "post_admission_convergence_s": 32.964
+    },
+    {
+     "wave": 2,
+     "submitted": 800,
+     "admitted": 800,
+     "attempts": 800,
+     "admission_wall_s": 1.279,
+     "post_admission_convergence_s": 23.322
+    },
+    {
+     "wave": 3,
+     "submitted": 800,
+     "admitted": 800,
+     "attempts": 800,
+     "admission_wall_s": 0.707,
+     "post_admission_convergence_s": 25.267
+    }
+   ]
+  },
+  {
+   "topology": "4val",
+   "kind": "native",
+   "concurrency": 100,
+   "submitted": 2400,
+   "finalized": 2400,
+   "finalized_failed_receipt": 0,
+   "admission_rejected": 0,
+   "unresolved": 0,
+   "pending_202": 0,
+   "elapsed_s": 72.961,
+   "submit_phase_s": 72.889,
+   "finalized_tps": 32.89,
+   "blocks": 6,
+   "ops_per_block": 400.0,
+   "block_interval_s": 12.16,
+   "latency_p50_ms": 13762.8,
+   "latency_p95_ms": 23978.8,
+   "latency_p99_ms": 24078.0,
+   "converged_all_nodes": true,
+   "accounting_ok": true,
+   "sender_pool": 800,
+   "native_signature": "hybrid",
+   "rpc_attempts": 2400,
+   "rpc_retries": 0,
+   "first_attempt_failures": 0,
+   "rpc_latency_p95_ms": 120.9,
+   "finalization_latency_samples": 2400,
+   "finalization_latency_method": "approximate_ordered_balance_crossings_from_first_attempt",
+   "waves": [
+    {
+     "wave": 1,
+     "submitted": 800,
+     "admitted": 800,
+     "attempts": 800,
+     "admission_wall_s": 0.992,
+     "post_admission_convergence_s": 23.156
+    },
+    {
+     "wave": 2,
+     "submitted": 800,
+     "admitted": 800,
+     "attempts": 800,
+     "admission_wall_s": 0.896,
+     "post_admission_convergence_s": 22.996
+    },
+    {
+     "wave": 3,
+     "submitted": 800,
+     "admitted": 800,
+     "attempts": 800,
+     "admission_wall_s": 0.873,
+     "post_admission_convergence_s": 23.97
+    }
+   ]
+  }
+ ]
+}

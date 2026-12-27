@@ -66,6 +66,19 @@ Signing helpers verify the node's chain id against `expectedChainId`
 nothing is signed or sent. Pass `expectedChainId: null` only if you
 deliberately want to sign for whatever chain the node reports.
 
+For local PQ-required native transfers, construct a client with
+`requirePq: true` and a pinned `expectedChainId`. This explicit boolean
+is fixed for that instance; it rejects classical/EVM signing helpers and
+the known classical JSON-RPC submission methods before network activity,
+including structured `nusa_sendTx`. The native raw submission method
+checks the existing version-4 and pinned chain header; the node must
+still decode and verify both signatures. Hybrid local signing uses
+`sendHybridTransfer` and cannot override that configured chain. Read
+methods remain available. This is a local guard against accidental
+downgrade, not authentication of remote policy, full signature verification,
+a security boundary against arbitrary code or other endpoints, or
+end-to-end post-quantum readiness. Default remains false for compatibility.
+
 Offline signing is also exported: `buildSignedTx` (Ed25519, from
 wallet-app), `buildEthTransferTx` (secp256k1), `secp256k1Account`,
 `keccak256`, plus address/unit helpers. Externally signed raw txs can be
