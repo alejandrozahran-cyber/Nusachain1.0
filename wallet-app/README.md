@@ -1,7 +1,8 @@
 # ZaraX CLI wallet (phase 6: BIP39 mnemonic + encrypted keyfiles)
 
 Minimal, working wallet for the private ZaraX dev node.
-**Zero dependencies** — Node.js ≥ 18 built-ins only (`node:crypto` for
+**Zero dependencies** — supported Node.js 24.24.0 LTS or a later security
+patch of the 24.x line (`node:crypto` for
 Ed25519; BLAKE3 and bech32 are implemented in `lib.mjs` because
 Node/OpenSSL ship BLAKE2, not BLAKE3, and the chain derives addresses
 with BLAKE3).
@@ -69,7 +70,7 @@ The old `wallet.dart` (Dart) wallet was removed; use this CLI instead.
 
 ## Setup
 
-Nothing to install. Check Node: `node --version` (≥ 18).
+Nothing to install. Check Node: `node --version` (24.24.0 LTS or a later 24.x security patch).
 Self-test (offline, cross-checked against the Rust `gen_nusa_tx`):
 
 ```bash

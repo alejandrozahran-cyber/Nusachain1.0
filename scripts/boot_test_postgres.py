@@ -492,6 +492,7 @@ class Node:
             "RPC_CORS_ORIGINS": WALLET_ORIGIN,
             "NUSA_NETWORK": "dev",
             "NUSA_CHAIN_ID": str(CHAIN_ID),
+            "NUSA_GENESIS_HASH": "",
             "NUSA_REQUIRE_PQ": "false",
             "NUSA_ENABLE_EXPERIMENTAL_ZK": "false",
             "TRUSTED_RPC": "false",
@@ -803,7 +804,7 @@ def verify_network_boot_refusal(binary, workdir):
     # derive invalid-config cases from the caller's current security policy.
     base = dict(os.environ, NUSA_NETWORK="dev", NUSA_CHAIN_ID="1313376900",
                 NUSA_PRODUCTION="false", NUSA_REQUIRE_PQ="false",
-                NUSA_ENABLE_EXPERIMENTAL_ZK="false",
+                NUSA_ENABLE_EXPERIMENTAL_ZK="false", NUSA_GENESIS_HASH="0x" + "77" * 32,
                 DATABASE_URL="postgres://invalid:invalid@127.0.0.1:1/never-open")
     cases = [
         ({"NUSA_NETWORK": "testnet"}, "NUSA_CHAIN_ID"),
@@ -814,6 +815,10 @@ def verify_network_boot_refusal(binary, workdir):
         ({"NUSA_REQUIRE_PQ": "1"}, "NUSA_REQUIRE_PQ"),
         ({"NUSA_REQUIRE_PQ": ""}, "NUSA_REQUIRE_PQ"),
         ({"NUSA_ENABLE_EXPERIMENTAL_ZK": "ture"}, "NUSA_ENABLE_EXPERIMENTAL_ZK"),
+        ({"NUSA_GENESIS_HASH": "0x0"}, "NUSA_GENESIS_HASH"),
+        ({"NUSA_GENESIS_HASH": "0x" + "AA" * 32}, "NUSA_GENESIS_HASH"),
+        ({"NUSA_NETWORK": "testnet", "NUSA_CHAIN_ID": "1313376901",
+          "NUSA_GENESIS_HASH": ""}, "NUSA_GENESIS_HASH"),
         ({"NUSA_NETWORK": "mainnet", "NUSA_ENABLE_EXPERIMENTAL_ZK": "true"},
          "NUSA_ENABLE_EXPERIMENTAL_ZK"),
         ({"NUSA_NETWORK": "testnet", "NUSA_CHAIN_ID": "1313376901",
@@ -831,7 +836,7 @@ def verify_network_boot_refusal(binary, workdir):
     # Unix subprocesses can carry non-UTF-8 values; those must not silently
     # become indistinguishable from unset settings.
     if os.supports_bytes_environ:
-        for field in ("NUSA_NETWORK", "NUSA_CHAIN_ID", "NUSA_REQUIRE_PQ"):
+        for field in ("NUSA_NETWORK", "NUSA_CHAIN_ID", "NUSA_REQUIRE_PQ", "NUSA_GENESIS_HASH"):
             raw_env = {os.fsencode(k): os.fsencode(v) for k, v in base.items()}
             raw_env[os.fsencode(field)] = b"\xff"
             result = subprocess.run([str(binary)], cwd=workdir, env=raw_env,
@@ -849,6 +854,9 @@ def run_boot_test(binary: Path, pg: Postgres, workdir: Path, caddy_bin=None) -> 
     try:
         node.wait_health()
         first = node.latest_block()
+        original_genesis = node.rpc("nusa_getBlock", [0])
+        if not original_genesis or not original_genesis.get("hash"):
+            raise Failure("height-zero genesis record unavailable")
         start_height = int(first["height"]) if first else 0
         log(f"initial latest block: {first}")
 
@@ -877,6 +885,22 @@ def run_boot_test(binary: Path, pg: Postgres, workdir: Path, caddy_bin=None) -> 
     finally:
         node.stop()
 
+    # Attempt only the already-created scratch DB using a different
+    # canonical identity; do not rewrite or corrupt its actual genesis row.
+    wrong = "0x" + ("55" if original_genesis["hash"] != "0x" + "55" * 32 else "66") * 32
+    env = {k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "LANG", "TZ", "TMPDIR", "LD_LIBRARY_PATH"}}
+    env.update(NUSA_NETWORK="dev", NUSA_CHAIN_ID=str(CHAIN_ID),
+               NUSA_GENESIS_HASH=wrong, NUSA_PRODUCTION="false",
+               NUSA_REQUIRE_PQ="false", NUSA_ENABLE_EXPERIMENTAL_ZK="false",
+               NUSA_STORAGE="postgres", DATABASE_URL=pg.url, RPC_BIND="127.0.0.1",
+               RPC_PORT=str(free_port()), FAUCET_ENABLED="false")
+    refused = subprocess.run([str(binary)], cwd=workdir, env=env,
+                             capture_output=True, text=True, timeout=20)
+    if (refused.returncode == 0 or "stored genesis record does not match" not in refused.stderr
+            or "Block producer service starting" in refused.stdout):
+        raise Failure("node accepted a different genesis identifier on existing scratch state")
+    log("stored genesis identifier mismatch refused before producer startup")
+
     node = Node(binary, pg.url, workdir, "restart")
     try:
         node.wait_health()
@@ -886,6 +910,9 @@ def run_boot_test(binary: Path, pg: Postgres, workdir: Path, caddy_bin=None) -> 
                           f"was {height}, now {tip}")
         log(f"post-restart tip: height={tip['height']} hash={tip['hash']}")
 
+        if node.rpc("nusa_getBlock", [0]) != original_genesis:
+            raise Failure("original genesis record changed after refused restart")
+        log("original height-zero genesis record preserved")
         same = node.rpc("nusa_getBlock", [height])
         if not same or same["hash"] != block_hash:
             raise Failure(f"block {height} changed across restart: "

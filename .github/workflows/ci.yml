@@ -73,13 +73,23 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          # Matches the `go 1.21` directive in every go.mod.
-          go-version: "1.21"
+          # Match the explicitly supported patch release in all Go modules.
+          go-version: "1.27.5"
           # go.mod (not go.sum): explorer-backend is stdlib-only and
           # has no go.sum.
           cache-dependency-path: ${{ matrix.module }}/go.mod
-      - run: go vet ./...
-      - run: go test ./...
+      - run: go vet -mod=readonly ./...
+        env:
+          GOTOOLCHAIN: local
+      - run: go test -mod=readonly ./...
+        env:
+          GOTOOLCHAIN: local
+      - name: Go reachable vulnerability scan (blocking)
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
 
   python-l3-ai:
     name: Python l3-ai (unittest)
@@ -114,7 +124,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "20"
+          node-version: "24.24.0"
       - name: Syntax check all JS/MJS modules
         run: |
           node --check web-wallet/crypto.js
@@ -134,11 +144,8 @@ jobs:
           node bridge-relayer/test.mjs
           node web3-client/test.mjs
           node monitoring/test.mjs
-      # Staging-only verifier uses the built-in SQLite API (Node 24+).
-      # All provider responses in this suite are synthetic; no credentials or network calls.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "24"
+      # The same supported LTS patch provides native ML-DSA and SQLite.
+      # All provider responses in the staging verifier are synthetic.
       - name: ML-DSA-44 local wallet and SDK interoperability (fixture-only)
         run: node wallet-app/pq-local.test.mjs
       - name: Encrypted hybrid backup test fixture (in memory only)
@@ -266,7 +273,7 @@ jobs:
           python-version: "3.11"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: "20"
+          node-version: "24.24.0"
       - name: Install pinned L3 dependencies
         run: pip install -r l3-ai/requirements.txt
       - name: Build optimized node and scratch signing helpers

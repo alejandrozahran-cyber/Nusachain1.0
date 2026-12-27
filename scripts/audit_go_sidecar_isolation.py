@@ -143,6 +143,25 @@ def main():
             require(call(p,"/v1/events/block_produced",block)[0]==401,"unauthenticated mirror event refused")
             require(call(p,"/v1/events/block_produced",block,True)[0]==200,"authorized synthetic block mirrored")
             require(call(p,"/v1/events/tx_applied",tx,True)[0]==200,"authorized synthetic transaction mirrored")
+            code, registry = call(p, "/v1/modules")
+            require(code == 200 and registry.get("canonical_metrics_available") is False
+                    and registry.get("blocks_seen") == 1 and registry.get("txs_seen") == 1
+                    and registry.get("last_observed_hash") == block["hash"],
+                    "real registry identifies event observations, not canonical totals")
+            descriptors = registry.get("modules", {})
+            require(len(descriptors) == 16 and all(
+                row.get("canonical_metrics_available") is False
+                and row.get("production_service") is False for row in descriptors.values()),
+                "all 16 research/observer categories explicitly non-authoritative")
+            for name in ("tokenomics", "ubi", "consensus"):
+                code, item = call(p, "/v1/modules/" + name)
+                metrics = item.get("stats", {}) if isinstance(item, dict) else {}
+                require(code == 200 and item.get("canonical_metrics_available") is False
+                        and not any(k in metrics for k in ("price", "market_cap", "supply",
+                            "capacity_tps_bound", "pool_model_units", "daily_distribution_units")),
+                        "legacy simulated figures not presented as live " + name)
+            require(call(p, "/v1/modules/tokenomics", {})[0] == 405,
+                    "capability registry rejects non-GET requests")
             for path,expected in [("/v1/blocks/latest",block["hash"]),("/v1/blocks/1",block["hash"]),("/v1/blocks",block["hash"]),("/v1/tx/"+tx["hash"],tx["hash"]),("/v1/tx",tx["hash"]),("/v1/tx/latest",tx["hash"])]:
                 code,result=call(p,path)
                 require(code==200 and expected in json.dumps(result),"qualified mirror read "+path.split("/")[2])

@@ -158,6 +158,14 @@ bridge or the web wallet. This is not quantum-resistant end-to-end.
 
 ## Quick start (Docker Compose)
 
+The container builds pin official base-image digests. Local Go development
+and CI use Go 1.27.5 (or a later compatible security patch); installation
+from the supported release line is required for all three Go modules.
+JavaScript CI and local wallet, SDK, bridge and staging UBI tests use
+Node.js 24.24.0 LTS (or a later security patch on the supported 24.x line).
+The older Node 18/20 releases are unsupported; legacy engine minima in
+package metadata describe compatibility, not a security support policy.
+
 ```bash
 cp .env.example .env
 chmod 600 .env
@@ -234,6 +242,14 @@ confined to the `zarax_sidecar_events` schema, and startup refuses a database
 containing ledger or legacy mirror relations outside that schema. Existing
 legacy mirror data is not automatically migrated or deleted; retain it
 separately and rebuild the new mirror from trusted event data if needed.
+
+The internal GET `/v1/modules` and `/v1/modules/{name}` API lists the 16 legacy
+Go model/capability categories. Observed event counters are not canonical
+chain totals. Research modules are not marketed as production features:
+legacy simulated supply, inflation, price, TPS, UBI, gas and validator
+figures are intentionally not exposed as live metrics. Use Rust RPC or a
+verified external market source for actual data. The Go model source remains
+available for isolated research/tests.
 
 To reproduce the sidecar isolation drill locally (requires Go and PostgreSQL
 binaries; uses a new disposable loopback database cluster):

@@ -1,6 +1,7 @@
 # ZaraX web3 client
 
-Zero-dependency Node.js (>= 18) client for the ZaraX JSON-RPC
+Zero-dependency Node.js client (supported runtime: 24.24.0 LTS or a later
+24.x security patch) for the ZaraX JSON-RPC
 surface, revived 2026-12-20 from the quarantined legacy scripts
 (`archive/README.md` §4). The old scripts (axios/ethers/web3, no signing,
 stale methods like `nusa_tokenInfo`, a fake `deploy-contract`) are gone;

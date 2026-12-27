@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -115,5 +116,34 @@ func TestEncryptedExportImport(t *testing.T) {
 	}
 	if bytes.Equal(exported, again) {
 		t.Error("two exports are identical: salt/IV not random")
+	}
+}
+
+// Produced by the Go 1.21.13/old-dependency KMS using the public BIP39
+// testMnemonic and a public disposable password. Never used for real funds.
+// The updated crypto stack must read old v2 backups with the same identity.
+func TestLegacyDependencyKeyfileRecovery(t *testing.T) {
+	file, err := os.ReadFile("testdata/DISPOSABLE-go1.21-keyfile-v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const password = "public-disposable-go-dependency-test-password"
+	got, err := ImportEncrypted(file, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := WalletFromMnemonic(testMnemonic, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Address() != want.Address() || !bytes.Equal(got.PublicKey(), want.PublicKey()) {
+		t.Fatal("old encrypted keyfile did not reproduce wallet identity")
+	}
+	msg := []byte("disposable legacy recovery check")
+	if !bytes.Equal(got.Sign(msg), want.Sign(msg)) || !Verify(got.PublicKey(), msg, got.Sign(msg)) {
+		t.Fatal("old encrypted keyfile did not reproduce signing identity")
+	}
+	if _, err := ImportEncrypted(file, "incorrect-disposable-password"); err == nil {
+		t.Fatal("wrong password accepted for old keyfile")
 	}
 }

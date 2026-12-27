@@ -1,6 +1,7 @@
 # ZaraX Cross-Chain EVM Bridge Relayer Kit
 
-Zero-dependency Node.js (>= 18) relayer service for bridging verified canonical assets (`USDC`, `USDT`, `WETH`) from EVM chains to ZaraX.
+Zero-dependency Node.js relayer service (supported runtime: 24.24.0 LTS or a
+later 24.x security patch) for bridging verified canonical assets (`USDC`, `USDT`, `WETH`) from EVM chains to ZaraX.
 
 ## Architecture
 

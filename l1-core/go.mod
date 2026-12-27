@@ -1,11 +1,11 @@
 module github.com/alejandrozahran-cyber/zahran-2-chain/l1-core
 
-go 1.21
+go 1.27.5
 
 require (
-	github.com/cloudflare/circl v1.3.7
+	github.com/cloudflare/circl v1.6.5
 	github.com/lib/pq v1.10.9
-	golang.org/x/crypto v0.17.0
+	golang.org/x/crypto v0.62.0
 )
 
-require golang.org/x/sys v0.15.0 // indirect
+require golang.org/x/sys v0.51.0 // indirect
