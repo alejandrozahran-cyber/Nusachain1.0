@@ -9,6 +9,7 @@ forwarded loopback ports; do not expose validator RPC ports to the internet.
 import argparse
 import concurrent.futures
 import datetime as dt
+import ipaddress
 import json
 import math
 import os
@@ -109,6 +110,47 @@ def network_hash(value):
     return isinstance(value, str) and re.fullmatch(r"0x[0-9a-f]{64}", value) is not None
 
 
+def canonical_rpc_origin(url):
+    # Reject input that URL parsers / DNS / HTTP clients may interpret
+    # differently, before touching any operator API credential.
+    require(isinstance(url, str) and 1 <= len(url) <= 2048 and
+            all(33 <= ord(ch) <= 126 for ch in url) and
+            not any(ch in url for ch in ("\\", "%")),
+            "RPC URL must be a printable ASCII origin")
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ProbeError("invalid RPC URL origin or port") from None
+    require(host and not parsed.username and not parsed.password and
+            not parsed.query and not parsed.fragment and parsed.path in ("", "/"),
+            "RPC URL must be an origin without credentials, query or path")
+    require(parsed.scheme in ("http", "https"), "invalid RPC URL scheme")
+    require(re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]+)?", parsed.netloc)
+            if ":" in host else re.fullmatch(r"[A-Za-z0-9.-]+(?::[0-9]+)?", parsed.netloc),
+            "invalid RPC URL host or port")
+    require(port is None or 1 <= port <= 65535, "invalid RPC port")
+    try:
+        ip = ipaddress.ip_address(host)
+        canonical_host = ip.compressed
+    except ValueError:
+        require(not re.fullmatch(r"[0-9.]+", host) and len(host) <= 253 and
+                all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in host.split(".")),
+                "RPC hostname must be a canonical ASCII DNS name or IP literal")
+        canonical_host = host
+    require(parsed.scheme == "https" or canonical_host in ("127.0.0.1", "localhost", "::1"),
+            "RPC requires HTTPS or a loopback SSH tunnel")
+    default_port = 443 if parsed.scheme == "https" else 80
+    numeric_port = default_port if port is None else port
+    host_part = f"[{canonical_host}]" if ":" in canonical_host else canonical_host
+    origin = f"{parsed.scheme}://{host_part}"
+    if numeric_port != default_port:
+        origin += f":{numeric_port}"
+    return origin, (parsed.scheme, canonical_host, numeric_port)
+
+
 def load_manifest(data):
     require(isinstance(data, list) and MIN_VALIDATORS <= len(data) <= MAX_VALIDATORS,
             f"manifest must list {MIN_VALIDATORS}–{MAX_VALIDATORS} validators")
@@ -121,16 +163,7 @@ def load_manifest(data):
         require(canonical_validator(validator), "invalid validator identity or checksum")
         require(validator not in validators, "duplicate validator identity")
         url = entry.get("url")
-        require(nonempty(url), "missing RPC URL")
-        parsed = urlsplit(url)
-        require(parsed.hostname and not parsed.username and not parsed.password and
-                not parsed.query and not parsed.fragment and parsed.path in ("", "/"),
-                "RPC URL must be an origin without credentials, query or path")
-        require(parsed.scheme == "https" or (parsed.scheme == "http" and
-                parsed.hostname in ("127.0.0.1", "localhost", "::1")),
-                "RPC requires HTTPS or a loopback SSH tunnel")
-        endpoint = (parsed.scheme, parsed.hostname, parsed.port or
-                    (443 if parsed.scheme == "https" else 80))
+        canonical_url, endpoint = canonical_rpc_origin(url)
         require(endpoint not in endpoints, "duplicate RPC endpoint")
         key_env = entry.get("api_key_env")
         require(isinstance(key_env, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env) is not None,
@@ -139,7 +172,7 @@ def load_manifest(data):
         validators.add(validator)
         endpoints.add(endpoint)
         key_names.add(key_env)
-        result.append({"validator": validator, "url": url.rstrip("/"), "api_key_env": key_env})
+        result.append({"validator": validator, "url": canonical_url, "api_key_env": key_env})
     return result
 
 

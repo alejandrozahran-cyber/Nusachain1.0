@@ -54,6 +54,35 @@ class MeshTest(unittest.TestCase):
             with self.assertRaises(mesh.ProbeError):
                 mesh.load_manifest(invalid)
 
+    def test_manifest_refuses_ambiguous_origins_before_credentials(self):
+        # These never contact any endpoint or read credentials.
+        for url in ("https://validator.example:0", "https://validator.example:65536",
+                    "https://validator.example:notaport", "https://validator.example:",
+                    " https://validator.example", "https://val\tidator.example",
+                    "https://validator.example.", "https://validator.example%00",
+                    "https://validator\\.example", "https://bücher.example",
+                    "https://127.000.000.001", "https://[::1%25eth0]",
+                    "https://[::1]junk", "https://-invalid.example"):
+            bad = copy.deepcopy(ENTRIES)
+            bad[0]["url"] = url
+            with self.subTest(url=url), self.assertRaises(mesh.ProbeError):
+                mesh.load_manifest(bad)
+
+    def test_manifest_canonicalizes_origin_and_rejects_endpoint_aliases(self):
+        entries = copy.deepcopy(ENTRIES)
+        entries[0]["url"] = "https://VALIDATOR.example:0443/"
+        entries[1]["url"] = "https://validator2.example:8443/"
+        normalized = mesh.load_manifest(entries)
+        self.assertEqual(normalized[0]["url"], "https://validator.example")
+        self.assertEqual(normalized[1]["url"], "https://validator2.example:8443")
+        entries[1]["url"] = "https://validator.example/"
+        with self.assertRaisesRegex(mesh.ProbeError, "duplicate RPC endpoint"):
+            mesh.load_manifest(entries)
+        entries[0]["url"] = "https://[2001:db8:0:0:0:0:0:1]:443"
+        entries[1]["url"] = "https://[2001:db8::1]"
+        with self.assertRaisesRegex(mesh.ProbeError, "duplicate RPC endpoint"):
+            mesh.load_manifest(entries)
+
     def test_normal_sample_and_wrong_network(self):
         chain, before, roots, after = observations()
         self.assertEqual(mesh.extract_sample(ENTRIES[0], chain, before, roots, after)["height"], 100)

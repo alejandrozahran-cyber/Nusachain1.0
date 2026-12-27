@@ -45,6 +45,12 @@ entry (use actual public validator identities, not placeholders):
 
 Use per-host SSH forwards to private RPC ports or authorized HTTPS RPCs;
 never expose private RPC ports or put API-key values in the manifest.
+Use ASCII DNS names (IDNs as punycode) or canonical IP literals. The
+probe normalizes case, default ports and IPv6 spellings before endpoint
+deduplication, and rejects malformed ports, trailing DNS dots, control
+characters, percent-escaped authorities and backslashes before obtaining
+operator credentials. Canonical origin comparison is not proof that DNS
+aliases resolve to independent machines or that operators are independent.
 The probe rejects mainnet chain IDs, checks that each endpoint reports its
 expected active validator, distinct node IDs, matching genesis/config and
 active set, and matching committed block hashes/Merkle roots at three

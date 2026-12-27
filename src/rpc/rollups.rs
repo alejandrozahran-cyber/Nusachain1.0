@@ -2813,6 +2813,17 @@ mod tests {
             WASM_RETURN_42.to_vec(),
         )
         .unwrap();
+        // The experimental proof does not prove transaction execution.
+        // The actual node must re-execute the input batch and reject a
+        // mismatched claimed root before the proof/finality stage.
+        let before_bad_root = svc.snapshot();
+        let err = svc
+            .create_batch(rid.clone(), 1, "0".repeat(64), Some("prover"))
+            .unwrap_err();
+        assert!(err.contains("State root mismatch"));
+        assert_eq!(svc.snapshot(), before_bad_root);
+        assert_eq!(svc.get_l2_balance(&rid, "alice"), 600);
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 0);
         let batch_id = svc
             .create_batch(rid.clone(), 1, String::new(), Some("prover"))
             .unwrap();
@@ -2825,8 +2836,16 @@ mod tests {
 
         // Generate genuine Winterfell STARK proof for the batch transition.
         let real_proof = svc.generate_batch_validity_proof(&rid, batch_id).unwrap();
+        let before_bad_proof = svc.snapshot();
+        let mut tampered = real_proof.clone();
+        let byte_index = tampered.len() / 2;
+        tampered[byte_index] ^= 1;
+        assert!(svc
+            .submit_validity_proof(rid.clone(), batch_id, tampered)
+            .is_err());
+        assert_eq!(svc.snapshot(), before_bad_proof);
         let msg = svc
-            .submit_validity_proof(rid.clone(), batch_id, real_proof)
+            .submit_validity_proof(rid.clone(), batch_id, real_proof.clone())
             .unwrap();
         assert_eq!(msg, "Batch finalized instantly");
         assert!(svc.get_batch(rid.clone(), batch_id).unwrap().finalized);
@@ -2836,6 +2855,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.get_balance("bob").await, Some(150));
+        assert_eq!(svc.get_l2_balance(&rid, "bob"), 0);
+
+        // A proof tied to the preceding batch's public arithmetic
+        // statement is not valid for a new batch.
+        svc.submit_transaction(rid.clone(), "alice".into(), "bob".into(), 25, vec![])
+            .unwrap();
+        let next_id = svc
+            .create_batch(rid.clone(), 1, String::new(), Some("prover"))
+            .unwrap();
+        let before_replay = svc.snapshot();
+        assert!(svc
+            .submit_validity_proof(rid.clone(), next_id, real_proof)
+            .is_err());
+        assert_eq!(svc.snapshot(), before_replay);
+        assert!(!svc.get_batch(rid.clone(), next_id).unwrap().finalized);
+        assert!(svc
+            .bridge_withdraw(rid.clone(), "bob".into(), 25)
+            .await
+            .is_err());
+        let next_proof = svc.generate_batch_validity_proof(&rid, next_id).unwrap();
+        svc.submit_validity_proof(rid.clone(), next_id, next_proof)
+            .unwrap();
+        svc.bridge_withdraw(rid.clone(), "bob".into(), 25)
+            .await
+            .unwrap();
+        assert_eq!(state.get_balance("bob").await, Some(175));
         assert_eq!(svc.get_l2_balance(&rid, "bob"), 0);
     }
 

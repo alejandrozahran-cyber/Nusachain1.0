@@ -52,6 +52,9 @@ Pre-testnet replay-state cutover and test status: [hardening 02](docs/pre-testne
 - External reads can observe uncommitted speculative state while
   an ambient block transaction is open (batch 80 finding); read
   isolation is not fixed yet.
+- Experimental zkVM STARK proves bounded custom arithmetic; the ZK
+  rollup statement does not prove the full WASM state transition and
+  is gated off by default. See [ZK maturity boundary](docs/ZKVM-MATURITY.md).
 - KZG (`0x0a`) and BLS12-381 (`0x0b..=0x11`) precompiles fail
   closed — recognised, not implemented.
 - Bridge is committee-attested and one-way (EVM→ZaraX); no
