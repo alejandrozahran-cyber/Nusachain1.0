@@ -96,3 +96,19 @@ still required. This is not an assertion of a validated FIPS module.
 - Verify all CI jobs, cargo audit, Python audit, known vectors,
   null/malformed/tampered rejection and fresh testnet interoperability.
   No mainnet release or migration of funded accounts is authorized.
+
+### Disposable encrypted-backup experiment (not a wallet format)
+
+`node --test wallet-app/pq-encrypted-fixture.test.mjs` on Node 24+
+exercises a fixed-version, in-memory test envelope over the existing
+published disposable Rust/Node v4 fixture. It uses native scrypt
+(N=65536, r=8, p=1, 128 MiB memory cap) with a random 16-byte salt
+and AES-256-GCM (random 12-byte IV, 16-byte tag). The version, length,
+salt and IV are authenticated with a distinct test-only domain.
+The reader bounds sizes, authenticates before decoding, validates
+both native keypairs and the hybrid address, and returns only public
+identity. Wrong passwords, modified fields and inconsistent identities
+fail closed. Buffer clearing is best effort; JS strings and native
+provider objects cannot guarantee zeroization. No production code,
+file migration, user keys, actual backup format, signer output, key deletion
+or real wallet recovery is authorized or implemented by this test.
