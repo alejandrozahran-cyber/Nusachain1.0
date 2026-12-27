@@ -94,6 +94,15 @@ def base64_bytes(value, maximum):
 
 def verify_files(trust_path, evidence_path):
     trust_bytes, trust_identity = read_regular(trust_path, MAX_TRUST_FILE)
+    roster, context = parse_trust(trust_bytes)
+    evidence_bytes, evidence_identity = read_regular(evidence_path, MAX_EVIDENCE_FILE)
+    require(trust_identity != evidence_identity, "trust and evidence must be separate files")
+    return _verify_with_context(roster, context, evidence_bytes)
+
+
+def parse_trust(trust_bytes):
+    require(type(trust_bytes) is bytes and 0 < len(trust_bytes) <= MAX_TRUST_FILE,
+            "trust input budget")
     trust = fields(strict_json(trust_bytes), TRUST_FIELDS)
     require(type(trust["chain_id"]) is int and trust["chain_id"] == TESTNET_CHAIN_ID,
             "only expected testnet context accepted")
@@ -104,8 +113,18 @@ def verify_files(trust_path, evidence_path):
         fields(entry, {"label", "public_key"})
         roster.append(PinnedObserver(entry["label"], hex_bytes(entry["public_key"], 32)))
 
-    evidence_bytes, evidence_identity = read_regular(evidence_path, MAX_EVIDENCE_FILE)
-    require(trust_identity != evidence_identity, "trust and evidence must be separate files")
+    context = {key: trust[key] for key in TRUST_FIELDS - {"chain_id", "roster"}}
+    return tuple(roster), context
+
+
+def verify_artifacts(trust_bytes, evidence_bytes):
+    roster, context = parse_trust(trust_bytes)
+    return _verify_with_context(roster, context, evidence_bytes)
+
+
+def _verify_with_context(roster, context, evidence_bytes):
+    require(type(evidence_bytes) is bytes and 0 < len(evidence_bytes) <= MAX_EVIDENCE_FILE,
+            "encoded evidence input budget")
     evidence = strict_json(evidence_bytes)
     require(type(evidence) is list and len(evidence) == len(roster),
             "evidence count does not match roster")
@@ -121,8 +140,7 @@ def verify_files(trust_path, evidence_path):
             entry["request_id"], request, entry["claimed_root"], entry["tip_height"],
             entry["tip_hash"], entry["tx_count"]), proof)
         observations.append(SignedObservation(capture, hex_bytes(entry["signature"], 64)))
-    context = {key: trust[key] for key in TRUST_FIELDS - {"chain_id", "roster"}}
-    return verify_signed_observations(roster=tuple(roster), observations=tuple(observations), **context)
+    return verify_signed_observations(roster=roster, observations=tuple(observations), **context)
 
 
 def main(argv=None):

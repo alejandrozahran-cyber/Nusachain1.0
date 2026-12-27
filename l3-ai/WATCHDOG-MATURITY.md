@@ -259,3 +259,35 @@ or store a challenge. On failure it exits nonzero and prints a generic
 error without echoing the source data; on success it outputs only a compact
 non-authorizing observation result. Always check the result's explicit
 ownership, finality, availability and challenge flags, which remain false.
+
+### Optional local single-use observation session (test-only Python API)
+
+`retained_replay_observation_session.issue_session(path, trusted_context,
+ttl_seconds)` accepts the same independently pinned testnet context as
+above, **without** a challenge ID. The verifier chooses a new directory
+beneath its own trusted local parent. The API generates a fresh 32-byte
+random challenge with a 1–3600 second local-clock lifetime, validates
+context and roster, and writes a private, exclusive session record. Share
+only the returned public context, never copy/share the session directory.
+The untracked read-only CLI remains unchanged.
+
+`verify_once(path, evidence_bytes)` uses the verifier's stored context
+and the same artifact, signature and inclusion verifier; it requires a
+fresh local clock before/after validation and after marker creation. A
+successful result is returned only after an exclusive consumption
+marker has been flushed, including the local directory. Invalid evidence
+does not consume the session; concurrent or later callers using the same
+directory cannot obtain another successful result. An interrupted issuance,
+consumption or I/O failure may require discarding the session and issuing a
+new challenge rather than retrying. Do not delete the marker to reuse a
+challenge. The result retains all existing non-authorizing flags.
+
+This is a local test-only API, **not** the network fraud challenge journal,
+an authenticated time service, a cross-host registry, or an independently
+operated evidence workflow. It requires a trusted verifier-owned local
+filesystem, private session state and a reliable wall clock; copying or
+restoring old directories, deliberate local tampering, clock manipulation
+and storage power-loss recovery are outside its guarantees. Real operators
+must separately agree checkpoint provenance, independent roster and key
+custody, evidence transport, expiry and retention procedures. Never use
+these sessions or classical observation keys to authorize live challenges.
