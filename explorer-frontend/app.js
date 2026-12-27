@@ -1890,14 +1890,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       const balancesGrid = el("div", { className: "balance-cards" }, [
         el("div", { className: "balance-tile" }, [
           el("div", { className: "balance-asset-row" }, [
-            el("span", { className: "coin-badge coin-badge-zrax", textContent: "Z", title: "ZRAX" }),
+            el("img", { className: "coin-badge token-logo", src: "assets/tokens/ZRAX.svg", alt: "", "aria-hidden": "true", title: "ZRAX" }),
             el("span", { textContent: "ZRAX Native" }),
           ]),
           el("strong", { className: "mono", textContent: `${nusaBal} ZRAX` }),
         ]),
         el("div", { className: "balance-tile" }, [
           el("div", { className: "balance-asset-row" }, [
-            el("span", { className: "coin-badge coin-badge-zraxd", textContent: "Z$", title: "ZRAXD" }),
+            el("img", { className: "coin-badge token-logo", src: "assets/tokens/ZRAXD.svg", alt: "", "aria-hidden": "true", title: "ZRAXD" }),
             el("span", { textContent: "ZRAXD Stablecoin" }),
           ]),
           el("strong", { className: "mono", textContent: `${nusdBal} ZRAXD` }),
@@ -1911,7 +1911,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         ]),
         el("div", { className: "balance-tile" }, [
           el("div", { className: "balance-asset-row" }, [
-            el("span", { className: "coin-badge coin-badge-zrax", textContent: "W", title: "WZRAX" }),
+            el("img", { className: "coin-badge token-logo", src: "assets/tokens/WZRAX.svg", alt: "", "aria-hidden": "true", title: "WZRAX" }),
             el("span", { textContent: "WZRAX Wrapped" }),
           ]),
           el("strong", { className: "mono", textContent: `${wzraxBal} WZRAX` }),

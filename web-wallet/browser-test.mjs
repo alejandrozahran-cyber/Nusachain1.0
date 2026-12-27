@@ -11,9 +11,9 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = fileURLToPath(new URL('.', import.meta.url));
 const server = createServer(async (req, res) => {
   const name = req.url === '/' ? 'index.html' : req.url.slice(1);
-  if (!['index.html', 'style.css', 'app.js', 'crypto.js', 'qr.js'].includes(name)) { res.writeHead(404).end(); return; }
+  if (!['index.html', 'style.css', 'app.js', 'crypto.js', 'qr.js', 'assets/tokens/ZRAX.svg', 'assets/tokens/ZRAXD.svg', 'assets/tokens/WZRAX.svg'].includes(name)) { res.writeHead(404).end(); return; }
   try {
-    res.writeHead(200, {'Content-Type': name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' : 'text/html'});
+    res.writeHead(200, {'Content-Type': name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' : name.endsWith('.svg') ? 'image/svg+xml' : 'text/html'});
     res.end(await readFile(path.join(root, name)));
   } catch { res.writeHead(500).end(); }
 });
@@ -66,6 +66,12 @@ try {
   const page = await context.newPage();
   page.on('pageerror', e => errors.push(e.message));
   await page.goto(url);
+  await page.waitForFunction(() => [...document.querySelectorAll('.wallet-overview img.token-logo')].length === 3 &&
+    [...document.querySelectorAll('.wallet-overview img.token-logo')].every(img => img.complete && img.naturalWidth > 0));
+  assert.deepEqual(await page.locator('.wallet-overview img.token-logo').evaluateAll(imgs => imgs.map(img => img.getAttribute('src'))), [
+    'assets/tokens/ZRAX.svg', 'assets/tokens/ZRAXD.svg', 'assets/tokens/WZRAX.svg'
+  ]);
+  assert.equal(await page.locator('.native-hero img.token-logo').isVisible(), true);
   await page.locator('#quickCreateBtn').click();
   await page.locator('#walletPassword').fill('dummy-test-password-only');
   await page.locator('#modalConfirmWalletBtn').click();
@@ -109,6 +115,17 @@ try {
   }
   await page.locator('#quickSwapBtn').click();
   assert.equal(await page.locator('#tab-swap').isVisible(),true);
+  await page.locator('[data-pair="ZRAXD-USDC"]').click();
+  assert.equal(await page.locator('#swapFromIcon').getAttribute('src'), 'assets/tokens/ZRAXD.svg');
+  assert.equal(await page.locator('#swapToIcon').isVisible(), false);
+  assert.equal(await page.locator('#swapToUsdc').isVisible(), true);
+  await page.locator('#swapFlipBtn').click();
+  assert.equal(await page.locator('#swapFromUsdc').isVisible(), true);
+  assert.equal(await page.locator('#swapToIcon').getAttribute('src'), 'assets/tokens/ZRAXD.svg');
+  await page.locator('[data-pair="ZRAX-ZRAXD"]').click();
+  assert.equal(await page.locator('#swapFromIcon').getAttribute('src'), 'assets/tokens/ZRAX.svg');
+  assert.equal(await page.locator('#swapToIcon').getAttribute('src'), 'assets/tokens/ZRAXD.svg');
+  if (process.env.WALLET_SCREENSHOT_DIR) await page.locator('#tab-swap').screenshot({path:path.join(process.env.WALLET_SCREENSHOT_DIR,'wallet-swap.png')});
   await page.locator('[data-tab="wallet"]').click();
   await page.locator('#sendTo').fill(addr);
   await page.locator('#sendAmount').fill('1.25');

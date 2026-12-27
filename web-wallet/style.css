@@ -970,7 +970,7 @@ html, body {
 }
 .native-hero .balance-head { justify-content: center; gap: 9px; }
 .native-hero .balance-asset { font-size: .85rem; color: var(--text-muted); }
-.native-hero .coin-badge { display: none; }
+.native-hero .token-logo { width: 29px; height: 29px; }
 .native-hero .balance-tag { border: 0; padding: 0; font-weight: 400; color: var(--text-muted); }
 .native-hero .balance-tag::before { content: "· "; }
 .hero-amount { display: flex; justify-content: center; align-items: baseline; flex-wrap: wrap; gap: 8px; margin: 5px 0 3px; }
@@ -1051,3 +1051,7 @@ html, body {
 @media (prefers-reduced-transparency: reduce) {
   .wallet-overview, .wallet-banner, .nav-tabs, .network-details { backdrop-filter: none; background: #191d23; }
 }
+
+/* Founder-provided compact token artwork; adjacent text labels remain visible. */
+.token-logo { display: inline-block; object-fit: contain; border: 0; background: transparent; box-shadow: none; }
+.token-logo.hidden { display: none; }

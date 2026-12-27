@@ -414,12 +414,11 @@ function injectedProvider() {
   return typeof window !== "undefined" ? window.ethereum : undefined;
 }
 
-// Clean text coin badges — the old token logo SVGs were rejected
-// by the Founder (batch 82) and must not be shown.
+// New founder-supplied token artwork; use fixed local paths, never RPC-provided image URLs.
 const ASSETS = {
-  ZRAX: { symbol: "ZRAX", decimals: 12, badge: "Z" },
-  ZRAXD: { symbol: "ZRAXD", decimals: 12, badge: "Z$", tokenAddr: "0xTOKEN_ZRAXD" },
-  WZRAX: { symbol: "WZRAX", decimals: 12, badge: "W", tokenAddr: "0xTOKEN_WZRAX" },
+  ZRAX: { symbol: "ZRAX", decimals: 12, icon: "assets/tokens/ZRAX.svg" },
+  ZRAXD: { symbol: "ZRAXD", decimals: 12, icon: "assets/tokens/ZRAXD.svg", tokenAddr: "0xTOKEN_ZRAXD" },
+  WZRAX: { symbol: "WZRAX", decimals: 12, icon: "assets/tokens/WZRAX.svg", tokenAddr: "0xTOKEN_WZRAX" },
   USDC: { symbol: "USDC", decimals: 6, badge: "$", tokenAddr: "0xTOKEN_USDC" },
 };
 
@@ -1628,7 +1627,7 @@ function setCoinIcon(badgeEl, usdcEl, symbol) {
   } else {
     usdcEl.classList.add("hidden");
     badgeEl.classList.remove("hidden");
-    badgeEl.textContent = ASSETS[symbol].badge;
+    badgeEl.src = ASSETS[symbol].icon;
     badgeEl.title = symbol;
   }
 }

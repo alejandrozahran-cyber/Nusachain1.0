@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 664 664" role="img" aria-label="ZRAXD">
+<title>ZRAXD</title>
+<desc>ZaraX Dollar • Stablecoin dengan target 1 USD</desc>
+<defs>
+<linearGradient id="zraxd-rim" gradientUnits="userSpaceOnUse" x1="133" y1="95" x2="598" y2="604"><stop offset="0%" stop-color="#784614"/><stop offset="7%" stop-color="#ffc56e"/><stop offset="18%" stop-color="#fff7d8"/><stop offset="31%" stop-color="#c58c40"/><stop offset="39%" stop-color="#fff0b5"/><stop offset="50%" stop-color="#91521d"/><stop offset="59%" stop-color="#f4c47b"/><stop offset="70%" stop-color="#fff9e5"/><stop offset="81%" stop-color="#bb8138"/><stop offset="93%" stop-color="#ffe2a0"/><stop offset="100%" stop-color="#8c4c1e"/></linearGradient>
+<linearGradient id="zraxd-fillet" gradientUnits="userSpaceOnUse" x1="45" y1="450" x2="679" y2="246"><stop offset="0%" stop-color="#784319"/><stop offset="11%" stop-color="#fad492"/><stop offset="19%" stop-color="#77451f"/><stop offset="36%" stop-color="#dda450"/><stop offset="46%" stop-color="#fff0c2"/><stop offset="61%" stop-color="#824819"/><stop offset="78%" stop-color="#ffd893"/><stop offset="90%" stop-color="#a77033"/><stop offset="99%" stop-color="#542d0d"/></linearGradient>
+<radialGradient id="zraxd-enamel" gradientUnits="userSpaceOnUse" cx="360" cy="360" r="318"><stop offset="0%" stop-color="#fffaf1"/><stop offset="60%" stop-color="#fbf4ea"/><stop offset="86%" stop-color="#f9f0e4"/><stop offset="96%" stop-color="#f7ede0"/><stop offset="99%" stop-color="#ebdac6"/><stop offset="100%" stop-color="#d8bfa3"/></radialGradient>
+<linearGradient id="zraxd-glaze" gradientUnits="userSpaceOnUse" x1="187" y1="81" x2="493" y2="658"><stop offset="0%" stop-color="#f4e4d6" stop-opacity=".43"/><stop offset="35%" stop-color="#ffffff" stop-opacity=".03"/><stop offset="58%" stop-color="#ffffff" stop-opacity=".17"/><stop offset="96%" stop-color="#d5c4ab" stop-opacity=".16"/></linearGradient>
+<linearGradient id="zraxd-facet" gradientUnits="userSpaceOnUse" x1="130" y1="132" x2="197" y2="210"><stop offset="0%" stop-color="#ffffff" stop-opacity=".9"/><stop offset="40%" stop-color="#ffffff" stop-opacity=".44"/><stop offset="82%" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
+<linearGradient id="zraxd-polish" gradientUnits="userSpaceOnUse" x1="53" y1="79" x2="617" y2="639"><stop offset="0%" stop-color="#ffffff" stop-opacity=".4"/><stop offset="20%" stop-color="#ffffff" stop-opacity=".96"/><stop offset="37%" stop-color="#ffffff" stop-opacity=".09"/><stop offset="51%" stop-color="#fff9e4" stop-opacity=".7"/><stop offset="78%" stop-color="#ffffff" stop-opacity=".11"/><stop offset="95%" stop-color="#ffffff" stop-opacity=".88"/><stop offset="100%" stop-color="#ffffff" stop-opacity=".3"/></linearGradient>
+<linearGradient id="zraxd-gold" gradientUnits="userSpaceOnUse" x1="96" y1="165" x2="140" y2="552"><stop offset="0%" stop-color="#8a551c"/><stop offset="10%" stop-color="#f3c780"/><stop offset="20%" stop-color="#a5652d"/><stop offset="29%" stop-color="#ebb563"/><stop offset="43%" stop-color="#fff0c9"/><stop offset="55%" stop-color="#dba45d"/><stop offset="67%" stop-color="#fff5d6"/><stop offset="80%" stop-color="#c08642"/><stop offset="100%" stop-color="#925622"/></linearGradient>
+<linearGradient id="zraxd-gold-bevel" gradientUnits="userSpaceOnUse" x1="126" y1="174" x2="82" y2="543"><stop offset="0%" stop-color="#67401b"/><stop offset="17%" stop-color="#b6722f"/><stop offset="35%" stop-color="#7e4516"/><stop offset="48%" stop-color="#d69e4b"/><stop offset="63%" stop-color="#b9813c"/><stop offset="81%" stop-color="#6d3716"/><stop offset="94%" stop-color="#ffd484"/><stop offset="100%" stop-color="#a66422"/></linearGradient>
+</defs>
+<g transform="translate(-28 -28)">
+<circle cx="360" cy="360" r="330" fill="#965b19"/>
+<circle cx="360" cy="360" r="328.8" fill="url(#zraxd-rim)"/>
+<circle cx="360" cy="360" r="327.4" fill="url(#zraxd-polish)"/>
+<circle cx="360" cy="360" r="326.4" fill="url(#zraxd-rim)"/>
+<circle cx="360" cy="360" r="322.2" fill="url(#zraxd-fillet)"/>
+<circle cx="360" cy="360" r="320" fill="url(#zraxd-rim)"/>
+<circle cx="360" cy="360" r="318.8" fill="#b47626"/>
+<circle cx="360" cy="360" r="318" fill="url(#zraxd-enamel)"/>
+<circle cx="360" cy="360" r="317.7" fill="url(#zraxd-glaze)"/>
+<path d="M72 293C95 169 207 71 332 58C359 55 359 61 331 72C217 118 126 198 85 288C76 307 67 312 72 293Z" fill="url(#zraxd-facet)"/>
+<path d="M144 193C99 236 72 292 72 360C72 428 99 484 144 527C116 485 98 430 98 360C98 290 116 235 144 193Z" fill="url(#zraxd-gold)" stroke="#a06629" stroke-width="1"/>
+<path d="M144 193C99 236 72 292 72 360C72 428 99 484 144 527C101 477 77 425 77 360C77 295 101 243 144 193Z" fill="url(#zraxd-gold-bevel)"/>
+<path d="M132 207C104 242 79 293 79 360C79 427 104 478 132 513" fill="none" stroke="#fff8db" stroke-width="1.65"/>
+<path d="M144 193C116 235 98 290 98 360C98 430 116 485 144 527C113 484 93 423 93 360C93 297 113 236 144 193Z" fill="url(#zraxd-gold-bevel)"/>
+<g transform="rotate(180 360 360)">
+<path d="M144 193C99 236 72 292 72 360C72 428 99 484 144 527C116 485 98 430 98 360C98 290 116 235 144 193Z" fill="url(#zraxd-gold)" stroke="#a06629" stroke-width="1"/>
+<path d="M144 193C99 236 72 292 72 360C72 428 99 484 144 527C101 477 77 425 77 360C77 295 101 243 144 193Z" fill="url(#zraxd-gold-bevel)"/>
+<path d="M132 207C104 242 79 293 79 360C79 427 104 478 132 513" fill="none" stroke="#fff8db" stroke-width="1.65"/>
+<path d="M144 193C116 235 98 290 98 360C98 430 116 485 144 527C113 484 93 423 93 360C93 297 113 236 144 193Z" fill="url(#zraxd-gold-bevel)"/>
+</g>
+<g transform="translate(360 360) scale(0.89) translate(-358 -356)">
+<path d="M514 277.5H584V279.6C559 284 543 298 521 326L386 502C360 536 358 550 386 555.8V558H286V556C322 550 347 536 378 497L514 320C530 299 539 283 514 279.6Z" fill="#120f10"/>
+<path d="M329.5 277.5H444V279.6C415 283 410.9 296.5 424 319L544 523C556 543.4 565 551 584 556V558H463V555.8C491 552.6 496.5 538.3 482.5 514L365 309C351.3 285 345 282.3 329.5 279.6Z" fill="#120f10"/>
+<path d="M196 154C204 160 220 160 243 160H432V161.8C421 167 412 177 396 197L229 408C213 428.2 217 432 240 432H279C336 432 369 412 387.5 378L390 378.5L369 442C361 438.5 346 438.5 333 438.5H132V436.5C149 432 163 420 181 398L358 185C371 169 369 166 349 166H294C228 166 198 192 177.5 238L175.5 237.5Z" fill="#120f10"/>
+<path d="M393 364Q427 354 463 361.9V372C437 370 414 375 398 381Z" fill="#fff8ed"/>
+<path d="M222 431.8C297 433 359 360.6 435 362C453 362.3 468 366.3 473 371.3C456 366 441 367.5 426 369.8C362 379.9 306 438.5 238 438.5Z" fill="#120f10"/>
+</g>
+</g>
+</svg>
