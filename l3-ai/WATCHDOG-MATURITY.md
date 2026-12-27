@@ -191,3 +191,71 @@ operator must pin a verified release/binary independently. No prestate or
 transaction-availability proof is provided by this worker; authenticated
 retention/history, versioned runtime activation, certified L1 commitments,
 independent host verification and exit liveness are still release gates.
+
+## Offline signed testnet retained observations
+
+`src/retained_replay_observation.py` verifies a deliberately separate,
+non-authorizing testnet evidence format. The verifier supplies an expected
+roster of 2–8 distinct observer labels and distinct, independently pinned
+32-byte Ed25519 public keys, an independently verified **testnet** checkpoint
+(height, tip hash and state root), exact batch/rules identity and a fresh
+unpredictable 32-byte challenge identifier in lowercase hex. The operator
+must establish these inputs out of band and enforce one-time use and expiry;
+this module has no clock, registry, persistent replay tracking or certificate
+validation. Never reuse wallet, consensus, bridge, or production signer keys.
+
+The public statement is the domain `zarax-offline-testnet-retained-observation-v1`
+followed by a NUL byte and canonical ASCII JSON (sorted keys, no whitespace).
+It binds testnet chain ID 1313376901 as a context tag, verifier challenge,
+observer label, rollup/batch/rules identity, claimed checkpoint and root,
+request identity, transaction count and SHA-256 of the exact request and proof
+bytes. The context tag alone does not prove the capture came from that chain.
+Every roster member must have a valid detached signature; duplicate keys,
+unknown/repeated labels, missing members, changed bytes or context and
+over-budget captures fail closed. The existing Merkle inclusion and exact
+replay corroboration checks still run for every capture, even with valid
+signatures. The module does not sign, access private keys, contact any node,
+or execute a worker. The tests sign disposable synthetic fixture material only.
+
+A valid result authenticates statements against **only the supplied pinned
+keys** and verifies inclusion relative to the **supplied trusted root**. It
+does not establish independent operator ownership, certified L1 finality,
+durable DA, an observed live network, or challenge authority. Classical
+Ed25519 observation signatures are test tooling only, not the chain's PQ
+signer migration or a proposed on-chain protocol. Before any live evidence
+workflow, agree the trust roster and checkpoint acquisition, challenge
+lifetime/storage, independent key custody, collection and fault/recovery plan
+with the actual test operators and complete the security review.
+
+For offline review of existing **test-only** signed artifacts, run on Linux
+with the existing L3 environment:
+
+```sh
+python l3-ai/src/retained_replay_observation_cli.py \
+  --trusted-context /path/to/verifier-trust.json \
+  --observations /path/to/collected-observations.json
+```
+
+The first file must be independently prepared by the verifier, not taken
+from an observer or generated from its apparent checkpoint. It is a JSON
+object with exactly these fields: integer `chain_id` (1313376901),
+`challenge_id` (64 lowercase hex), `rollup_id`, canonical decimal string
+`batch_id`, `rules_fingerprint` (64 lowercase hex), integer
+`trusted_height`, `trusted_tip_hash` and `trusted_root` (0x-prefixed
+lowercase 32-byte hex), and `roster` (array of objects with `label`
+and `public_key`, the latter 64 lowercase hex). Only test observation
+public keys are appropriate here.
+
+The separate observations file is an array with one object per roster
+member: `observer`, `signature` (128 lowercase hex), `request_id`,
+`request_base64`, `claimed_root`, `tip_height` (canonical decimal string),
+`tip_hash`, integer `tx_count`, and `proof_base64`. The base64 fields
+contain the exact original request and proof bytes in canonical padded
+base64, not reserialized JSON. The CLI refuses duplicate/extra fields,
+noncanonical values, non-regular files and symlinks, caps trust input at
+16 KiB and encoded evidence at 45 MiB, and retains the 32 MiB decoded
+aggregate cap. It does not create or modify files, sign, contact a network
+or store a challenge. On failure it exits nonzero and prints a generic
+error without echoing the source data; on success it outputs only a compact
+non-authorizing observation result. Always check the result's explicit
+ownership, finality, availability and challenge flags, which remain false.
