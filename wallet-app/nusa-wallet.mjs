@@ -426,6 +426,47 @@ Commands:
   latest                                 latest block from the node
 `;
 
+// Honor the operator's local PQ policy before opening classical keyfiles,
+// prompting for secrets, or contacting the node. This is not discovery
+// of the remote node's actual policy. Public address-only reads need no signer.
+function preflightPqPolicy(command, opts) {
+  const policy = (process.env.NUSA_REQUIRE_PQ ?? "false").trim().toLowerCase();
+  if (policy !== "true" && policy !== "false") fail("invalid local PQ policy; expected true or false");
+  const required = policy === "true";
+  const hybridEnv = ["NUSA_PQ_PUBKEY", "NUSA_PQ_PRIVKEY", "NUSA_PQ_SCHEME",
+    "NUSA_PQ_SIGN_CMD", "NUSA_HYBRID_ADDRESS", "NUSA_HYBRID_BACKUP"];
+  const hybridFlags = ["hybrid-backup", "pq-pubkey", "pq-scheme", "pq-sign-cmd"];
+  const hybridConfigured = hybridEnv.some(k => process.env[k] !== undefined) ||
+    hybridFlags.some(k => opts[k] !== undefined) ||
+    (process.env.NUSA_SIG_ALG !== undefined && process.env.NUSA_SIG_ALG !== "ed25519");
+  if (["create", "import", "import-mnemonic", "migrate"].includes(command)) {
+    if (required || hybridConfigured) {
+      fail("PQ-required or hybrid configuration cannot create, import or migrate a classical keyfile; preserve existing backups");
+    }
+    return;
+  }
+  const signing = ["send", "token-create", "token-transfer", "module"].includes(command);
+  const identity = signing || command === "address" || command === "faucet" ||
+    (["balance", "token-balance"].includes(command) && opts.address === undefined);
+  if (!identity) return;
+  if (opts["hybrid-backup"] !== undefined) return; // strict backup loader below
+  if (process.env.NUSA_HYBRID_ADDRESS !== undefined || process.env.NUSA_HYBRID_BACKUP !== undefined) {
+    fail("explicitly select --hybrid-backup for hybrid identity; refusing classical fallback");
+  }
+  if (required) {
+    const pqPub = opts["pq-pubkey"] || process.env.NUSA_PQ_PUBKEY;
+    const pqScheme = opts["pq-scheme"] || process.env.NUSA_PQ_SCHEME;
+    const pqSign = opts["pq-sign-cmd"] || process.env.NUSA_PQ_SIGN_CMD;
+    const pubHex = typeof pqPub === "string" ? pqPub.trim().replace(/^0x/i, "") : "";
+    if ((process.env.NUSA_SIG_ALG !== undefined && process.env.NUSA_SIG_ALG !== "ml-dsa-44") ||
+        process.env.NUSA_PQ_PRIVKEY !== undefined ||
+        pqScheme !== "ml-dsa-44" || !/^[0-9a-fA-F]{2624}$/.test(pubHex) ||
+        (signing && (typeof pqSign !== "string" || !pqSign.trim()))) {
+      fail("PQ-required identity needs an explicit ML-DSA-44 configuration or --hybrid-backup; refusing classical fallback");
+    }
+  }
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const { opts } = parseArgs(rest);
@@ -433,12 +474,13 @@ async function main() {
     console.log(HELP); return;
   }
 
+  preflightPqPolicy(command, opts);
   if (opts["hybrid-backup"] !== undefined) {
     if (!["address", "balance", "faucet", "send", "token-create", "token-transfer",
            "token-balance", "module"].includes(command)) fail("hybrid backup not applicable to this command");
     if (["key", "keyfile", "address", "pq-pubkey", "pq-scheme", "pq-sign-cmd"].some(k => opts[k] !== undefined) ||
         ["NUSA_KEYFILE", "NUSA_PQ_PUBKEY", "NUSA_PQ_PRIVKEY", "NUSA_PQ_SCHEME", "NUSA_PQ_SIGN_CMD",
-         "NUSA_SIG_ALG", "NUSA_PRIVKEY"].some(k => process.env[k] !== undefined)) {
+         "NUSA_SIG_ALG", "NUSA_PRIVKEY", "NUSA_HYBRID_ADDRESS", "NUSA_HYBRID_BACKUP"].some(k => process.env[k] !== undefined)) {
       fail("hybrid backup must be selected without other key/PQ/address configuration");
     }
     localHybrid = loadRustHybridBackup(opts["hybrid-backup"]);
