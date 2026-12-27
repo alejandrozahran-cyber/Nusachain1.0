@@ -45,6 +45,27 @@ class FinancialEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "oracle observation"):
                 flow.verify_oracle_fixture(dict(view, observations=rows), expected, 1000, 1001)
 
+    def test_stablecoin_fixture_requires_exact_typed_units(self):
+        stats = {"total_supply": "99", "nusd_supply": "99", "nusa_reserves": "100",
+                 "bad_debt": "0", "paused": False, "nusd_token_address": "0xTOKEN_ZRAXD"}
+        position = {"user": "synthetic", "collateral_asset": "ZRAX",
+                    "nusa_deposited": "100", "collateral_amount": "100",
+                    "nusd_minted": "99", "nusd_balance": "99", "bad_debt": "0"}
+        args = dict(user="synthetic", collateral=100, debt=99, balance=99)
+        flow.verify_stablecoin_fixture(stats, position, **args)
+        for field, value in (("total_supply", "98"), ("nusd_supply", 99),
+                             ("nusa_reserves", "0100"), ("bad_debt", "1"),
+                             ("paused", 0), ("nusd_token_address", "OTHER")):
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, "exact synthetic stablecoin"):
+                flow.verify_stablecoin_fixture(dict(stats, **{field: value}), position, **args)
+        for field, value in (("user", "other"), ("collateral_asset", "USDC"),
+                             ("nusa_deposited", "99"), ("collateral_amount", 100),
+                             ("nusd_minted", "100"), ("nusd_balance", "98"), ("bad_debt", "1")):
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, "exact synthetic stablecoin"):
+                flow.verify_stablecoin_fixture(stats, dict(position, **{field: value}), **args)
+        with self.assertRaisesRegex(RuntimeError, "exact synthetic stablecoin"):
+            flow.verify_stablecoin_fixture(stats, position, **dict(args, balance=98))
+
     def test_signed_requires_exact_committed_receipt(self):
         result = {"success": False, "error": "synthetic denied"}
         headers = {"x-nusa-module-op-id": "op", "x-nusa-block-height": "2"}

@@ -31,6 +31,10 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
+	if err := preflightPQPolicy(os.Args[1]); err != nil {
+		fmt.Fprintln(os.Stderr, "kms:", err)
+		os.Exit(1)
+	}
 	var err error
 	switch os.Args[1] {
 	case "create":
@@ -58,6 +62,30 @@ func main() {
 	}
 }
 
+// This CLI is classical-only. Respect the same explicit local policy as
+// wallet-app before deriving keys, prompting, opening files, or verifying
+// a classical signature. This does not discover or enforce node policy.
+func preflightPQPolicy(command string) error {
+	switch command {
+	case "create", "restore", "export", "import", "sign", "verify":
+		// Every operational KMS command is classical-only.
+	default:
+		return nil // help and unknown-command handling require no keys
+	}
+	raw, set := os.LookupEnv("NUSA_REQUIRE_PQ")
+	if !set {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "false":
+		return nil
+	case "true":
+		return fmt.Errorf("PQ required: KMS supports Ed25519 only; use a reviewed hybrid-capable tool")
+	default:
+		return fmt.Errorf("invalid local PQ policy; expected true or false")
+	}
+}
+
 func usage() {
 	fmt.Fprint(os.Stderr, `kms — ZaraX HD wallet (BIP39 + SLIP-0010 Ed25519, m/44'/1313376900'/account'/0')
 
@@ -73,6 +101,7 @@ Secrets via environment or no-echo prompt, never argv:
   KMS_PASSWORD / NUSA_WALLET_PASSWORD   keyfile password
   KMS_MNEMONIC                          mnemonic for restore/export
   KMS_PASSPHRASE                        optional BIP39 passphrase ("25th word")
+  NUSA_REQUIRE_PQ                       true refuses classical KMS operations; false (default) permits them
 
 The mnemonic is shown only by: kms create --show-mnemonic
 `)
