@@ -678,17 +678,18 @@ impl ExternalCheckpoint {
         };
         // Zero is the existing explicit default-age sentinel. Preserve it;
         // reject malformed/over-limit values rather than silently clamping.
-        let max_age_blocks =
-            match get("BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS") {
-                None => MAX_CHECKPOINT_AGE_BLOCKS,
-                Some(value) => match value.parse::<u64>() {
-                    Ok(0) => MAX_CHECKPOINT_AGE_BLOCKS,
-                    Ok(n) if n <= MAX_CHECKPOINT_AGE_BLOCKS => n,
-                    _ => return Err(format!(
+        let max_age_blocks = match get("BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS") {
+            None => MAX_CHECKPOINT_AGE_BLOCKS,
+            Some(value) => match value.parse::<u64>() {
+                Ok(0) => MAX_CHECKPOINT_AGE_BLOCKS,
+                Ok(n) if n <= MAX_CHECKPOINT_AGE_BLOCKS => n,
+                _ => {
+                    return Err(format!(
                         "BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS must be 0..={MAX_CHECKPOINT_AGE_BLOCKS}"
-                    )),
-                },
-            };
+                    ))
+                }
+            },
+        };
         let chain_id = get("BRIDGE_EXTERNAL_CHAIN_ID");
         let height = get("BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT");
         let hash = get("BRIDGE_EXTERNAL_CHECKPOINT_HASH");
