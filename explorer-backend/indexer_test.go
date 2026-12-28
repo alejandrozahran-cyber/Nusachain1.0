@@ -74,7 +74,7 @@ func fakeNode(t *testing.T) *httptest.Server {
 		case "nusa_getBalance":
 			if req.Params[0] == "bad" {
 				_ = json.NewEncoder(w).Encode(map[string]interface{}{
-					"jsonrpc": "2.0", "result": nil,
+					"jsonrpc": "2.0", "id": 1, "result": nil,
 					"error": map[string]interface{}{"code": -32000, "message": "Invalid address"}})
 				return
 			}
@@ -339,8 +339,8 @@ func TestRPCRejectsInvalidHTTPAndOversizedResponse(t *testing.T) {
 		body      string
 		wantError bool
 	}{
-		{"ok", 200, `{"result":"5"}`, false},
-		{"explicit null", 200, `{"result":null}`, false},
+		{"ok", 200, `{"jsonrpc":"2.0","id":1,"result":"5"}`, false},
+		{"explicit null", 200, `{"jsonrpc":"2.0","id":1,"result":null}`, false},
 		{"missing", 200, `{}`, true},
 		{"non-200", 503, `{"result":"5"}`, true},
 		{"oversized", 200, `{"result":"5"}` + strings.Repeat(" ", 4<<20), true},

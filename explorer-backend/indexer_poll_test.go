@@ -137,7 +137,7 @@ func (m *mockNode) handler() http.Handler {
 		case "nusa_getBalance":
 			if req.Params[0] == "bad" {
 				_ = json.NewEncoder(w).Encode(map[string]interface{}{
-					"jsonrpc": "2.0", "result": nil,
+					"jsonrpc": "2.0", "id": 1, "result": nil,
 					"error": map[string]interface{}{"code": -32000, "message": "Invalid address"}})
 				return
 			}

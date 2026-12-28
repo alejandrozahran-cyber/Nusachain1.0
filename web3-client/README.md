@@ -105,7 +105,7 @@ returned as `BigInt`, chain id / net version as `Number`.
 Notes and honest limits:
 
 - JSON-RPC errors throw `RpcError` with the node's `code`, `message`,
-  `data`, plus `method` (and `httpStatus` for transport failures).
+  `data`, plus `method` (and `httpStatus` for transport failures). Responses must be correlated to the exact submitted JSON-RPC id and version, with a 32 MiB streaming cap, identity encoding and no redirects. Custom fetch implementations must return a standard Fetch API Response with a readable body. This validates response shape, not remote node identity.
 - `estimateGas` returns 21000 for a plain transfer and estimates
   contract calls/deployment via the EVM.
 - Historical balances are not available on the node; `getBalanceWei`

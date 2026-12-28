@@ -210,16 +210,38 @@ describe("batch 51 relayer continuity + restart", () => {
       ...overrides,
     };
   }
-  function installFetch({ tip = 103, logs = [], depositResponses = [], blockOverrides = {} }) {
+  const depositReceipt = payload => ({
+    success: true, claim_id: "eth-sepolia:" + payload.light_client.event.event_id,
+    tx_id: payload.tx_id, asset: payload.asset, amount: payload.amount,
+    to_address: payload.to_address, external_height: payload.light_client.event_height,
+  });
+  const completedTransaction = payload => ({
+    id: payload.tx_id, status: "Completed", from_chain: "Ethereum", to_chain: "ZRAX",
+    from_address: payload.light_client.event.event_id, to_address: payload.to_address,
+    token: payload.asset, amount: payload.amount, fee: "0",
+  });
+  function installFetch({ tip = 103, logs = [], depositResponses = [], transactionResponses = [], blockOverrides = {}, evmEnvelope = null }) {
     const submitted = [];
+    const reads = [];
     const orig = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
       assert.equal(init.redirect, "error");
+      assert.equal(init.headers["accept-encoding"], "identity");
       if (String(url).endsWith("/bridge/deposit")) {
-        submitted.push(JSON.parse(init.body));
-        const r = depositResponses.shift() ??
-          { ok: true, status: 200, body: { success: true, claim_id: "c1", external_height: 103 } };
-        return { ok: r.ok, status: r.status, json: async () => r.body };
+        const payload = JSON.parse(init.body);
+        submitted.push(payload);
+        const r = depositResponses.shift() ?? { status: 200, body: depositReceipt(payload) };
+        return new Response(JSON.stringify(typeof r.body === "function" ? r.body(payload) : r.body),
+          { status: r.status });
+      }
+      if (String(url).includes("/bridge/transaction/")) {
+        assert.equal(init.method, "GET");
+        const payload = submitted.at(-1);
+        reads.push(String(url));
+        assert.equal(String(url), "http://nusa.invalid/bridge/transaction/" + encodeURIComponent(payload.tx_id));
+        const r = transactionResponses.shift() ?? { status: 200, body: completedTransaction(payload) };
+        return new Response(JSON.stringify(typeof r.body === "function" ? r.body(payload) : r.body),
+          { status: r.status });
       }
       const req = JSON.parse(init.body);
       let result;
@@ -237,9 +259,10 @@ describe("batch 51 relayer continuity + restart", () => {
           ...(blockOverrides[n] || {}),
         };
       } else throw new Error("unexpected " + req.method);
-      return { ok: true, status: 200, json: async () => ({ result }) };
+      return new Response(JSON.stringify(evmEnvelope ? evmEnvelope(req, result) :
+        { jsonrpc: "2.0", id: req.id, result }), { status: 200 });
     };
-    return { submitted, restore: () => { globalThis.fetch = orig; } };
+    return { submitted, reads, restore: () => { globalThis.fetch = orig; } };
   }
   const depLog = (blk, txByte) => ({
     address: contractAddr,
@@ -275,6 +298,51 @@ describe("batch 51 relayer continuity + restart", () => {
         assert.equal(redirected, 0);
       } finally {
         await Promise.all([new Promise(r => node.close(r)), new Promise(r => sink.close(r))]);
+      }
+    }
+  });
+
+  it("bounds actual loopback EVM bodies before cursor mutation", async () => {
+    for (const kind of ["declared-over", "chunked-over", "compressed", "valid"]) {
+      const node = http.createServer((req, res) => {
+        req.resume();
+        assert.equal(req.headers["accept-encoding"], "identity");
+        if (kind === "declared-over") {
+          res.writeHead(200, { "content-length": 32 * 1024 * 1024 + 1 });
+          res.end();
+        } else if (kind === "chunked-over") {
+          const chunk = Buffer.alloc(1024 * 1024, 120);
+          let remaining = 33;
+          const sendMore = () => {
+            for (; remaining > 0 && !res.destroyed; ) {
+              remaining--;
+              if (!res.write(chunk)) { res.once("drain", sendMore); return; }
+            }
+            if (!res.destroyed) res.end();
+          };
+          sendMore();
+        } else if (kind === "compressed") {
+          res.writeHead(200, { "content-encoding": "gzip" });
+          res.end("not a compressed response");
+        } else {
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x64" }));
+        }
+      });
+      await new Promise(r => node.listen(0, "127.0.0.1", r));
+      try {
+        const cfg = mockCfg({ dryRun: true, evmRpcUrl: `http://127.0.0.1:${node.address().port}` });
+        const state = createRelayerState(cfg);
+        if (kind === "valid") {
+          const result = await pollOnce(cfg, state);
+          assert.equal(result.processed, 0);
+        } else {
+          await assert.rejects(pollOnce(cfg, state), /response|terminated|fetch failed/);
+        }
+        assert.equal(state.nextBlock, cfg.startBlock);
+        assert.equal(state.seenEventIds.size, 0);
+      } finally {
+        node.closeAllConnections();
+        await new Promise(r => node.close(r));
       }
     }
   });
@@ -318,21 +386,118 @@ describe("batch 51 relayer continuity + restart", () => {
     } finally { mock.restore(); fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it("already-processed claim is an idempotent skip, not a wedge", async () => {
+  it("duplicate transaction ID or exact replay is skipped only after matching committed state", async () => {
+    for (const error of ["Transaction ID already exists",
+      "bridge claim eth-sepolia:0x" + "ef".repeat(32) + ":0 already processed (replay rejected)"]) {
+      const cfg = mockCfg();
+      const state = createRelayerState(cfg);
+      const mock = installFetch({
+        tip: 101, logs: [depLog(101, "ef")],
+        depositResponses: [{ status: 200, body: { success: false, error } }],
+      });
+      try {
+        const res = await pollOnce(cfg, state);
+        assert.equal(res.skippedProcessed, 1);
+        assert.equal(mock.reads.length, 1);
+        assert.equal(state.nextBlock, 102);
+        assert.equal(state.seenEventIds.size, 1);
+      } finally { mock.restore(); }
+    }
+  });
+
+  it("replay without matching completed transaction must not advance", async () => {
     const cfg = mockCfg();
     const state = createRelayerState(cfg);
     const mock = installFetch({
-      tip: 101,
-      logs: [depLog(101, "ef")],
-      depositResponses: [{ ok: false, status: 400, body: { success: false, error: "bridge claim x already processed (replay rejected)" } }],
+      tip: 101, logs: [depLog(101, "ef")],
+      depositResponses: [{ status: 200, body: { success: false, error: "Transaction ID already exists" } }],
+      transactionResponses: [{ status: 200, body: { id: "other", status: "Completed" } }],
     });
     try {
-      const res = await pollOnce(cfg, state);
-      assert.equal(res.skippedProcessed, 1);
-      assert.equal(state.nextBlock, 102);
-      assert.equal(state.seenEventIds.size, 1);
+      await assert.rejects(pollOnce(cfg, state), /completion not verified/);
+      assert.equal(mock.reads.length, 1);
+      assert.equal(state.nextBlock, 101);
+      assert.equal(state.seenEventIds.size, 0);
     } finally { mock.restore(); }
   });
+
+  it("pending or malformed deposit response cannot finalize a claim", async () => {
+    for (const body of [{ status: 202, body: { success: true, pending: true } },
+      { status: 200, body: { success: true, tx_id: "other" } }]) {
+      const cfg = mockCfg();
+      const state = createRelayerState(cfg);
+      const mock = installFetch({ tip: 101, logs: [depLog(101, "ef")], depositResponses: [body] });
+      try {
+        await assert.rejects(pollOnce(cfg, state), /completion not verified/);
+        assert.equal(state.nextBlock, 101);
+        assert.equal(state.seenEventIds.size, 0);
+      } finally { mock.restore(); }
+    }
+  });
+
+  it("requires exact values in deposit and replay completion receipts", async () => {
+    const cases = [
+      ["direct", { success: "false" }], ["direct", { tx_id: "other" }],
+      ["direct", { claim_id: "other" }], ["direct", { external_height: 102 }],
+      ["direct", { amount: "1" }], ["direct", { asset: "USDT" }],
+      ["direct", { to_address: "other" }], ["direct", { pending: "true" }],
+      ["direct", { error: null }],
+      ["replay", { amount: "1" }], ["replay", { token: "USDT" }],
+      ["replay", { from_address: "other" }], ["replay", { to_address: "other" }],
+      ["replay", { from_chain: "Polygon" }], ["replay", { status: "Pending" }],
+      ["replay", { fee: "1" }],
+    ];
+    for (const [mode, override] of cases) {
+      const cfg = mockCfg();
+      const state = createRelayerState(cfg);
+      const mock = installFetch({
+        tip: 101, logs: [depLog(101, "ef")],
+        depositResponses: [{ status: 200, body: mode === "direct" ?
+          payload => ({ ...depositReceipt(payload), ...override }) :
+          { success: false, error: "Transaction ID already exists" } }],
+        transactionResponses: mode === "replay" ?
+          [{ status: 200, body: payload => ({ ...completedTransaction(payload), ...override }) }] : [],
+      });
+      try {
+        await assert.rejects(pollOnce(cfg, state), /completion not verified/);
+        assert.equal(state.nextBlock, 101);
+        assert.equal(state.seenEventIds.size, 0);
+      } finally { mock.restore(); }
+    }
+  });
+
+  it("uncorrelated EVM response envelope cannot advance", async () => {
+    for (const envelope of [(req, result) => ({ result }),
+      (req, result) => ({ jsonrpc: "2.0", id: req.id + 1, result }),
+      (req, result) => ({ jsonrpc: "2.0", id: String(req.id), result })]) {
+      const cfg = mockCfg();
+      const state = createRelayerState(cfg);
+      const mock = installFetch({ tip: 101, logs: [], evmEnvelope: envelope });
+      try {
+        await assert.rejects(pollOnce(cfg, state), /invalid EVM JSON-RPC response envelope/);
+        assert.equal(state.nextBlock, 101);
+        assert.equal(mock.submitted.length, 0);
+      } finally { mock.restore(); }
+    }
+  });
+
+  for (const [label, body] of [
+    ["wrong claim", { success: true, claim_id: "other-claim", external_height: 101 }],
+    ["truthy nonboolean", { success: "false", claim_id: "other-claim", external_height: 101 }],
+    ["unrelated replay text", { success: false, error: "bridge claim unrelated already processed (replay rejected)" }],
+  ]) {
+    it("refuses " + label + " without marking the event complete", async () => {
+      const cfg = mockCfg();
+      const state = createRelayerState(cfg);
+      const mock = installFetch({ tip: 101, logs: [depLog(101, "ef")],
+        depositResponses: [{ ok: true, status: 200, body }] });
+      try {
+        await assert.rejects(pollOnce(cfg, state));
+        assert.equal(state.nextBlock, 101);
+        assert.equal(state.seenEventIds.size, 0);
+      } finally { mock.restore(); }
+    });
+  }
 
   it("bad deposit log prevents all submissions and cursor persistence, corrected batch retries", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relayer-invalid-"));

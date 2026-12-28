@@ -32,6 +32,12 @@ import {
   nusaDerivationPath,
 } from "./lib.mjs";
 import { loadRustHybridBackup } from "./pq-local.mjs";
+import { boundedResponseJson, parseJsonRpcEnvelope, isObject } from "./rpc-response.mjs";
+
+const MAX_RPC_RESPONSE_BYTES = 32 * 1024 * 1024;
+const READ_RPC_TIMEOUT_MS = 30_000;
+// Node module operations may wait up to 60 seconds for a committed receipt.
+const SIGNED_RPC_TIMEOUT_MS = 90_000;
 
 const RPC_URL = (process.env.NUSA_RPC_URL || "http://127.0.0.1:8545").replace(/\/$/, "");
 let CHAIN_ID;
@@ -225,21 +231,22 @@ function loadIdentity(opts) {
 
 async function rpc(method, params) {
   let res;
+  let envelope;
   try {
-    const headers = { "content-type": "application/json" };
+    const headers = { "content-type": "application/json", "accept-encoding": "identity" };
     if (RPC_API_KEY) headers["x-api-key"] = RPC_API_KEY;
     res = await fetch(RPC_URL + "/", {
-      // Do not forward RPC credentials or accept identity from another URL.
       redirect: "error",
+      signal: AbortSignal.timeout(READ_RPC_TIMEOUT_MS),
       method: "POST",
       headers,
       body: JSON.stringify({ jsonrpc: "2.0", method, params, id: 1 }),
     });
-  } catch (e) { fail(`cannot reach node RPC at ${RPC_URL} (${e.cause?.code || e.message})`); }
-  const body = await res.json().catch(() => null);
-  if (!body) fail(`node RPC returned non-JSON (HTTP ${res.status})`);
-  if (body.error) fail(`${method}: ${body.error.message || JSON.stringify(body.error)}`);
-  return body.result;
+    envelope = parseJsonRpcEnvelope(await boundedResponseJson(res, MAX_RPC_RESPONSE_BYTES), 1);
+  } catch (e) { fail(`RPC response refused: ${e.cause?.code || e.message}`); }
+  if (envelope.error) fail(`${method}: ${envelope.error.message}`);
+  if (!res.ok) fail(`node RPC HTTP ${res.status}`);
+  return envelope.result;
 }
 
 // Batch 49: verify the node's chain id once per process before any
@@ -335,16 +342,18 @@ async function signedModulePost(kp, pathName, bodyObj, opts) {
     res = await fetch(RPC_URL + pathName, {
       // Signed request headers and nonce belong to this configured node.
       redirect: "error",
+      signal: AbortSignal.timeout(SIGNED_RPC_TIMEOUT_MS),
       method: "POST",
-      headers: { "content-type": "application/json", ...headers },
+      headers: { "content-type": "application/json", "accept-encoding": "identity", ...headers },
       body,
     });
-  } catch (e) { fail(`cannot reach node at ${RPC_URL} (${e.cause?.code || e.message})`); }
-  const text = await res.text();
-  let parsed; try { parsed = JSON.parse(text); } catch { parsed = text; }
-  console.log(JSON.stringify({ http_status: res.status, response: parsed }, null, 2));
-  if (res.status !== 200) process.exit(1);
-  return parsed;
+    const parsed = await boundedResponseJson(res, MAX_RPC_RESPONSE_BYTES);
+    console.log(JSON.stringify({ http_status: res.status, response: parsed }, null, 2));
+    if (res.status !== 200 || !isObject(parsed) || (Object.hasOwn(parsed, "success") && parsed.success !== true) ||
+        (parsed.error !== undefined && parsed.error !== null) ||
+        (parsed.pending !== undefined && parsed.pending !== false)) process.exit(1);
+    return parsed;
+  } catch (e) { fail(`signed RPC outcome unconfirmed: ${e.cause?.code || e.message}`); }
 }
 
 function walletAddress(opts) {
@@ -740,11 +749,15 @@ async function main() {
       await verifyNodeChain();
       if (!opts.token) fail("token-balance needs --token <token_address>");
       const address = opts.address || walletAddress(opts);
-      const res = await fetch(`${RPC_URL}/token/balance/${encodeURIComponent(opts.token)}/${address}`, { redirect: "error" });
-      const text = await res.text();
-      let parsed; try { parsed = JSON.parse(text); } catch { parsed = text; }
+      const headers = { "accept-encoding": "identity" };
+      if (RPC_API_KEY) headers["x-api-key"] = RPC_API_KEY;
+      const res = await fetch(`${RPC_URL}/token/balance/${encodeURIComponent(opts.token)}/${encodeURIComponent(address)}`, {
+        redirect: "error", signal: AbortSignal.timeout(READ_RPC_TIMEOUT_MS), headers,
+      });
+      const parsed = await boundedResponseJson(res, MAX_RPC_RESPONSE_BYTES);
       print({ http_status: res.status, token: opts.token, address, response: parsed });
-      if (res.status !== 200) process.exit(1);
+      if (res.status !== 200 || !isObject(parsed) || (Object.hasOwn(parsed, "success") && parsed.success !== true) ||
+          (parsed.error !== undefined && parsed.error !== null)) process.exit(1);
       break;
     }
     case "module": {

@@ -21,6 +21,8 @@ import {
   parseChainId,
 } from "../wallet-app/lib.mjs";
 
+import { boundedResponseJson, isObject } from "../wallet-app/rpc-response.mjs";
+
 const MAX_CHECKPOINT_AGE_BLOCKS = 1024;
 const DEFAULT_CONFIRMATIONS = 6;
 
@@ -364,6 +366,8 @@ export function buildDepositPayload({
 }
 
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
+const MAX_EVM_RESPONSE_BYTES = 32 * 1024 * 1024;
+const MAX_ZARAX_RESPONSE_BYTES = 64 * 1024;
 const DEFAULT_SCAN_WINDOW = 256;
 
 /** Env integer with hard bounds (batch 51): garbage or out-of-range
@@ -381,9 +385,11 @@ export function parseEnvInt(name, raw, fallback, min, max) {
 }
 
 async function fetchWithTimeout(url, init, timeoutMs) {
-  // Both external observations and signed ZaraX submissions must stay on
-  // their configured destination. Reject every redirect before following it.
-  return fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+  // Keep configured destinations and request plain bodies, with the abort
+  // signal covering the response stream as well as header acquisition.
+  return fetch(url, { ...init,
+    headers: { ...init.headers, "accept-encoding": "identity" },
+    redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
 }
 
 async function evmJsonRpc(rpcUrl, method, params = [], timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
@@ -392,10 +398,58 @@ async function evmJsonRpc(rpcUrl, method, params = [], timeoutMs = DEFAULT_FETCH
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   }, timeoutMs);
-  if (!resp.ok) throw new Error(`EVM RPC HTTP ${resp.status}`);
-  const body = await resp.json();
-  if (body.error) throw new Error(`EVM RPC error: ${JSON.stringify(body.error)}`);
+  if (!resp.ok) {
+    await resp.body?.cancel().catch(() => {});
+    throw new Error(`EVM RPC HTTP ${resp.status}`);
+  }
+  const body = await boundedResponseJson(resp, MAX_EVM_RESPONSE_BYTES);
+  if (!isObject(body) || body.jsonrpc !== "2.0" || body.id !== 1) {
+    throw new Error("invalid EVM JSON-RPC response envelope");
+  }
+  if (body.error !== undefined && body.error !== null) throw new Error("EVM JSON-RPC returned an error");
+  if (!Object.hasOwn(body, "result")) throw new Error("invalid EVM JSON-RPC response envelope");
   return body.result;
+}
+
+function expectedSourceChain(value) {
+  // Match the existing Rust bridge transaction enum mapping.
+  switch (value.trim().toLowerCase()) {
+    case "bitcoin": return "Bitcoin";
+    case "solana": return "Solana";
+    case "polygon": return "Polygon";
+    case "bsc": return "BSC";
+    case "avalanche": return "Avalanche";
+    case "zarax": case "nusa": return "ZRAX";
+    default: return "Ethereum";
+  }
+}
+
+function matchesDepositReceipt(body, payload, claimId, blockHeight) {
+  return isObject(body) && body.success === true &&
+    !Object.hasOwn(body, "error") && (body.pending === undefined || body.pending === false) &&
+    body.tx_id === payload.tx_id && body.claim_id === claimId &&
+    body.asset === payload.asset && body.amount === payload.amount &&
+    body.to_address === payload.to_address && body.external_height === blockHeight;
+}
+
+async function verifyCompletedDeposit(cfg, payload, timeoutMs) {
+  const headers = cfg.rpcApiKey ? { "x-api-key": cfg.rpcApiKey } : {};
+  const resp = await fetchWithTimeout(
+    `${cfg.nusaRpcUrl}/bridge/transaction/${encodeURIComponent(payload.tx_id)}`,
+    { method: "GET", headers }, timeoutMs);
+  if (resp.status !== 200) {
+    await resp.body?.cancel().catch(() => {});
+    throw new Error("ZaraX replay claim completion not verified");
+  }
+  const body = await boundedResponseJson(resp, MAX_ZARAX_RESPONSE_BYTES);
+  const event = payload.light_client.event;
+  if (!isObject(body) || body.id !== payload.tx_id || body.status !== "Completed" ||
+      body.from_chain !== expectedSourceChain(payload.source_chain) ||
+      body.to_chain !== "ZRAX" || body.from_address !== event.event_id ||
+      body.to_address !== payload.to_address || body.token !== payload.asset ||
+      body.amount !== payload.amount || body.fee !== "0" || Object.hasOwn(body, "error")) {
+    throw new Error("ZaraX replay claim completion not verified");
+  }
 }
 
 // ---------------------------------------------------------- state (batch 51)
@@ -689,18 +743,22 @@ export async function pollOnce(cfg, state) {
           headers,
           body: bodyStr,
         }, timeoutMs);
-        const resJson = await resp.json().catch(() => null);
-        const errText = JSON.stringify(resJson || {});
-        if ((!resp.ok || !resJson?.success) && /already processed/i.test(errText)) {
-          // Idempotent skip: the claim landed in a previous run
-          // (e.g. crash before persisting seen). Not an error and
-          // must not wedge the poll loop forever (batch 51).
-          console.log(`[relayer] ${txId} already processed on ZaraX; skipping`);
+        const resJson = await boundedResponseJson(resp, MAX_ZARAX_RESPONSE_BYTES);
+        const claimId = `${cfg.externalChainId}:${ev.event_id}`;
+        if (resp.status === 200 && matchesDepositReceipt(resJson, payload, claimId, blkNum)) {
+          console.log(`[relayer] Submitted ${txId} (claim=${claimId}, height=${blkNum})`);
+        } else if (resp.status !== 202 && isObject(resJson) && resJson.success === false &&
+            (resJson.error === "Transaction ID already exists" ||
+             resJson.error === `bridge claim ${claimId} already processed (replay rejected)`)) {
+          // A text error is not completion evidence. Read the committed
+          // deterministic transaction and match the exact event and asset.
+          await verifyCompletedDeposit(cfg, payload, timeoutMs);
+          console.log(`[relayer] ${txId} verified completed on configured ZaraX RPC; skipping`);
           skippedProcessed++;
-        } else if (!resp.ok || !resJson?.success) {
-          throw new Error(`ZaraX /bridge/deposit failed (${resp.status}): ${errText}`);
         } else {
-          console.log(`[relayer] Submitted ${txId} (claim=${resJson.claim_id}, height=${resJson.external_height})`);
+          // Pending, malformed, or mismatched output must not mark anything
+          // as seen or advance the current block. Nonce reservation remains.
+          throw new Error(`ZaraX /bridge/deposit completion not verified (HTTP ${resp.status})`);
         }
       }
       state.seenEventIds.add(ev.event_id);

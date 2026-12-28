@@ -156,8 +156,10 @@ func (c *rpcClient) putCachedBlockLocked(block *Block) {
 }
 
 type rpcResponse struct {
-	Result json.RawMessage `json:"result"`
-	Error  *struct {
+	Version string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
@@ -181,6 +183,7 @@ func (c *rpcClient) callCtx(ctx context.Context, method string, params interface
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Encoding", "identity")
 	if c.apiKey != "" {
 		req.Header.Set("x-api-key", c.apiKey)
 	}
@@ -189,6 +192,12 @@ func (c *rpcClient) callCtx(ctx context.Context, method string, params interface
 		return nil, fmt.Errorf("node RPC unreachable at %s: %w", c.base, err)
 	}
 	defer resp.Body.Close()
+	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return nil, fmt.Errorf("node RPC response encoding unsupported")
+	}
+	if resp.ContentLength > 4<<20 {
+		return nil, fmt.Errorf("node RPC response too large")
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
 	if err != nil {
 		return nil, err
@@ -203,6 +212,9 @@ func (c *rpcClient) callCtx(ctx context.Context, method string, params interface
 	if err := json.Unmarshal(body, &decoded); err != nil {
 		return nil, fmt.Errorf("node RPC returned non-JSON (HTTP %d)", resp.StatusCode)
 	}
+	if decoded.Version != "2.0" || string(decoded.ID) != "1" {
+		return nil, fmt.Errorf("node RPC response identity mismatch")
+	}
 	if decoded.Error != nil {
 		return nil, fmt.Errorf("%s: %s", method, decoded.Error.Message)
 	}
@@ -213,6 +225,24 @@ func (c *rpcClient) callCtx(ctx context.Context, method string, params interface
 		return nil, nil
 	}
 	return decoded.Result, nil
+}
+
+func decodeObservedBlock(raw json.RawMessage) (Block, error) {
+	var block Block
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return block, err
+	}
+	if len(fields["height"]) == 0 || string(fields["height"]) == "null" {
+		return block, fmt.Errorf("node RPC block is missing its height")
+	}
+	if err := json.Unmarshal(raw, &block); err != nil {
+		return block, err
+	}
+	if block.Hash == "" {
+		return block, fmt.Errorf("node RPC block is missing its hash")
+	}
+	return block, nil
 }
 
 func (c *rpcClient) latestBlock(ctx context.Context) (*Block, error) {
@@ -228,8 +258,8 @@ func (c *rpcClient) latestBlock(ctx context.Context) (*Block, error) {
 	if err != nil || raw == nil {
 		return nil, err
 	}
-	var block Block
-	if err := json.Unmarshal(raw, &block); err != nil {
+	block, err := decodeObservedBlock(raw)
+	if err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
@@ -254,9 +284,12 @@ func (c *rpcClient) block(ctx context.Context, height uint64) (*Block, error) {
 	if err != nil || raw == nil {
 		return nil, err
 	}
-	var block Block
-	if err := json.Unmarshal(raw, &block); err != nil {
+	block, err := decodeObservedBlock(raw)
+	if err != nil {
 		return nil, err
+	}
+	if block.Height != height {
+		return nil, fmt.Errorf("node RPC returned a different block height")
 	}
 	c.mu.Lock()
 	c.putCachedBlockLocked(&block)
@@ -272,6 +305,9 @@ func (c *rpcClient) tx(ctx context.Context, hash string) (*Tx, error) {
 	var tx Tx
 	if err := json.Unmarshal(raw, &tx); err != nil {
 		return nil, err
+	}
+	if tx.Hash == "" || !strings.EqualFold(tx.Hash, hash) {
+		return nil, fmt.Errorf("node RPC returned a different transaction")
 	}
 	return &tx, nil
 }

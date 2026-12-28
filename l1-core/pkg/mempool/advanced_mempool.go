@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -126,7 +128,14 @@ func (mp *Mempool) SetNonceProvider(provider func(address string) (uint64, bool)
 
 // NewRustRPCNonceProvider returns a nonce lookup backed by Rust JSON-RPC.
 func NewRustRPCNonceProvider(rpcURL string) func(address string) (uint64, bool) {
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	apiKey := os.Getenv("RPC_API_KEY")
+	const maxResponse = 64 << 10
 
 	type rpcRequest struct {
 		JSONRPC string   `json:"jsonrpc"`
@@ -135,8 +144,10 @@ func NewRustRPCNonceProvider(rpcURL string) func(address string) (uint64, bool) 
 		Params  []string `json:"params"`
 	}
 	type rpcResponse struct {
-		Result *string `json:"result"`
-		Error  any     `json:"error"`
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  *string         `json:"result"`
+		Error   any             `json:"error"`
 	}
 
 	return func(address string) (uint64, bool) {
@@ -150,17 +161,36 @@ func NewRustRPCNonceProvider(rpcURL string) func(address string) (uint64, bool) 
 		if err != nil {
 			return 0, false
 		}
-		resp, err := client.Post(rpcURL, "application/json", bytes.NewReader(body))
+		req, err := http.NewRequest(http.MethodPost, rpcURL, bytes.NewReader(body))
+		if err != nil {
+			return 0, false
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept-Encoding", "identity")
+		if apiKey != "" {
+			req.Header.Set("x-api-key", apiKey)
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			return 0, false
 		}
 		defer resp.Body.Close()
-
-		var decoded rpcResponse
-		if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+		if resp.StatusCode != http.StatusOK || resp.ContentLength > maxResponse {
 			return 0, false
 		}
-		if decoded.Result == nil {
+		if enc := resp.Header.Get("Content-Encoding"); enc != "" && !strings.EqualFold(enc, "identity") {
+			return 0, false
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+		if err != nil || len(raw) > maxResponse {
+			return 0, false
+		}
+		var decoded rpcResponse
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			return 0, false
+		}
+		if decoded.JSONRPC != "2.0" || string(decoded.ID) != "1" ||
+			decoded.Error != nil || decoded.Result == nil {
 			return 0, false
 		}
 		nonce, err := strconv.ParseUint(*decoded.Result, 10, 64)

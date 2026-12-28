@@ -248,3 +248,7 @@ output symlinks are refused. Separate migration outputs never overwrite a
 file unless `--force` is given. These per-file protections are not a backup
 strategy or a guarantee against an attacker controlling the directory. Keep
 existing backups protected until recovery is independently verified.
+
+### RPC response safety
+
+The CLI rejects mismatched JSON-RPC versions/response IDs, redirects, compressed and oversized responses, and explicit unsuccessful/pending signed receipts. Responses have a 32 MiB streaming cap; reads use a 30-second timeout and signed module submissions use a 90-second timeout. An uncertain submission is not proof of failure or permission to retry: verify its committed record first. These checks trust the configured node; they do not verify independent finality.

@@ -51,7 +51,7 @@ func TestRustRPCDirectResultStillAccepted(t *testing.T) {
 		if r.Method != http.MethodPost {
 			t.Error("configured RPC missing POST")
 		}
-		_, _ = w.Write([]byte(`{"result":"123"}`))
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"123"}`))
 	}))
 	defer node.Close()
 	got, err := fetchRustMempool(node.URL)

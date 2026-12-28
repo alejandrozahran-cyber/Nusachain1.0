@@ -30,6 +30,8 @@
 //     (1 ZRAX = 10^18 wei). Amounts in this library are BigInt native
 //     base units unless a name says Wei or ZaraX explicitly.
 import crypto from "node:crypto";
+import { boundedResponseJson, parseJsonRpcEnvelope } from "../wallet-app/rpc-response.mjs";
+const MAX_RPC_RESPONSE_BYTES = 32 * 1024 * 1024;
 import {
   DEFAULT_CHAIN_ID,
   addressFromPubkey,
@@ -622,30 +624,32 @@ export class NusaClient {
       }
     }
     let response;
+    const id = this.nextId++;
     try {
       response = await this.fetchImpl(this.rpcUrl, {
         // Keep node observations and submissions on the configured URL.
         redirect: "error",
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: this.nextId++, method, params }),
+        headers: { "Content-Type": "application/json", "Accept-Encoding": "identity" },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
         ...(this.timeoutMs > 0 ? { signal: AbortSignal.timeout(this.timeoutMs) } : {}),
       });
     } catch (err) {
       throw new RpcError(`cannot reach node RPC at ${this.rpcUrl} (${err.cause?.code || err.message})`,
         { method });
     }
-    let body;
+    let envelope;
     try {
-      body = await response.json();
-    } catch {
-      throw new RpcError(`node RPC returned non-JSON (HTTP ${response.status})`,
+      const body = await boundedResponseJson(response, MAX_RPC_RESPONSE_BYTES);
+      envelope = parseJsonRpcEnvelope(body, id);
+    } catch (err) {
+      throw new RpcError(`node RPC response refused (HTTP ${response.status}): ${err.message}`,
         { method, httpStatus: response.status });
     }
-    if (body && body.error) {
-      throw new RpcError(body.error.message || "JSON-RPC error", {
-        code: body.error.code ?? null,
-        data: body.error.data,
+    if (envelope.error) {
+      throw new RpcError(envelope.error.message || "JSON-RPC error", {
+        code: envelope.error.code,
+        data: envelope.error.data,
         method,
         httpStatus: response.ok ? null : response.status,
       });
@@ -653,10 +657,7 @@ export class NusaClient {
     if (!response.ok) {
       throw new RpcError(`node RPC HTTP ${response.status}`, { method, httpStatus: response.status });
     }
-    if (!body || !("result" in body)) {
-      throw new RpcError("node RPC returned a malformed response (no result)", { method });
-    }
-    return body.result;
+    return envelope.result;
   }
 
   // ---- eth_* / net_* / web3_* adapter surface (src/rpc/server.rs) ----
