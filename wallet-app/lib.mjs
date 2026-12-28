@@ -530,7 +530,9 @@ export function decryptKeyfile(data, password) {
 // Keypair from either keyfile version. v2 requires the password.
 export function keypairFromKeyfile(data, password) {
   if (isEncryptedKeyfile(data)) return decryptKeyfile(data, password);
-  if (data && (data.version === 1 || data.private_key)) {
+  // Keep explicit v1 and unversioned historical plaintext compatibility,
+  // but never interpret an unknown explicit version as a legacy seed.
+  if (data && (data.version === 1 || (!Object.hasOwn(data, "version") && data.private_key))) {
     const seed = hexField(data.private_key, "private_key", 32);
     const keypair = keypairFromSeed(seed);
     seed.fill(0);

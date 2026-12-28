@@ -561,4 +561,5 @@ for (const kind of ["wrong-id", "wrong-version", "http-failure", "signed-failed"
     await new Promise(r => node.close(r));
   }
 }
+await import("./keyfile-input-review.test.mjs");
 console.log("wallet self-test: all assertions passed");

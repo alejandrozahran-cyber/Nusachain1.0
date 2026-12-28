@@ -1,6 +1,7 @@
 package kms
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -10,7 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/scrypt"
 )
@@ -30,15 +33,17 @@ import (
 // fails authentication. There is no password recovery.
 
 const (
-	keyfileVersion = 2
-	scryptN        = 65536 // ~64 MiB, a few hundred ms
-	scryptR        = 8
-	scryptP        = 1
-	scryptKeyLen   = 32
-	keyfileSaltLen = 16
-	keyfileIVLen   = 12
-	keyfileTagLen  = 16
-	keyfileWarning = "Encrypted ZaraX keyfile (scrypt + AES-256-GCM). " +
+	// MaxEncryptedKeyfileBytes bounds the small v2 JSON envelope before parsing.
+	MaxEncryptedKeyfileBytes = 64 * 1024
+	keyfileVersion           = 2
+	scryptN                  = 65536 // ~64 MiB, a few hundred ms
+	scryptR                  = 8
+	scryptP                  = 1
+	scryptKeyLen             = 32
+	keyfileSaltLen           = 16
+	keyfileIVLen             = 12
+	keyfileTagLen            = 16
+	keyfileWarning           = "Encrypted ZaraX keyfile (scrypt + AES-256-GCM). " +
 		"Anyone with this file AND the password controls the funds. " +
 		"Never commit or share it; there is no password recovery."
 )
@@ -128,14 +133,92 @@ func hexField(value, label string, expectedBytes int) ([]byte, error) {
 	return b, nil
 }
 
+// ASCII schema names are matched case-insensitively by Go encoding/json,
+// including the Unicode simple-fold equivalents Kelvin sign and long s.
+// Reject aliases within an object before typed unmarshal can merge fields.
+func keyfileMemberName(name string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			return r + ('a' - 'A')
+		case r == '\u212a':
+			return 'k'
+		case r == '\u017f':
+			return 's'
+		}
+		return r
+	}, name)
+}
+
+func validateKeyfileMembers(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var visit func(int) error
+	visit = func(depth int) error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if depth >= 64 && (tok == json.Delim('{') || tok == json.Delim('[')) {
+			return errors.New("keyfile JSON nesting limit exceeded")
+		}
+		switch tok {
+		case json.Delim('{'):
+			seen := map[string]struct{}{}
+			for dec.More() {
+				raw, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				name, ok := raw.(string)
+				if !ok {
+					return errors.New("invalid keyfile JSON member")
+				}
+				folded := keyfileMemberName(name)
+				if _, duplicate := seen[folded]; duplicate {
+					return errors.New("duplicate or case-alias keyfile JSON member")
+				}
+				seen[folded] = struct{}{}
+				if err = visit(depth + 1); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		case json.Delim('['):
+			for dec.More() {
+				if err = visit(depth + 1); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		}
+		return nil
+	}
+	if err := visit(0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("trailing keyfile JSON content")
+	}
+	return nil
+}
+
 // ImportEncrypted decrypts a v2 keyfile with password. A wrong
 // password or any tampering fails AES-256-GCM authentication and is
 // rejected; there is no plaintext fallback. Scrypt parameters are
 // range-checked first so a hostile keyfile cannot force a huge
 // allocation (same bounds as wallet-app).
 func ImportEncrypted(data []byte, password string) (*Wallet, error) {
+	if len(data) == 0 || len(data) > MaxEncryptedKeyfileBytes || !utf8.Valid(data) {
+		return nil, errors.New("kms: keyfile input must be bounded UTF-8 JSON")
+	}
 	if password == "" {
 		return nil, errEmptyPassword
+	}
+	if err := validateKeyfileMembers(data); err != nil {
+		return nil, errors.New("kms: keyfile input must contain unique JSON members within the nesting limit")
 	}
 	var kf keyfile
 	if err := json.Unmarshal(data, &kf); err != nil {

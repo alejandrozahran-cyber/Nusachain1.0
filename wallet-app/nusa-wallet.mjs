@@ -131,9 +131,65 @@ async function getPassword({ confirm = false, label = "Keyfile password: " } = {
 }
 
 // ------------------------------------------------------------- keyfiles
+const MAX_LOCAL_KEYFILE_BYTES = 64 * 1024;
+// JSON.parse accepts duplicate names (last wins), whereas Go may merge
+// nested fields and match schema names by case. Validate the JSON first,
+// then scan complete string tokens so escaped aliases are detected too.
+function parseUniqueKeyfileJSON(text) {
+  const data = JSON.parse(text);
+  const stack = [];
+  const foldName = name => name.replace(/[A-Z\u212A\u017F]/g, c =>
+    c === "\u212A" ? "k" : c === "\u017F" ? "s" : c.toLowerCase());
+  const tokens = /"(?:[^"\\]|\\[\s\S])*"\s*:|"(?:[^"\\]|\\[\s\S])*"|[{}\[\]]/g;
+  for (const [token] of text.matchAll(tokens)) {
+    if (token === "{" || token === "[") {
+      if (stack.length >= 64) throw new Error("keyfile JSON nesting limit exceeded");
+      stack.push(token === "{" ? new Set() : null);
+    } else if (token === "}" || token === "]") {
+      stack.pop();
+    } else if (token.endsWith(":")) {
+      const key = foldName(JSON.parse(token.slice(0, -1)));
+      const members = stack.at(-1);
+      if (!members || members.has(key)) throw new Error("duplicate or case-alias keyfile JSON member");
+      members.add(key);
+    }
+  }
+  return data;
+}
 function readKeyfileData(file) {
-  try { return JSON.parse(fs.readFileSync(file, "utf8")); }
-  catch { fail(`cannot read keyfile ${file} — run "create" first or pass --keyfile`); }
+  let fd, bytes;
+  try {
+    const initial = fs.lstatSync(file);
+    if (!initial.isFile() || initial.isSymbolicLink() ||
+        initial.size < 1 || initial.size > MAX_LOCAL_KEYFILE_BYTES) {
+      throw new Error("keyfile input must be a bounded regular file");
+    }
+    // Nonblocking/no-follow where available; the path and opened descriptor
+    // must still identify the same regular file on all platforms.
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) |
+      (fs.constants.O_NONBLOCK ?? 0));
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.dev !== initial.dev || st.ino !== initial.ino ||
+        st.size !== initial.size || st.mtimeMs !== initial.mtimeMs || st.ctimeMs !== initial.ctimeMs || st.size < 1 || st.size > MAX_LOCAL_KEYFILE_BYTES) {
+      throw new Error("keyfile input changed before read");
+    }
+    bytes = Buffer.alloc(st.size + 1);
+    let len = 0;
+    while (len < bytes.length) {
+      const got = fs.readSync(fd, bytes, len, bytes.length - len, null);
+      if (!got) break;
+      len += got;
+    }
+    const after = fs.fstatSync(fd);
+    if (len !== st.size || after.size !== st.size || after.mtimeMs !== st.mtimeMs ||
+        after.ctimeMs !== st.ctimeMs) throw new Error("keyfile input changed while reading");
+    return parseUniqueKeyfileJSON(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, len)));
+  } catch {
+    throw new Error("cannot read keyfile input — expected a bounded regular UTF-8 JSON file; existing files preserved");
+  } finally {
+    bytes?.fill(0);
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 // Write a private, exclusively created temp file in a trusted directory.

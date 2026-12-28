@@ -18,9 +18,11 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 
@@ -302,10 +304,41 @@ func cmdRestore(args []string, export bool) error {
 	return nil
 }
 
+func readKeyfileInput(path string) ([]byte, error) {
+	// Reject known non-regular paths before opening. Linux additionally uses
+	// nonblocking/no-follow open; elsewhere the directory must be trusted.
+	initial, err := os.Lstat(path)
+	if err != nil || !initial.Mode().IsRegular() || initial.Size() < 1 || initial.Size() > kms.MaxEncryptedKeyfileBytes {
+		return nil, fmt.Errorf("keyfile input must be a bounded regular file")
+	}
+	file, err := openKeyfileRead(path)
+	if err != nil {
+		return nil, fmt.Errorf("keyfile input could not be opened")
+	}
+	defer file.Close()
+	st, err := file.Stat()
+	if err != nil || !st.Mode().IsRegular() || !os.SameFile(initial, st) ||
+		st.Size() != initial.Size() || !st.ModTime().Equal(initial.ModTime()) || st.Size() < 1 || st.Size() > kms.MaxEncryptedKeyfileBytes {
+		return nil, fmt.Errorf("keyfile input changed before read")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, st.Size()+1))
+	after, statErr := file.Stat()
+	if err != nil || statErr != nil || int64(len(data)) != st.Size() ||
+		after.Size() != st.Size() || !after.ModTime().Equal(st.ModTime()) {
+		clear(data)
+		return nil, fmt.Errorf("keyfile input changed while reading")
+	}
+	return data, nil
+}
+
 func loadKeyfile(path string) (*kms.Wallet, error) {
-	data, err := os.ReadFile(path)
+	data, err := readKeyfileInput(path)
 	if err != nil {
 		return nil, err
+	}
+	defer clear(data)
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("keyfile input is not valid UTF-8")
 	}
 	password, err := keyfilePassword(false)
 	if err != nil {

@@ -147,3 +147,48 @@ func TestLegacyDependencyKeyfileRecovery(t *testing.T) {
 		t.Fatal("wrong password accepted for old keyfile")
 	}
 }
+
+// Direct library callers must not bypass the same v2 input budget/UTF-8 rule.
+func TestEncryptedInputBudgetAndUtf8(t *testing.T) {
+	raw, err := os.ReadFile("testdata/DISPOSABLE-go1.21-keyfile-v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const password = "public-disposable-go-dependency-test-password"
+	for _, invalid := range [][]byte{
+		append(append([]byte{}, raw...), bytes.Repeat([]byte(" "), MaxEncryptedKeyfileBytes)...),
+		append([]byte{255}, raw...),
+	} {
+		if _, err := ImportEncrypted(invalid, password); err == nil || !strings.Contains(err.Error(), "keyfile input") {
+			t.Fatal("invalid direct input was not refused by input boundary")
+		}
+	}
+}
+
+func TestEncryptedUniqueJSONMembers(t *testing.T) {
+	raw, err := os.ReadFile("testdata/DISPOSABLE-go1.21-keyfile-v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const password = "public-disposable-go-dependency-test-password"
+	base := strings.TrimSpace(string(raw))
+	prefix := strings.TrimSuffix(base, "}")
+	cases := []string{
+		prefix + `,"VERSION":2}`,
+		prefix + `,"\u0076ersion":2}`,
+		prefix + `,"\u212adf":{"name":"scrypt"}}`,
+		prefix + `,"kdf":{"name":"scrypt"}}`,
+		prefix + `,"extra":{"a":1,"A":2}}`,
+		prefix + `,"extra":[{"same":1,"same":2}]}`,
+		prefix + `,"extra":` + strings.Repeat("[", 64) + "0" + strings.Repeat("]", 64) + "}",
+	}
+	for i, input := range cases {
+		if _, err := ImportEncrypted([]byte(input), password); err == nil || !strings.Contains(err.Error(), "unique JSON members") {
+			t.Fatalf("ambiguous input %d accepted or not rejected at member boundary", i)
+		}
+	}
+	valid := prefix + `,"extra":[{"s":"string \"kdf\": { [ ]","another":1},{"s":2}]}`
+	if _, err := ImportEncrypted([]byte(valid), password); err != nil {
+		t.Fatal("valid distinct nested members rejected:", err)
+	}
+}
