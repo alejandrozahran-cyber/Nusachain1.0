@@ -5,16 +5,15 @@ use crate::core::{Block, Mempool, NusaTxReceipt, NusaTxV1, TransactionExecutor, 
 use reqwest::Client;
 use serde::Serialize;
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use tokio::time::Duration;
+use tokio::sync::{mpsc, Mutex};
+use tokio::time::{Duration, Instant};
 
 pub struct BlockProducer {
     mempool: Arc<Mempool>,
     executor: Arc<TransactionExecutor>,
     validator_address: String,
     block_time_ms: u64,
-    go_event_url: Option<String>,
-    http_client: Client,
+    go_event_sender: Option<mpsc::Sender<ObserverBatch>>,
     /// False in BFT consensus mode (P2pNode produces); true
     /// for the single-node validator producer. (PoW mining
     /// mode was removed fail-closed in batch 71.)
@@ -63,8 +62,11 @@ impl BlockProducer {
             executor: Arc::new(TransactionExecutor::new(state)),
             validator_address,
             block_time_ms,
-            go_event_url,
-            http_client: Client::new(),
+            go_event_sender: if enabled {
+                go_event_url.and_then(start_observer_worker)
+            } else {
+                None
+            },
             enabled,
             produce_lock: Mutex::new(()),
             module_mempool: std::sync::Mutex::new(Arc::new(ModuleMempool::new())),
@@ -451,14 +453,16 @@ impl BlockProducer {
             block.hash,
             block.parent_hash
         );
+        // This is a non-authoritative post-commit observation. The
+        // bounded queue never awaits network I/O under the producer or
+        // execution guard; the original commit/drain order is unchanged.
         self.emit_go_events(
             &block,
             &transactions,
             &receipts,
             successful_count,
             failed_count,
-        )
-        .await;
+        );
         true
     }
 
@@ -476,7 +480,7 @@ impl BlockProducer {
             .unwrap_or(0))
     }
 
-    async fn emit_go_events(
+    fn emit_go_events(
         &self,
         block: &Block,
         transactions: &[NusaTxV1],
@@ -484,9 +488,9 @@ impl BlockProducer {
         successful: usize,
         failed: usize,
     ) {
-        if self.go_event_url.is_none() {
+        let Some(sender) = &self.go_event_sender else {
             return;
-        }
+        };
         let block_event = BlockProducedEvent {
             height: crate::core::state::height_u64(block.number).unwrap_or(u64::MAX),
             hash: block.hash.clone(),
@@ -496,14 +500,10 @@ impl BlockProducer {
             successful,
             failed,
         };
-
-        let block_event_id = format!("block:{}:{}", block.number, block.hash);
-        self.post_event("/v1/events/block_produced", &block_event, &block_event_id)
-            .await;
-
-        for (tx, receipt) in transactions.iter().zip(receipts.iter()) {
-            let status = if receipt.status { "success" } else { "failed" };
-            let tx_event = TxAppliedEvent {
+        let events = transactions
+            .iter()
+            .zip(receipts.iter())
+            .map(|(tx, receipt)| TxAppliedEvent {
                 hash: tx.hash.clone(),
                 height: crate::core::state::height_u64(receipt.height).unwrap_or(u64::MAX),
                 from: tx.from.clone(),
@@ -511,60 +511,136 @@ impl BlockProducer {
                 amount: tx.amount.to_string(),
                 fee: tx.fee.to_string(),
                 sequence: tx.sequence,
-                status: status.to_string(),
+                status: if receipt.status { "success" } else { "failed" }.to_string(),
                 ts: receipt.ts,
-            };
-            let tx_event_id = format!("tx:{}", tx.hash);
-            self.post_event("/v1/events/tx_applied", &tx_event, &tx_event_id)
-                .await;
-        }
-    }
-
-    async fn post_event<T: Serialize>(&self, path: &str, payload: &T, event_id: &str) {
-        let base = match &self.go_event_url {
-            Some(url) => url.trim_end_matches('/'),
-            None => return,
+            })
+            .collect();
+        let batch = ObserverBatch {
+            block: block_event,
+            transactions: events,
         };
-        let suffix = path.trim_start_matches('/');
-        let url = format!("{}/{}", base, suffix);
-        let mut attempt = 0;
-        let mut backoff_ms = 200u64;
-        loop {
-            attempt += 1;
-            let mut request = self
-                .http_client
-                .post(&url)
-                .header("Idempotency-Key", event_id);
-            // Batch 24: Go sidecar event ingestion requires this
-            // token when a DB is configured (fail-closed there).
-            if let Ok(token) = std::env::var("GO_EVENT_TOKEN") {
-                let token = token.trim().to_string();
-                if !token.is_empty() {
-                    request = request.header("Authorization", format!("Bearer {}", token));
-                }
-            }
-            let resp = request.json(payload).send().await;
-            match resp {
-                Ok(r) if r.status().is_success() => break,
-                Ok(r) => {
-                    eprintln!(
-                        "⚠️ Go event push failed (status {}), attempt {}",
-                        r.status(),
-                        attempt
-                    );
-                }
-                Err(err) => {
-                    eprintln!("⚠️ Go event push error (attempt {}): {}", attempt, err);
-                }
-            }
-            if attempt >= 5 {
-                eprintln!("⚠️ Giving up on event {}", event_id);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-            backoff_ms = (backoff_ms * 2).min(2000);
+        if let Err(err) = sender.try_send(batch) {
+            let batch = err.into_inner();
+            eprintln!(
+                "⚠️ Go observer queue unavailable; dropped non-authoritative observation for block #{} ({} tx events)",
+                batch.block.height, batch.transactions.len()
+            );
         }
     }
+}
+
+// Only the standalone producer uses this best-effort observer. Keep one
+// FIFO worker and a bounded backlog; a slow observer can miss observations,
+// but cannot delay committed reads, admission, or the next local block.
+const OBSERVER_QUEUE_BLOCKS: usize = 4;
+const OBSERVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const OBSERVER_BATCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct ObserverBatch {
+    block: BlockProducedEvent,
+    transactions: Vec<TxAppliedEvent>,
+}
+
+fn observer_http_client() -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(OBSERVER_REQUEST_TIMEOUT)
+        .timeout(OBSERVER_REQUEST_TIMEOUT)
+        .build()
+}
+
+fn start_observer_worker(base: String) -> Option<mpsc::Sender<ObserverBatch>> {
+    let client = match observer_http_client() {
+        Ok(client) => client,
+        Err(_) => {
+            eprintln!("⚠️ Go observer HTTP client unavailable; observation disabled");
+            return None;
+        }
+    };
+    let runtime = match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("⚠️ Go observer worker unavailable outside async runtime");
+            return None;
+        }
+    };
+    let token = std::env::var("GO_EVENT_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    let (sender, mut receiver) = mpsc::channel::<ObserverBatch>(OBSERVER_QUEUE_BLOCKS);
+    runtime.spawn(async move {
+        let base = base.trim_end_matches('/');
+        while let Some(batch) = receiver.recv().await {
+            let deadline = Instant::now() + OBSERVER_BATCH_TIMEOUT;
+            let block_id = format!("block:{}:{}", batch.block.height, batch.block.hash);
+            let block_ok = post_observer_event(&client, base, token.as_deref(), "/v1/events/block_produced", &batch.block, &block_id, deadline).await;
+            let mut delivered = 0;
+            for tx in &batch.transactions {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let tx_id = format!("tx:{}", tx.hash);
+                if post_observer_event(&client, base, token.as_deref(), "/v1/events/tx_applied", tx, &tx_id, deadline).await {
+                    delivered += 1;
+                }
+            }
+            if !block_ok || delivered != batch.transactions.len() {
+                eprintln!("⚠️ Go observer incomplete batch #{}: block delivered={}, tx delivered={}/{}; non-authoritative mirror may have gaps", batch.block.height, block_ok, delivered, batch.transactions.len());
+            }
+        }
+    });
+    Some(sender)
+}
+
+async fn post_observer_event<T: Serialize>(
+    client: &Client,
+    base: &str,
+    token: Option<&str>,
+    path: &str,
+    payload: &T,
+    event_id: &str,
+    deadline: Instant,
+) -> bool {
+    let url = format!("{}{}", base, path);
+    let mut backoff_ms = 200u64;
+    for attempt in 1..=5 {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let mut request = client.post(&url).header("Idempotency-Key", event_id);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let result = tokio::time::timeout_at(deadline, request.json(payload).send()).await;
+        match result {
+            Ok(Ok(response)) if response.status().is_success() => return true,
+            Ok(Ok(response)) => eprintln!(
+                "⚠️ Go observer push failed (status {}), attempt {}",
+                response.status(),
+                attempt
+            ),
+            _ => eprintln!(
+                "⚠️ Go observer push failed or timed out, attempt {}",
+                attempt
+            ),
+        }
+        if attempt == 5 {
+            break;
+        }
+        if tokio::time::timeout_at(
+            deadline,
+            tokio::time::sleep(Duration::from_millis(backoff_ms)),
+        )
+        .await
+        .is_err()
+        {
+            break;
+        }
+        backoff_ms = (backoff_ms * 2).min(2000);
+    }
+    false
 }
 
 #[derive(Serialize)]
@@ -599,6 +675,103 @@ mod tests {
     use crate::core::nusa_tx::{active_chain_id, sign_nusa_tx};
     use ed25519_dalek::SigningKey;
     use std::collections::HashMap;
+
+    fn observer_fixture(height: u64) -> ObserverBatch {
+        ObserverBatch {
+            block: BlockProducedEvent {
+                height,
+                hash: format!("fixture-{height}"),
+                prev_hash: "fixture-parent".into(),
+                ts: 1,
+                tx_count: 0,
+                successful: 0,
+                failed: 0,
+            },
+            transactions: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_queue_is_bounded_and_fifo() {
+        let (sender, mut recv) = mpsc::channel(OBSERVER_QUEUE_BLOCKS);
+        for i in 0..OBSERVER_QUEUE_BLOCKS {
+            assert!(sender.try_send(observer_fixture(i as u64)).is_ok());
+        }
+        assert!(matches!(
+            sender.try_send(observer_fixture(99)),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        for i in 0..OBSERVER_QUEUE_BLOCKS {
+            assert_eq!(recv.recv().await.unwrap().block.height, i as u64);
+        }
+        drop(recv);
+        assert!(matches!(
+            sender.try_send(observer_fixture(100)),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn observer_redirect_refused_and_deadline_bounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let observer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", observer.local_addr().unwrap());
+        let redirect = format!("http://{}/unexpected", target.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let (mut stream, _) = observer.accept().await.unwrap();
+            let mut req = vec![0; 4096];
+            let n = stream.read(&mut req).await.unwrap();
+            assert!(String::from_utf8_lossy(&req[..n]).contains("POST /v1/events/block_produced"));
+            let reply=format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",redirect);
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let client = observer_http_client().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let delivered = post_observer_event(
+            &client,
+            &base,
+            Some("fixture-only"),
+            "/v1/events/block_produced",
+            &observer_fixture(1).block,
+            "fixture",
+            deadline,
+        )
+        .await;
+        assert!(!delivered);
+        tokio::time::timeout(Duration::from_secs(2), served)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), target.accept())
+                .await
+                .is_err()
+        );
+        // Deadline is authoritative even if the remote never responds.
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", silent.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (_stream, _) = silent.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let start = Instant::now();
+        assert!(
+            !post_observer_event(
+                &client,
+                &addr,
+                None,
+                "/v1/events/block_produced",
+                &observer_fixture(2).block,
+                "fixture2",
+                start + Duration::from_millis(150)
+            )
+            .await
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        task.abort();
+    }
 
     fn addr(key: &SigningKey) -> String {
         NusaTxV1::address_from_pubkey(&key.verifying_key().to_bytes())
@@ -668,7 +841,7 @@ mod tests {
             12_000,
             true,
         );
-        producer.go_event_url = None; // No external network.
+        producer.go_event_sender = None; // No external network.
         producer.epoch_blocks = 100;
         producer.batch.max_txs = 10;
         producer.batch.max_module_ops = 10;
