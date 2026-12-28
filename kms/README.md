@@ -47,6 +47,12 @@ go build -o kms ./cmd/kms
 ./kms verify  --pubkey 0x… --message "hello" --signature 0x…
 ```
 
+Use canonical decimal account indices `0` through `2147483647`, without
+hex/octal or leading zeros. Duplicate options and positional operands are
+rejected before key work. For a literal option value starting with `-`, use
+`--message=VALUE` (or the corresponding option with `=`). `--force` requires
+`--out`.
+
 Secrets never come from argv: keyfile password via `$KMS_PASSWORD` /
 `$NUSA_WALLET_PASSWORD` or a no-echo prompt (with confirmation when
 creating), mnemonic via `$KMS_MNEMONIC` or a no-echo prompt, optional

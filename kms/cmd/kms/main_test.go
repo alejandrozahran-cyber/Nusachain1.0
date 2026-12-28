@@ -114,3 +114,48 @@ func TestPQPolicyIsExplicit(t *testing.T) {
 		t.Fatalf("help must remain available: error=%v output=%q", err, got)
 	}
 }
+
+func TestCommandIntentBeforeKeyWork(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "not-created.json")
+	cases := [][]string{
+		{"restore", "--account", "4294967296"},
+		{"restore", "--account", "4294967297"},
+		{"restore", "--account", "2147483648"},
+		{"restore", "--account", "18446744073709551615"},
+		{"restore", "--account", "010"},
+		{"restore", "--account", "0x10"},
+		{"restore", "--account", "1", "--account", "2"},
+		{"restore", "-account=1", "--account=2"},
+		{"restore", "--account", "1", "stray", "--account", "2"},
+		{"restore", "--", "stray"},
+		{"restore", "--force"},
+		{"create", "--words", "014", "--out", out},
+		{"create", "--out", out, "--out", out},
+		{"create", "--out", out, "--help"},
+		{"sign", "--keyfile", out, "--message", "first", "--message", "second"},
+		{"sign", "--keyfile", out, "--message", "first", "stray"},
+		{"sign", "--keyfile", out, "--message", "--bogus"},
+		{"import", "--keyfile", out, "stray"},
+		{"verify", "--pubkey", "00", "--pubkey", "01", "--message", "test", "--signature", "00"},
+		{"help", "restore"},
+	}
+	for _, args := range cases {
+		got, err := localCLI(t, nil, args...)
+		if err == nil || strings.Contains(got, "address:") || strings.Contains(got, "signature:") || strings.Contains(got, "Mnemonic:") || strings.Contains(got, "Keyfile password:") || strings.Contains(got, "keyfile input must") {
+			t.Fatalf("intent must fail before key work for %v: %v %q", args, err, got)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Fatalf("invalid intent must not create output: %v", err)
+		}
+	}
+	for _, account := range []string{"0", "1", "2147483647"} {
+		got, err := localCLI(t, nil, "restore", "--account="+account)
+		if err != nil || !strings.Contains(got, "/"+account+"'/0'") {
+			t.Fatalf("valid account %s rejected: %v %q", account, err, got)
+		}
+	}
+	got, err := localCLI(t, nil, "create", "--help")
+	if err != nil || !strings.Contains(got, "Usage of create") || strings.Contains(got, "address:") {
+		t.Fatalf("pure help regression: %v %q", err, got)
+	}
+}
