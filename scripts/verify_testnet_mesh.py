@@ -10,13 +10,16 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import ipaddress
+import http.client
 import json
 import math
+import multiprocessing
 import os
 import re
 import sys
 import time
 import urllib.request
+import urllib.error
 from urllib.parse import urlsplit
 
 TESTNET_CHAIN_ID = 1_313_376_901
@@ -25,8 +28,11 @@ MAX_VALIDATORS = 128  # existing protocol active-set cap
 STATE_HASH_SCHEME = "merkle-v2-consensus-auth-nonces"
 MAX_MANIFEST = 256 * 1024
 MAX_RESPONSE = 2 * 1024 * 1024
+MAX_API_KEY_BYTES = 512
 MAX_SOAK_SECONDS = 7 * 24 * 3600
 MAX_SOAK_HEIGHTS = 100_000
+CLI_GRACE_SECONDS = 5
+WORKER_STOP_GRACE_SECONDS = 1
 
 
 class ProbeError(RuntimeError):
@@ -166,7 +172,7 @@ def load_manifest(data):
         canonical_url, endpoint = canonical_rpc_origin(url)
         require(endpoint not in endpoints, "duplicate RPC endpoint")
         key_env = entry.get("api_key_env")
-        require(isinstance(key_env, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env) is not None,
+        require(isinstance(key_env, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", key_env) is not None,
                 "api_key_env must name an operator-local environment variable")
         require(key_env not in key_names, "duplicate api_key_env")
         validators.add(validator)
@@ -176,12 +182,21 @@ def load_manifest(data):
     return result
 
 
+def credential(name):
+    value = os.environ.get(name)
+    require(nonempty(value), "missing configured RPC key environment variable")
+    # Reject values urllib's header parser could normalize or include in a
+    # ValueError. Generated keys are printable ASCII tokens without spaces.
+    require(1 <= len(value) <= MAX_API_KEY_BYTES and
+            all(33 <= ord(ch) <= 126 for ch in value),
+            "invalid configured RPC key format")
+    return value
+
+
 def validate_credentials(entries):
     values = set()
     for entry in entries:
-        name = entry["api_key_env"]
-        value = os.environ.get(name)
-        require(nonempty(value), f"missing configured key environment variable {name}")
+        value = credential(entry["api_key_env"])
         require(value not in values, "validator credentials must be distinct")
         values.add(value)
 
@@ -190,18 +205,29 @@ def fetch(entry, path, body, timeout):
     headers = {"Accept": "application/json"}
     name = entry["api_key_env"]
     if name:
-        key = os.environ.get(name)
-        require(nonempty(key), f"missing configured key environment variable {name}")
-        headers["x-api-key"] = key
+        headers["x-api-key"] = credential(name)
     payload = None
     if body is not None:
         payload = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(entry["url"] + path, data=payload, headers=headers)
     # Never send operator credentials through a proxy inherited from the
-    # environment, and never follow redirects to another origin.
-    with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
-        raw = response.read(MAX_RESPONSE + 1)
+    # environment, and never follow redirects to another origin. HTTP reason
+    # phrases and transport exceptions can contain arbitrary remote text
+    # (including a reflected credential), so only expose our own diagnostics.
+    try:
+        request = urllib.request.Request(entry["url"] + path, data=payload, headers=headers)
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
+            raw = response.read(MAX_RESPONSE + 1)
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        try:
+            exc.close()
+        except OSError:
+            pass
+        require(type(code) is int and 100 <= code <= 599, "RPC returned an invalid HTTP status")
+        raise ProbeError(f"RPC HTTP request failed with status {code}") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise ProbeError("RPC transport request failed") from None
     require(len(raw) <= MAX_RESPONSE, "oversized response")
     result = strict_json(raw)
     require(isinstance(result, dict), "expected JSON object")
@@ -366,7 +392,7 @@ def run(entries, checks, seconds, interval, timeout, expected_config, expected_g
     raise ProbeError(f"timed out after {len(evidence)}/{checks} matched heights: {last_wait}")
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", help="JSON list of validator, url, and distinct api_key_env")
     parser.add_argument("--expected-config-hash", required=True, help="config hash from agreed testnet spec")
@@ -377,10 +403,18 @@ def main():
     parser.add_argument("--timeout", type=int, default=8)
     parser.add_argument("--soak-max-gap", type=int, default=None,
                         help="observe the entire --seconds duration; fail if no new matching finalized height within this many seconds")
-    args = parser.parse_args()
+    return parser.parse_args()
+
+
+def validate_cli_bounds(args):
+    require(3 <= args.checks <= MAX_SOAK_HEIGHTS and
+            0 < args.seconds <= MAX_SOAK_SECONDS and min(args.interval, args.timeout) > 0,
+            "require 3..100000 distinct heights, positive time bounds and duration <= 7 days")
+
+
+def run_cli(args):
     try:
-        require(args.checks >= 3 and min(args.seconds, args.interval, args.timeout) > 0,
-                "require at least 3 distinct heights and positive time bounds")
+        validate_cli_bounds(args)
         with open(args.manifest, "rb") as f:
             raw = f.read(MAX_MANIFEST + 1)
         require(len(raw) <= MAX_MANIFEST, "oversized manifest")
@@ -405,10 +439,65 @@ def main():
                           "request_timeout_s": args.timeout,
                           "observations": evidence,
                           "limitations": "Sampled RPC convergence/progress only; not continuous or cryptographically authenticated evidence, independent ownership, Byzantine safety, or mainnet approval"}, indent=2))
-    except (ProbeError, OSError, ValueError) as exc:
+    except ProbeError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
+    except (OSError, ValueError):
+        print("FAIL: unable to read or process the local probe inputs", file=sys.stderr)
+        return 1
     return 0
+
+
+def probe_worker(args):
+    # Exit status from the child is authoritative. The worker is read-only;
+    # killing it cannot leave a partially submitted transaction or state write.
+    raise SystemExit(run_cli(args))
+
+
+def stop_worker(worker):
+    worker.terminate()
+    worker.join(WORKER_STOP_GRACE_SECONDS)
+    if worker.is_alive():
+        worker.kill()
+        worker.join(WORKER_STOP_GRACE_SECONDS)
+
+
+def supervise_worker(target, args, budget):
+    # Socket/urllib timeouts bound inactivity, not total DNS/header/body time.
+    # A separate spawned process lets us bound the operator CLI even when a
+    # ThreadPoolExecutor would otherwise wait for a slow peer indefinitely.
+    worker = multiprocessing.get_context("spawn").Process(target=target, args=args)
+    worker.start()
+    try:
+        worker.join(budget)
+        if worker.is_alive():
+            stop_worker(worker)
+            print("FAIL: probe exceeded its overall time budget", file=sys.stderr)
+            return 124
+        return worker.exitcode if worker.exitcode is not None and worker.exitcode >= 0 else 1
+    except KeyboardInterrupt:
+        if worker.is_alive():
+            stop_worker(worker)
+        print("FAIL: probe interrupted", file=sys.stderr)
+        return 130
+    finally:
+        if not worker.is_alive():
+            worker.close()
+
+
+def main():
+    args = parse_args()
+    try:
+        validate_cli_bounds(args)
+        # Include bounded startup/shutdown grace in addition to the existing
+        # observation window. Only exit zero plus complete JSON is success.
+        return supervise_worker(probe_worker, (args,), args.seconds + CLI_GRACE_SECONDS)
+    except ProbeError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+    except OSError:
+        print("FAIL: unable to start isolated probe worker", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

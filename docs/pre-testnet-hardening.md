@@ -54,7 +54,12 @@ aliases resolve to independent machines or that operators are independent.
 The probe rejects mainnet chain IDs, checks that each endpoint reports its
 expected active validator, distinct node IDs, matching genesis/config and
 active set, and matching committed block hashes/Merkle roots at three
-advancing heights. Run from the repository root:
+advancing heights. The CLI uses an isolated read-only worker with an overall
+wall-clock supervision budget of the requested duration plus five seconds
+for startup/shutdown, followed by bounded termination grace. A socket timeout
+alone is only an inactivity limit. Treat only exit code zero with complete
+JSON as success, never a timeout, interruption, or partial output. Duration
+is limited to seven days. Run from the repository root:
 
 ```bash
 python3 -m unittest scripts.test_verify_testnet_mesh -v
@@ -67,7 +72,11 @@ python3 scripts/verify_testnet_mesh.py /path/to/private-manifest.json \
 Use the expected hashes from the independently agreed testnet spec, not
 values discovered from the endpoints being tested. Each manifest entry
 requires a separate operator-local API-key environment variable; actual
-credentials never appear in the manifest or output. The probe rejects
+credentials never appear in the manifest or output. Use distinct printable ASCII
+API-key tokens without whitespace (maximum 512 bytes; generated keys fit).
+The probe refuses malformed headers before a request and reports only numeric
+HTTP error status or a local transport diagnostic instead of arbitrary
+remote reason text, which could reflect a key. The probe rejects
 invalid Bech32 identities (including the reported active set), epoch errors,
 node ID changes and regressions. The manifest is bounded to 256 KiB and
 10–128 entries (the existing active-validator cap); responses reject duplicate

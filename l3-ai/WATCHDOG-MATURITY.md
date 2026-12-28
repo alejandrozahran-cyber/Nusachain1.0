@@ -191,7 +191,10 @@ requests on stdin; its Wasmtime budget, output/working-state limits and error
 handling are deliberately conservative. The Linux-only Python offline runner
 requires a locally trusted executable SHA-256 and pinned rules fingerprint,
 executes the same open file descriptor with resource/time/output limits and a
-minimal environment, and validates the response. It does not implement a
+minimal environment, and validates the response. It opens nonblocking before
+checking file type, rejects FIFO/symlink inputs and caps hashing to the initial
+size plus a single growth probe. Operators must keep the pinned release
+immutable; this does not defend against a hostile local owner. It does not implement a
 general OS network sandbox and must not be used for arbitrary executable code.
 The worker itself has no signing, network, live RPC or key access. No worker
 computed result is a fraud proof; errors are unavailable, not adjudicated as
