@@ -835,5 +835,27 @@ class L3HttpCompatibilityTests(unittest.IsolatedAsyncioTestCase):
                 )
 
 
+    async def test_auditor_http_source_coverage_is_not_attestation(self):
+        import httpx
+        with mock.patch.dict(os.environ, {"L3_API_KEY": "test-only-key"}):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=auditor.app),
+                                         base_url="http://testserver") as client:
+                valid={"address":"nusa1fixture","contract_code":"pragma solidity 0.8.24; contract C { function f() public pure returns (uint256) { return 1; } }"}
+                self.assertEqual((await client.post("/audit",json=valid)).status_code,401)
+                for code, expected_safe in (
+                    (valid["contract_code"], True),
+                    ("pragma solidity 0.8.24; contract C { function f() public {}", False),
+                    ('(module (func (export "run") (frobnicate_op (i32.const 1))))', False),
+                ):
+                    response=await client.post("/audit",json={**valid,"contract_code":code},
+                                               headers={"X-API-Key":"test-only-key"})
+                    self.assertEqual(response.status_code,200)
+                    payload=response.json()
+                    self.assertEqual(payload["is_safe"],expected_safe)
+                    self.assertEqual(payload["assessment_scope"],"source_heuristics_only")
+                    self.assertFalse(payload["usable_as_security_attestation"])
+                    self.assertEqual(payload["coverage_limited"],not expected_safe)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -313,3 +313,29 @@ and storage power-loss recovery are outside its guarantees. Real operators
 must separately agree checkpoint provenance, independent roster and key
 custody, evidence transport, expiry and retention procedures. Never use
 these sessions or classical observation keys to authorize live challenges.
+
+## Static contract-source analysis boundary
+
+The separate `/audit` source heuristic is not a compiler, semantic analyzer,
+proof system, or security attestation. Its compatibility `is_safe` flag only
+means the recognized source patterns did not cross the heuristic risk
+threshold; even a clean result requires an independent audit. Malformed
+Solidity (including incomplete comments/literals and mismatched delimiters)
+or declaration-only source cannot return a safe result. Bare snippets,
+masked inline assembly, unknown/partially modeled WAT instructions and
+WAT with no local executable function are marked known limited coverage;
+existing recognized risks remain visible. The response reports
+`coverage_limited`, `assessment_scope=source_heuristics_only` and
+`usable_as_security_attestation=false`. A false coverage-limited flag is
+not a claim of complete grammar, type, dependency, inheritance or runtime
+verification. No contract is deployed, endorsed, or authorized by the scan.
+
+
+The legacy optimistic watchdog also refuses impossible admitted-transaction
+observations (including invalid u128 values, oversize data/addresses, system
+addresses, duplicate transaction identity, invalid/reverted-pending markers).
+It checks all reported input shapes before treating an execution failure as
+deterministic. Such data is a coverage limitation, not independent fraud
+evidence. Existing valid overdraft and root-mismatch behavior is unchanged;
+L1 remains authoritative and authenticating predecessor/history/DA is still a
+separate required release gate. These checks do not introduce a new rule version.
