@@ -1,6 +1,8 @@
 import copy
 import json
 import threading
+import time
+import sys
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -323,6 +325,90 @@ class MeshTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
+    def test_invalid_credential_rejected_without_echoing_secret(self):
+        entries = mesh.load_manifest(ENTRIES)
+        values = {e["api_key_env"]: f"fixture-{i}" for i,e in enumerate(entries)}
+        for bad in ("fixture-DO_NOT_PRINT_SECRET\nheader", "fixture-DO_NOT_PRINT_SECRET\r",
+                    "fixture-DO_NOT_PRINT_SECRET " , "fixture-DO_NOT_PRINT_SECRETé",
+                    "fixture-DO_NOT_PRINT_SECRET" * 128):
+            with self.subTest(case=len(bad)), patch.dict(mesh.os.environ, values | {entries[0]["api_key_env"]:bad}):
+                with self.assertRaises(mesh.ProbeError) as cm:
+                    mesh.validate_credentials(entries)
+                self.assertNotIn("DO_NOT_PRINT_SECRET", str(cm.exception))
+
+    def test_http_status_reason_is_not_exposed(self):
+        secret = "SYNTHETIC_DO_NOT_PRINT_SECRET"
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*_):
+                pass
+            def do_GET(self):
+                self.send_error(400, self.headers.get("x-api-key", "missing"))
+        server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+        th=threading.Thread(target=server.serve_forever,daemon=True)
+        th.start()
+        try:
+            entry={"validator":VALIDATORS[0],"url":f"http://127.0.0.1:{server.server_port}","api_key_env":"MESH_SYNTHETIC_KEY"}
+            with patch.dict(mesh.os.environ, {"MESH_SYNTHETIC_KEY":secret}):
+                with self.assertRaises(mesh.ProbeError) as cm:
+                    mesh.fetch(entry,"/p2p/status",None,2)
+                self.assertNotIn(secret,str(cm.exception))
+                self.assertIn("400",str(cm.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join()
+
+    def test_direct_fetch_refuses_invalid_header_before_network(self):
+        entry={"validator":VALIDATORS[0],"url":"http://127.0.0.1:1","api_key_env":"MESH_SYNTHETIC_KEY"}
+        with patch.dict(mesh.os.environ, {"MESH_SYNTHETIC_KEY":"DO_NOT_PRINT_SECRET\nnew"}):
+            with patch.object(mesh.urllib.request,"build_opener") as opener:
+                with self.assertRaises(mesh.ProbeError) as cm:
+                    mesh.fetch(entry,"/p2p/status",None,1)
+                opener.assert_not_called()
+                self.assertNotIn("DO_NOT_PRINT_SECRET",str(cm.exception))
+
+    def test_redirect_does_not_forward_key_to_second_origin(self):
+        received = []
+        class Target(BaseHTTPRequestHandler):
+            def log_message(self,*_):
+                pass
+            def do_GET(self):
+                received.append(self.headers.get("x-api-key"))
+                self.send_response(200)
+                self.end_headers()
+        target = ThreadingHTTPServer(("127.0.0.1",0),Target)
+        class Redirect(BaseHTTPRequestHandler):
+            def log_message(self,*_):
+                pass
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location",f"http://127.0.0.1:{target.server_port}/other")
+                self.end_headers()
+        source=ThreadingHTTPServer(("127.0.0.1",0),Redirect)
+        threads=[threading.Thread(target=s.serve_forever,daemon=True) for s in (source,target)]
+        for t in threads:
+            t.start()
+        try:
+            entry={"validator":VALIDATORS[0],"url":f"http://127.0.0.1:{source.server_port}","api_key_env":"MESH_SYNTHETIC_KEY"}
+            with patch.dict(mesh.os.environ,{"MESH_SYNTHETIC_KEY":"SYNTHETIC_DO_NOT_FORWARD"}):
+                with self.assertRaisesRegex(mesh.ProbeError,"status 302"):
+                    mesh.fetch(entry,"/p2p/status",None,2)
+            self.assertEqual(received,[])
+        finally:
+            for s,t in zip((source,target),threads):
+                s.shutdown()
+                s.server_close()
+                t.join()
+
+    def test_isolated_cli_worker_hard_budget(self):
+        start=time.monotonic()
+        self.assertEqual(mesh.supervise_worker(time.sleep,(30,),0.15),124)
+        self.assertLess(time.monotonic()-start,3.5)
+
+    def test_isolated_cli_worker_propagates_exit_code(self):
+        self.assertEqual(mesh.supervise_worker(time.sleep,(0.01,),5),0)
+        self.assertEqual(mesh.supervise_worker(sys.exit,(7,),5),7)
 
 
 if __name__ == "__main__":

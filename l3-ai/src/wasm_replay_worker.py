@@ -50,18 +50,28 @@ def run_offline_observation(*, executable: Path, expected_sha256: str,
     request_id, raw = prepare_replay_request(rules_fingerprint, prev_root, pre_state, txs)
     fd = -1
     try:
-        fd = os.open(executable, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        # Opening a FIFO for reading can block before fstat sees that it
+        # is not a file. Nonblocking open is harmless for a regular file.
+        fd = os.open(executable, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         before = os.fstat(fd)
         if (not stat.S_ISREG(before.st_mode) or before.st_mode & 0o022
                 or not before.st_mode & 0o111 or not 0 < before.st_size <= 512*1024*1024
                 or before.st_uid not in (0, os.getuid())):
             raise ReplayProtocolError("offline worker file is not a private trusted executable")
         digest = hashlib.sha256()
-        while True:
-            chunk = os.read(fd, 1024*1024)
+        # Pin the observed byte budget as well as the digest. A file that
+        # changes during hashing must not turn a bounded read into an
+        # arbitrary-length scan. A trusted, immutable release remains
+        # required; this is not protection from a hostile local owner.
+        remaining = before.st_size
+        while remaining:
+            chunk = os.read(fd, min(1024*1024, remaining))
             if not chunk:
-                break
+                raise ReplayProtocolError("offline worker executable truncated during hashing")
             digest.update(chunk)
+            remaining -= len(chunk)
+        if os.read(fd, 1):
+            raise ReplayProtocolError("offline worker executable grew during hashing")
         after = os.fstat(fd)
         if ((before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)
                 != (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns)
