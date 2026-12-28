@@ -610,6 +610,89 @@ describe("batch 51 relayer continuity + restart", () => {
     } finally { mock.restore(); }
   });
 
+  it("state save never follows a predictable temporary symlink", () => {
+    if(process.platform!=="linux")return;
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"relayer-state-review-"));
+    try {
+      const dest=path.join(dir,"state.json"),sentinel=path.join(dir,"unrelated");
+      fs.writeFileSync(sentinel,"disposable sentinel",{mode:0o600});
+      fs.symlinkSync(sentinel,dest+".tmp-"+process.pid);
+      const cfg=mockCfg(),state=createRelayerState(cfg);
+      saveRelayerState(dest,state);
+      assert.equal(fs.readFileSync(sentinel,"utf8"),"disposable sentinel");
+      assert.equal(fs.lstatSync(dest).isFile(),true);
+      assert.equal(fs.lstatSync(dest).mode&0o777,0o600);
+    } finally {fs.rmSync(dir,{recursive:true,force:true});}
+  });
+  it("state loader refuses symlinks including dangling links", () => {
+    if(process.platform!=="linux")return;
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"relayer-state-review-"));
+    try{
+      const cfg=mockCfg(),state=createRelayerState(cfg),real=path.join(dir,"real.json");
+      fs.writeFileSync(real,serializeRelayerState(state),{mode:0o600});
+      const alias=path.join(dir,"alias.json"),dangling=path.join(dir,"dangling.json");
+      fs.symlinkSync(real,alias);fs.symlinkSync(path.join(dir,"missing.json"),dangling);
+      assert.throws(()=>loadRelayerState(alias,cfg));
+      assert.throws(()=>loadRelayerState(dangling,cfg));
+      assert.equal(fs.readFileSync(real,"utf8"),serializeRelayerState(state));
+    }finally{fs.rmSync(dir,{recursive:true,force:true});}
+  });
+  it("state save refuses an existing symlink instead of replacing its directory entry",()=>{
+    if(process.platform!=="linux")return;
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"relayer-state-review-"));
+    try{
+      const cfg=mockCfg(),state=createRelayerState(cfg),real=path.join(dir,"real.txt"),alias=path.join(dir,"state.json");
+      fs.writeFileSync(real,"untouched",{mode:0o600});fs.symlinkSync(real,alias);
+      assert.throws(()=>saveRelayerState(alias,state));
+      assert.equal(fs.lstatSync(alias).isSymbolicLink(),true);
+      assert.equal(fs.readFileSync(real,"utf8"),"untouched");
+    }finally{fs.rmSync(dir,{recursive:true,force:true});}
+  });
+  it("oversized or malformed UTF-8 local state fails without replacing original",()=>{
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"relayer-state-review-"));
+    try{
+      const cfg=mockCfg(),state=createRelayerState(cfg),dest=path.join(dir,"state.json");
+      const valid=serializeRelayerState(state);
+      const huge=Buffer.from(valid+" ".repeat(4*1024*1024));fs.writeFileSync(dest,huge);
+      assert.throws(()=>loadRelayerState(dest,cfg));assert.deepEqual(fs.readFileSync(dest),huge);
+      const malformed=Buffer.concat([Buffer.from(valid.slice(0,-1)+',"extra":"'),Buffer.from([255]),Buffer.from('"}')]);
+      fs.writeFileSync(dest,malformed);
+      assert.throws(()=>loadRelayerState(dest,cfg));assert.deepEqual(fs.readFileSync(dest),malformed);
+    }finally{fs.rmSync(dir,{recursive:true,force:true});}
+  });
+  it("FIFO state input is refused without blocking",()=>{
+    if(process.platform!=="linux")return;
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"relayer-state-review-"));
+    try{
+      const f=path.join(dir,"pipe");assert.equal(spawnSync("mkfifo",[f]).status,0);
+      const cfg={externalChainId:"fixture",checkpointHeight:100,checkpointHash:"0x"+"11".repeat(32),startBlock:101};
+      const code='import {loadRelayerState} from '+JSON.stringify(new URL("./relayer.mjs",import.meta.url).href)+';try{loadRelayerState(process.argv[1],'+JSON.stringify(cfg)+');process.exit(0)}catch{process.exit(1)}';
+      const r=spawnSync(process.execPath,["--input-type=module","-e",code,f],{timeout:1500,stdio:"ignore",env:{PATH:process.env.PATH}});
+      assert.equal(r.error,undefined);assert.equal(r.status,1);
+    }finally{fs.rmSync(dir,{recursive:true,force:true});}
+  });
+  it("full supported cache and recent event set fit the file budget and round-trip",()=>{
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"relayer-state-review-"));
+    try{
+      const cfg=mockCfg(),state=createRelayerState(cfg),dest=path.join(dir,"state.json");
+      for(let height=cfg.checkpointHeight+1;height<=cfg.checkpointHeight+1024;height++){
+        const header={height,prev_hash:state.lastHeaderHash,events_root:externalEventsRoot(cfg.externalChainId,[]),
+          timestamp:1700000000+height,state_root:"0x"+"33".repeat(32),receipts_root:"0x"+"44".repeat(32)};
+        state.headers.set(height,header);state.lastHeaderHeight=height;
+        state.lastHeaderHash=externalHeaderHash(cfg.externalChainId,header);state.nextBlock=height+1;
+      }
+      for(let i=0;i<10000;i++)state.seenEventIds.add("0x"+i.toString(16).padStart(64,"0")+":"+i);
+      saveRelayerState(dest,state);
+      assert.ok(fs.statSync(dest).size<4*1024*1024);
+      const before=fs.readFileSync(dest);
+      const recovered=loadRelayerState(dest,cfg);
+      assert.equal(serializeRelayerState(recovered),serializeRelayerState(state));
+      assert.equal(recovered.headers.size,1024);assert.equal(recovered.seenEventIds.size,10000);
+      state.seenEventIds.add("x".repeat(4*1024*1024));
+      assert.throws(()=>saveRelayerState(dest,state));
+      assert.deepEqual(fs.readFileSync(dest),before);
+    }finally{fs.rmSync(dir,{recursive:true,force:true});}
+  });
   it("env ints are capped and checkpoint rotation is verifiable", () => {
     assert.equal(parseEnvInt("X", "6", 6, 0, 100), 6);
     assert.throws(() => parseEnvInt("X", "abc", 6, 0, 100));
