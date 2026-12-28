@@ -814,5 +814,86 @@ contract C { function f() public pure returns (uint256) { return 1; } }""")
         self.assertFalse(result.is_safe)
 
 
+
+class CoverageRefusalTests(unittest.TestCase):
+    def test_malformed_solidity_is_not_reported_safe(self):
+        samples = (
+            HEADER + "contract C { function f() public { }",
+            HEADER + "} contract C { function f() public {} } {",
+            HEADER + "contract C { function f() public { if (true] {} } }",
+            HEADER + "contract C { function f() public {} } /* unterminated",
+            HEADER + "contract C { function f() public {} } \"unterminated",
+            HEADER + "contract C { function f() public { string memory s = \"unterminated\n; } }",
+        )
+        for sample in samples:
+            with self.subTest(sample=sample):
+                result = audit(sample)
+                self.assertFalse(result.analyzed)
+                self.assertFalse(result.is_safe)
+                self.assertIn("NUSA000", rule_ids(result))
+                self.assertLess(result.confidence, 50.0)
+
+    def test_declarations_only_contract_has_no_safety_result(self):
+        for code in (HEADER+"interface C { function f() external; }",
+                     HEADER+"contract C { uint256 x; }"):
+            result=audit(code)
+            self.assertFalse(result.analyzed)
+            self.assertFalse(result.is_safe)
+            self.assertIn("NUSA000",rule_ids(result))
+
+    def test_malformed_dangerous_source_retains_findings(self):
+        result=audit(HEADER+"contract C { function kill() public { selfdestruct(payable(msg.sender)); }")
+        self.assertFalse(result.analyzed)
+        self.assertFalse(result.is_safe)
+        self.assertIn("NUSA006",rule_ids(result))
+
+    def test_partial_wat_and_no_executable_body_do_not_claim_safe(self):
+        for code in ('(module (func (export "run") (frobnicate_op (i32.const 1))))',
+                     '(module (rec (type $s (struct (field i32)))) (func (export "run")))',
+                     "(module)"):
+            with self.subTest(code=code):
+                result=audit(code)
+                self.assertFalse(result.is_safe)
+
+    def test_masked_assembly_is_partial_coverage(self):
+        result=audit(HEADER+"contract C { function f() public { assembly { let x := 1 } } }")
+        self.assertFalse(result.is_safe)
+        self.assertTrue(result.coverage_limited)
+
+    def test_public_api_never_claims_security_attestation(self):
+        payload=auditor.audit_api(HEADER+"contract C { function f() public pure returns (uint256) { return 1; } }","nusa1fixture")
+        self.assertEqual(payload["assessment_scope"],"source_heuristics_only")
+        self.assertFalse(payload["usable_as_security_attestation"])
+        self.assertFalse(payload["coverage_limited"])
+        broken=auditor.audit_api(HEADER+"contract C {","nusa1fixture")
+        self.assertTrue(broken["coverage_limited"])
+        self.assertFalse(broken["is_safe"])
+
+
+
+    def test_literal_and_comment_delimiters_do_not_reduce_coverage(self):
+        code=HEADER + r"""contract C {
+    function f() public pure returns (string memory) {
+        // } ] ) do not close the function
+        /* ( [ { comment */
+        return "quoted \" bracket [ ] and brace } //";
+    }
+}"""
+        result=audit(code)
+        self.assertTrue(result.analyzed)
+        self.assertFalse(result.coverage_limited)
+        self.assertTrue(result.is_safe)
+
+    def test_direct_audit_input_bound_and_bare_snippet(self):
+        for source in (None, ["not source"], "a"*(auditor.MAX_CONTRACT_CODE_CHARS+1)):
+            result=audit(source)
+            self.assertFalse(result.analyzed)
+            self.assertTrue(result.coverage_limited)
+            self.assertFalse(result.is_safe)
+        snippet=audit("function f() public pure returns (uint256) { return 1; }")
+        self.assertTrue(snippet.analyzed)
+        self.assertTrue(snippet.coverage_limited)
+        self.assertFalse(snippet.is_safe)
+
 if __name__ == "__main__":
     unittest.main()

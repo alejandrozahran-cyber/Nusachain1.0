@@ -35,6 +35,46 @@ class WatchdogReliabilityTests(unittest.TestCase):
         self.dog._clock = lambda: self.clock[0]
         self.client.submit_fraud_proof = mock.Mock(return_value={"success": True})
 
+
+    def test_impossible_admitted_transaction_observation_never_submits(self):
+        variants = (
+            ("negative", {"value": -1}),
+            ("reverted", {"reverted_pending": True}),
+            ("bad reverted marker", {"reverted_pending": "false"}),
+            ("oversized recipient", {"to": "é"*129}),
+            ("system recipient", {"to": "system:rollup:fixture"}),
+            ("oversized raw data", {"data": [0]*(256*1024+1)}),
+        )
+        for label, changes in variants:
+            with self.subTest(label=label):
+                rollup=sample("invalid-"+label.replace(" ","-"))
+                rollup["transactions"][0].update(changes)
+                self.client.list_rollups=lambda:[rollup]
+                self.client.submit_fraud_proof.reset_mock()
+                result=self.dog.scan_and_challenge()
+                self.assertFalse(result["coverage_complete"])
+                self.assertEqual(result["challenge_attempts"],0)
+                self.client.submit_fraud_proof.assert_not_called()
+                self.assertTrue(result["coverage_limitations"])
+
+    def test_later_invalid_observation_cannot_hide_behind_earlier_overdraft(self):
+        rollup=sample("mixed-inputs")
+        rollup["batches"][0]["tx_count"]=2
+        rollup["transactions"][0]["value"]=999
+        rollup["transactions"].append({**rollup["transactions"][0],"tx_hash":"different","value":-1})
+        self.client.list_rollups=lambda:[rollup]
+        result=self.dog.scan_and_challenge()
+        self.assertEqual(result["challenge_attempts"],0)
+        self.assertTrue(result["coverage_limitations"])
+        self.client.submit_fraud_proof.assert_not_called()
+
+    def test_direct_recompute_refuses_duplicate_transaction_identity(self):
+        rollup=sample()
+        batch=rollup["batches"][0]
+        tx=rollup["transactions"][0]
+        with self.assertRaises(auditor.ReplayCoverageLimit):
+            self.dog._recompute_batch_root(batch["prev_state_root"],batch["pre_batch_state"],[tx,dict(tx)])
+
     def test_list_error_not_mistaken_for_no_rollups(self):
         self.client.list_rollups = mock.Mock(side_effect=RuntimeError("sensitive upstream detail"))
         summary = self.dog.scan_and_challenge()

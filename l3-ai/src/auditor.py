@@ -34,6 +34,7 @@ from security import (  # noqa: E402
     ApiKeyAuthMiddleware,
     AuditRequest,
     MAX_BODY_BYTES,
+    MAX_CONTRACT_CODE_CHARS,
     MaxBodySizeMiddleware,
     ScanRequest,
     sanitize_path_segment,
@@ -46,6 +47,9 @@ MAX_CHALLENGES_PER_SCAN = 8
 CHALLENGE_RETRY_BASE_SECS = 30
 CHALLENGE_RETRY_MAX_SECS = 300
 MAX_BATCH_TXS = 1000  # src/rpc/rollups.rs
+MAX_L2_ADDRESS_LEN = 256  # src/rpc/rollups.rs
+MAX_L2_TX_DATA_BYTES = 256 * 1024  # src/rpc/rollups.rs
+MAX_L2_TX_HASH_LEN = 128  # offline replay identity budget
 OPTIMISTIC_CHALLENGE_SECS = 604_800
 WATCHDOG_DEADLINE_ALERT_SECS = 300
 KNOWN_ROLLUP_TYPES = {"Optimistic", "ZkRollup", "Sovereign"}
@@ -128,6 +132,9 @@ class AuditResult:
     findings: List[Finding] = field(default_factory=list)
     language: str = "unknown"  # solidity | wat | unknown
     analyzed: bool = False
+    # Known incomplete coverage, not a claim of complete semantic analysis
+    # when false. The compatibility is_safe bit remains heuristic only.
+    coverage_limited: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -208,40 +215,65 @@ _KEYWORDS = {
 }
 
 
-def _strip_comments_and_strings(src: str) -> str:
-    """Blank comments and string literals, preserving length and newlines."""
+def _strip_comments_and_strings(src: str) -> Tuple[str, List[Tuple[int, str]]]:
+    """Blank comments/literals, preserving offsets and reporting incomplete lexing."""
     out = list(src)
+    errors: List[Tuple[int, str]] = []
     i, n = 0, len(src)
     while i < n:
         two = src[i : i + 2]
         if two == "//":
             j = src.find("\n", i)
             j = n if j == -1 else j
-            for k in range(i, j):
-                out[k] = " "
-            i = j
         elif two == "/*":
             j = src.find("*/", i + 2)
-            j = n if j == -1 else j + 2
-            for k in range(i, j):
-                if out[k] != "\n":
-                    out[k] = " "
-            i = j
+            if j == -1:
+                errors.append((i, "unterminated block comment"))
+                j = n
+            else:
+                j += 2
         elif src[i] in "\"'":
             quote = src[i]
             j = i + 1
-            while j < n and src[j] != quote and src[j] != "\n":
+            closed = False
+            while j < n:
+                if src[j] == quote:
+                    j += 1
+                    closed = True
+                    break
+                if src[j] in "\r\n":
+                    break
                 if src[j] == "\\":
                     j += 1
+                    if j >= n or src[j] in "\r\n":
+                        break
                 j += 1
-            j = min(j + 1, n)
-            for k in range(i, j):
-                if out[k] != "\n":
-                    out[k] = " "
-            i = j
+            if not closed:
+                errors.append((i, "unterminated or unsupported string literal"))
         else:
             i += 1
-    return "".join(out)
+            continue
+        for k in range(i, min(j, n)):
+            if out[k] != "\n":
+                out[k] = " "
+        i = j
+    return "".join(out), errors
+
+
+def _delimiter_error(src: str) -> Optional[Tuple[int, str]]:
+    """Check ordered nesting outside literals/comments, not Solidity grammar."""
+    opens = {"(": ")", "[": "]", "{": "}"}
+    stack: List[Tuple[str, int]] = []
+    for i, ch in enumerate(src):
+        if ch in opens:
+            stack.append((ch, i))
+        elif ch in ")]}":
+            if not stack or opens[stack[-1][0]] != ch:
+                return i, "mismatched structural delimiter"
+            stack.pop()
+    if stack:
+        return stack[-1][1], "unclosed structural delimiter"
+    return None
 
 
 def _match_delim(src: str, open_idx: int, open_ch: str, close_ch: str) -> int:
@@ -295,7 +327,10 @@ class _SourceModel:
         self._line_starts = [0]
         for m in re.finditer("\n", original):
             self._line_starts.append(m.end())
-        stripped = _strip_comments_and_strings(original)
+        stripped, self.structural_errors = _strip_comments_and_strings(original)
+        delimiter_error = _delimiter_error(stripped)
+        if delimiter_error is not None:
+            self.structural_errors.append(delimiter_error)
         # Mask inline-assembly bodies for the Solidity rules (Yul call/sstore
         # are not Solidity expressions); assembly is checked by its own rule.
         self.assembly_spans: List[Tuple[int, int]] = []
@@ -318,7 +353,7 @@ class _SourceModel:
         self.contracts: List[str] = []
         self.pragma: Optional[str] = None
         self.pragma_offset = 0
-        self.balanced = self.src.count("{") == self.src.count("}")
+        self.balanced = not self.structural_errors
         self._parse()
 
     def line_of(self, offset: int) -> int:
@@ -1676,36 +1711,55 @@ class AIContractAuditor:
 
     # -- public API ---------------------------------------------------------
     def audit_contract(self, contract_code: str, address: str) -> AuditResult:
-        code = contract_code or ""
+        if not isinstance(contract_code, str) or len(contract_code) > MAX_CONTRACT_CODE_CHARS:
+            model = _SourceModel("")
+            findings = [self._finding(model, "NUSA000", "Unsupported source type or size", "info", 0)]
+            return self._result(address, findings, 10.0, "unknown", analyzed=False)
+        code = contract_code
         if self._looks_like_wat(code):
             findings, confidence, analyzed = self._audit_wat(code)
+            limited = not analyzed or any(f.rule_id == "NUSA113" for f in findings)
             return self._result(address, findings, confidence, "wat",
-                                analyzed=analyzed)
+                                analyzed=analyzed, coverage_limited=limited)
         model = _SourceModel(code)
         has_body = any(f.body_start != -1 for f in model.functions)
         if not model.contracts and not has_body:
             findings = [self._finding(model, "NUSA000", "No analyzable contract source", "info", 0)]
             return self._result(address, findings, 10.0, "unknown", analyzed=False)
         findings = self._run_rules(model)
+        # Keep detected risks even when parsing is incomplete. Never call
+        # malformed or declarations-only source safe just because rules
+        # did not happen to match. This is not a compiler or semantic proof.
+        if model.structural_errors or not has_body:
+            for offset, reason in model.structural_errors[:5]:
+                findings.append(self._finding(model, "NUSA000",
+                    f"Solidity source not fully analyzable: {reason}", "medium", offset))
+            if not has_body:
+                findings.append(self._finding(model, "NUSA000",
+                    "No executable function body to analyze", "info", 0))
+            return self._result(address, findings, 15.0, "solidity", analyzed=False)
         confidence = 75.0
         if model.pragma:
             confidence += 5.0
-        if not model.balanced:
-            confidence -= 35.0
         if not model.contracts:
             confidence -= 15.0  # bare snippet: state/inheritance unknown
-        if not has_body:
-            confidence -= 30.0  # interface/declarations only: nothing to audit
-        return self._result(address, findings, max(10.0, confidence), "solidity", analyzed=True)
+        if model.assembly_spans:
+            confidence -= 10.0  # only a small subset of assembly is inspected
+            findings.append(self._finding(model, "NUSA014",
+                "Inline assembly coverage is partial", "info", model.assembly_spans[0][0]))
+        return self._result(address, findings, max(10.0, confidence), "solidity",
+                            analyzed=True, coverage_limited=not model.contracts or bool(model.assembly_spans))
 
-    def _result(self, address, findings, confidence, language, analyzed) -> AuditResult:
+    def _result(self, address, findings, confidence, language, analyzed,
+                coverage_limited=False) -> AuditResult:
         findings = sorted(findings, key=lambda f: (-_SEVERITY_WEIGHT[f.severity], f.line, f.rule_id))
         per_rule: Dict[str, float] = {}
         for f in findings:
             per_rule[f.rule_id] = min(50.0, per_rule.get(f.rule_id, 0.0) + _SEVERITY_WEIGHT[f.severity])
         risk = min(100.0, sum(per_rule.values()))
         has_serious = any(f.severity in ("critical", "high") for f in findings)
-        is_safe = analyzed and not has_serious and risk < 30.0
+        coverage_limited = coverage_limited or not analyzed
+        is_safe = analyzed and not coverage_limited and not has_serious and risk < 30.0
         vulnerabilities = [
             f"[{f.rule_id}][{f.severity}] line {f.line}: {f.title} — {f.evidence}"
             for f in findings if f.severity != "info"
@@ -1715,11 +1769,11 @@ class AIContractAuditor:
             rec = f.recommendation or _RULE_RECOMMENDATIONS.get(f.rule_id, "")
             if rec and rec not in recommendations:
                 recommendations.append(rec)
+        if coverage_limited:
+            recommendations.append("Source coverage is limited or unavailable; do not treat this as a safety result.")
         if not findings:
-            recommendations = [
-                "No issues found by static heuristics; this is not a proof of safety — "
-                "get an independent audit before handling real value."
-            ]
+            recommendations.append("No issues found by static heuristics.")
+        recommendations.append("Static heuristics are not a proof of safety; get an independent audit before handling real value.")
         return AuditResult(
             contract_address=address,
             risk_score=risk,
@@ -1730,6 +1784,7 @@ class AIContractAuditor:
             findings=findings,
             language=language,
             analyzed=analyzed,
+            coverage_limited=coverage_limited,
         )
 
     def _finding(self, model, rule_id, title, severity, offset, function=None) -> Finding:
@@ -1966,6 +2021,7 @@ class AIContractAuditor:
             return findings, 10.0, False
         confidence = 20.0 + 50.0 * module.coverage()
         if not any(fn.import_mod is None for fn in module.funcs):
+            add("NUSA113", "No local executable function to analyze", "info", 0)
             confidence = min(confidence, 45.0)  # declarations only, no bodies
         if module.partial:
             confidence -= 5.0
@@ -2564,6 +2620,9 @@ def audit_api(contract_code: str, address: str) -> Dict[str, Any]:
         "confidence": result.confidence,
         "language": result.language,
         "analyzed": result.analyzed,
+        "coverage_limited": result.coverage_limited,
+        "assessment_scope": "source_heuristics_only",
+        "usable_as_security_attestation": False,
     }
 
 
@@ -2886,27 +2945,48 @@ class RollupWatchdogAuditor:
         if any(not isinstance(k, str) or not isinstance(v, str) for k, v in storage.items()):
             raise ReplayCoverageLimit("invalid_storage_encoding")
         tx_outputs: List[Tuple[str, str]] = []
-
+        if len(batch_txs) > MAX_BATCH_TXS:
+            raise ReplayCoverageLimit("batch_transaction_budget")
+        seen_hashes: Set[str] = set()
+        validated = []
+        # Validate the entire reported input set first: an earlier execution
+        # anomaly must not hide a later impossible remote input shape.
         for tx in batch_txs:
             tx_hash = tx.get("tx_hash")
             from_addr = tx.get("from")
             to_addr = tx.get("to")
             if any(not isinstance(v, str) or not v for v in (tx_hash, from_addr, to_addr)):
                 raise ReplayCoverageLimit("invalid_transaction_identity")
-            value = tx.get("value")
-            if type(value) is int and value < 0:
-                raise BatchExecutionAnomaly("negative_transfer_value_in_batch_tx")
-            value = _bounded_uint(value)
+            if (len(tx_hash.encode("utf-8")) > MAX_L2_TX_HASH_LEN or tx_hash in seen_hashes
+                    or any(len(v.encode("utf-8")) > MAX_L2_ADDRESS_LEN or v.startswith("system:")
+                           for v in (from_addr, to_addr))):
+                raise ReplayCoverageLimit("invalid_or_duplicate_admitted_transaction_identity")
+            seen_hashes.add(tx_hash)
+            # Rust marks a reverted transaction pending with batch_id=0,
+            # and clears this flag on admission to a subsequent batch.
+            # An impossible retained marker is an input gap, not fraud.
+            if "reverted_pending" in tx and tx["reverted_pending"] is not False:
+                raise ReplayCoverageLimit("invalid_or_reverted_batch_transaction")
+            try:
+                value = _bounded_uint(tx.get("value"))
+            except (TypeError, ValueError):
+                # Rust serializes admitted amounts as u128. A malformed
+                # reported integer is not a deterministic execution failure.
+                raise ReplayCoverageLimit("invalid_admitted_transaction_value") from None
             raw_data = tx.get("data")
-            if not isinstance(raw_data, list) or any(type(b) is not int or not 0 <= b <= 255 for b in raw_data):
+            if (not isinstance(raw_data, list) or len(raw_data) > MAX_L2_TX_DATA_BYTES
+                    or any(type(b) is not int or not 0 <= b <= 255 for b in raw_data)):
                 raise ReplayCoverageLimit("invalid_transaction_data")
             data_bytes = bytes(raw_data)
             exec_out = tx.get("execution_output")
             if exec_out is not None and not isinstance(exec_out, str):
                 raise ReplayCoverageLimit("invalid_execution_output")
+            is_wasm = len(data_bytes) >= 4 and data_bytes[:4] == b"\x00asm"
+            if is_wasm and exec_out is None:
+                raise ReplayCoverageLimit("missing_wasm_execution_output")
+            validated.append((tx_hash, from_addr, to_addr, value, data_bytes, exec_out, is_wasm))
 
-            if value < 0:
-                raise BatchExecutionAnomaly("negative_transfer_value_in_batch_tx")
+        for tx_hash, from_addr, to_addr, value, data_bytes, exec_out, is_wasm in validated:
             if value > 0:
                 from_bal = balances.get(from_addr, 0)
                 if value > from_bal:
@@ -2923,10 +3003,7 @@ class RollupWatchdogAuditor:
                     raise BatchExecutionAnomaly("recipient_l2_balance_overflow")
                 balances[to_addr] = updated
 
-            is_wasm = len(data_bytes) >= 4 and data_bytes[:4] == b"\x00asm"
             if is_wasm:
-                if exec_out is None:
-                    raise BatchExecutionAnomaly("missing_wasm_execution_output")
                 out_str = str(exec_out)
                 for k, v in _extract_kv_writes(out_str).items():
                     storage[f"ns:{to_addr}:{from_addr}:{k}"] = v
