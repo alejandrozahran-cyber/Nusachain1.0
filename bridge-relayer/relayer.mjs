@@ -532,25 +532,88 @@ export function deserializeRelayerState(raw, cfg) {
   return state;
 }
 
-export function saveRelayerState(statePath, state) {
-  const tmp = `${statePath}.tmp-${process.pid}`;
-  const fd = fs.openSync(tmp, "w", 0o600);
-  try {
-    fs.writeSync(fd, serializeRelayerState(state) + "\n");
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+// The generated v1 state has at most one checkpoint window of headers
+// and the bounded recent-event set. Keep a generous 4 MiB file budget;
+// this is local file admission only, not a checkpoint/replay rule change.
+const MAX_RELAYER_STATE_BYTES = 4 * 1024 * 1024;
+
+function stateFileInfo(file) {
+  let info;
+  try { info = fs.lstatSync(file); }
+  catch (err) { if (err.code === "ENOENT") return null; throw err; }
+  if (!info.isFile() || info.isSymbolicLink()) {
+    throw new Error("relayer state must be a regular file, not a link or special file");
   }
-  fs.renameSync(tmp, statePath);
+  return info;
+}
+
+function sameStateFile(a, b) {
+  return a && b && a.isFile() && b.isFile() &&
+    a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+    a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
+export function saveRelayerState(statePath, state) {
+  const dest = path.resolve(statePath);
+  const directory = path.dirname(dest);
+  const initial = stateFileInfo(dest);
+  const body = serializeRelayerState(state) + "\n";
+  if (Buffer.byteLength(body) > MAX_RELAYER_STATE_BYTES) {
+    throw new Error("relayer state exceeds file budget");
+  }
+  // Exclusive owner-only temporary in a trusted same-volume directory.
+  // Never truncate a predictable pathname or an existing state inode.
+  const tmpDir = fs.mkdtempSync(path.join(directory, ".relayer-state-"));
+  const tmp = path.join(tmpDir, "state.json");
   try {
-    const dirFd = fs.openSync(path.dirname(path.resolve(statePath)), "r");
-    try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
-  } catch { /* directory fsync is best-effort */ }
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, body);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    const current = stateFileInfo(dest);
+    if (initial === null) {
+      if (current !== null) throw new Error("relayer state appeared during save");
+      fs.linkSync(tmp, dest); // exclusive fresh creation, no replacement
+    } else {
+      if (!sameStateFile(initial, current)) throw new Error("relayer state changed during save");
+      fs.renameSync(tmp, dest);
+    }
+    try {
+      const dirFd = fs.openSync(directory, "r");
+      try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    } catch { /* directory fsync is best-effort, as before */ }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 export function loadRelayerState(statePath, cfg) {
-  if (!statePath || !fs.existsSync(statePath)) return createRelayerState(cfg);
-  return deserializeRelayerState(fs.readFileSync(statePath, "utf8"), cfg);
+  if (!statePath) return createRelayerState(cfg);
+  const initial = stateFileInfo(statePath);
+  if (initial === null) return createRelayerState(cfg);
+  if (initial.size < 1 || initial.size > MAX_RELAYER_STATE_BYTES) {
+    throw new Error("relayer state exceeds file budget or is empty");
+  }
+  let fd;
+  try {
+    fd = fs.openSync(statePath, fs.constants.O_RDONLY |
+      (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    const stat = fs.fstatSync(fd);
+    if (!sameStateFile(initial, stat)) throw new Error("relayer state changed before read");
+    const buffer = Buffer.alloc(stat.size + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const count = fs.readSync(fd, buffer, length, buffer.length - length, null);
+      if (!count) break;
+      length += count;
+    }
+    if (length !== stat.size || !sameStateFile(stat, fs.fstatSync(fd))) {
+      throw new Error("relayer state changed while reading");
+    }
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, length));
+    return deserializeRelayerState(text, cfg);
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 function persist(cfg, state) {

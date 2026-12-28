@@ -65,3 +65,17 @@ Set `DRY_RUN=false` only after validating checkpoint height/hash (`BRIDGE_EXTERN
 Shared RPC JSON decoding refuses duplicate decoded member names, UTF-8 BOMs,
 non-finite numbers and more than 128 nested containers. An ambiguous response
 is not proof of a failed submission; reconcile the exact committed record.
+
+### Local relayer state file safety
+
+Keep the existing state in a trusted, private directory with a single writer.
+The v1 format, header checkpoint and event/nonce semantics are unchanged.
+Inputs must be bounded regular UTF-8 files (4 MiB), not symbolic links or
+special files; symlink and inconsistent/oversized files fail closed, rather
+than silently restarting. Fresh output is committed with exclusive same-volume
+hard-link creation; updates use a private temporary file, flush and atomic
+rename after checking that the existing file still matches. Directory fsync
+remains best-effort. This is not a filesystem sandbox against a hostile local
+owner, concurrent-process lock, durable intent journal, proof of completeness
+or replay-policy change. Preserve existing state and verify recovery before
+considering an operator-directed reset.

@@ -35,3 +35,15 @@ soundness, explicit privacy properties, bounded malformed proof
 handling, adversarial execution and recovery, and an independent
 multi-host testnet and external cryptographic/security audit.
 No new protocol or activation is proposed by these tests.
+
+### Offline CLI artifact intake
+
+The experimental local `zkvm_prove` command rejects missing, duplicate and
+unsupported options, explicit versions other than 1/2 (without narrowing
+casts), conflicting private input sources and memory options in v1. Program
+files are limited to 512 KiB, initial-memory/path JSON to 64 KiB and private
+input files to 128 bytes. Known links and special files are refused; use a
+trusted, stable directory because portable descriptor checks are not a
+filesystem sandbox against a hostile directory owner. JSON files reject duplicate decoded members at every object boundary. Parse errors do not
+echo raw private witness text. These checks affect local CLI admission only,
+not the proof system, on-chain verifier, privacy economics or activation.

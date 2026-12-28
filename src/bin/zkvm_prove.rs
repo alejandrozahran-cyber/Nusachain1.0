@@ -43,6 +43,8 @@ pub mod rpc {
 
 use rpc::privacy;
 use rpc::zkvm_real::{self, Instruction, InstructionJson};
+use std::fs::{self, File, Metadata};
+use std::io::Read;
 use std::process::exit;
 
 fn fail(message: String) -> ! {
@@ -56,23 +58,50 @@ struct Args {
 }
 
 impl Args {
-    fn parse(rest: &[String]) -> Args {
+    fn parse(mode: &str, rest: &[String]) -> Args {
+        let (values, allowed_flags): (&[&str], &[&str]) = match mode {
+            "prove" | "execute" => (
+                &[
+                    "program",
+                    "private-input",
+                    "private-input-file",
+                    "public-inputs",
+                    "version",
+                    "initial-mem",
+                    "public-mem-mask",
+                ],
+                &["initial-acc-public"],
+            ),
+            "demo-fib" => (&["iterations", "private-input"], &[]),
+            "shielded-deposit" => (&["secret-hex"], &[]),
+            "shielded-withdraw" => (&["secret-hex", "path", "recipient"], &[]),
+            _ => (&[], &[]),
+        };
         let mut map = std::collections::HashMap::new();
         let mut flags = std::collections::HashSet::new();
         let mut i = 0;
         while i < rest.len() {
-            let arg = &rest[i];
-            if let Some(name) = arg.strip_prefix("--") {
-                if i + 1 < rest.len() && !rest[i + 1].starts_with("--") {
-                    map.insert(name.to_string(), rest[i + 1].clone());
-                    i += 2;
-                } else {
-                    flags.insert(name.to_string());
-                    i += 1;
-                }
-            } else {
-                fail(format!("unexpected argument {:?}", arg));
+            let name = rest[i]
+                .strip_prefix("--")
+                .unwrap_or_else(|| fail("unexpected positional argument".into()));
+            if map.contains_key(name) || flags.contains(name) {
+                fail("duplicate CLI option".into());
             }
+            if values.contains(&name) {
+                if i + 1 >= rest.len() || rest[i + 1].starts_with("--") {
+                    fail(format!("missing value for --{name}"));
+                }
+                map.insert(name.to_string(), rest[i + 1].clone());
+                i += 2;
+            } else if allowed_flags.contains(&name) {
+                flags.insert(name.to_string());
+                i += 1;
+            } else {
+                fail("unsupported CLI option".into());
+            }
+        }
+        if map.contains_key("private-input") && map.contains_key("private-input-file") {
+            fail("choose either --private-input or --private-input-file".into());
         }
         Args { map, flags }
     }
@@ -91,7 +120,7 @@ impl Args {
 fn parse_u64(s: &str, name: &str) -> u64 {
     s.trim()
         .parse::<u64>()
-        .unwrap_or_else(|_| fail(format!("{} must be a u64 field element, got {:?}", name, s)))
+        .unwrap_or_else(|_| fail(format!("{} must be a u64 field element", name)))
 }
 
 fn value_to_u64(v: &serde_json::Value, name: &str) -> u64 {
@@ -104,12 +133,142 @@ fn value_to_u64(v: &serde_json::Value, name: &str) -> u64 {
     }
 }
 
+// These are offline artifact budgets, not VM execution/proof limits.
+const MAX_PROGRAM_FILE: u64 = 512 * 1024;
+const MAX_SMALL_JSON_FILE: u64 = 64 * 1024;
+const MAX_PRIVATE_INPUT_FILE: u64 = 128;
+
+fn same_regular_file(before: &Metadata, after: &Metadata) -> bool {
+    if !before.is_file()
+        || !after.is_file()
+        || before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn bounded_input_file(path: &str, label: &str, maximum: u64) -> String {
+    let bad = || -> ! { fail(format!("{label} must be a bounded regular UTF-8 file")) };
+    let initial = fs::symlink_metadata(path).unwrap_or_else(|_| bad());
+    if !initial.is_file()
+        || initial.file_type().is_symlink()
+        || initial.len() == 0
+        || initial.len() > maximum
+    {
+        bad();
+    }
+    // Portable checks require a trusted and stable directory. Do not
+    // open known FIFOs/devices or symlinks, and verify the opened identity.
+    let mut file = File::open(path).unwrap_or_else(|_| bad());
+    let stat = file.metadata().unwrap_or_else(|_| bad());
+    if !same_regular_file(&initial, &stat) {
+        bad();
+    }
+    let mut bytes = Vec::with_capacity(stat.len() as usize + 1);
+    (&mut file)
+        .take(stat.len() + 1)
+        .read_to_end(&mut bytes)
+        .unwrap_or_else(|_| bad());
+    if bytes.len() as u64 != stat.len()
+        || !same_regular_file(&stat, &file.metadata().unwrap_or_else(|_| bad()))
+    {
+        bad();
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| bad())
+}
+
+fn checked_version(version: u64) -> u8 {
+    match version {
+        1 => 1,
+        2 => 2,
+        _ => fail("version must be 1 or 2".into()),
+    }
+}
+
+// Parse opaque offline JSON artifacts without silently selecting the last
+// occurrence of a member. Keep serde_json's numeric/string semantics.
+struct UniqueJson(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        struct UniqueVisitor;
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = UniqueJson;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("JSON with unique object members")
+            }
+            fn visit_bool<E: Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson(value.into()))
+            }
+            fn visit_i64<E: Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(value.into()))
+            }
+            fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(value.into()))
+            }
+            fn visit_f64<E: Error>(self, value: f64) -> Result<Self::Value, E> {
+                let number = serde_json::Number::from_f64(value)
+                    .ok_or_else(|| E::custom("nonfinite JSON number"))?;
+                Ok(UniqueJson(serde_json::Value::Number(number)))
+            }
+            fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson(value.into()))
+            }
+            fn visit_string<E: Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueJson(value.into()))
+            }
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(serde_json::Value::Null))
+            }
+            fn visit_none<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(serde_json::Value::Null))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(UniqueJson(value)) = seq.next_element()? {
+                    items.push(value);
+                }
+                Ok(UniqueJson(serde_json::Value::Array(items)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some((key, UniqueJson(value))) = map.next_entry::<String, UniqueJson>()? {
+                    if fields.contains_key(&key) {
+                        return Err(A::Error::custom("duplicate JSON member"));
+                    }
+                    fields.insert(key, value);
+                }
+                Ok(UniqueJson(serde_json::Value::Object(fields)))
+            }
+        }
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+fn unique_file_json(text: &str, label: &str) -> serde_json::Value {
+    serde_json::from_str::<UniqueJson>(text)
+        .unwrap_or_else(|_| fail(format!("{label} must be valid JSON with unique members")))
+        .0
+}
+
 fn load_program(args: &Args) -> (Vec<Instruction>, u8) {
     let path = args.require("program");
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| fail(format!("cannot read program file {}: {}", path, e)));
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| fail(format!("program file is not valid JSON: {}", e)));
+    let text = bounded_input_file(path, "program", MAX_PROGRAM_FILE);
+    let value = unique_file_json(&text, "program file");
     let (program_json, file_version) = if let Some(arr) = value.as_array() {
         (arr.clone(), None)
     } else {
@@ -118,10 +277,12 @@ fn load_program(args: &Args) -> (Vec<Instruction>, u8) {
             .and_then(|v| v.as_array())
             .unwrap_or_else(|| fail("program file must be an array or {\"program\":[...]}".into()))
             .clone();
-        let version = value
-            .get("version")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u8);
+        let version = value.get("version").map(|v| {
+            checked_version(
+                v.as_u64()
+                    .unwrap_or_else(|| fail("program version must be 1 or 2".into())),
+            )
+        });
         (arr, version)
     };
     let spec: Vec<InstructionJson> = serde_json::from_value(serde_json::Value::Array(program_json))
@@ -130,23 +291,23 @@ fn load_program(args: &Args) -> (Vec<Instruction>, u8) {
         zkvm_real::parse_program(&spec).unwrap_or_else(|e| fail(format!("invalid program: {}", e)));
     let version = args
         .get("version")
-        .map(|v| parse_u64(v, "version") as u8)
+        .map(|v| checked_version(parse_u64(v, "version")))
         .or(file_version)
         .unwrap_or(if zkvm_real::uses_v2_opcodes(&program) {
             2
         } else {
             1
         });
-    if version != 1 && version != 2 {
-        fail(format!("version must be 1 or 2, got {}", version));
+    if version == 1 && (args.get("initial-mem").is_some() || args.get("public-mem-mask").is_some())
+    {
+        fail("memory options require version 2".into());
     }
     (program, version)
 }
 
 fn private_input(args: &Args) -> u64 {
     if let Some(path) = args.get("private-input-file") {
-        let text = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| fail(format!("cannot read private input file: {}", e)));
+        let text = bounded_input_file(path, "private input", MAX_PRIVATE_INPUT_FILE);
         parse_u64(&text, "private-input")
     } else if let Some(v) = args.get("private-input") {
         parse_u64(v, "private-input")
@@ -158,7 +319,7 @@ fn private_input(args: &Args) -> u64 {
 fn public_inputs(args: &Args) -> [u64; 4] {
     let mut inputs = [0u64; 4];
     if let Some(spec) = args.get("public-inputs") {
-        let parts: Vec<&str> = spec.split(',').filter(|s| !s.trim().is_empty()).collect();
+        let parts: Vec<&str> = spec.split(',').collect();
         if parts.len() > 4 {
             fail("public-inputs has more than 4 entries".into());
         }
@@ -173,10 +334,8 @@ fn initial_mem(args: &Args) -> ([u64; zkvm_real::MEM_CELLS], [bool; zkvm_real::M
     let mut mem = [0u64; zkvm_real::MEM_CELLS];
     let mut mask = [true; zkvm_real::MEM_CELLS];
     if let Some(path) = args.get("initial-mem") {
-        let text = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| fail(format!("cannot read initial-mem file: {}", e)));
-        let value: serde_json::Value = serde_json::from_str(&text)
-            .unwrap_or_else(|e| fail(format!("initial-mem file is not valid JSON: {}", e)));
+        let text = bounded_input_file(path, "initial-mem", MAX_SMALL_JSON_FILE);
+        let value = unique_file_json(&text, "initial-mem file");
         let arr = value
             .as_array()
             .unwrap_or_else(|| fail("initial-mem must be a JSON array".into()));
@@ -409,10 +568,8 @@ fn cmd_shielded_withdraw(args: &Args) {
     let secret = privacy::secret_from_hex(args.require("secret-hex")).unwrap_or_else(|e| fail(e));
     let recipient = args.require("recipient").to_string();
     let path_file = args.require("path");
-    let text = std::fs::read_to_string(path_file)
-        .unwrap_or_else(|e| fail(format!("cannot read path file {}: {}", path_file, e)));
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| fail(format!("path file is not valid JSON: {}", e)));
+    let text = bounded_input_file(path_file, "path", MAX_SMALL_JSON_FILE);
+    let value = unique_file_json(&text, "path file");
     let siblings_json = value
         .get("siblings")
         .and_then(|v| v.as_array())
@@ -481,7 +638,7 @@ fn cmd_shielded_withdraw(args: &Args) {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mode = argv.first().map(|s| s.as_str()).unwrap_or("");
-    let args = Args::parse(&argv[1.min(argv.len())..]);
+    let args = Args::parse(mode, &argv[1.min(argv.len())..]);
     match mode {
         "prove" => cmd_prove(&args, true),
         "execute" => cmd_prove(&args, false),
