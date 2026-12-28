@@ -17,7 +17,10 @@ integration works; a real, consented World ID simulator round trip is a separate
   document proofs. They do not share the same uniqueness guarantees.
 - Reject unexpected payload fields (do not inadvertently forward unrelated personal data). Forward the complete permitted proof result without remapping to the configured RP's official HTTPS
   verification endpoint. Redirects, timeouts, oversized payloads, wrong action/environment,
-  unsuccessful individual proof or nullifier mismatch cannot create an enrollment.
+  unsuccessful individual proof or nullifier mismatch cannot create an enrollment. Upstream
+  responses must be uncompressed, bounded, valid UTF-8 and unambiguous JSON (no duplicate
+  decoded member names, excessive nesting or nonfinite numbers). Rejection does not consume
+  the staging challenge. These are mocked-response guards, not live provider certification.
 - A private durable SQLite transaction atomically consumes the challenge and inserts a unique
   canonical-nullifier digest and address. Persist only digest, address, verification time, and
   proof validity lower bound; transient proof and signatures are not stored or logged. No

@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { openSync, closeSync, lstatSync } from "node:fs";
 import { addressFromPubkey, bech32Decode } from "../wallet-app/lib.mjs";
 import { keccak256 } from "../web3-client/index.mjs";
+import { boundedResponseJson } from "../wallet-app/rpc-response.mjs";
 
 const SPKI = Buffer.from("302a300506032b6570032100", "hex");
 const MAX_PAYLOAD = 64 * 1024;
@@ -43,20 +44,15 @@ const binding = ({ chainFingerprint, rpId, action, nonce, address }) =>
 const authMessage = (row, signal) => JSON.stringify(["zarax-ubi-wallet-ownership-v1", row.id, signal, row.expires_at]);
 
 async function limitedJSON(response) {
-  if (!response || response.status !== 200 || !response.body) fail();
-  const reader = response.body.getReader();
-  const chunks = [];
-  let length = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      length += value.length;
-      if (length > MAX_PAYLOAD) { await reader.cancel(); fail(); }
-      chunks.push(Buffer.from(value));
-    }
-  } finally { reader.releaseLock(); }
-  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { fail(); }
+  if (!response || response.status !== 200 || !response.body) {
+    await response?.body?.cancel().catch(() => {});
+    fail();
+  }
+  // Reuse the bounded streaming response parser: exact UTF-8, unique
+  // decoded JSON member names, bounded nesting, finite numbers, no
+  // compressed/over-budget response. Never reflect raw proof data.
+  try { return await boundedResponseJson(response, MAX_PAYLOAD); }
+  catch { fail(); }
 }
 
 export class StagingEnrollmentVerifier {
@@ -173,7 +169,7 @@ export class StagingEnrollmentVerifier {
     let verified;
     try {
       const response = await this.#fetch("https://developer.world.org/api/v4/verify/" + this.#config.rpId, {
-        method: "POST", headers: { "content-type": "application/json" },
+        method: "POST", headers: { "content-type": "application/json", "accept-encoding": "identity" },
         body: wire, redirect: "error", signal: AbortSignal.timeout(10000),
       });
       verified = await limitedJSON(response);
