@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"database/sql"
@@ -210,15 +211,21 @@ const maxEventBodyBytes = 1 << 20
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxEventBodyBytes)
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(dst); err != nil {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
 		return err
 	}
-	// Reject trailing data after the first JSON value.
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return fmt.Errorf("trailing data after JSON body")
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return fmt.Errorf("expected JSON object")
 	}
-	return nil
+	// The v1 observer producer has an explicit, case-sensitive schema.
+	// json/v2 rejects duplicate (including escaped) member names, invalid
+	// Unicode and trailing values. Refuse unknown members as well so case
+	// aliases do not silently alter a field or burn an idempotency key.
+	// The same bound applies before parsing, and this is only observer
+	// ingestion; it does not change Rust transaction/consensus validation.
+	return jsonv2.Unmarshal(raw, dst, jsonv2.RejectUnknownMembers(true))
 }
 
 func (s *EventStore) handleBlock(w http.ResponseWriter, r *http.Request) {
