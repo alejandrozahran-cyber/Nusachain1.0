@@ -61,6 +61,24 @@ Re-validate configuration before starting (runs the actual local Rust key verifi
 ./init-validator.sh --check-only
 ```
 
+The kit accepts a deliberately narrow, literal dotenv format: one unique uppercase
+`KEY=value` assignment per line, or a blank/comment line. Quotes, interpolation,
+inline comments, duplicate keys, leading/trailing value whitespace and Compose
+control directives are refused, without printing the value or rewriting files.
+Use the initializer's URI-safe PostgreSQL password format; bare database/user
+identifiers are required because the Compose template constructs a database URL
+and a shell healthcheck. If an existing config uses a different format, retain
+your backups and review it locally rather than regenerating credentials.
+
+Run the preflight and any separately authorized Compose command from the same
+`validator-kit/` directory and unchanged exported environment, with only this
+Compose file and its checked `.env` (explicit `--env-file .env` if needed).
+[Compose interpolation uses exported shell variables ahead of dotenv](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/);
+the preflight refuses relevant exported variables and alternate-file controls.
+It cannot guarantee that a later command uses the same files, environment or
+project; do not bypass preflight via additional files or command-line overrides,
+and do not print resolved Compose configuration containing credentials.
+
 The current validator kit deliberately refuses `NUSA_REQUIRE_PQ=true`. This flag governs native/module signatures, not BFT. Existing Ed25519 validator operations, legacy transaction history, and equivocation evidence need a reviewed versioned activation and compatible clients before enforcing it. Hybrid v4 transactions are supported with the default policy; do not switch the flag on merely because a manifest contains a PQ key.
 
 For release evidence, plan at least ten independently administered validators with separate hosts, credentials and backups. Four is the protocol's minimum bootstrap threshold, not sufficient proof of a decentralized production deployment. Use [the readiness gate](../docs/pre-testnet-hardening-13.md) before any launch.

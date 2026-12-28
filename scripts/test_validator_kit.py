@@ -84,9 +84,10 @@ def fixture(base, *, placeholder=False, seed=""):
     return kit
 
 
-def check(kit, *, check_only=True):
+def check(kit, *, check_only=True, overrides=None):
     env = os.environ.copy()
     env["PATH"] = str(kit.parent / "static-helper") + os.pathsep + env.get("PATH", "")
+    env.update(overrides or {})
     args = ["bash", str(kit / "init-validator.sh")]
     if check_only:
         args.append("--check-only")
@@ -255,6 +256,78 @@ class ValidatorKitTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("classical consensus", result.stdout + result.stderr)
             self.assertEqual(env.read_bytes(), before)
+
+    def test_dotenv_ambiguous_syntax_is_refused_without_leaking_values(self):
+        cases = (
+            ("duplicate", "\nNUSA_REQUIRE_PQ=false\n"),
+            ("leading-space override", "\n NUSA_REQUIRE_PQ=true\n"),
+            ("interpolation", "\nP2P_PEERS=${DO_NOT_PRINT_FIXTURE}\n"),
+            ("quote syntax", '\nP2P_PEERS="DO_NOT_PRINT_FIXTURE"\n'),
+            ("inline comment", "\nP2P_PEERS=peer:30303 # DO_NOT_PRINT_FIXTURE\n"),
+            ("export syntax", "\nexport NODE_ID=DO_NOT_PRINT_FIXTURE\n"),
+            ("compose directive", "\nCOMPOSE_ENV_FILES=DO_NOT_PRINT_FIXTURE\n"),
+        )
+        for label, suffix in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                kit = fixture(pathlib.Path(td))
+                env = kit / ".env"
+                env.write_text(env.read_text() + suffix)
+                before = env.read_bytes()
+                result = check(kit)
+                self.assertNotEqual(result.returncode, 0, label)
+                self.assertNotIn("DO_NOT_PRINT_FIXTURE", result.stdout + result.stderr)
+                self.assertEqual(env.read_bytes(), before)
+
+    def test_compose_environment_override_is_refused_even_if_file_passes(self):
+        for key in ("NUSA_REQUIRE_PQ", "VALIDATORS", "VALIDATOR_PRIVKEY", "COMPOSE_ENV_FILES",
+                    "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_FILE"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as td:
+                kit = fixture(pathlib.Path(td))
+                env = kit / ".env"
+                before = env.read_bytes()
+                result = check(kit, overrides={key: "DO_NOT_PRINT_FIXTURE"})
+                self.assertNotEqual(result.returncode, 0, key)
+                self.assertNotIn("DO_NOT_PRINT_FIXTURE", result.stdout + result.stderr)
+                self.assertEqual(env.read_bytes(), before)
+
+    def test_literal_dotenv_crlf_comments_and_lists_are_preserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            kit = fixture(pathlib.Path(td))
+            env = kit / ".env"
+            content = env.read_text() + "# Optional settings\nPOSTGRES_USER=nusa_user\nPOSTGRES_DB=nusa-validator\nP2P_PEERS=peer1:30303, peer2:30303\n"
+            env.write_bytes(content.replace("\n", "\r\n").encode())
+            before = env.read_bytes()
+            result = check(kit)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(env.read_bytes(), before)
+
+    def test_uri_and_healthcheck_values_refused_without_printing_value(self):
+        for key, value in (("POSTGRES_PASSWORD", "DO_NOT_PRINT_FIXTURE@host:5432"),
+                           ("POSTGRES_USER", "nusa;DO_NOT_PRINT_FIXTURE"),
+                           ("POSTGRES_DB", "nusa DO_NOT_PRINT_FIXTURE")):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as td:
+                kit = fixture(pathlib.Path(td))
+                env = kit / ".env"
+                lines = [line for line in env.read_text().splitlines() if not line.startswith(key + "=")]
+                env.write_text("\n".join(lines) + "\n" + key + "=" + value + "\n")
+                before = env.read_bytes()
+                result = check(kit)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(key, result.stderr)
+                self.assertNotIn("DO_NOT_PRINT_FIXTURE", result.stdout + result.stderr)
+                self.assertEqual(env.read_bytes(), before)
+
+    def test_invalid_values_are_not_echoed_to_terminal(self):
+        for key in ("FAUCET_ENABLED", "TRUSTED_RPC", "NODE_ID"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as td:
+                kit = fixture(pathlib.Path(td))
+                env = kit / ".env"
+                lines = [line for line in env.read_text().splitlines() if not line.startswith(key + "=")]
+                env.write_text("\n".join(lines) + "\n" + key + "=DO_NOT_PRINT_FIXTURE\n")
+                result = check(kit)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(key, result.stderr)
+                self.assertNotIn("DO_NOT_PRINT_FIXTURE", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

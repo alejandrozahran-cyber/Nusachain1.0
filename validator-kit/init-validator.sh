@@ -251,12 +251,76 @@ validate_env_and_keys() {
   require_private_file "${ENV_FILE}"
   require_private_file "${KEYS_DIR}/validator-key.json"
 
-  # Parse .env safely without executing arbitrary shell code.
+  # Validate a deliberately narrow literal dotenv subset, and check for
+  # shell inputs that would override the checked file in Compose. Read
+  # the file once; never source it or print a value in diagnostics.
+  local checked_env
+  checked_env="$(python3 - "${ENV_FILE}" "${SCRIPT_DIR}/docker-compose.validator.yml" <<'PY_ENV'
+import os
+import re
+import sys
+from pathlib import Path
+
+def refuse(message):
+    raise SystemExit(message)
+
+try:
+    with open(sys.argv[1], "rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        refuse("Validator .env exceeds the preflight size budget")
+    text = raw.decode("utf-8")
+    compose = Path(sys.argv[2]).read_text(encoding="utf-8")
+except (OSError, UnicodeError):
+    refuse("Cannot read validator .env or Compose template")
+
+fields = {}
+for index, line in enumerate(text.split("\n"), 1):
+    if line.endswith("\r"):
+        line = line[:-1]  # ordinary CRLF, never embedded controls
+    if any(ord(c) < 32 and c != "\t" for c in line) or "\x7f" in line:
+        refuse(f"Control character in validator .env at line {index}")
+    if not line.strip() or line.lstrip().startswith("#"):
+        continue
+    match = re.fullmatch(r"([A-Z][A-Z0-9_]*)=(.*)", line)
+    if match is None:
+        refuse(f"Unsupported validator .env assignment at line {index}; use literal KEY=value")
+    key, value = match.groups()
+    if key in fields:
+        refuse(f"Duplicate validator .env key at line {index}: {key}")
+    if key.startswith("COMPOSE_"):
+        refuse(f"Compose control key is not permitted in validator .env: {key}")
+    if value != value.strip() or any(ord(c) < 32 or ord(c) > 126 for c in value) or any(c in value for c in "$#\"'\\"):
+        refuse(f"Ambiguous dotenv value at line {index}: {key}; use a literal unquoted value")
+    fields[key] = value
+
+# Compose interpolation reads exported shell variables before .env.
+# Derive the list from this kit's checked template, not a stale hand list.
+interpolated = {a or b for a, b in re.findall(r"(?<!\$)\$(?:\{([A-Z][A-Z0-9_]*)|([A-Z][A-Z0-9_]*))", compose)}
+controls = {"COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_FILE"}
+for key in sorted(interpolated | controls):
+    if key in os.environ:
+        refuse(f"Exported {key} can override validator .env; unset it before preflight and Compose")
+# The template embeds these values directly into a PostgreSQL URI and
+# user/database names into a shell healthcheck. Use generated/URI-safe
+# literals instead of guessing at quoting or percent-encoding.
+for key in ("POSTGRES_USER", "POSTGRES_DB"):
+    if fields.get(key) and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", fields[key]):
+        refuse(f"{key} must be a literal identifier")
+if fields.get("POSTGRES_PASSWORD") and not re.fullmatch(r"[A-Za-z0-9._~-]+", fields["POSTGRES_PASSWORD"]):
+    refuse("POSTGRES_PASSWORD must contain only URI-unreserved characters")
+
+# Captured by Bash; never emitted to the terminal.
+for key, value in fields.items():
+    print(f"{key}={value}")
+PY_ENV
+  )" || fail "Validator .env preflight failed; existing files preserved"
+
   local faucet trusted pg_pass rpc_key node_id privkey req_pq pq_only priv_peers sentry chain_id validators upgrade_pubkey network snapshot_mac_key
   get_env_val() {
     local k="$1"
     # Missing optional entries are empty, not a set -e/pipefail exit.
-    awk -v key="${k}" 'index($0, key "=") == 1 { value = substr($0, length(key) + 2) } END { print value }' "${ENV_FILE}" | tr -d '\r'
+    printf '%s\n' "${checked_env}" | awk -v key="${k}" 'index($0, key "=") == 1 { print substr($0, length(key) + 2) }'
   }
 
   faucet="$(get_env_val FAUCET_ENABLED)"
@@ -275,8 +339,8 @@ validate_env_and_keys() {
   network="$(get_env_val NUSA_NETWORK)"
   snapshot_mac_key="$(get_env_val NUSA_SNAPSHOT_MAC_KEY)"
 
-  [[ "${faucet}" == "false" ]] || fail "FAUCET_ENABLED must be 'false' on validator nodes (got '${faucet}')"
-  [[ "${trusted}" == "false" ]] || fail "TRUSTED_RPC must be 'false' on validator nodes (got '${trusted}')"
+  [[ "${faucet}" == "false" ]] || fail "FAUCET_ENABLED must be 'false' on validator nodes"
+  [[ "${trusted}" == "false" ]] || fail "TRUSTED_RPC must be 'false' on validator nodes"
   [[ ${#pg_pass} -ge 16 ]] || fail "POSTGRES_PASSWORD must be at least 16 characters"
   [[ ${#rpc_key} -ge 24 ]] || fail "RPC_API_KEY must be at least 24 characters"
   local production_flag production=false
@@ -308,7 +372,7 @@ validate_env_and_keys() {
   if [[ "${production}" == "true" || -n "${validators}" ]]; then
     [[ "${upgrade_pubkey}" =~ ^(0x)?[0-9a-fA-F]{64}$ ]] || fail "NUSA_UPGRADE_ADMIN_PUBKEY must be the 64-hex Ed25519 admin public key (node refuses to start in production without it); get the canonical value from the Founder/network operator"
   fi
-  [[ "${node_id}" =~ ^nusa1[0-9a-z]{20,}$ ]] || fail "NODE_ID must be a valid nusa1... address (got '${node_id}')"
+  [[ "${node_id}" =~ ^nusa1[0-9a-z]{20,}$ ]] || fail "NODE_ID must be a valid nusa1... address"
   [[ "${privkey}" =~ ^(0x)?[0-9a-fA-F]{64}$ ]] || fail "VALIDATOR_PRIVKEY must be a 32-byte (64 hex chars) Ed25519 secret"
 
   if [[ "${production}" == "true" ]]; then
