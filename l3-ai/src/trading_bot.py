@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 try:
     from fastapi import FastAPI, HTTPException  # type: ignore
@@ -24,7 +24,7 @@ _SRC_DIR = str(Path(__file__).resolve().parent)
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-from nusa_client import BASE_UNITS_PER_NUSA, NusaClient  # noqa: E402
+from nusa_client import BASE_UNITS_PER_NUSA, NusaClient, parse_bool_env  # noqa: E402
 from security import (  # noqa: E402
     AnalyzeRequest,
     ApiKeyAuthMiddleware,
@@ -47,6 +47,14 @@ _RISK_MULTIPLIERS = {
 class Strategy(Enum):
     MOMENTUM = "momentum"
     MEAN_REVERSION = "mean_reversion"
+
+
+class LiveTradeHalted(RuntimeError):
+    """Live trade admission is blocked pending operator reconciliation."""
+
+
+class LiveTradeOutcomeUnknown(LiveTradeHalted):
+    """Submission was attempted but the outcome is not safely confirmed."""
 
 
 class AITradingBot:
@@ -113,6 +121,10 @@ class AITradingBot:
         self.price_history: Deque[float] = deque(maxlen=MAX_HISTORY_LEN)
         self.trade_history: Deque[Dict[str, Any]] = deque(maxlen=MAX_HISTORY_LEN)
         self._daily_volumes: List[Tuple[int, int]] = []
+        # Scope is one process, shared by the HTTP API and loop. This is not
+        # durable cross-restart or cross-process reconciliation.
+        self._live_submission_lock = threading.Lock()
+        self._live_outcome_unknown = False
 
     def effective_max_trade_amount(self) -> int:
         return max(1, int(self.max_trade_amount * self.risk_fraction))
@@ -276,6 +288,70 @@ class AITradingBot:
                 f"limit {self.max_oracle_deviation_bps} bps"
             )
 
+    @staticmethod
+    def _is_rollup_submission_receipt(receipt: Any) -> bool:
+        return (isinstance(receipt, dict) and receipt.get("success") is True
+                and receipt.get("pending") is not True
+                and receipt.get("dry_run") is not True
+                and isinstance(receipt.get("data"), str)
+                and bool(receipt["data"].strip()))
+
+    def _is_dex_submission_receipt(
+        self, receipt: Any, pool: str, token_in: str, amount_in: int,
+        min_out: int, quoted_token_out: Optional[str],
+    ) -> bool:
+        if (not isinstance(receipt, dict) or receipt.get("success") is not True
+                or receipt.get("pending") is True or receipt.get("dry_run") is True
+                or receipt.get("pool_id") != pool
+                or receipt.get("trader") != self.client.keypair.address
+                or not isinstance(receipt.get("token_in"), str)
+                or receipt["token_in"].upper() != token_in.upper()
+                or not isinstance(receipt.get("token_out"), str)
+                or not receipt["token_out"].strip()
+                or receipt["token_out"].upper() == token_in.upper()
+                or (quoted_token_out is not None
+                    and receipt["token_out"].upper() != quoted_token_out)):
+            return False
+        # The Rust DEX receipt returns exact decimal strings. Do not accept
+        # floats or booleans, or infer the executed amount from a quote.
+        raw_in, raw_out = receipt.get("amount_in"), receipt.get("amount_out")
+        if not all(isinstance(v, str) and 1 <= len(v) <= 39
+                   and v.isascii() and v.isdecimal() for v in (raw_in, raw_out)):
+            return False
+        return int(raw_in) == amount_in and min_out <= int(raw_out) < (1 << 128)
+
+    def _submit_trade(
+        self, *, dry_run: bool, call: Callable[[], Any],
+        confirmed: Callable[[Any], bool],
+    ) -> Any:
+        if dry_run:
+            return call()
+        # Serialise only the live submission/receipt path. A busy request
+        # has not been submitted and can release its risk reservation.
+        if not self._live_submission_lock.acquire(blocking=False):
+            raise LiveTradeHalted("another live submission is in progress")
+        try:
+            with self._lock:
+                if self._live_outcome_unknown:
+                    raise LiveTradeHalted("live trading halted for manual reconciliation")
+            _require_live_trading_policy()
+            try:
+                receipt = call()
+                if not confirmed(receipt):
+                    raise ValueError("unconfirmed submission receipt")
+            except Exception:
+                # The transport may have committed the operation before a
+                # timeout, malformed response or error. Keep the reservation
+                # and stop accepting new live attempts in this process.
+                with self._lock:
+                    self._live_outcome_unknown = True
+                raise LiveTradeOutcomeUnknown(
+                    "live trade outcome unknown; submission halted for manual reconciliation"
+                ) from None
+            return receipt
+        finally:
+            self._live_submission_lock.release()
+
     def execute_trade(
         self,
         mode: str = "dex",
@@ -293,6 +369,8 @@ class AITradingBot:
 
         # Monotonic dry_run: HTTP/callers may never turn off client.dry_run=True.
         effective_dry_run = self.client.dry_run or bool(dry_run)
+        if not effective_dry_run:
+            _require_live_trading_policy()
         ts = int(time.time())
 
         max_tx = self.effective_max_trade_amount()
@@ -308,6 +386,8 @@ class AITradingBot:
                 raise ValueError(
                     f"trade would exceed MAX_DAILY_VOLUME ({daily_vol + amount_in} > {self.max_daily_volume})"
                 )
+            if not effective_dry_run and self._live_outcome_unknown:
+                raise LiveTradeHalted("live trading halted for manual reconciliation")
             self._daily_volumes.append(reservation)
 
         try:
@@ -321,12 +401,13 @@ class AITradingBot:
                 if to_address is not None or not effective_dry_run or self.client.allowed_recipients:
                     self.client.validate_recipient(recipient, dry_run=effective_dry_run)
 
-                receipt = self.client.submit_rollup_tx(
-                    rollup_id=target_rollup,
-                    to_addr=recipient,
-                    value=int(amount_in),
-                    data=data,
+                receipt = self._submit_trade(
                     dry_run=effective_dry_run,
+                    call=lambda: self.client.submit_rollup_tx(
+                        rollup_id=target_rollup, to_addr=recipient,
+                        value=int(amount_in), data=data, dry_run=effective_dry_run,
+                    ),
+                    confirmed=self._is_rollup_submission_receipt,
                 )
                 record = {
                     "timestamp": ts,
@@ -372,12 +453,16 @@ class AITradingBot:
                 if int(min_amount_out) <= 1:
                     raise ValueError("swap rejected: min_amount_out <= 1 violates slippage floor")
 
-            receipt = self.client.submit_dex_swap(
-                pool_id=target_pool,
-                token_in=token_in,
-                amount_in=int(amount_in),
-                min_amount_out=int(min_amount_out),
+            receipt = self._submit_trade(
                 dry_run=effective_dry_run,
+                call=lambda: self.client.submit_dex_swap(
+                    pool_id=target_pool, token_in=token_in, amount_in=int(amount_in),
+                    min_amount_out=int(min_amount_out), dry_run=effective_dry_run,
+                ),
+                confirmed=lambda result: self._is_dex_submission_receipt(
+                    result, target_pool, token_in, int(amount_in), int(min_amount_out),
+                    quoted_token_out,
+                ),
             )
             # Batch 26: surface token_out / amounts so callers can
             # verify swap DIRECTION and update positions from the
@@ -412,6 +497,10 @@ class AITradingBot:
             with self._lock:
                 self.trade_history.append(record)
             return record
+        except LiveTradeOutcomeUnknown:
+            # A live attempt may already have committed; retaining its
+            # accounted exposure is safer than freeing the risk budget.
+            raise
         except Exception:
             with self._lock:
                 try:
@@ -430,8 +519,10 @@ class AITradingBot:
 
         with self._lock:
             trades_snapshot = list(self.trade_history)
+            live_outcome_unknown = self._live_outcome_unknown
 
         return {
+            "live_outcome_unknown": live_outcome_unknown,
             "trader": self.client.keypair.address,
             "dry_run": self.client.dry_run,
             "risk_level": self.risk_level,
@@ -443,10 +534,18 @@ class AITradingBot:
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    return parse_bool_env(name, default)
+
+
+def _require_live_trading_policy() -> None:
+    """Common gate for API/manual and automated live trading."""
+    try:
+        enabled = _env_bool("TRADING_LIVE_ENABLED", False)
+        killed = _env_bool("TRADING_KILL_SWITCH", False)
+    except ValueError:
+        raise PermissionError("invalid live trading policy; refusing submission") from None
+    if killed or not enabled:
+        raise PermissionError("live trading disabled or kill switch active")
 
 
 class TradingLoop:
@@ -624,15 +723,25 @@ class TradingLoop:
     def run_once(self) -> Dict[str, Any]:
         if self.halted:
             return {"action": "halted", "reason": self.halt_reason}
-        if _env_bool("TRADING_KILL_SWITCH", False):
-            return self._halt("kill switch TRADING_KILL_SWITCH is on")
+        try:
+            if _env_bool("TRADING_KILL_SWITCH", False):
+                return self._halt("kill switch TRADING_KILL_SWITCH is on")
+            # Reject a malformed live switch before any market access.
+            dry_run = not self.live_enabled
+        except ValueError:
+            return self._halt("invalid trading safety switch")
 
         snapshot = self.bot.fetch_market_snapshot()
         analysis = snapshot.get("analysis") or {}
         signal = analysis.get("signal", "HOLD")
         confidence = float(analysis.get("confidence") or 0.0)
         price = snapshot.get("spot_price") or snapshot.get("oracle_price_usd")
-        dry_run = not self.live_enabled
+        try:
+            if _env_bool("TRADING_KILL_SWITCH", False):
+                return self._halt("kill switch TRADING_KILL_SWITCH is on")
+            dry_run = dry_run or not self.live_enabled
+        except ValueError:
+            return self._halt("invalid trading safety switch")
 
         total_pnl = self.realized_pnl + self._unrealized_pnl(price)
         if total_pnl <= -self.max_daily_loss:
@@ -766,6 +875,8 @@ class TradingLoop:
                 break
             try:
                 self.run_once()
+            except LiveTradeHalted as exc:
+                self._halt(str(exc))
             except Exception as exc:  # keep loop alive on transient RPC errors
                 self._log(
                     {"event": "iteration_error", "error": str(exc),

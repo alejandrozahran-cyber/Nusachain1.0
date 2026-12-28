@@ -77,6 +77,7 @@ class ChallengeJournal:
             raise RuntimeError("journal directory must be private and owned by service")
         self.chain_id = chain_id
         self.signer = signer
+        self.chain_fingerprint = chain_fingerprint
         self._lock = threading.Lock()
         self._fd = _private_file(path + ".lock")
         self._db: Optional[sqlite3.Connection] = None

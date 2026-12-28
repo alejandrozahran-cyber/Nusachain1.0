@@ -622,7 +622,30 @@ impl ExternalCheckpoint {
     /// and not required (legacy threshold-only mint). Partial config
     /// or `BRIDGE_REQUIRE_LIGHT_CLIENT=1` without full config errors.
     pub fn from_env() -> Result<Option<Self>, String> {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        // Invalid Unicode must never be interpreted as an unset security
+        // policy or as a missing checkpoint. Read only these named settings.
+        let mut settings = HashMap::new();
+        for name in [
+            "BRIDGE_REQUIRE_LIGHT_CLIENT",
+            "BRIDGE_EXTERNAL_CHAIN_ID",
+            "BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT",
+            "BRIDGE_EXTERNAL_CHECKPOINT_HASH",
+            "BRIDGE_EXTERNAL_VALIDATORS",
+            "BRIDGE_EXTERNAL_THRESHOLD",
+            "BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS",
+            "BRIDGE_EXTERNAL_EVM",
+        ] {
+            match std::env::var(name) {
+                Ok(value) => {
+                    settings.insert(name, value);
+                }
+                Err(std::env::VarError::NotPresent) => (),
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(format!("{name} is not valid Unicode"))
+                }
+            }
+        }
+        Self::from_lookup(|k| settings.get(k).cloned())
     }
 
     /// Share the exact environment parsing with disposable configuration tests.
@@ -632,19 +655,54 @@ impl ExternalCheckpoint {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        let required = get("BRIDGE_REQUIRE_LIGHT_CLIENT")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+        // Preserve the documented 1/0 policy (and explicit false
+        // spelling), but never turn a previously unrecognized value into
+        // an enabled policy or silently downgrade an apparent true intent.
+        let flag = |name: &str| -> Result<bool, String> {
+            match get(name).as_deref() {
+                None | Some("0") => Ok(false),
+                Some("1") => Ok(true),
+                Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+                _ => Err(format!("{name} must be 0 or 1 (false also disables)")),
+            }
+        };
+        let required = flag("BRIDGE_REQUIRE_LIGHT_CLIENT")?;
+        let require_evm_roots = flag("BRIDGE_EXTERNAL_EVM")?;
+        let threshold = match get("BRIDGE_EXTERNAL_THRESHOLD") {
+            None => 2,
+            Some(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=128).contains(n))
+                .ok_or("BRIDGE_EXTERNAL_THRESHOLD must be an integer in 1..=128")?,
+        };
+        // Zero is the existing explicit default-age sentinel. Preserve it;
+        // reject malformed/over-limit values rather than silently clamping.
+        let max_age_blocks =
+            match get("BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS") {
+                None => MAX_CHECKPOINT_AGE_BLOCKS,
+                Some(value) => match value.parse::<u64>() {
+                    Ok(0) => MAX_CHECKPOINT_AGE_BLOCKS,
+                    Ok(n) if n <= MAX_CHECKPOINT_AGE_BLOCKS => n,
+                    _ => return Err(format!(
+                        "BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS must be 0..={MAX_CHECKPOINT_AGE_BLOCKS}"
+                    )),
+                },
+            };
         let chain_id = get("BRIDGE_EXTERNAL_CHAIN_ID");
         let height = get("BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT");
         let hash = get("BRIDGE_EXTERNAL_CHECKPOINT_HASH");
         let validators = get("BRIDGE_EXTERNAL_VALIDATORS");
         if chain_id.is_none() && height.is_none() && hash.is_none() && validators.is_none() {
-            if required {
-                return Err(
-                    "BRIDGE_REQUIRE_LIGHT_CLIENT=1 but no BRIDGE_EXTERNAL_* checkpoint configured"
-                        .to_string(),
-                );
+            if required || require_evm_roots {
+                let name = if required {
+                    "BRIDGE_REQUIRE_LIGHT_CLIENT"
+                } else {
+                    "BRIDGE_EXTERNAL_EVM"
+                };
+                return Err(format!(
+                    "{name}=1 but no BRIDGE_EXTERNAL_* checkpoint configured"
+                ));
             }
             return Ok(None);
         }
@@ -657,6 +715,9 @@ impl ExternalCheckpoint {
                 )
             }
         };
+        if !is_root_hex(&hash) {
+            return Err("BRIDGE_EXTERNAL_CHECKPOINT_HASH must be 0x plus 64 hex digits".into());
+        }
         let checkpoint = ExternalCheckpoint {
             chain_id,
             height: height
@@ -668,19 +729,9 @@ impl ExternalCheckpoint {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .collect(),
-            threshold: get("BRIDGE_EXTERNAL_THRESHOLD")
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|n| *n > 0)
-                .map(|n| n.min(128))
-                .unwrap_or(2),
-            max_age_blocks: get("BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS")
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|n| *n > 0)
-                .map(|n| n.min(MAX_CHECKPOINT_AGE_BLOCKS))
-                .unwrap_or(MAX_CHECKPOINT_AGE_BLOCKS),
-            require_evm_roots: get("BRIDGE_EXTERNAL_EVM")
-                .map(|v| v == "1")
-                .unwrap_or(false),
+            threshold,
+            max_age_blocks,
+            require_evm_roots,
         };
         checkpoint.committee_keys()?;
         Ok(Some(checkpoint))
@@ -4006,3 +4057,7 @@ mod tests {
 #[cfg(test)]
 #[path = "bridge_committee_guard_tests.rs"]
 mod committee_guard_tests;
+
+#[cfg(test)]
+#[path = "bridge_checkpoint_config_tests.rs"]
+mod checkpoint_config_tests;

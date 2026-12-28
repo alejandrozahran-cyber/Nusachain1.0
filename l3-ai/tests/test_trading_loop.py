@@ -129,6 +129,42 @@ class TestTradingLoop(unittest.TestCase):
         # Stays halted.
         self.assertEqual(loop.run_once()["action"], "halted")
 
+    def test_invalid_safety_switch_halts_before_fetch(self):
+        for flag in ("TRADING_KILL_SWITCH", "TRADING_LIVE_ENABLED"):
+            with self.subTest(flag=flag), mock.patch.dict(os.environ, {flag: "treu"}, clear=True):
+                bot = FakeBot(dry_run=False)
+                loop = make_loop(bot)
+                result = loop.run_once()
+                self.assertEqual(result["action"], "halted")
+                self.assertEqual(bot.fetch_calls, 0)
+                self.assertEqual(bot.trades, [])
+
+    def test_policy_change_during_fetch_keeps_iteration_dry(self):
+        bot = FakeBot(dry_run=False)
+        original = bot.fetch_market_snapshot
+        def snapshot():
+            os.environ["TRADING_LIVE_ENABLED"] = "true"
+            return original()
+        bot.fetch_market_snapshot = snapshot
+        with mock.patch.dict(os.environ, {"TRADING_LIVE_ENABLED":"false"}, clear=True):
+            result = make_loop(bot).run_once()
+        self.assertTrue(result["dry_run"])
+        self.assertTrue(bot.trades[0]["dry_run"])
+
+    def test_loop_halts_after_uncertain_live_submission(self):
+        bot = FakeBot(dry_run=False)
+        calls = []
+        def unknown(**kwargs):
+            calls.append(kwargs)
+            raise trading_bot.LiveTradeOutcomeUnknown("manual reconciliation")
+        bot.execute_trade = unknown
+        with mock.patch.dict(os.environ, {"TRADING_LIVE_ENABLED": "true"}, clear=True):
+            loop = make_loop(bot)
+            self.assertEqual(loop.run(max_iterations=3), 1)
+        self.assertTrue(loop.halted)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(loop.position_amount, 0)
+
     def test_max_daily_loss_halts(self):
         bot = FakeBot(price=2.0)
         loop = make_loop(bot, max_position=10**15, max_daily_loss=0.5)

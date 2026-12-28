@@ -239,7 +239,7 @@ impl RpcApiKeys {
         if method != "GET" {
             return false;
         }
-        if path == "/health" || path == "/rollups" {
+        if path == "/health" || path == "/rollups" || path == "/v1/chain/identity" {
             return true;
         }
         let segments: Vec<&str> = path.split('/').collect();
@@ -639,6 +639,38 @@ impl RpcServer {
     /// (admin-signed `/upgrade/*` endpoints; shared across clones).
     pub fn set_upgrade_startup(&self, startup: crate::core::upgrade::UpgradeStartup) {
         self.upgrade.install_startup(startup);
+    }
+
+    async fn chain_identity_reply(
+        &self,
+        provided: Option<&str>,
+    ) -> warp::reply::WithStatus<warp::reply::Json> {
+        if !self.api_keys.is_watchdog(provided) && !self.api_keys.accepts_internal(provided) {
+            return unauthorized_reply();
+        }
+        let expected = crate::core::state::genesis_block_hash();
+        match self.state.try_get_block(0).await {
+            Ok(Some(row))
+                if row.height == 0
+                    && row.hash == expected
+                    && row.prev_hash == crate::core::state::GENESIS_PREV_HASH
+                    && row.ts == 0
+                    && row.tx_count == 0 =>
+            {
+                warp::reply::with_status(
+                    warp::reply::json(
+                        &json!({"chain_id":self.chain_id,"genesis_hash":row.hash,"height":0}),
+                    ),
+                    warp::http::StatusCode::OK,
+                )
+            }
+            _ => warp::reply::with_status(
+                warp::reply::json(
+                    &json!({"error":"stored chain identity unavailable or inconsistent"}),
+                ),
+                warp::http::StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        }
     }
 
     pub async fn set_p2p(&self, node: Arc<P2pNode>) {
@@ -3308,6 +3340,24 @@ impl RpcServer {
 
         let health = warp::path("health").map(|| warp::reply::json(&json!({"status": "healthy"})));
 
+        // A dedicated, non-public read for scoped watchdog identity checks.
+        // Unlike /health, this checks the actual stored immutable anchor.
+        let chain_identity_self = self.clone();
+        let chain_identity = warp::path!("v1" / "chain" / "identity")
+            .and(warp::get())
+            .and(warp::header::optional::<String>("x-api-key"))
+            .and_then(move |provided: Option<String>| {
+                let server = chain_identity_self.clone();
+                async move {
+                    let reply = server.chain_identity_reply(provided.as_deref()).await;
+                    Ok::<_, warp::Rejection>(warp::reply::with_header(
+                        reply,
+                        "cache-control",
+                        "no-store",
+                    ))
+                }
+            });
+
         // Batch 46: long-poll tip watcher for the explorer;
         // batch 61 added the websocket stream at /events/ws
         // (hyper layer below) and this stays as its fallback.
@@ -5199,6 +5249,7 @@ impl RpcServer {
             .or(state_proof)
             .or(root)
             .or(health)
+            .or(chain_identity)
             .or(events_poll)
             .or(metrics)
             .or(control_produce)
@@ -8235,6 +8286,39 @@ mod wave1_p0_regression_tests {
         assert!(local_contract_routes_allowed(Some("true")));
     }
 
+    #[tokio::test]
+    async fn chain_identity_read_scoped_and_matches_stored_genesis() {
+        use http_body_util::BodyExt;
+        use warp::Reply;
+        let (state, mut server) = test_server();
+        state.ensure_genesis_block().await.unwrap();
+        server.api_keys =
+            RpcApiKeys::from_parts(Some("fixture-internal"), None, Some("fixture-public"))
+                .with_watchdog(Some("fixture-watchdog"));
+        for key in [None, Some("fixture-public"), Some("wrong")] {
+            assert_eq!(
+                server
+                    .chain_identity_reply(key)
+                    .await
+                    .into_response()
+                    .status(),
+                warp::http::StatusCode::UNAUTHORIZED
+            );
+        }
+        for key in [Some("fixture-internal"), Some("fixture-watchdog")] {
+            let reply = server.chain_identity_reply(key).await.into_response();
+            assert_eq!(reply.status(), warp::http::StatusCode::OK);
+            let data = reply.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(body["chain_id"], server.chain_id);
+            assert_eq!(body["height"], 0);
+            assert_eq!(
+                body["genesis_hash"],
+                state.try_get_block(0).await.unwrap().unwrap().hash
+            );
+        }
+    }
+
     #[test]
     fn local_contract_route_gate_keeps_protected_modes_closed() {
         use warp::Reply;
@@ -9555,6 +9639,14 @@ mod wave1_surface_tests {
         assert!(keys.accepts_post("/v1/control/produce_block", Some("operator-key")));
         assert!(keys.accepts_general(Some("public-key")));
         assert!(RpcApiKeys::watchdog_route_allowed("GET", "/rollups"));
+        assert!(RpcApiKeys::watchdog_route_allowed(
+            "GET",
+            "/v1/chain/identity"
+        ));
+        assert!(!RpcApiKeys::watchdog_route_allowed(
+            "POST",
+            "/v1/chain/identity"
+        ));
         assert!(RpcApiKeys::watchdog_route_allowed(
             "GET",
             "/rollups/rollup_1/batch/1"

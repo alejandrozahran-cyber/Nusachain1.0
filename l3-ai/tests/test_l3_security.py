@@ -192,6 +192,265 @@ class L3SecurityTests(unittest.TestCase):
             n3 = c2.next_nonce()
             self.assertGreater(n3, n2)
 
+    def test_live_keypair_public_suffix_and_private_file_provenance(self):
+        seed = "09" * 32
+        pair = nusa_client.NusaKeypair.from_hex(seed)
+        valid = seed + pair.pubkey_bytes.hex()
+        self.assertEqual(nusa_client.NusaKeypair.from_hex(valid).address, pair.address)
+        with self.assertRaisesRegex(ValueError, "public suffix"):
+            nusa_client.NusaKeypair.from_hex(seed + "00" * 32)
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / "key"
+            link = Path(directory) / "link"
+            key.write_text(valid + "\n")
+            key.chmod(0o600)
+            link.symlink_to(key)
+            with mock.patch.dict(os.environ, {"NUSA_KEY_FILE": str(key)}, clear=True):
+                self.assertEqual(nusa_client.NusaKeypair.from_env_or_ephemeral(
+                    allow_ephemeral=False).address, pair.address)
+                key.chmod(0o644)
+                with self.assertRaisesRegex(RuntimeError, "invalid live private key file"):
+                    nusa_client.NusaKeypair.from_env_or_ephemeral(allow_ephemeral=False)
+                key.chmod(0o600)
+                key.write_text(seed + "00" * 32)
+                with self.assertRaisesRegex(RuntimeError, "invalid live private key file"):
+                    nusa_client.NusaKeypair.from_env_or_ephemeral(allow_ephemeral=False)
+                key.write_text(valid)
+                os.link(key, Path(directory) / "hard")
+                with self.assertRaisesRegex(RuntimeError, "invalid live private key file"):
+                    nusa_client.NusaKeypair.from_env_or_ephemeral(allow_ephemeral=False)
+                (Path(directory) / "hard").unlink()
+                key.write_bytes(b"x" * 513)
+                with self.assertRaisesRegex(RuntimeError, "invalid live private key file"):
+                    nusa_client.NusaKeypair.from_env_or_ephemeral(allow_ephemeral=False)
+                key.write_text(valid)
+            with mock.patch.dict(os.environ, {"NUSA_KEY_FILE": str(link)}, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "invalid live private key file"):
+                    nusa_client.NusaKeypair.from_env_or_ephemeral(allow_ephemeral=False)
+            missing = Path(directory) / "missing"
+            with mock.patch.dict(os.environ, {"NUSA_KEY_FILE": str(missing)}, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "invalid live private key file"):
+                    nusa_client.NusaKeypair.from_env_or_ephemeral(allow_ephemeral=False)
+            self.assertEqual(key.read_text(), valid)
+
+    def test_live_nonce_private_restart_corruption_and_exhaustion(self):
+        pair = nusa_client.NusaKeypair.from_hex("02" * 32)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nonce"
+            def client():
+                return nusa_client.NusaClient(keypair=pair, dry_run=False,
+                                              nonce_file=str(path))
+            with mock.patch.dict(os.environ, {}, clear=True):
+                first = client()
+                n1 = first.next_nonce()
+                self.assertEqual(path.read_text(), f"{n1}\n")
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                restarted = client()
+                n2 = restarted.next_nonce()
+                self.assertGreater(n2, n1)
+                # A sequential stale signer must not overwrite the newer file.
+                with self.assertRaisesRegex(RuntimeError, "persistence failed"):
+                    first.next_nonce()
+                self.assertEqual(path.read_text(), f"{n2}\n")
+                with self.assertRaisesRegex(RuntimeError, "operator recovery"):
+                    first.next_nonce()
+                for malformed in (b"", b"not a nonce", b"-1", b"+1", b"01",
+                                  b"1 2", b"18446744073709551616", b"0" * 22):
+                    path.write_bytes(malformed)
+                    with self.subTest(malformed=malformed):
+                        with self.assertRaisesRegex(RuntimeError, "invalid live nonce storage"):
+                            client()
+                        self.assertEqual(path.read_bytes(), malformed)
+                path.write_bytes(b"18446744073709551615\n")
+                exhausted = client()
+                with self.assertRaisesRegex(RuntimeError, "operator recovery"):
+                    exhausted.next_nonce()
+                self.assertEqual(path.read_bytes(), b"18446744073709551615\n")
+                path.write_bytes(b"123\n")
+                path.chmod(0o644)
+                with self.assertRaisesRegex(RuntimeError, "invalid live nonce storage"):
+                    client()
+                path.chmod(0o600)
+                target = Path(directory) / "target"
+                path.rename(target)
+                path.symlink_to(target)
+                with self.assertRaisesRegex(RuntimeError, "invalid live nonce storage"):
+                    client()
+                self.assertEqual(target.read_bytes(), b"123\n")
+                path.unlink()
+                os.chmod(directory, 0o755)
+                with self.assertRaisesRegex(RuntimeError, "invalid live nonce storage"):
+                    client()
+                os.chmod(directory, 0o700)
+                self.assertFalse(path.exists())
+
+    def test_live_nonce_directory_fsync_failure_latches_signing(self):
+        pair = nusa_client.NusaKeypair.from_hex("02" * 32)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nonce"
+            client = nusa_client.NusaClient(keypair=pair, dry_run=False,
+                                           nonce_file=str(path))
+            original_fsync = os.fsync
+            def fail_directory(fd):
+                import stat
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError("test-only failure")
+                return original_fsync(fd)
+            with mock.patch.object(os, "fsync", side_effect=fail_directory):
+                with self.assertRaisesRegex(RuntimeError, "persistence failed"):
+                    client.next_nonce()
+            written = int(path.read_text())
+            with self.assertRaisesRegex(RuntimeError, "operator recovery"):
+                client.next_nonce()
+            self.assertEqual(int(path.read_text()), written)
+            restarted = nusa_client.NusaClient(keypair=pair, dry_run=False,
+                                               nonce_file=str(path))
+            self.assertGreater(restarted.next_nonce(), written)
+
+    def test_dry_run_requires_explicit_boolean_and_preserves_supported_values(self):
+        pair = nusa_client.NusaKeypair.from_hex("0b" * 32)
+        for value in ("treu", "enabled", "maybe", "2"):
+            with self.subTest(value=value), mock.patch.dict(
+                    os.environ, {"DRY_RUN": value}, clear=True):
+                with self.assertRaisesRegex(ValueError, "DRY_RUN must be an explicit boolean"):
+                    nusa_client.NusaClient(keypair=pair)
+        for value in ("true", "1", "yes", "on", "TRUE", ""):
+            with mock.patch.dict(os.environ, {"DRY_RUN": value}, clear=True):
+                self.assertTrue(nusa_client.NusaClient(keypair=pair).dry_run)
+        for value in ("false", "0", "no", "off", "FALSE"):
+            with mock.patch.dict(os.environ, {"DRY_RUN": value}, clear=True):
+                self.assertFalse(nusa_client.NusaClient(keypair=pair).dry_run)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(nusa_client.NusaClient(keypair=pair).dry_run)
+
+    def test_manual_live_trade_requires_switches_and_never_signs_on_denial(self):
+        pair = nusa_client.NusaKeypair.from_hex("0c" * 32)
+        client = nusa_client.NusaClient(keypair=pair, dry_run=False,
+                                       allowed_recipients=frozenset([pair.address]))
+        client.submit_rollup_tx = mock.Mock(return_value={"success": True, "data": "tx_fixture"})
+        bot = trading_bot.AITradingBot(client)
+        params = dict(mode="rollup", rollup_id="fixture", amount_in=1,
+                      to_address=pair.address, dry_run=False)
+        for config in ({}, {"TRADING_LIVE_ENABLED": "false"},
+                       {"TRADING_LIVE_ENABLED": "treu"},
+                       {"TRADING_LIVE_ENABLED": "true", "TRADING_KILL_SWITCH": "true"},
+                       {"TRADING_LIVE_ENABLED": "true", "TRADING_KILL_SWITCH": "treu"}):
+            with self.subTest(config=config), mock.patch.dict(os.environ, config, clear=True):
+                with self.assertRaises(PermissionError):
+                    bot.execute_trade(**params)
+                client.submit_rollup_tx.assert_not_called()
+                self.assertEqual(bot._daily_volumes, [])
+                self.assertEqual(len(bot.trade_history), 0)
+        # The authorized branch uses a mock transport, no real signing or assets.
+        with mock.patch.dict(os.environ, {"TRADING_LIVE_ENABLED": "true",
+                                          "TRADING_KILL_SWITCH": "false"}, clear=True):
+            self.assertFalse(bot.execute_trade(**params)["dry_run"])
+            self.assertFalse(client.submit_rollup_tx.call_args.kwargs["dry_run"])
+        with mock.patch.dict(os.environ, {"TRADING_LIVE_ENABLED": "false"}, clear=True):
+            self.assertTrue(bot.execute_trade(**{**params, "dry_run": True})["dry_run"])
+            self.assertTrue(client.submit_rollup_tx.call_args.kwargs["dry_run"])
+
+    def test_manual_dex_policy_rechecked_after_quote(self):
+        pair = nusa_client.NusaKeypair.from_hex("0d" * 32)
+        client = nusa_client.NusaClient(keypair=pair, dry_run=False)
+        client.submit_dex_swap = mock.Mock()
+        client.get_dex_pool = mock.Mock(return_value={"reserve_a": 1000, "reserve_b": 2000})
+        client.get_oracle_price = mock.Mock(return_value={"price_usd": 2.0})
+        def quote(*args):
+            os.environ["TRADING_KILL_SWITCH"] = "true"
+            return {"amount_out": 100, "token_out": "USDC"}
+        client.get_dex_quote = mock.Mock(side_effect=quote)
+        bot = trading_bot.AITradingBot(client)
+        with mock.patch.dict(os.environ, {"TRADING_LIVE_ENABLED":"true",
+                                          "TRADING_KILL_SWITCH":"false"}, clear=True):
+            with self.assertRaises(PermissionError):
+                bot.execute_trade(mode="dex", pool_id="fixture", token_in="ZRAX",
+                                  amount_in=10, dry_run=False)
+        client.get_dex_quote.assert_called_once()
+        client.submit_dex_swap.assert_not_called()
+        self.assertEqual(bot._daily_volumes, [])
+        self.assertEqual(len(bot.trade_history), 0)
+
+    def test_unknown_live_trade_retains_reservation_and_latches_process(self):
+        pair = nusa_client.NusaKeypair.from_hex("1b" * 32)
+        for response in (TimeoutError("test-only"), {"pending": True}, {"success": False},
+                         {"success": True}, {"success": True, "data": "fixture", "pending": True}):
+            with self.subTest(response=response), mock.patch.dict(
+                    os.environ, {"TRADING_LIVE_ENABLED":"true", "TRADING_KILL_SWITCH":"false"},
+                    clear=True):
+                client = nusa_client.NusaClient(keypair=pair, dry_run=False,
+                                                allowed_recipients=frozenset([pair.address]))
+                if isinstance(response, Exception):
+                    client.submit_rollup_tx = mock.Mock(side_effect=response)
+                else:
+                    client.submit_rollup_tx = mock.Mock(return_value=response)
+                bot = trading_bot.AITradingBot(client)
+                params = dict(mode="rollup", rollup_id="fixture", amount_in=1,
+                              to_address=pair.address, dry_run=False)
+                with self.assertRaisesRegex(trading_bot.LiveTradeOutcomeUnknown,
+                                            "manual reconciliation"):
+                    bot.execute_trade(**params)
+                self.assertEqual(sum(amt for _, amt in bot._daily_volumes), 1)
+                self.assertTrue(bot._live_outcome_unknown)
+                self.assertEqual(len(bot.trade_history), 0)
+                with self.assertRaises(trading_bot.LiveTradeHalted):
+                    bot.execute_trade(**params)
+                client.submit_rollup_tx.assert_called_once()
+                self.assertEqual(sum(amt for _, amt in bot._daily_volumes), 1)
+                # Dry-run remains non-signing and usable for diagnostics.
+                client.submit_rollup_tx = mock.Mock(return_value={"dry_run": True})
+                self.assertTrue(bot.execute_trade(**{**params, "dry_run": True})["dry_run"])
+                self.assertTrue(client.submit_rollup_tx.call_args.kwargs["dry_run"])
+
+    def test_concurrent_live_trade_refused_without_reserving_extra_exposure(self):
+        pair = nusa_client.NusaKeypair.from_hex("1c" * 32)
+        client = nusa_client.NusaClient(keypair=pair, dry_run=False,
+                                       allowed_recipients=frozenset([pair.address]))
+        client.submit_rollup_tx = mock.Mock(return_value={"success": True, "data": "fixture"})
+        bot = trading_bot.AITradingBot(client)
+        params = dict(mode="rollup", rollup_id="fixture", amount_in=1,
+                      to_address=pair.address, dry_run=False)
+        with mock.patch.dict(os.environ, {"TRADING_LIVE_ENABLED":"true"}, clear=True):
+            self.assertTrue(bot._live_submission_lock.acquire(blocking=False))
+            try:
+                with self.assertRaisesRegex(trading_bot.LiveTradeHalted, "in progress"):
+                    bot.execute_trade(**params)
+            finally:
+                bot._live_submission_lock.release()
+            client.submit_rollup_tx.assert_not_called()
+            self.assertFalse(bot._live_outcome_unknown)
+            self.assertEqual(bot._daily_volumes, [])
+            self.assertFalse(bot.execute_trade(**params)["dry_run"])
+            client.submit_rollup_tx.assert_called_once()
+
+    def test_dex_live_receipt_requires_exact_identity_and_output(self):
+        pair = nusa_client.NusaKeypair.from_hex("1d" * 32)
+        receipt = {"success": True, "pool_id": "fixture", "trader": pair.address,
+                   "token_in": "ZRAX", "token_out": "USDC",
+                   "amount_in": "10", "amount_out": "100"}
+        for mutation in (None, {"success": False}, {"pending": True}, {"pool_id":"other"},
+                         {"trader":"other"}, {"token_in":"USDC"}, {"token_out":"ZRAX"},
+                         {"amount_in":"11"}, {"amount_out":"1"}, {"amount_out":1.0}):
+            with self.subTest(mutation=mutation), mock.patch.dict(
+                    os.environ, {"TRADING_LIVE_ENABLED":"true"}, clear=True):
+                client = nusa_client.NusaClient(keypair=pair, dry_run=False)
+                client.get_dex_pool = mock.Mock(return_value={"reserve_a": 1000, "reserve_b": 2000})
+                client.get_oracle_price = mock.Mock(return_value={"price_usd": 2.0})
+                client.get_dex_quote = mock.Mock(return_value={"amount_out":100,"token_out":"USDC"})
+                client.submit_dex_swap = mock.Mock(return_value={**receipt, **(mutation or {})})
+                bot = trading_bot.AITradingBot(client)
+                params = dict(mode="dex", pool_id="fixture", token_in="ZRAX",
+                              amount_in=10, dry_run=False)
+                if mutation is None:
+                    self.assertFalse(bot.execute_trade(**params)["dry_run"])
+                    self.assertFalse(bot._live_outcome_unknown)
+                else:
+                    with self.assertRaises(trading_bot.LiveTradeOutcomeUnknown):
+                        bot.execute_trade(**params)
+                    self.assertTrue(bot._live_outcome_unknown)
+                client.submit_dex_swap.assert_called_once()
+                self.assertEqual(sum(amt for _, amt in bot._daily_volumes), 10)
+
     def test_c5_1_and_c5_3_auth_middleware_and_body_size_limit(self):
         async def ok_app(_scope, receive, send):
             while True:
