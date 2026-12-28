@@ -9,24 +9,35 @@ use std::path::Path;
 use zeroize::Zeroizing;
 use zrax_pq_signatures::ml_dsa_44;
 
-fn parse_env_u128(key: &str, default: u128) -> u128 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.parse::<u128>().ok())
-        .unwrap_or(default)
+fn fail(message: &str) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(2);
 }
 
-fn parse_env_u64(key: &str, default: u64) -> u64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(default)
+/// Defaults apply only to genuinely absent variables. Invalid encodings
+/// must not silently select another signing key, amount, or network.
+fn optional_env(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => fail(&format!("{name} is not valid UTF-8")),
+    }
+}
+
+fn parse_env<T: std::str::FromStr>(name: &str, default: T) -> T {
+    match optional_env(name) {
+        Some(value) => value
+            .parse()
+            .unwrap_or_else(|_| fail(&format!("{name} has an invalid value"))),
+        None => default,
+    }
 }
 
 fn parse_hex_env(key: &str) -> Option<Vec<u8>> {
-    std::env::var(key)
-        .ok()
-        .map(|v| hex::decode(v.trim_start_matches("0x")).expect("invalid hex"))
+    optional_env(key).map(|value| {
+        hex::decode(value.trim_start_matches("0x"))
+            .unwrap_or_else(|_| fail(&format!("{key} is not valid hex")))
+    })
 }
 
 /// The pathname must be fresh. create_new is atomic and refuses existing
@@ -49,7 +60,7 @@ fn write_new_key_export(path: &Path, body: &str) -> std::io::Result<()> {
 /// field names. Metadata is public; seeds never print unless the existing,
 /// explicit insecure opt-in NUSA_PRINT_PRIVATE_KEY=true has been set.
 fn emit_private_keys(secrets: &[(&str, Zeroizing<String>)], metadata: &[(&str, String)]) {
-    if let Ok(path) = std::env::var("NUSA_KEY_OUT") {
+    if let Some(path) = std::env::var_os("NUSA_KEY_OUT") {
         let mut body = Zeroizing::new(String::new());
         for (label, value) in metadata {
             use std::fmt::Write as _;
@@ -63,7 +74,7 @@ fn emit_private_keys(secrets: &[(&str, Zeroizing<String>)], metadata: &[(&str, S
             .expect("NUSA_KEY_OUT must be a new file (existing files are preserved)");
         println!(
             "Private key(s) written to {} (mode 0600 on Unix), not printed.",
-            path
+            Path::new(&path).display()
         );
     } else if std::env::var("NUSA_PRINT_PRIVATE_KEY").as_deref() == Ok("true") {
         eprintln!("WARNING: printing private key(s) because NUSA_PRINT_PRIVATE_KEY=true. Anyone with this output controls the funds.");
@@ -190,19 +201,39 @@ fn main() {
         }
         return;
     }
-    let sig_alg = std::env::var("NUSA_SIG_ALG").unwrap_or_else(|_| "ed25519".to_string());
+    let sig_alg = optional_env("NUSA_SIG_ALG").unwrap_or_else(|| "ed25519".to_string());
+    let pq_scheme = optional_env("NUSA_PQ_SCHEME");
+    // Local operator choice only: never silently sign classical while
+    // the caller explicitly requires PQ. Node/network defaults are untouched.
+    let require_pq = match optional_env("NUSA_REQUIRE_PQ") {
+        None => false,
+        Some(raw) if raw.trim().eq_ignore_ascii_case("false") => false,
+        Some(raw) if raw.trim().eq_ignore_ascii_case("true") => true,
+        Some(_) => fail("NUSA_REQUIRE_PQ must be true or false"),
+    };
+    if require_pq && !matches!(sig_alg.as_str(), "ml-dsa-44" | "pq" | "hybrid") {
+        fail("NUSA_REQUIRE_PQ=true requires explicit hybrid signing mode");
+    }
     // A partial/legacy PQ export must not silently produce a transaction
     // from the separate Ed-only address. An operator who intentionally
     // wants Ed-only signing can clear the PQ fields explicitly.
     if sig_alg == "ed25519"
         && (std::env::var_os("NUSA_PQ_PUBKEY").is_some()
-            || std::env::var_os("NUSA_PQ_PRIVKEY").is_some())
+            || std::env::var_os("NUSA_PQ_PRIVKEY").is_some()
+            || pq_scheme.is_some())
     {
         eprintln!("PQ key fields supplied with Ed25519 mode; select ml-dsa-44 and supply a complete pair, or clear the PQ fields");
         std::process::exit(2);
     }
+    if matches!(sig_alg.as_str(), "ml-dsa-44" | "pq" | "hybrid")
+        && pq_scheme
+            .as_deref()
+            .is_some_and(|scheme| scheme != "ml-dsa-44")
+    {
+        fail("unsupported PQ scheme; use ml-dsa-44");
+    }
     let mut rng = OsRng;
-    let signing_key = if let Ok(hex_key) = std::env::var("NUSA_PRIVKEY") {
+    let signing_key = if let Some(hex_key) = optional_env("NUSA_PRIVKEY") {
         let hex_key = Zeroizing::new(hex_key);
         let bytes = Zeroizing::new(
             hex::decode(hex_key.trim_start_matches("0x")).expect("invalid privkey hex"),
@@ -219,25 +250,19 @@ fn main() {
     };
 
     let pubkey = signing_key.verifying_key().to_bytes();
-    let to_env = std::env::var("NUSA_TO").ok();
+    let to_env = optional_env("NUSA_TO");
 
-    let amount = parse_env_u128("NUSA_AMOUNT", 10_000);
-    let fee = parse_env_u128("NUSA_FEE", 1);
-    let sequence = parse_env_u64("NUSA_SEQUENCE", 0);
-    let chain_id: u32 = std::env::var("NUSA_CHAIN_ID")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(NUSA_CHAIN_ID);
+    let amount: u128 = parse_env("NUSA_AMOUNT", 10_000);
+    let fee: u128 = parse_env("NUSA_FEE", 1);
+    let sequence: u64 = parse_env("NUSA_SEQUENCE", 0);
+    let chain_id: u32 = parse_env("NUSA_CHAIN_ID", NUSA_CHAIN_ID);
 
-    let memo = std::env::var("NUSA_MEMO")
-        .ok()
-        .map(|v| hex::decode(v.trim_start_matches("0x")).expect("invalid memo hex"))
-        .unwrap_or_default();
+    let memo = parse_hex_env("NUSA_MEMO").unwrap_or_default();
 
     match sig_alg.as_str() {
         "ml-dsa-44" | "pq" | "hybrid" => {
             let pq_pubkey_env = parse_hex_env("NUSA_PQ_PUBKEY");
-            let pq_privkey_env = std::env::var("NUSA_PQ_PRIVKEY").ok().map(|seed| {
+            let pq_privkey_env = optional_env("NUSA_PQ_PRIVKEY").map(|seed| {
                 let seed = Zeroizing::new(seed);
                 Zeroizing::new(
                     hex::decode(seed.trim_start_matches("0x")).expect("invalid PQ private key hex"),
@@ -245,11 +270,9 @@ fn main() {
             });
             let (pq_pubkey, pq_secret) = match (pq_pubkey_env, pq_privkey_env) {
                 (Some(pk), Some(sk)) => {
-                    assert_eq!(
-                        std::env::var("NUSA_PQ_SCHEME").as_deref(),
-                        Ok("ml-dsa-44"),
-                        "explicit ML-DSA scheme required"
-                    );
+                    if pq_scheme.as_deref() != Some("ml-dsa-44") {
+                        fail("explicit ML-DSA scheme required");
+                    }
                     let pubkey =
                         ml_dsa_44::PublicKey::from_bytes(&pk).expect("invalid PQ public key");
                     let privkey =

@@ -47,6 +47,21 @@ still required. This is not an assertion of a validated FIPS module.
   network-wide validator membership change. Do not delete old keys.
   The kit will not certify `NUSA_REQUIRE_PQ=true` until a reviewed,
   versioned consensus and account migration is implemented.
+
+- The offline Rust helpers `gen_nusa_tx` and `sign_module_request`
+  apply numeric/default signing settings only for absent environment
+  fields. Explicit malformed or non-UTF-8 configuration is rejected,
+  rather than silently selecting defaults, a fresh identity, or
+  classical signing. Clear unused PQ fields and scheme selectors for
+  intentionally Ed25519-only use. For an existing hybrid identity,
+  supply both matching keys and `NUSA_PQ_SCHEME=ml-dsa-44`; the request
+  signer also rejects a conflicting explicit `NUSA_SIG_ALG`. The
+  printed POSIX curl example quotes the validated HTTP method token.
+  Explicit local `NUSA_REQUIRE_PQ=true` requires hybrid signing, and
+  malformed boolean values are rejected; absent policy still defaults
+  to false. These are local signing-input checks, not remote PQ-policy detection
+  or an activation of any network policy. Regression tests:
+  `cargo test --locked --test signer_cli_input`; use disposable fixtures.
 - Post-quantum is still opt-in and limited to native hybrid transactions
   and signed module requests. The Node CLI and SDK may explicitly read the
   existing owner-only Rust hybrid backup with a supported Node 24+ native
