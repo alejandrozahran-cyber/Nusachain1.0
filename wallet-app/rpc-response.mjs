@@ -45,7 +45,7 @@ export function isObject(value) {
 // Scan lexical string/number tokens before JSON.parse can discard repeated
 // members or coerce overflowing numbers to Infinity. This is an iterative,
 // bounded-depth preflight, not a replacement JSON parser.
-function parseUniqueRpcJson(text) {
+export function parseUniqueRpcJson(text) {
   const scopes = [];
   const whitespace = c => c === 32 || c === 9 || c === 10 || c === 13;
   const digit = c => c >= 48 && c <= 57;
