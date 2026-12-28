@@ -32,7 +32,7 @@ import {
   nusaDerivationPath,
 } from "./lib.mjs";
 import { loadRustHybridBackup } from "./pq-local.mjs";
-import { boundedResponseJson, parseJsonRpcEnvelope, isObject } from "./rpc-response.mjs";
+import { boundedResponseJson, parseJsonRpcEnvelope, parseUniqueRpcJson, isObject } from "./rpc-response.mjs";
 
 const MAX_RPC_RESPONSE_BYTES = 32 * 1024 * 1024;
 const READ_RPC_TIMEOUT_MS = 30_000;
@@ -49,19 +49,74 @@ let localHybrid = null;
 
 function fail(msg) { console.error(`error: ${msg}`); process.exit(1); }
 
-// Minimal --flag value / --flag=value / --flag parser.
-function parseArgs(argv) {
-  const positional = [], opts = {};
+// Parse the complete command before keyfile access or any RPC. Never
+// silently choose the last value, ignore a typo, or treat missing data
+// as a truthy option during a signing or recovery action.
+const IDENTITY_OPTIONS = ["key", "keyfile", "hybrid-backup", "pq-pubkey", "pq-scheme", "pq-sign-cmd"];
+const SCHEMAS = Object.freeze({
+  "create": { values: ["words", "account", "out"], flags: ["force", "plaintext", "no-mnemonic"] },
+  "import-mnemonic": { values: ["mnemonic", "account", "out"], flags: ["force", "plaintext"] },
+  "import": { values: ["key", "out"], flags: ["force", "plaintext"] },
+  "migrate": { values: ["keyfile", "out"], flags: ["force"] },
+  "address": { values: IDENTITY_OPTIONS },
+  "balance": { values: [...IDENTITY_OPTIONS, "address"] },
+  "faucet": { values: [...IDENTITY_OPTIONS, "amount"] },
+  "send": { values: [...IDENTITY_OPTIONS, "to", "amount", "fee", "memo", "sequence"], flags: ["wait"], required: ["to", "amount"] },
+  "token-create": { values: [...IDENTITY_OPTIONS, "name", "symbol", "supply", "type", "nonce"], required: ["name", "symbol", "supply"] },
+  "token-transfer": { values: [...IDENTITY_OPTIONS, "token", "to", "amount", "nonce"], required: ["token", "to", "amount"] },
+  "token-balance": { values: [...IDENTITY_OPTIONS, "token", "address"], required: ["token"] },
+  "module": { values: [...IDENTITY_OPTIONS, "path", "body", "nonce"], required: ["path", "body"] },
+  "tx": { values: ["hash"], required: ["hash"] },
+  "latest": { values: [] },
+});
+function parseArgs(command, argv) {
+  if (argv.length === 1 && ["--help", "-h"].includes(argv[0])) return { help: true };
+  if (!Object.hasOwn(SCHEMAS, command)) fail("unknown command; use --help");
+  const schema = SCHEMAS[command], opts = Object.create(null);
+  const values = new Set(schema.values), flags = new Set(schema.flags || []);
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a.startsWith("--")) {
-      const eq = a.indexOf("=");
-      if (eq > 0) opts[a.slice(2, eq)] = a.slice(eq + 1);
-      else if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) opts[a.slice(2)] = argv[++i];
-      else opts[a.slice(2)] = true;
-    } else positional.push(a);
+    const arg = argv[i];
+    if (!arg.startsWith("--")) fail("unexpected positional argument");
+    const eq = arg.indexOf("=");
+    const name = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
+    if (!values.has(name) && !flags.has(name)) fail("unsupported option for this command; use --help");
+    if (Object.hasOwn(opts, name)) fail(`duplicate --${name}`);
+    if (flags.has(name)) {
+      if (eq >= 0) fail(`--${name} is a bare flag, not a value option`);
+      opts[name] = true;
+    } else {
+      const value = eq >= 0 ? arg.slice(eq + 1) :
+        i + 1 < argv.length && !argv[i + 1].startsWith("--") ? argv[++i] : undefined;
+      if (typeof value !== "string" || (name !== "memo" && !value.trim())) {
+        fail(`--${name} requires a nonempty value`);
+      }
+      opts[name] = value;
+    }
   }
-  return { positional, opts };
+  for (const name of schema.required || []) {
+    if (!Object.hasOwn(opts, name)) fail(`--${name} is required`);
+  }
+  if (opts.key !== undefined && opts.keyfile !== undefined) fail("choose either --key or --keyfile");
+  if (opts.address !== undefined && IDENTITY_OPTIONS.some(k => opts[k] !== undefined)) {
+    fail("choose a public address or a signing identity, not both");
+  }
+  if (command === "create" && opts["no-mnemonic"] && (opts.words !== undefined || opts.account !== undefined)) {
+    fail("--no-mnemonic conflicts with --words or --account");
+  }
+  for (const name of ["amount", "fee", "supply"]) {
+    if (opts[name] !== undefined) amountArg(opts[name],name);
+  }
+  if (opts.nonce !== undefined) decimalArg(opts.nonce,"nonce",(1n<<64n)-1n);
+  if (opts.sequence !== undefined) decimalArg(opts.sequence,"sequence",BigInt(Number.MAX_SAFE_INTEGER));
+  if (opts.account !== undefined) accountArg(opts);
+  if (opts.words !== undefined && !["12","24"].includes(opts.words)) fail("--words must be 12 or 24");
+  if (opts.body !== undefined) {
+    // Preflight raw JSON without re-serializing it or losing u128 decimal
+    // precision. Duplicate members and malformed JSON never get signed.
+    try { if (!isObject(parseUniqueRpcJson(opts.body))) throw new Error(); }
+    catch { fail("--body must be an unambiguous JSON object"); }
+  }
+  return { opts };
 }
 
 // ------------------------------------------------------------- password
@@ -422,20 +477,22 @@ function walletAddress(opts) {
 }
 
 function print(obj) { console.log(JSON.stringify(obj, null, 2)); }
+function decimalArg(value, label, maximum) {
+  if (typeof value !== "string" || !/^\d+$/.test(value) || value.length > 40) {
+    fail(`--${label} must be a non-negative decimal integer`);
+  }
+  const n = BigInt(value);
+  if (n > maximum) fail(`--${label} exceeds the supported integer range`);
+  return n;
+}
 function amountArg(value, label) {
-  if (value === undefined || value === true) fail(`--${label} is required (raw integer units)`);
-  try { const v = BigInt(value); if (v < 0n) throw 0; return v; }
-  catch { fail(`--${label} must be a non-negative integer (raw units), got: ${value}`); }
+  return decimalArg(value, label, (1n << 128n) - 1n);
 }
 
 // ------------------------------------------------------------- mnemonic
 function accountArg(opts) {
   if (opts.account === undefined) return 0;
-  const account = Number(opts.account);
-  if (!Number.isInteger(account) || account < 0 || account >= 2 ** 31) {
-    fail("--account must be an integer in [0, 2^31)");
-  }
-  return account;
+  return Number(decimalArg(opts.account, "account", (1n << 31n) - 1n));
 }
 
 // Optional BIP39 passphrase ("25th word") from env only — never a CLI
@@ -481,7 +538,9 @@ async function promptMnemonic() {
 
 const HELP = `ZaraX CLI wallet — private key stays local, only signatures are sent.
 Node RPC: ${RPC_URL} (env NUSA_RPC_URL), chain_id ${CHAIN_ID} (env NUSA_CHAIN_ID)
-Amounts are raw integer units, as reported by the RPC.
+Amounts are raw non-negative decimal integer units, as reported by the RPC.
+Duplicate/unknown options, missing values and conflicting identities are rejected.
+Boolean options are bare flags; <command> --help never generates or signs anything.
 Keyfiles are encrypted by default (scrypt + AES-256-GCM). Password:
 env NUSA_WALLET_PASSWORD, or a no-echo prompt. Signing commands decrypt
 in memory; address/balance/faucet/token-balance need no password.
@@ -565,10 +624,12 @@ function preflightPqPolicy(command, opts) {
 
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
-  const { opts } = parseArgs(rest);
   if (!command || command === "--help" || command === "-h" || command === "help") {
+    if (rest.length) fail("help does not take command options");
     console.log(HELP); return;
   }
+  const { opts, help } = parseArgs(command, rest);
+  if (help) { console.log(HELP); return; }
 
   preflightPqPolicy(command, opts);
   if (opts["hybrid-backup"] !== undefined) {
@@ -819,7 +880,7 @@ async function main() {
     case "module": {
       const kp = await loadKeypair(opts);
       if (!opts.path || !opts.body) fail("module needs --path /... and --body '<json>'");
-      try { JSON.parse(opts.body); } catch { fail("--body is not valid JSON"); }
+      // Preflight already checked the raw JSON before opening any key.
       // Pass the raw string through: re-serializing a parsed object
       // would round any u128 amount above 2^53 (batch 49).
       await signedModulePost(kp, String(opts.path), String(opts.body), opts);

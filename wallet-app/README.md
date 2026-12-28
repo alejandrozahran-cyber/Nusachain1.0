@@ -200,6 +200,8 @@ Keyfile v2 shape:
   convention), so very large token amounts (> 2^53) are not exact there;
   native amounts are exact (BigInt → u128).
 
+The CLI validates each command before reading a keyfile, prompting for a secret, or contacting RPC. Duplicate/unknown options, stray arguments, missing values and conflicting explicit identities are rejected. Amounts, fees, supply, account indexes and nonces use decimal integer input (explicit bare boolean flags); `create --help` prints help without generating any key. Generic signed module JSON must have unique decoded member names, and its original numeric text is preserved for signing.
+
 Raw Ed25519 seed import now prefers `node nusa-wallet.mjs import` with a hidden terminal prompt; the BIP39 import prompt is also hidden. Legacy `--key HEX` remains available but can expose the seed in process listings and shell history. Keep existing backups and keyfiles; this change does not delete or migrate them.
 
 
