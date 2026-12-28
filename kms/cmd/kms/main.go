@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -53,7 +54,11 @@ func main() {
 	case "verify":
 		err = cmdVerify(os.Args[2:])
 	case "-h", "--help", "help":
-		usage()
+		if len(os.Args) != 2 {
+			err = fmt.Errorf("help does not accept additional arguments")
+		} else {
+			usage()
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "kms: unknown command %q\n", os.Args[1])
 		usage()
@@ -235,21 +240,94 @@ func printWallet(wallet *kms.Wallet) {
 	}
 }
 
+// Validate the complete option stream before flag.Parse applies it. The Go
+// flag package ordinarily accepts repeated flags and stops at the first
+// positional operand; neither behavior is safe for key or signature intent.
+func parseCommandFlags(fs *flag.FlagSet, args []string) error {
+	seen := map[string]bool{}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" && i == len(args)-1 {
+			break
+		}
+		if arg == "-h" || arg == "--help" || arg == "-help" || arg == "--h" {
+			if len(args) != 1 {
+				return fmt.Errorf("help must be requested alone")
+			}
+			return fs.Parse(args)
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
+			return fmt.Errorf("unexpected positional argument")
+		}
+		name, _, explicit := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+		f := fs.Lookup(name)
+		if f == nil {
+			return fmt.Errorf("unknown command option")
+		}
+		if seen[name] {
+			return fmt.Errorf("repeated option --%s", name)
+		}
+		seen[name] = true
+		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			continue
+		}
+		if !explicit {
+			if i+1 == len(args) || strings.HasPrefix(args[i+1], "-") {
+				return fmt.Errorf("missing value for --%s (use --%s=VALUE for values starting with '-')", name, name)
+			}
+			i++
+		}
+	}
+	return fs.Parse(args)
+}
+
+// Parse the account in the documented hardened index range before narrowing
+// to uint32. Refuse octal, hex, and noncanonical leading zeros rather than
+// silently interpreting an existing operator argument as another account.
+func parseAccount(raw string) (uint32, error) {
+	if raw == "" || (len(raw) > 1 && raw[0] == '0') {
+		return 0, fmt.Errorf("account must be a canonical decimal index in [0, 2^31)")
+	}
+	for _, ch := range raw {
+		if ch < '0' || ch > '9' {
+			return 0, fmt.Errorf("account must be a canonical decimal index in [0, 2^31)")
+		}
+	}
+	n, err := strconv.ParseUint(raw, 10, 31)
+	if err != nil {
+		return 0, fmt.Errorf("account must be a canonical decimal index in [0, 2^31)")
+	}
+	return uint32(n), nil
+}
+
 func cmdCreate(args []string) error {
 	fs := flag.NewFlagSet("create", flag.ExitOnError)
-	words := fs.Int("words", 24, "mnemonic length: 12 or 24")
-	account := fs.Uint("account", 0, "account index")
+	words := fs.String("words", "24", "mnemonic length: 12 or 24")
+	account := fs.String("account", "0", "canonical decimal account index [0, 2^31)")
 	out := fs.String("out", "", "write encrypted keyfile to this path")
 	showMnemonic := fs.Bool("show-mnemonic", false, "print the mnemonic once (write it down offline)")
 	force := fs.Bool("force", false, "overwrite --out if it exists")
-	fs.Parse(args)
+	if err := parseCommandFlags(fs, args); err != nil {
+		return err
+	}
 
+	index, err := parseAccount(*account)
+	if err != nil {
+		return err
+	}
+	if *words != "12" && *words != "24" {
+		return fmt.Errorf("words must be 12 or 24")
+	}
+	if *force && *out == "" {
+		return fmt.Errorf("--force requires --out")
+	}
+	wordCount, _ := strconv.Atoi(*words)
 	if *out == "" && !*showMnemonic {
 		return fmt.Errorf("refusing to create an unrecoverable wallet: " +
 			"pass --out keyfile.json and/or --show-mnemonic")
 	}
 	wallet, mnemonic, err := kms.NewWallet(kms.Options{
-		Words: *words, Account: uint32(*account),
+		Words: wordCount, Account: index,
 		Passphrase: os.Getenv("KMS_PASSPHRASE"),
 	})
 	if err != nil {
@@ -280,10 +358,19 @@ func cmdRestore(args []string, export bool) error {
 		name = "export"
 	}
 	fs := flag.NewFlagSet(name, flag.ExitOnError)
-	account := fs.Uint("account", 0, "account index")
+	account := fs.String("account", "0", "canonical decimal account index [0, 2^31)")
 	out := fs.String("out", "", "write encrypted keyfile to this path")
 	force := fs.Bool("force", false, "overwrite --out if it exists")
-	fs.Parse(args)
+	if err := parseCommandFlags(fs, args); err != nil {
+		return err
+	}
+	index, err := parseAccount(*account)
+	if err != nil {
+		return err
+	}
+	if *force && *out == "" {
+		return fmt.Errorf("--force requires --out")
+	}
 	if export && *out == "" {
 		return fmt.Errorf("export requires --out keyfile.json")
 	}
@@ -292,7 +379,7 @@ func cmdRestore(args []string, export bool) error {
 		return err
 	}
 	wallet, err := kms.WalletFromMnemonic(mnemonic, kms.Options{
-		Account: uint32(*account), Passphrase: os.Getenv("KMS_PASSPHRASE"),
+		Account: index, Passphrase: os.Getenv("KMS_PASSPHRASE"),
 	})
 	if err != nil {
 		return err
@@ -350,7 +437,9 @@ func loadKeyfile(path string) (*kms.Wallet, error) {
 func cmdImport(args []string) error {
 	fs := flag.NewFlagSet("import", flag.ExitOnError)
 	keyfile := fs.String("keyfile", "", "encrypted keyfile path")
-	fs.Parse(args)
+	if err := parseCommandFlags(fs, args); err != nil {
+		return err
+	}
 	if *keyfile == "" {
 		return fmt.Errorf("import requires --keyfile")
 	}
@@ -367,7 +456,9 @@ func cmdSign(args []string) error {
 	fs := flag.NewFlagSet("sign", flag.ExitOnError)
 	keyfile := fs.String("keyfile", "", "encrypted keyfile path")
 	message := fs.String("message", "", "message to sign")
-	fs.Parse(args)
+	if err := parseCommandFlags(fs, args); err != nil {
+		return err
+	}
 	if *keyfile == "" || *message == "" {
 		return fmt.Errorf("sign requires --keyfile and --message")
 	}
@@ -385,7 +476,9 @@ func cmdVerify(args []string) error {
 	pubkeyHex := fs.String("pubkey", "", "Ed25519 public key, hex")
 	message := fs.String("message", "", "message that was signed")
 	signatureHex := fs.String("signature", "", "Ed25519 signature, hex")
-	fs.Parse(args)
+	if err := parseCommandFlags(fs, args); err != nil {
+		return err
+	}
 	if *pubkeyHex == "" || *message == "" || *signatureHex == "" {
 		return fmt.Errorf("verify requires --pubkey, --message and --signature")
 	}
