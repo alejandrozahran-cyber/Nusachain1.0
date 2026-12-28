@@ -465,7 +465,8 @@ def find_node_binary(args) -> Path:
 
 
 class Node:
-    def __init__(self, binary: Path, database_url: str, workdir: Path, tag: str):
+    def __init__(self, binary: Path, database_url: str, workdir: Path, tag: str, *,
+                 local_contract_opt_in: bool = False):
         self.port = free_port()
         self.base = f"http://127.0.0.1:{self.port}"
         self.log_path = workdir / f"node-{tag}.log"
@@ -495,6 +496,7 @@ class Node:
             "NUSA_GENESIS_HASH": "",
             "NUSA_REQUIRE_PQ": "false",
             "NUSA_ENABLE_EXPERIMENTAL_ZK": "false",
+            "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES": "1" if local_contract_opt_in else "false",
             "TRUSTED_RPC": "false",
             "NUSA_ALLOW_UNVERIFIED_SNAPSHOT_IMPORT": "false",
             "NUSA_SNAPSHOT_MAC_KEY": "11" * 32,
@@ -805,6 +807,7 @@ def verify_network_boot_refusal(binary, workdir):
     base = dict(os.environ, NUSA_NETWORK="dev", NUSA_CHAIN_ID="1313376900",
                 NUSA_PRODUCTION="false", NUSA_REQUIRE_PQ="false",
                 NUSA_ENABLE_EXPERIMENTAL_ZK="false", NUSA_GENESIS_HASH="0x" + "77" * 32,
+                NUSA_ALLOW_LOCAL_CONTRACT_ROUTES="false", VALIDATORS="",
                 DATABASE_URL="postgres://invalid:invalid@127.0.0.1:1/never-open")
     cases = [
         ({"NUSA_NETWORK": "testnet"}, "NUSA_CHAIN_ID"),
@@ -825,6 +828,14 @@ def verify_network_boot_refusal(binary, workdir):
           "NUSA_ENABLE_EXPERIMENTAL_ZK": "yes"}, "NUSA_ENABLE_EXPERIMENTAL_ZK"),
         ({"NUSA_PRODUCTION": "1", "NUSA_ENABLE_EXPERIMENTAL_ZK": "1"},
          "NUSA_ENABLE_EXPERIMENTAL_ZK"),
+        ({"NUSA_NETWORK": "mainnet", "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES": "1"},
+         "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES"),
+        ({"NUSA_NETWORK": "testnet", "NUSA_CHAIN_ID": "1313376901",
+          "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES": "true"}, "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES"),
+        ({"NUSA_PRODUCTION": "1", "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES": "yes"},
+         "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES"),
+        ({"NUSA_NETWORK": "dev", "VALIDATORS": "fixture-validator",
+          "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES": "TRUE"}, "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES"),
     ]
     for changes, field in cases:
         result = subprocess.run([str(binary)], cwd=workdir, env=dict(base, **changes),
@@ -836,7 +847,7 @@ def verify_network_boot_refusal(binary, workdir):
     # Unix subprocesses can carry non-UTF-8 values; those must not silently
     # become indistinguishable from unset settings.
     if os.supports_bytes_environ:
-        for field in ("NUSA_NETWORK", "NUSA_CHAIN_ID", "NUSA_REQUIRE_PQ", "NUSA_GENESIS_HASH"):
+        for field in ("NUSA_NETWORK", "NUSA_CHAIN_ID", "NUSA_REQUIRE_PQ", "NUSA_GENESIS_HASH", "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES", "VALIDATORS"):
             raw_env = {os.fsencode(k): os.fsencode(v) for k, v in base.items()}
             raw_env[os.fsencode(field)] = b"\xff"
             result = subprocess.run([str(binary)], cwd=workdir, env=raw_env,

@@ -91,7 +91,7 @@
 //   balances themselves live in WorldState and persist with it.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -622,9 +622,13 @@ impl ExternalCheckpoint {
     /// and not required (legacy threshold-only mint). Partial config
     /// or `BRIDGE_REQUIRE_LIGHT_CLIENT=1` without full config errors.
     pub fn from_env() -> Result<Option<Self>, String> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Share the exact environment parsing with disposable configuration tests.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
         let get = |k: &str| {
-            std::env::var(k)
-                .ok()
+            lookup(k)
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
@@ -653,7 +657,7 @@ impl ExternalCheckpoint {
                 )
             }
         };
-        Ok(Some(ExternalCheckpoint {
+        let checkpoint = ExternalCheckpoint {
             chain_id,
             height: height
                 .parse()
@@ -677,7 +681,43 @@ impl ExternalCheckpoint {
             require_evm_roots: get("BRIDGE_EXTERNAL_EVM")
                 .map(|v| v == "1")
                 .unwrap_or(false),
-        }))
+        };
+        checkpoint.committee_keys()?;
+        Ok(Some(checkpoint))
+    }
+
+    /// A committee threshold counts cryptographic identities, never text
+    /// aliases. Reject malformed keys and duplicate decoded public keys even
+    /// when distinct spellings appear in an operator's configured list.
+    /// Keep exact configured text membership for existing valid proofs.
+    fn committee_keys(&self) -> Result<HashMap<&str, [u8; 32]>, String> {
+        if self.threshold == 0 || self.threshold > self.validators.len() {
+            return Err("external checkpoint threshold exceeds its committee or is zero".into());
+        }
+        let mut identities = HashSet::with_capacity(self.validators.len());
+        let mut keys = HashMap::with_capacity(self.validators.len());
+        for value in &self.validators {
+            let bytes: [u8; 32] = hex::decode(value.strip_prefix("0x").unwrap_or(value))
+                .map_err(|_| "external validator pubkey is not hex")?
+                .try_into()
+                .map_err(|_| "external validator pubkey must be 32 bytes")?;
+            let verifying = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+                .map_err(|_| "invalid external validator pubkey")?;
+            // Dalek may decompress alternate encodings of the same point.
+            // Require canonical compressed Edwards bytes and reject weak keys
+            // up front (strict signature verification already rejects weak keys).
+            if verifying.to_edwards().compress().to_bytes() != bytes {
+                return Err("noncanonical external validator public key".into());
+            }
+            if verifying.is_weak() {
+                return Err("weak external validator public key".into());
+            }
+            if !identities.insert(bytes) {
+                return Err("duplicate external validator public key identity".into());
+            }
+            keys.insert(value.as_str(), bytes);
+        }
+        Ok(keys)
     }
 
     /// Effective max proof span past the checkpoint, in blocks.
@@ -710,9 +750,9 @@ impl ExternalCheckpoint {
         if proof.headers.is_empty() {
             return Err("light client proof has no headers".to_string());
         }
-        if self.validators.is_empty() || self.threshold == 0 {
-            return Err("external checkpoint has no validators/threshold".to_string());
-        }
+        // Explicitly constructed checkpoints must satisfy the same invariant
+        // as environment-derived checkpoints; do not trust a caller's count.
+        let committee = self.committee_keys()?;
         // Bound proof size/age before any signature work (DoS + stale
         // checkpoint guard).
         let max_age = self.effective_max_age();
@@ -795,21 +835,17 @@ impl ExternalCheckpoint {
             }
             // Threshold distinct checkpoint-validator signatures.
             let message = format!("nusa-ext-header-sig:v1:{}:{}", self.chain_id, hash);
-            let mut seen: Vec<String> = Vec::new();
+            let mut seen = HashSet::new();
             for sig in &header.signatures {
-                if !self.validators.iter().any(|v| v == &sig.pubkey) {
-                    return Err(format!(
+                let pubkey_bytes = *committee.get(sig.pubkey.as_str()).ok_or_else(|| {
+                    format!(
                         "external header {} signed by non-checkpoint validator {}",
                         header.height, sig.pubkey
-                    ));
-                }
-                if seen.contains(&sig.pubkey) {
+                    )
+                })?;
+                if seen.contains(&pubkey_bytes) {
                     continue;
                 }
-                let pubkey_bytes: [u8; 32] = hex::decode(sig.pubkey.trim_start_matches("0x"))
-                    .map_err(|_| "external validator pubkey is not hex".to_string())?
-                    .try_into()
-                    .map_err(|_| "external validator pubkey must be 32 bytes".to_string())?;
                 let sig_bytes: [u8; 64] = hex::decode(sig.signature.trim_start_matches("0x"))
                     .map_err(|_| "external header signature is not hex".to_string())?
                     .try_into()
@@ -824,7 +860,7 @@ impl ExternalCheckpoint {
                             header.height
                         )
                     })?;
-                seen.push(sig.pubkey.clone());
+                seen.insert(pubkey_bytes);
             }
             if seen.len() < self.threshold {
                 return Err(format!(
@@ -3966,3 +4002,7 @@ mod tests {
         assert_eq!(assets_info["assets"].as_array().unwrap().len(), 3);
     }
 }
+
+#[cfg(test)]
+#[path = "bridge_committee_guard_tests.rs"]
+mod committee_guard_tests;

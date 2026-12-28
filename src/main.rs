@@ -34,6 +34,8 @@ fn validate_boot_security_settings(
     let pq = get("NUSA_REQUIRE_PQ")?;
     let experimental = get("NUSA_ENABLE_EXPERIMENTAL_ZK")?;
     let genesis_hash = get("NUSA_GENESIS_HASH")?;
+    let local_contracts = get("NUSA_ALLOW_LOCAL_CONTRACT_ROUTES")?;
+    let validators = get("VALIDATORS")?;
 
     fn check(
         name: &str,
@@ -111,6 +113,13 @@ fn validate_boot_security_settings(
     if is_production && rpc::privacy::resolve_experimental_zk(experimental.as_deref()) {
         return Err("NUSA_ENABLE_EXPERIMENTAL_ZK is local-development-only; production/testnet boot refused".into());
     }
+    // Local-only contract mutations can charge the canonical ledger outside
+    // replicated execution. Never permit that opt-in on production or BFT.
+    if rpc::server::local_contract_routes_allowed(local_contracts.as_deref())
+        && (is_production || rpc::server::has_configured_validators(validators.as_deref()))
+    {
+        return Err("NUSA_ALLOW_LOCAL_CONTRACT_ROUTES is single-node-dev-only; production or validator network boot refused".into());
+    }
     Ok(())
 }
 
@@ -171,6 +180,41 @@ mod boot_security_policy_tests {
             ])
             .is_ok());
         }
+    }
+
+    #[test]
+    fn local_contract_opt_in_is_refused_on_protected_networks() {
+        let genesis = "0x7777777777777777777777777777777777777777777777777777777777777777";
+        for opt_in in ["1", "true", "TRUE", "yes"] {
+            assert!(validate(&[
+                ("NUSA_NETWORK", "dev"),
+                ("NUSA_ALLOW_LOCAL_CONTRACT_ROUTES", opt_in),
+                ("VALIDATORS", " , ")
+            ])
+            .is_ok());
+            for (network, marker, validators) in [
+                ("mainnet", "", ""),
+                ("testnet", "", ""),
+                ("dev", "true", ""),
+                ("dev", "1", ""),
+                ("dev", "", "fixture-validator"),
+            ] {
+                let err = validate(&[
+                    ("NUSA_NETWORK", network),
+                    ("NUSA_PRODUCTION", marker),
+                    ("VALIDATORS", validators),
+                    ("NUSA_GENESIS_HASH", genesis),
+                    ("NUSA_ALLOW_LOCAL_CONTRACT_ROUTES", opt_in),
+                ])
+                .unwrap_err();
+                assert!(err.contains("NUSA_ALLOW_LOCAL_CONTRACT_ROUTES"));
+            }
+        }
+        assert!(validate(&[
+            ("NUSA_NETWORK", "mainnet"),
+            ("NUSA_ALLOW_LOCAL_CONTRACT_ROUTES", "false")
+        ])
+        .is_ok());
     }
 
     #[test]
