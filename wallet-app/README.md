@@ -21,7 +21,9 @@ The old `wallet.dart` (Dart) wallet was removed; use this CLI instead.
   pubkey are plaintext metadata — so `address`/`balance`/`faucet`/
   `token-balance` need no password — but they are bound into the GCM
   additional authenticated data, so tampering or swapping metadata
-  fails decryption. Signing commands (`send`, `token-create`,
+  fails decryption. A password-free display checks metadata consistency, not
+  its authenticity; verify recovery against a trusted backup before funding
+  a displayed address. Signing commands (`send`, `token-create`,
   `token-transfer`, `module`) decrypt in memory only.
 - Password entry: interactive **no-echo prompt** (asked twice when set),
   or env `NUSA_WALLET_PASSWORD` for automation (note: env vars are
@@ -252,3 +254,18 @@ existing backups protected until recovery is independently verified.
 ### RPC response safety
 
 The CLI rejects mismatched JSON-RPC versions/response IDs, redirects, compressed and oversized responses, and explicit unsuccessful/pending signed receipts. Responses have a 32 MiB streaming cap; reads use a 30-second timeout and signed module submissions use a 90-second timeout. An uncertain submission is not proof of failure or permission to retry: verify its committed record first. These checks trust the configured node; they do not verify independent finality.
+
+
+Existing classical keyfile inputs are read without modification, but must be
+bounded regular UTF-8 JSON files (64 KiB maximum). Symlink and special-file
+inputs are refused; keep the original backup and use an explicitly verified
+regular copy in a trusted private directory. Nonblocking/no-follow open is
+used where supported; identity/size checks are not a filesystem sandbox
+against a hostile local owner. This is not key migration or deletion.
+Explicit unknown keyfile versions are never interpreted as a legacy plaintext seed. Version 1 and historical unversioned plaintext remain readable; v2 encryption is unchanged.
+
+Repeated JSON members, case-alias members (including escaped aliases), and
+more than 64 nested containers are refused to prevent different Go/Node
+interpretations. Standard v2 keyfiles are unchanged. Do not repair malformed
+backups by guessing or deleting members; retain them and verify recovery
+from an independently trusted backup.

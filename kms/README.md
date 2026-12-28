@@ -107,3 +107,17 @@ file rather than truncating its existing inode; symbolic links (including
 dangling links) and other non-regular outputs are refused. No external
 key backup is erased automatically. Avoid concurrent forced replacement
 and retain protected backups until recovery is verified.
+
+
+Existing classical keyfile inputs are read without modification, but must be
+bounded regular UTF-8 JSON files (64 KiB maximum). Symlink and special-file
+inputs are refused; keep the original backup and use an explicitly verified
+regular copy in a trusted private directory. Nonblocking/no-follow open is
+used where supported; identity/size checks are not a filesystem sandbox
+against a hostile local owner. This is not key migration or deletion.
+
+Repeated JSON members, case-alias members (including escaped aliases), and
+more than 64 nested containers are refused to prevent different Go/Node
+interpretations. Standard v2 keyfiles are unchanged. Do not repair malformed
+backups by guessing or deleting members; retain them and verify recovery
+from an independently trusted backup.
