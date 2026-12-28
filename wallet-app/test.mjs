@@ -497,4 +497,68 @@ for (const status of [302, 307, 308]) {
     await Promise.all([new Promise(r => node.close(r)), new Promise(r => sink.close(r))]);
   }
 }
+// Tiny network chunks must stay bounded without retaining each chunk.
+{
+  const { boundedResponseJson } = await import("./rpc-response.mjs");
+  const bytes = Buffer.from(JSON.stringify({ x: "z".repeat(5000) }));
+  let idx = 0;
+  const stream = new ReadableStream({ pull(controller) {
+    if (idx === bytes.length) controller.close();
+    else controller.enqueue(bytes.subarray(idx, ++idx));
+  } });
+  assert.equal((await boundedResponseJson(new Response(stream), bytes.length)).x.length, 5000);
+  const oversized = new Response(new ReadableStream({start(controller) {
+    controller.enqueue(Buffer.alloc(33)); controller.close();
+  }}));
+  await assert.rejects(boundedResponseJson(oversized, 32), /size budget/);
+}
+// Real private HTTP fixtures only: wrong RPC response id cannot verify
+// chain identity, signed failure receipts return nonzero, read token key
+// remains scoped to the configured origin. The inline seed is a test fixture.
+for (const kind of ["wrong-id", "wrong-version", "http-failure", "signed-failed", "signed-pending", "signed-ok", "token-read"]) {
+  let signedCalls = 0;
+  const key = "fixture-only-wallet-rpc-key";
+  const node = http.createServer(async (req, res) => {
+    assert.equal(req.headers["x-api-key"], key);
+    assert.equal(req.headers["accept-encoding"], "identity");
+    if (req.url.startsWith("/token/balance/")) {
+      res.end(JSON.stringify({ balance: "5" }));
+      return;
+    }
+    let chunks = []; for await (const x of req) chunks.push(x);
+    if (req.url === "/fixture") {
+      signedCalls++;
+      if (kind === "signed-pending") res.writeHead(202);
+      res.end(JSON.stringify(kind === "signed-ok" ? { success: true } :
+        kind === "signed-pending" ? { pending: true } : { success: false, error: "fixture rejection" }));
+      return;
+    }
+    const b = JSON.parse(Buffer.concat(chunks));
+    if (kind === "http-failure") res.writeHead(500);
+    res.end(JSON.stringify({ jsonrpc: kind === "wrong-version" ? "1.0" : "2.0",
+      id: kind === "wrong-id" ? b.id + 1 : b.id,
+      result: b.method === "eth_chainId" ? "0x" + DEFAULT_CHAIN_ID.toString(16) : "1" }));
+  });
+  await new Promise(resolve => node.listen(0, "127.0.0.1", resolve));
+  try {
+    const cli = fileURLToPath(new URL("./nusa-wallet.mjs", import.meta.url));
+    const args = kind.startsWith("signed-") ?
+      ["module", "--path", "/fixture", "--body", '{"dummy":true}', "--key", "09".repeat(32)] :
+      kind === "token-read" ? ["token-balance", "--token", "0xTOKEN_TEST", "--address", kp.address] :
+      ["balance", "--address", kp.address];
+    const exit = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [cli, ...args], {
+        env: { PATH: process.env.PATH, NUSA_RPC_URL: `http://127.0.0.1:${node.address().port}`, RPC_API_KEY: key },
+        stdio: "ignore",
+      });
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    assert.equal(exit === 0, kind === "signed-ok" || kind === "token-read", kind);
+    assert.equal(signedCalls, kind.startsWith("signed-") ? 1 : 0);
+  } finally {
+    node.closeAllConnections();
+    await new Promise(r => node.close(r));
+  }
+}
 console.log("wallet self-test: all assertions passed");

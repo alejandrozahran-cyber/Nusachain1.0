@@ -1138,8 +1138,10 @@ func initDB(dsn string) (*sql.DB, error) {
 }
 
 type rpcResponse struct {
-	Result json.RawMessage `json:"result"`
-	Error  any             `json:"error"`
+	Version string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   any             `json:"error"`
 }
 
 func fetchRustMempool(rustRPC string) (uint64, error) {
@@ -1163,6 +1165,7 @@ func fetchRustMempool(rustRPC string) (uint64, error) {
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Encoding", "identity")
 	if key := os.Getenv("RPC_API_KEY"); key != "" {
 		req.Header.Set("x-api-key", key)
 	}
@@ -1174,9 +1177,29 @@ func fetchRustMempool(rustRPC string) (uint64, error) {
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("rust rpc status %d", resp.StatusCode)
 	}
-	var decoded rpcResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&decoded); err != nil {
+	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return 0, fmt.Errorf("rust rpc response encoding unsupported")
+	}
+	const maxResponse = 64 << 10
+	if resp.ContentLength > maxResponse {
+		return 0, fmt.Errorf("rust rpc response too large")
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err != nil {
 		return 0, err
+	}
+	if len(raw) > maxResponse {
+		return 0, fmt.Errorf("rust rpc response too large")
+	}
+	var decoded rpcResponse
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return 0, err
+	}
+	if decoded.Version != "2.0" || string(decoded.ID) != "1" {
+		return 0, fmt.Errorf("rust rpc response identity mismatch")
+	}
+	if len(decoded.Result) == 0 || string(decoded.Result) == "null" {
+		return 0, fmt.Errorf("rust rpc response missing mempool size")
 	}
 	if decoded.Error != nil {
 		return 0, fmt.Errorf("rpc error")

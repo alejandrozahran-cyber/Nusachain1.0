@@ -127,11 +127,9 @@ function mockNode(handlers) {
       ? await handler(body.params, body)
       : { error: { code: -32601, message: "Method not found" } };
     const isError = payload && typeof payload === "object" && "error" in payload;
-    return {
-      ok: true, status: 200,
-      json: async () => ({ jsonrpc: "2.0", id: body.id,
-        ...(isError ? { result: null, error: payload.error } : { result: payload }) }),
-    };
+    assert.equal(init.headers["Accept-Encoding"], "identity");
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id,
+      ...(isError ? { result: null, error: payload.error } : { result: payload }) }), { status: 200 });
   };
   return { requests, fetchImpl };
 }
@@ -232,7 +230,7 @@ const baseHandlers = {
     return true;
   });
   const httpClient = new NusaClient({
-    fetchImpl: async () => ({ ok: false, status: 500, json: async () => { throw new Error("nope"); } }),
+    fetchImpl: async () => new Response("nope", { status: 500 }),
   });
   await assert.rejects(() => httpClient.blockNumber(), (err) => {
     assert.ok(err instanceof RpcError);
@@ -245,6 +243,34 @@ const baseHandlers = {
   });
   await assert.rejects(() => downClient.blockNumber(), /ECONNREFUSED/);
   ok("JSON-RPC / HTTP / transport error surfacing");
+}
+
+// Reject mismatched response identities and unsafe body shapes, across
+// concurrent calls with distinct ids. No external RPC or signing.
+{
+  for (const make of [
+    b => ({ jsonrpc: "2.0", id: b.id + 1, result: "0x1" }),
+    b => ({ jsonrpc: "2.0", id: String(b.id), result: "0x1" }),
+    b => ({ jsonrpc: "1.0", id: b.id, result: "0x1" }),
+    b => ({ result: "0x1" }),
+    b => ({ jsonrpc: "2.0", id: b.id, result: "0x1", error: { code: -1, message: "fixture" } }),
+  ]) {
+    const c = new NusaClient({ fetchImpl: async (_url, init) =>
+      new Response(JSON.stringify(make(JSON.parse(init.body))), { status: 200 }) });
+    await assert.rejects(c.blockNumber(), /envelope/);
+  }
+  const capped = new NusaClient({ fetchImpl: async () =>
+    new Response("{}", { headers: { "content-length": String(32 * 1024 * 1024 + 1) } }) });
+  await assert.rejects(capped.blockNumber(), /size/);
+  const compressed = new NusaClient({ fetchImpl: async () =>
+    new Response("{}", { headers: { "content-encoding": "gzip" } }) });
+  await assert.rejects(compressed.blockNumber(), /encoding/);
+  const c = new NusaClient({ fetchImpl: async (_url, init) => {
+    const b = JSON.parse(init.body);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, result: b.id }));
+  } });
+  assert.deepEqual(await Promise.all([c.call("a"), c.call("b")]), [1, 2]);
+  ok("correlated bounded JSON-RPC responses");
 }
 
 // sendTransfer: verifies chain, fetches sequence, submits exact raw tx.
