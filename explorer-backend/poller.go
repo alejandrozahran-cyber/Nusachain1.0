@@ -17,13 +17,14 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math/big"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -337,8 +338,8 @@ func (c *rpcClient) latestBlockFresh(ctx context.Context) (*Block, error) {
 	if err != nil || raw == nil {
 		return nil, err
 	}
-	var block Block
-	if err := json.Unmarshal(raw, &block); err != nil {
+	block, err := decodeObservedBlock(raw)
+	if err != nil {
 		return nil, fmt.Errorf("decode latest block: %w", err)
 	}
 	c.mu.Lock()
@@ -354,9 +355,12 @@ func (c *rpcClient) blockFresh(ctx context.Context, height uint64) (*Block, erro
 	if err != nil || raw == nil {
 		return nil, err
 	}
-	var block Block
-	if err := json.Unmarshal(raw, &block); err != nil {
+	block, err := decodeObservedBlock(raw)
+	if err != nil {
 		return nil, fmt.Errorf("decode block %d: %w", height, err)
+	}
+	if block.Height != height {
+		return nil, fmt.Errorf("node RPC returned a different block height")
 	}
 	c.mu.Lock()
 	c.putCachedBlockLocked(&block)
@@ -398,6 +402,7 @@ func (c *rpcClient) explorerBlock(ctx context.Context, height uint64) (*explorer
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("Accept-Encoding", "identity")
 	if c.apiKey != "" {
 		req.Header.Set("x-api-key", c.apiKey)
 	}
@@ -406,6 +411,12 @@ func (c *rpcClient) explorerBlock(ctx context.Context, height uint64) (*explorer
 		return nil, fmt.Errorf("node unreachable at %s: %w", c.base, err)
 	}
 	defer resp.Body.Close()
+	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return nil, fmt.Errorf("node explorer response encoding unsupported")
+	}
+	if resp.ContentLength > 4<<20 {
+		return nil, fmt.Errorf("node explorer block %d response too large", height)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
 	if err != nil {
 		return nil, err
@@ -417,13 +428,19 @@ func (c *rpcClient) explorerBlock(ctx context.Context, height uint64) (*explorer
 		var nodeErr struct {
 			Error string `json:"error"`
 		}
-		if json.Unmarshal(body, &nodeErr) == nil && nodeErr.Error != "" {
+		if jsonv2.Unmarshal(body, &nodeErr) == nil && nodeErr.Error != "" {
 			return nil, fmt.Errorf("node GET %s: HTTP %d: %s", path, resp.StatusCode, nodeErr.Error)
 		}
 		return nil, fmt.Errorf("node GET %s: HTTP %d (explorer endpoint missing — node may predate phase 5)", path, resp.StatusCode)
 	}
+	// Reuse the required canonical height/hash check for the detail response
+	// before typed decoding; no case-insensitive override or implicit zero.
+	header, err := decodeObservedBlock(body)
+	if err != nil || header.Height != height {
+		return nil, fmt.Errorf("node explorer block %d identity mismatch", height)
+	}
 	var detail explorerBlockDetail
-	if err := json.Unmarshal(body, &detail); err != nil {
+	if err := jsonv2.Unmarshal(body, &detail); err != nil {
 		return nil, fmt.Errorf("decode node explorer block %d: %w", height, err)
 	}
 	return &detail, nil

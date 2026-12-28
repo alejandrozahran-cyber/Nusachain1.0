@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import stat
@@ -153,6 +154,32 @@ def _blake3_digest(data: bytes) -> bytes:
                 i += 1
         chunks = next_level
     return b"".join(x.to_bytes(4, "little") for x in chunks[0])
+
+
+def _strict_rpc_json(raw: bytes | bytearray) -> Any:
+    """Reject ambiguous/nonstandard JSON before interpreting RPC observations."""
+    def unique(pairs):
+        obj = {}
+        for name, value in pairs:
+            if name in obj:
+                raise ValueError("duplicate member")
+            obj[name] = value
+        return obj
+
+    def invalid_constant(_):
+        raise ValueError("nonfinite number")
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("nonfinite number")
+        return number
+
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                          parse_constant=invalid_constant, parse_float=finite_float)
+    except (ValueError, RecursionError):
+        raise RuntimeError("RPC response is not valid JSON") from None
 
 
 def _require_crypto() -> None:
@@ -812,10 +839,7 @@ class NusaClient:
                 buffer.extend(chunk)
             if time.monotonic() >= deadline:
                 raise RuntimeError("RPC response exceeded time budget")
-        try:
-            return json.loads(buffer)
-        except (ValueError, RecursionError):
-            raise RuntimeError("RPC response is not valid JSON") from None
+        return _strict_rpc_json(buffer)
 
     def json_rpc(self, method: str, params: Optional[List[Any]] = None) -> Any:
         _require_http()
@@ -940,7 +964,7 @@ class NusaClient:
                     if len(recv) + len(chunk) > 64 * 1024:
                         raise RuntimeError("journaled module response exceeded size budget")
                     recv.extend(chunk)
-                result = json.loads(recv)
+                result = _strict_rpc_json(recv)
                 if not isinstance(result, dict) or result.get("module_op_id", prepared_op_id) != prepared_op_id:
                     raise RuntimeError("journaled module response identity unconfirmed")
                 return {"success": result.get("success") is True,

@@ -56,11 +56,30 @@ async def _run_asgi(app, method: str, path: str, headers=None, chunks=None):
 
 
 class L3SecurityTests(unittest.TestCase):
-    def test_pure_blake3_fallback_matches_official_empty_vector(self):
-        self.assertEqual(
-            nusa_client._blake3_digest(b"").hex(),
-            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    def test_pure_blake3_fallback_matches_pinned_boundary_vectors(self):
+        # Deterministic byte pattern i % 251; pinned against the native
+        # blake3 1.0.1 provider. The empty digest is the published vector.
+        vectors = (
+            (0, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"),
+            (63, "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b"),
+            (64, "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"),
+            (65, "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"),
+            (1023, "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"),
+            (1024, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"),
+            (1025, "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"),
+            (2048, "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"),
+            (3073, "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"),
+            (4097, "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"),
+            (8193, "bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b"),
+            (16385, "1dabe216be2578830263b049de1639f39f05a4da616b9b78c7a5e4e41662fd1f"),
         )
+        for length, expected in vectors:
+            with self.subTest(length=length):
+                data = bytes(i % 251 for i in range(length))
+                if nusa_client.blake3 is not None:
+                    self.assertEqual(nusa_client._blake3_digest(data).hex(), expected)
+                with mock.patch.object(nusa_client, "blake3", None):
+                    self.assertEqual(nusa_client._blake3_digest(data).hex(), expected)
 
     def test_c2_3_canonical_request_payload_binds_chain_id(self):
         kp = nusa_client.NusaKeypair.from_hex("0x" + "01" * 32)

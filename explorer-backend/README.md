@@ -157,3 +157,11 @@ the pre-existing proxy-mode API, CORS, rate-limit and cache tests.
 - Account balances/sequences and supply/UBI/validator data are live
   node reads, so those endpoints still 502 when the node is down
   (history degrades to `balance: null`, see above).
+
+Node-facing JSON observations use the pinned Go toolchain's strict,
+case-sensitive JSON decoder. Duplicate member names, invalid UTF-8 and
+case-alias overrides of a canonical identity are not accepted as observations.
+Fresh and cached block reads require an explicit height and hash; requested
+block heights must match before caching. HTTP detail reads request identity
+encoding and reject compressed/oversized responses. These are observer
+boundaries, not independent finality or proof of authoritative chain state.

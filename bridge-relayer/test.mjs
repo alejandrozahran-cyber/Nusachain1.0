@@ -231,7 +231,7 @@ describe("batch 51 relayer continuity + restart", () => {
         const payload = JSON.parse(init.body);
         submitted.push(payload);
         const r = depositResponses.shift() ?? { status: 200, body: depositReceipt(payload) };
-        return new Response(JSON.stringify(typeof r.body === "function" ? r.body(payload) : r.body),
+        return new Response(r.raw ? r.raw(payload) : JSON.stringify(typeof r.body === "function" ? r.body(payload) : r.body),
           { status: r.status });
       }
       if (String(url).includes("/bridge/transaction/")) {
@@ -433,6 +433,20 @@ describe("batch 51 relayer continuity + restart", () => {
         assert.equal(state.seenEventIds.size, 0);
       } finally { mock.restore(); }
     }
+  });
+
+  it("duplicate success field cannot advance a synthetically valid deposit receipt", async () => {
+    const cfg=mockCfg();
+    const state=createRelayerState(cfg);
+    const mock=installFetch({tip:101,logs:[depLog(101,"ef")],depositResponses:[
+      {status:200,raw:payload=>'{"success":false,'+JSON.stringify(depositReceipt(payload)).slice(1)}
+    ]});
+    try {
+      await assert.rejects(pollOnce(cfg,state), /valid JSON/);
+      assert.equal(mock.submitted.length,1);
+      assert.equal(state.nextBlock,101);
+      assert.equal(state.seenEventIds.size,0);
+    } finally {mock.restore();}
   });
 
   it("requires exact values in deposit and replay completion receipts", async () => {

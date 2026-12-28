@@ -74,6 +74,48 @@ class RpcResponseReviewTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "size budget"):
                         self.run_response(httpx.Response(200, stream=_Chunks()), invoke)
 
+    def test_reject_nonstandard_or_ambiguous_rpc_json(self):
+        raw = (
+            b'{"jsonrpc":"2.0","id":2,"id":1,"result":123}',
+            b'{"jsonrpc":"2.0","id":1,"result":0,"result":123}',
+            b'{"jsonrpc":"2.0","id":1,"result":{"x":0,"\\u0078":1}}',
+            b'{"jsonrpc":"2.0","id":1,"result":NaN}',
+            b'{"jsonrpc":"2.0","id":1,"result":Infinity}',
+            b'{"jsonrpc":"2.0","id":1,"result":1e309}',
+            '{"jsonrpc":"2.0","id":1,"result":123}'.encode("utf-16"),
+            b'{"jsonrpc":"2.0","id":1,"result":"\xff"}',
+            b'\xef\xbb\xbf{"jsonrpc":"2.0","id":1,"result":123}',
+        )
+        for i, body in enumerate(raw):
+            with self.subTest(index=i), self.assertRaisesRegex(RuntimeError, "valid JSON"):
+                self.run_response(httpx.Response(200, content=body))
+
+    def test_valid_unicode_finite_float_and_null_rpc_json(self):
+        body = '{"jsonrpc":"2.0","id":1,"result":{"note":"café","price":1.25,"nullable":null}}'
+        self.assertEqual(self.run_response(httpx.Response(200, content=body.encode("utf-8"))),
+                         {"note": "café", "price": 1.25, "nullable": None})
+
+    def test_journaled_fixture_rejects_ambiguous_receipt_once(self):
+        for body in (b'{"success":false,"success":true}', b'{"success":true,"extra":NaN}',
+                     '{"success":true}'.encode("utf-16")):
+            with self.subTest(body=body):
+                client = nusa_client.NusaClient(
+                    dry_run=False, rpc_url="http://fixture.local", api_key="fixture-only",
+                    keypair=nusa_client.NusaKeypair.from_hex("09" * 32))
+                reserved, sent = [], []
+                def handler(req):
+                    self.assertEqual(req.url.host, "fixture.local")
+                    self.assertEqual(len(reserved), 1)
+                    sent.append(req)
+                    return httpx.Response(200, headers={"x-nusa-module-op-id": reserved[0]},
+                                          content=body)
+                with mock.patch.object(nusa_client.httpx, "Client", side_effect=lambda **kw:
+                                       self.real_client(transport=httpx.MockTransport(handler), **kw)):
+                    with self.assertRaisesRegex(RuntimeError, "valid JSON"):
+                        client.post_signed("/fixture", {"dummy": True}, before_send=reserved.append)
+                self.assertEqual(len(reserved), 1)
+                self.assertEqual(len(sent), 1)
+
     def test_redirects_do_not_contact_other_destinations(self):
         with self.assertRaises(httpx.HTTPStatusError):
             self.run_response(httpx.Response(302, headers={"location": "http://other.local/"}))

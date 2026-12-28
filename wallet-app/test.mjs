@@ -26,6 +26,25 @@ import { blake3, bech32Decode, keypairFromSeed, addressToBytes,
 assert.equal(blake3(Buffer.alloc(0)).toString("hex"),
   "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
 
+// Fixed deterministic BLAKE3 boundary vectors (native provider cross-check).
+for (const [length, digest] of [
+  [63, "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b"],
+  [64, "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"],
+  [65, "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"],
+  [1023, "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"],
+  [1024, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"],
+  [1025, "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"],
+  [2048, "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"],
+  [3073, "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"],
+  [4097, "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"],
+  [8193, "bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b"],
+  [16385, "1dabe216be2578830263b049de1639f39f05a4da616b9b78c7a5e4e41662fd1f"],
+]) {
+  const data = Buffer.alloc(length);
+  for (let i = 0; i < length; i++) data[i] = i % 251;
+  assert.equal(blake3(data).toString("hex"), digest, "BLAKE3 length " + length);
+}
+
 // Rust gen_nusa_tx, NUSA_PRIVKEY=0x0101...01 (32 bytes):
 //   From address: nusa1sdtp4kee3lv8lrn7mqe3hle0ew29wv7ve8g7mx
 //   Public key:   0x8a88e3dd...f6f5c
@@ -512,10 +531,32 @@ for (const status of [302, 307, 308]) {
   }}));
   await assert.rejects(boundedResponseJson(oversized, 32), /size budget/);
 }
+// Strict shared RPC JSON boundary: escaped duplicates, overflow and
+// ambiguous receipts must not reach client-specific interpretation.
+{
+  const { boundedResponseJson } = await import("./rpc-response.mjs");
+  const invalid = [
+    '{"jsonrpc":"2.0","id":2,"id":1,"result":123}',
+    '{"result":0,"result":123}',
+    '{"result":{"x":0,"\\u0078":1}}',
+    '{"success":false,"success":true}',
+    '{"result":1e309}', '{"result":-1e309}', '\uFEFF{"result":1}',
+    '['.repeat(129)+'0'+']'.repeat(129),
+  ];
+  for (const [i, raw] of invalid.entries()) {
+    await assert.rejects(boundedResponseJson(new Response(Buffer.from(raw)), 4096), /valid JSON/, "strict JSON case "+i);
+  }
+  const valid = { escaped: 'a "key": { [ ] \\', nested: [{x:1},{x:2}], finite:1.25e10, empty:null,
+    text:"x".repeat(1024*1024) };
+  const bytes=Buffer.from(JSON.stringify(valid));
+  assert.deepEqual(await boundedResponseJson(new Response(bytes), bytes.length), valid);
+  assert.deepEqual(await boundedResponseJson(new Response('{"\\u0078":1,"nested":[{"x":2}]}'), 4096), {x:1,nested:[{x:2}]});
+  console.log("strict RPC JSON: 8 rejected fixtures and valid escaped/large response passed");
+}
 // Real private HTTP fixtures only: wrong RPC response id cannot verify
 // chain identity, signed failure receipts return nonzero, read token key
 // remains scoped to the configured origin. The inline seed is a test fixture.
-for (const kind of ["wrong-id", "wrong-version", "http-failure", "signed-failed", "signed-pending", "signed-ok", "token-read"]) {
+for (const kind of ["wrong-id", "wrong-version", "http-failure", "signed-failed", "signed-pending", "signed-duplicate", "signed-ok", "token-read"]) {
   let signedCalls = 0;
   const key = "fixture-only-wallet-rpc-key";
   const node = http.createServer(async (req, res) => {
@@ -529,6 +570,7 @@ for (const kind of ["wrong-id", "wrong-version", "http-failure", "signed-failed"
     if (req.url === "/fixture") {
       signedCalls++;
       if (kind === "signed-pending") res.writeHead(202);
+      if (kind === "signed-duplicate") { res.end('{"success":false,"success":true}'); return; }
       res.end(JSON.stringify(kind === "signed-ok" ? { success: true } :
         kind === "signed-pending" ? { pending: true } : { success: false, error: "fixture rejection" }));
       return;

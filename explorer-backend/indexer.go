@@ -56,6 +56,7 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"log"
@@ -209,7 +210,7 @@ func (c *rpcClient) callCtx(ctx context.Context, method string, params interface
 		return nil, fmt.Errorf("node RPC returned HTTP %d", resp.StatusCode)
 	}
 	var decoded rpcResponse
-	if err := json.Unmarshal(body, &decoded); err != nil {
+	if err := jsonv2.Unmarshal(body, &decoded); err != nil {
 		return nil, fmt.Errorf("node RPC returned non-JSON (HTTP %d)", resp.StatusCode)
 	}
 	if decoded.Version != "2.0" || string(decoded.ID) != "1" {
@@ -230,13 +231,13 @@ func (c *rpcClient) callCtx(ctx context.Context, method string, params interface
 func decodeObservedBlock(raw json.RawMessage) (Block, error) {
 	var block Block
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	if err := jsonv2.Unmarshal(raw, &fields); err != nil {
 		return block, err
 	}
 	if len(fields["height"]) == 0 || string(fields["height"]) == "null" {
 		return block, fmt.Errorf("node RPC block is missing its height")
 	}
-	if err := json.Unmarshal(raw, &block); err != nil {
+	if err := jsonv2.Unmarshal(raw, &block); err != nil {
 		return block, err
 	}
 	if block.Hash == "" {
@@ -303,7 +304,7 @@ func (c *rpcClient) tx(ctx context.Context, hash string) (*Tx, error) {
 		return nil, err
 	}
 	var tx Tx
-	if err := json.Unmarshal(raw, &tx); err != nil {
+	if err := jsonv2.Unmarshal(raw, &tx); err != nil {
 		return nil, err
 	}
 	if tx.Hash == "" || !strings.EqualFold(tx.Hash, hash) {
@@ -375,6 +376,7 @@ func (s *server) proxyExplorer(w http.ResponseWriter, r *http.Request, nodePath 
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("building node request: %v", err))
 		return
 	}
+	req.Header.Set("Accept-Encoding", "identity")
 	if s.rpc.apiKey != "" {
 		req.Header.Set("x-api-key", s.rpc.apiKey)
 	}
@@ -385,6 +387,14 @@ func (s *server) proxyExplorer(w http.ResponseWriter, r *http.Request, nodePath 
 		return
 	}
 	defer resp.Body.Close()
+	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		writeError(w, http.StatusBadGateway, "node explorer response encoding unsupported")
+		return
+	}
+	if resp.ContentLength > 4<<20 {
+		writeError(w, http.StatusBadGateway, "node explorer response too large")
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("reading node response: %v", err))
@@ -399,7 +409,7 @@ func (s *server) proxyExplorer(w http.ResponseWriter, r *http.Request, nodePath 
 		var nodeErr struct {
 			Error string `json:"error"`
 		}
-		if json.Unmarshal(body, &nodeErr) == nil && nodeErr.Error != "" &&
+		if jsonv2.Unmarshal(body, &nodeErr) == nil && nodeErr.Error != "" &&
 			(resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound) {
 			writeError(w, resp.StatusCode, nodeErr.Error)
 			return
@@ -415,7 +425,7 @@ func (s *server) proxyExplorer(w http.ResponseWriter, r *http.Request, nodePath 
 	}
 
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+	if err := jsonv2.Unmarshal(body, &obj); err != nil || obj == nil {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf(
 			"node explorer endpoint GET %s returned non-object JSON", nodePath))
 		return

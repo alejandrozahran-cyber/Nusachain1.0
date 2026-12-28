@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"log"
@@ -1192,7 +1193,7 @@ func fetchRustMempool(rustRPC string) (uint64, error) {
 		return 0, fmt.Errorf("rust rpc response too large")
 	}
 	var decoded rpcResponse
-	if err := json.Unmarshal(raw, &decoded); err != nil {
+	if err := jsonv2.Unmarshal(raw, &decoded); err != nil {
 		return 0, err
 	}
 	if decoded.Version != "2.0" || string(decoded.ID) != "1" {

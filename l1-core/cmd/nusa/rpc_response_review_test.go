@@ -52,3 +52,23 @@ func TestRustRPCResponseReviewValidZeroAndEncoding(t *testing.T) {
 		}
 	}
 }
+
+func TestRustRPCResponseRejectsAmbiguousJSON(t *testing.T) {
+	for i, body := range []string{
+		`{"jsonrpc":"2.0","id":2,"id":1,"result":"42"}`,
+		`{"jsonrpc":"2.0","id":1,"result":7,"result":"42"}`,
+		`{"jsonrpc":"2.0","id":1,"result":"42","extra":{"x":1,"\u0078":2}}`,
+		`{"jsonrpc":"2.0","id":2,"ID":1,"result":"42"}`,
+		`{"jsonrpc":"2.0","ID":1,"result":"42"}`,
+		"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"42\",\"extra\":\"\xff\"}",
+	} {
+		n := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		_, err := fetchRustMempool(n.URL)
+		n.Close()
+		if err == nil {
+			t.Errorf("ambiguous mempool observation %d accepted", i)
+		}
+	}
+}
