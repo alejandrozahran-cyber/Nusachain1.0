@@ -33,6 +33,7 @@ fn validate_boot_security_settings(
     let production = get("NUSA_PRODUCTION")?;
     let pq = get("NUSA_REQUIRE_PQ")?;
     let experimental = get("NUSA_ENABLE_EXPERIMENTAL_ZK")?;
+    let genesis_hash = get("NUSA_GENESIS_HASH")?;
 
     fn check(
         name: &str,
@@ -78,6 +79,29 @@ fn validate_boot_security_settings(
         &["", "false", "0", "no", "true", "1", "yes"],
         "empty, false, 0, no, true, 1 or yes",
     )?;
+
+    // A nonempty override must be the exact canonical 32-byte identifier.
+    // Compose intentionally defaults mainnet/dev to an empty override.
+    // The independent testnet kit already requires explicit agreed hash.
+    let genesis = genesis_hash.as_deref().unwrap_or("").trim();
+    if !genesis.is_empty()
+        && (genesis.len() != 66
+            || !genesis.starts_with("0x")
+            || !genesis.as_bytes()[2..]
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)))
+    {
+        return Err(
+            "NUSA_GENESIS_HASH must be 0x followed by 64 lowercase hexadecimal digits".into(),
+        );
+    }
+    if network
+        .as_deref()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("testnet"))
+        && genesis.is_empty()
+    {
+        return Err("NUSA_GENESIS_HASH must be explicitly agreed for testnet".into());
+    }
 
     let is_production = consensus::p2p::production_network(&|name| match name {
         "NUSA_NETWORK" => network.clone(),
@@ -131,7 +155,8 @@ mod boot_security_policy_tests {
                             ("NUSA_NETWORK", network),
                             ("NUSA_PRODUCTION", marker),
                             ("NUSA_REQUIRE_PQ", pq),
-                            ("NUSA_ENABLE_EXPERIMENTAL_ZK", zk)
+                            ("NUSA_ENABLE_EXPERIMENTAL_ZK", zk),
+                            ("NUSA_GENESIS_HASH", "0x7777777777777777777777777777777777777777777777777777777777777777")
                         ])
                         .is_ok());
                     }
@@ -167,11 +192,37 @@ mod boot_security_policy_tests {
     }
 
     #[test]
+    fn genesis_override_is_canonical_and_explicit_on_testnet() {
+        let fixture = "0x7777777777777777777777777777777777777777777777777777777777777777";
+        assert!(validate(&[("NUSA_NETWORK", "dev"), ("NUSA_GENESIS_HASH", "")]).is_ok());
+        assert!(validate(&[("NUSA_NETWORK", "mainnet")]).is_ok());
+        assert!(validate(&[("NUSA_NETWORK", "testnet")])
+            .unwrap_err()
+            .contains("NUSA_GENESIS_HASH"));
+        assert!(validate(&[("NUSA_NETWORK", "testnet"), ("NUSA_GENESIS_HASH", fixture)]).is_ok());
+        for malformed in [
+            "abc",
+            "0x0",
+            "0X7777777777777777777777777777777777777777777777777777777777777777",
+            "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "0xgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        ] {
+            assert!(validate(&[("NUSA_GENESIS_HASH", malformed)])
+                .unwrap_err()
+                .contains("NUSA_GENESIS_HASH"));
+        }
+    }
+
+    #[test]
     fn production_or_testnet_refuses_experimental_zk_aliases() {
         for enabled in ["true", "1", " YES "] {
             for network in ["mainnet", "testnet"] {
                 assert!(validate(&[
                     ("NUSA_NETWORK", network),
+                    (
+                        "NUSA_GENESIS_HASH",
+                        "0x7777777777777777777777777777777777777777777777777777777777777777"
+                    ),
                     ("NUSA_ENABLE_EXPERIMENTAL_ZK", enabled)
                 ])
                 .unwrap_err()

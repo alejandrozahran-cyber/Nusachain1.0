@@ -1,92 +1,35 @@
 package main
 
-// Module registry wiring the revived Go packages into the sidecar.
-//
-// Authority boundary: the Rust core is the authoritative chain. These Go
-// modules are sidecar models/services fed by the same block/tx events the
-// Rust core emits (GO_EVENT_URL). They mirror, measure, and serve stats;
-// they never mint, finalize, or override Rust state. UBI/tokenomics here
-// are accounting models only — the Rust UBI pool is authoritative and no
-// Go claim path pays out.
+// The Go sidecar is an event observer, never a second L1. Historical
+// research/model packages stay in pkg/ for isolated development and tests;
+// their simulated supply, price, quorum, gas, UBI and validator counts
+// must not be served as canonical network metrics. The public registry
+// identifies capabilities and event observations, not production features.
 
 import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/adoption"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/blockchain"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/compliance"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/consensus"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/dao"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/gas"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/ipx"
 	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/lightclient"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/mev"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/modular"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/oracle"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/state"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/storage"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/tokenomics"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/ubi"
-	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/validators"
 )
 
 type moduleRegistry struct {
 	mu         sync.Mutex
-	adoption   *adoption.AdoptionLayer
-	chain      *blockchain.Blockchain
-	compliance *compliance.ComplianceLayer
-	consensus  *consensus.TurboBFT
-	dao        *dao.DAO
-	gas        *gas.FeeMarket
-	ipx        *ipx.IPXEngine
 	light      *lightclient.LightClientPool
-	mev        *mev.MEVProtection
-	modular    *modular.ModularChain
-	oracle     *oracle.OracleNetwork
-	pruner     *state.StatePruner
-	storage    *storage.DistributedStorage
-	tokenomics *tokenomics.TokenomicsEngine
-	ubi        *ubi.UBISystem
-	ubiDist    *ubi.DistributionEngine
-	ubiInteg   *tokenomics.UBIIntegration
-	validators *validators.ValidatorNetwork
 	blocksSeen uint64
 	txsSeen    uint64
+	lastHeight uint64
+	lastHash   string
 }
 
 func newModuleRegistry(store *EventStore) *moduleRegistry {
-	ubiSys := ubi.NewUBISystem()
-	tok := tokenomics.NewTokenomicsEngine()
-	dist := ubi.NewDistributionEngine(ubiSys)
-	m := &moduleRegistry{
-		adoption:   adoption.NewAdoptionLayer(),
-		chain:      blockchain.NewBlockchain(),
-		compliance: compliance.NewComplianceLayer(),
-		consensus:  consensus.NewTurboBFT(),
-		dao:        dao.NewDAO(),
-		gas:        gas.NewFeeMarket(),
-		ipx:        ipx.NewIPXEngine(),
-		light:      lightclient.NewLightClientPool(),
-		mev:        mev.NewMEVProtection(),
-		modular:    modular.NewModularChain(),
-		oracle:     oracle.NewOracleNetwork(),
-		pruner:     state.NewStatePruner(state.FullNode),
-		storage:    storage.NewDistributedStorage(),
-		tokenomics: tok,
-		ubi:        ubiSys,
-		ubiDist:    dist,
-		ubiInteg:   tokenomics.NewUBIIntegration(tok, ubiSys, dist),
-		validators: validators.NewValidatorNetwork(),
-	}
-	// Light client sync fetches real headers from this sidecar's
-	// per-height event store. Batch 50 fail-closed: the old fetcher
-	// fabricated every header in (from, to] with the LATEST block's
-	// hash. Now any height not actually observed is an error.
+	m := &moduleRegistry{light: lightclient.NewLightClientPool()}
+	// Header observations are not finality or validator certificates. Keep
+	// the real-event fetcher for local research; never fabricate gaps or
+	// promote an observed event to a cryptographically verified checkpoint.
 	m.light.HeaderFetcher = func(from, to uint64) ([][]byte, error) {
 		if to <= from {
 			return nil, fmt.Errorf("invalid header range (%d, %d]", from, to)
@@ -97,10 +40,10 @@ func newModuleRegistry(store *EventStore) *moduleRegistry {
 		store.mu.RLock()
 		defer store.mu.RUnlock()
 		headers := make([][]byte, 0, to-from)
-		for h := from + 1; h <= to; h++ {
+		for h := from + 1; ; h++ {
 			ev, ok := store.headers[h]
-			if !ok {
-				return nil, fmt.Errorf("header %d not observed yet; refusing to fabricate", h)
+			if !ok || ev.Height != h {
+				return nil, fmt.Errorf("header %d not observed at its exact height; refusing to fabricate", h)
 			}
 			b, err := json.Marshal(map[string]any{
 				"height": ev.Height, "hash": ev.Hash, "prev_hash": ev.PrevHash,
@@ -110,78 +53,93 @@ func newModuleRegistry(store *EventStore) *moduleRegistry {
 				return nil, err
 			}
 			headers = append(headers, b)
+			if h == to {
+				break // avoid wraparound at MaxUint64
+			}
 		}
 		return headers, nil
 	}
 	return m
 }
 
-// onBlock mirrors a Rust block event into the Go modules.
 func (m *moduleRegistry) onBlock(e BlockProducedEvent) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Raw observed event only: not validated canonical state, not a unique
+	// block count, and not proof of finality. No simulation is advanced.
 	m.blocksSeen++
-	blk := blockchain.NewBlock(e.Height, nil, e.PrevHash, "", 0)
-	blk.Hash = e.Hash
-	_ = m.chain.AddBlock(blk)
-	m.gas.AdjustBaseFee(uint64(e.TxCount) * 21000)
-	m.pruner.SetState("last_block_hash", []byte(e.Hash), e.Height)
-	m.light.CreateCheckpoint(e.Height, e.Hash, "", nil, uint64(e.TxCount), 0)
-	m.light.LatestBlock = e.Height
-	m.tokenomics.AdjustInflation(e.Height)
-	m.tokenomics.UpdateVelocity(m.txsSeen, 0)
+	m.lastHeight = e.Height
+	m.lastHash = e.Hash
 }
 
-// onTx mirrors a Rust tx event into the Go modules.
-func (m *moduleRegistry) onTx(e TxAppliedEvent) {
+func (m *moduleRegistry) onTx(_ TxAppliedEvent) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.txsSeen++
-	amount, _ := strconv.ParseFloat(e.Amount, 64)
-	fee, _ := strconv.ParseFloat(e.Fee, 64)
-	tx := blockchain.NewTransaction(e.From, e.To, amount, fee, nil)
-	tx.ID = e.Hash
-	_ = tx
-	m.mev.DetectFrontrun(mev.Transaction{From: e.From, To: e.To})
+}
+
+func modelDescriptor(note string) map[string]any {
+	return map[string]any{
+		"status":                      "research_model",
+		"canonical_metrics_available": false,
+		"production_service":          false,
+		"note":                        note,
+	}
 }
 
 func (m *moduleRegistry) stats() map[string]any {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	metrics := m.consensus.GetMetrics()
 	return map[string]any{
-		"authoritative": "rust-core",
-		"blocks_seen":   m.blocksSeen,
-		"txs_seen":      m.txsSeen,
+		"authoritative":               "rust-core",
+		"data_source":                 "go-sidecar-event-observations",
+		"canonical_metrics_available": false,
+		"blocks_seen":                 m.blocksSeen,
+		"txs_seen":                    m.txsSeen,
+		"last_observed_height":        m.lastHeight,
+		"last_observed_hash":          m.lastHash,
+		"note":                        "Event counts are not validated chain totals or performance measurements. Fetch canonical state from Rust L1.",
 		"modules": map[string]any{
-			"adoption":   m.adoption.GetStats(),
-			"blockchain": map[string]any{"height": m.chain.GetHeight(), "valid": m.chain.IsValid()},
-			"compliance": m.compliance.GetStats(),
-			"consensus": map[string]any{
-				"validators": len(m.consensus.Validators), "capacity_tps_bound": metrics.TPS,
-				"block_time_s": metrics.BlockTime, "active_pct": metrics.ValidatorUptime,
-				"note": "vote-counting model; Rust BFT is authoritative",
+			"adoption": modelDescriptor("Research integrations; no production merchant, IoT or payment-rail activity measured here."),
+			"blockchain": map[string]any{
+				"status": "event_observer", "canonical_metrics_available": false,
+				"production_service": false, "note": "Observed Rust events, not a separately validated blockchain.",
 			},
-			"dao":         m.dao.GetStats(),
-			"gas":         m.gas.GetStats(),
-			"ipx":         m.ipx.GetStats(),
-			"lightclient": m.light.GetPoolStats(),
-			"mev":         m.mev.GetStats(),
-			"modular":     m.modular.GetStats(),
-			"oracle":      m.oracle.GetNetworkStats(),
-			"state":       m.pruner.GetStats(),
-			"storage":     m.storage.GetStats(),
-			"tokenomics":  m.tokenomics.GetStats(),
+			"compliance": modelDescriptor("Identity/compliance experiments; no certified ZK identity or compliance claim."),
+			"consensus":  modelDescriptor("Legacy vote-counting model; Rust BFT is authoritative. No measured TPS, finality or uptime here."),
+			"dao":        modelDescriptor("Legacy governance model; use Rust governance for canonical proposals and treasury."),
+			"gas":        modelDescriptor("Fee-market simulation, not a live gas quote; use Rust RPC."),
+			"ipx":        modelDescriptor("Research cross-chain execution model; not a deployed trustless bridge."),
+			"lightclient": map[string]any{
+				"status": "event_observer", "canonical_metrics_available": false,
+				"production_service": false, "note": "Header observations only; not certified light-client finality or validator proofs.",
+			},
+			"mev":     modelDescriptor("Research MEV model; no claim of live ordering, protection or guarantees."),
+			"modular": modelDescriptor("Research execution, settlement and data-availability models; actual L2 is Rust/WASM."),
+			"oracle":  modelDescriptor("Research oracle model; no live asset-price observation here."),
+			"state":   modelDescriptor("Research state pruning; Rust storage is authoritative."),
+			"storage": modelDescriptor("Research distributed-storage model; no live storage guarantees."),
+			"tokenomics": map[string]any{
+				"status": "research_model", "canonical_metrics_available": false,
+				"production_service": false, "canonical_supply": nil, "market_price_usd": nil,
+				"note": "Legacy numerical assumptions are deliberately not exposed as chain supply, staking, inflation or price. Use Rust supply data and independent market sources.",
+			},
 			"ubi": map[string]any{
-				"pool_model_units": m.ubi.UBIPool, "daily_distribution_units": m.ubi.DailyDistribution,
-				"note": "accounting model only; Rust UBI pool is authoritative, Go pays nothing",
+				"status": "research_model", "canonical_metrics_available": false,
+				"production_service": false, "canonical_pool": nil,
+				"note": "Rust UBI is authoritative. No modeled pool, entitlement, distribution or payment is reported as live.",
 			},
-			"validators": m.validators.GetStats(),
+			"validators": modelDescriptor("Research validator/network models; no canonical membership, stake or uptime from this service."),
 		},
 	}
 }
 
 func (m *moduleRegistry) handleModules(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	name := strings.Trim(strings.TrimPrefix(r.URL.Path, "/v1/modules"), "/")
 	all := m.stats()
 	if name == "" {
@@ -194,5 +152,10 @@ func (m *moduleRegistry) handleModules(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown module", http.StatusNotFound)
 		return
 	}
-	writeJSON(w, map[string]any{"module": name, "authoritative": "rust-core", "stats": one})
+	writeJSON(w, map[string]any{
+		"module": name, "authoritative": "rust-core",
+		"data_source":                 "go-sidecar-capability-registry",
+		"canonical_metrics_available": false,
+		"stats":                       one,
+	})
 }

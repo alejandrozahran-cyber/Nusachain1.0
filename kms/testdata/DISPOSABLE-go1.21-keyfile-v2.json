@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "warning": "Encrypted ZaraX keyfile (scrypt + AES-256-GCM). Anyone with this file AND the password controls the funds. Never commit or share it; there is no password recovery.",
+  "address": "nusa1twg5xnrarcpaqky5mn86ax4egvl6p2rygerakx",
+  "pubkey": "0x509032ab4fcee6890e1f5e5ac1f6d459d6fcdd46dc81378e484907a9ad7f45ee",
+  "kdf": {
+    "name": "scrypt",
+    "N": 65536,
+    "r": 8,
+    "p": 1,
+    "keylen": 32,
+    "salt": "f900346d2c9c3ec52f499dd1e51684a6"
+  },
+  "cipher": {
+    "name": "aes-256-gcm",
+    "iv": "41d69c90eb3a38783fab6b71",
+    "auth_tag": "5bcc47a434275ad5a8026997a8b14d8e",
+    "ciphertext": "bb9840c1b91067e2c3e0766e7ece8b38b4a9d0563cb4850a510e6e3eaf326598"
+  }
+}

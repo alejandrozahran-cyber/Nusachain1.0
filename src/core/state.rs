@@ -8370,15 +8370,39 @@ impl WorldState {
         }
     }
 
-    /// Insert the genesis block (height 0) if the chain is empty. Existing
-    /// chains are left untouched. A corrupt/unreadable tip or failed write
-    /// is fatal to startup, not an apparently successful initialization.
+    /// Insert genesis only on empty state. On an existing database require
+    /// its immutable height-zero record to match the configured identifier
+    /// and current canonical record shape. Never rewrite an old genesis.
+    /// This verifies the stored identifier, not a genesis state manifest.
     pub async fn ensure_genesis_block(&self) -> Result<(), String> {
+        let expected = genesis_block_hash();
         if self.try_latest_block().await?.is_some() {
-            return Ok(());
+            return self
+                .verify_stored_genesis_record(&expected)
+                .await
+                .map(|_| ());
         }
-        self.insert_block(0, &genesis_block_hash(), GENESIS_PREV_HASH, 0, 0)
+        self.insert_block(0, &expected, GENESIS_PREV_HASH, 0, 0)
+            .await?;
+        self.verify_stored_genesis_record(&expected)
             .await
+            .map(|_| ())
+    }
+
+    async fn verify_stored_genesis_record(&self, expected: &str) -> Result<BlockInfo, String> {
+        let genesis = self
+            .try_get_block(0)
+            .await?
+            .ok_or("existing chain missing height-zero genesis record")?;
+        if genesis.height != 0
+            || genesis.hash != expected
+            || genesis.prev_hash != GENESIS_PREV_HASH
+            || genesis.ts != 0
+            || genesis.tx_count != 0
+        {
+            return Err("stored genesis record does not match configured chain identity or canonical genesis shape; refusing startup".into());
+        }
+        Ok(genesis)
     }
 
     /// Startup-only: initialize the fixed, already-accounted genesis
@@ -10599,6 +10623,35 @@ impl WorldState {
         // it. Production fails closed without NUSA_SNAPSHOT_MAC_KEY.
         snap.verify_snapshot_mac()?;
 
+        // Retain the already-verified local immutable genesis record even
+        // when importing a later checkpoint. The old import path discarded
+        // every block except the checkpoint tip, losing this startup identity
+        // anchor. Never synthesize a missing genesis from today's env.
+        let local_genesis = self
+            .verify_stored_genesis_record(&genesis_block_hash())
+            .await?;
+        let imported_height = pg_height_i64("snapshot height", snap.height as u128)?;
+        let restored_blocks = if imported_height == 0 {
+            if snap.block_hash != local_genesis.hash
+                || snap.prev_hash != local_genesis.prev_hash
+                || snap.timestamp != local_genesis.ts
+            {
+                return Err("height-zero snapshot does not match the local genesis record".into());
+            }
+            vec![local_genesis]
+        } else {
+            vec![
+                local_genesis,
+                BlockInfo {
+                    height: snap.height as u128,
+                    hash: snap.block_hash.clone(),
+                    prev_hash: snap.prev_hash.clone(),
+                    ts: snap.timestamp,
+                    tx_count: 0,
+                },
+            ]
+        };
+
         let mut parsed_accounts = HashMap::with_capacity(snap.accounts.len());
         for a in &snap.accounts {
             let balance = a
@@ -10753,13 +10806,7 @@ impl WorldState {
                     .set(parsed_gov_votes.iter().map(|v| v.id).max().unwrap_or(0));
                 guard.governance_proposals.replace_all(parsed_gov_proposals);
                 guard.governance_votes.replace_all(parsed_gov_votes);
-                guard.blocks.replace_all(vec![BlockInfo {
-                    height: snap.height as u128,
-                    hash: snap.block_hash.clone(),
-                    prev_hash: snap.prev_hash.clone(),
-                    ts: snap.timestamp,
-                    tx_count: 0,
-                }]);
+                guard.blocks.replace_all(restored_blocks.clone());
                 guard.transactions.clear();
                 guard.block_data.clear();
                 guard.pending_ops.clear();
@@ -10854,13 +10901,18 @@ impl WorldState {
                 .into_iter()
                 .map(|(a, n)| (a, n as i64))
                 .collect(),
-            blocks: vec![(
-                snap.height as i64,
-                snap.block_hash.clone(),
-                snap.prev_hash.clone(),
-                snap.timestamp,
-                0,
-            )],
+            blocks: restored_blocks
+                .iter()
+                .map(|block| {
+                    (
+                        block.height as i64,
+                        block.hash.clone(),
+                        block.prev_hash.clone(),
+                        block.ts,
+                        block.tx_count,
+                    )
+                })
+                .collect(),
             transactions: Vec::new(),
             block_data: Vec::new(),
             pending: Vec::new(),
@@ -13459,12 +13511,19 @@ mod phase5_state_tests {
         let entries = state.state_merkle_entries().await.unwrap();
         let full = super::super::merkle::IncrementalTree::build(&entries);
         assert_eq!(changed, format!("0x{}", full.root_hex()));
+        let genesis_before = state.try_get_block(0).await.unwrap().unwrap();
         let exported = state.export_state_snapshot(Vec::new()).await.unwrap();
         assert!(exported.auth_nonces.contains(&(signer.clone(), u64::MAX)));
         assert_eq!(
             state.import_state_snapshot(&exported).await.unwrap(),
             changed
         );
+        let genesis_after = state.try_get_block(0).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(genesis_before).unwrap(),
+            serde_json::to_value(genesis_after).unwrap()
+        );
+        assert!(state.ensure_genesis_block().await.is_ok());
         assert!(!state
             .claim_local_auth_nonce(&signer, u64::MAX)
             .await
@@ -14824,6 +14883,106 @@ mod gate4_supply_tests {
     }
 
     #[tokio::test]
+    async fn genesis_record_guard_refuses_mismatch_or_missing_without_rewriting() {
+        let state = WorldState::new_in_memory();
+        let expected = genesis_block_hash();
+        assert!(state.ensure_genesis_block().await.is_ok());
+        assert!(state
+            .verify_stored_genesis_record("unrelated-id")
+            .await
+            .is_err());
+        assert_eq!(
+            state.try_get_block(0).await.unwrap().unwrap().hash,
+            expected
+        );
+        state
+            .insert_block(1, "scratch-tip", &expected, 1, 0)
+            .await
+            .unwrap();
+        // Corruption is injected only into this in-memory disposable fixture.
+        let clean = state.try_get_block(0).await.unwrap().unwrap();
+        let persisted_tip = state.try_get_block(1).await.unwrap().unwrap();
+        for alteration in 0..4 {
+            let mut bad = clean.clone();
+            match alteration {
+                0 => bad.hash = "other-id".into(),
+                1 => bad.prev_hash = "other-parent".into(),
+                2 => bad.ts = 1,
+                _ => bad.tx_count = 1,
+            }
+            state
+                .mem()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .blocks
+                .replace_all(vec![bad.clone(), persisted_tip.clone()]);
+            assert!(state.ensure_genesis_block().await.is_err());
+            let retained = state.try_get_block(0).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(retained).unwrap(),
+                serde_json::to_value(bad).unwrap()
+            );
+            assert_eq!(state.try_latest_block().await.unwrap().unwrap().height, 1);
+        }
+        state
+            .mem()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .blocks
+            .replace_all(vec![persisted_tip]);
+        assert!(state
+            .ensure_genesis_block()
+            .await
+            .unwrap_err()
+            .contains("missing height-zero"));
+        assert!(state.try_get_block(0).await.unwrap().is_none());
+        assert_eq!(state.try_latest_block().await.unwrap().unwrap().height, 1);
+    }
+
+    #[tokio::test]
+    async fn snapshot_pruning_preserves_existing_genesis_identity_anchor() {
+        let src = WorldState::new_in_memory();
+        src.initialize_genesis_system_accounts().await.unwrap();
+        let expected = genesis_block_hash();
+        src.insert_block(1, "scratch-checkpoint", &expected, 1, 0)
+            .await
+            .unwrap();
+        let snap = src.export_state_snapshot(Vec::new()).await.unwrap();
+        let dst = WorldState::new_in_memory();
+        let before = dst.try_get_block(0).await.unwrap().unwrap();
+        dst.import_state_snapshot(&snap).await.unwrap();
+        let after = dst.try_get_block(0).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(after).unwrap()
+        );
+        assert_eq!(dst.try_latest_block().await.unwrap().unwrap().height, 1);
+        assert_eq!(
+            dst.module_state_hash().await.unwrap(),
+            snap.module_state_hash_post
+        );
+        assert!(dst.ensure_genesis_block().await.is_ok());
+        assert!(dst
+            .verify_stored_genesis_record("unrelated-id")
+            .await
+            .is_err());
+        // A legacy pruned store has no genesis anchor; refuse rather than
+        // creating a new row from an unverified configuration.
+        let tip = dst.try_latest_block().await.unwrap().unwrap();
+        dst.mem()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .blocks
+            .replace_all(vec![tip]);
+        assert!(dst.ensure_genesis_block().await.is_err());
+        assert!(dst.import_state_snapshot(&snap).await.is_err());
+        assert!(dst.try_get_block(0).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn genesis_system_accounts_restart_never_restore_spent_balances() {
         let state = WorldState::new_in_memory();
         state.initialize_genesis_system_accounts().await.unwrap();
@@ -15499,6 +15658,34 @@ mod batch27_kv_tests {
         assert!(!state.auth_nonce_claimed("nusa1local", 77).await.unwrap());
         assert_eq!(state.module_state_hash().await.unwrap(), root);
         drop(state);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn kv_snapshot_checkpoint_reopens_with_preserved_genesis() {
+        let src = WorldState::new_in_memory();
+        src.initialize_genesis_system_accounts().await.unwrap();
+        src.insert_block(1, "fixture-checkpoint", &genesis_block_hash(), 1, 0)
+            .await
+            .unwrap();
+        let snap = src.export_state_snapshot(Vec::new()).await.unwrap();
+        let path = temp_kv_path("genesis-checkpoint");
+        {
+            let dst = WorldState::new_kv(&path).await.unwrap();
+            dst.import_state_snapshot(&snap).await.unwrap();
+            assert!(dst.ensure_genesis_block().await.is_ok());
+        }
+        let dst = WorldState::new_kv(&path).await.unwrap();
+        assert_eq!(
+            dst.try_get_block(0).await.unwrap().unwrap().hash,
+            genesis_block_hash()
+        );
+        assert_eq!(dst.try_latest_block().await.unwrap().unwrap().height, 1);
+        assert_eq!(
+            dst.module_state_hash().await.unwrap(),
+            snap.module_state_hash_post
+        );
+        drop(dst);
         let _ = std::fs::remove_file(&path);
     }
 
