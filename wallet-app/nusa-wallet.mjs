@@ -130,20 +130,47 @@ function readKeyfileData(file) {
   catch { fail(`cannot read keyfile ${file} — run "create" first or pass --keyfile`); }
 }
 
-// Write via a temp file in the same directory + rename, mode 0600, so
-// a crash never leaves a half-written keyfile in place.
+// Write a private, exclusively created temp file in a trusted directory.
+// Atomic hard-link creation gives no-overwrite behavior even if another
+// process creates the destination after the initial check. An explicitly
+// requested replacement (or in-place migration) uses atomic rename.
 function writeKeyfileAtomic(file, data, { force = false } = {}) {
-  if (fs.existsSync(file) && !force) {
-    fail(`keyfile already exists: ${file} (use --force to overwrite — the old key would be lost)`);
+  const target = path.resolve(file);
+  const parent = path.dirname(target);
+  function checkDestination() {
+    let st;
+    try { st = fs.lstatSync(target); }
+    catch (e) { if (e.code === "ENOENT") return; throw e; }
+    if (!force || !st.isFile() || st.isSymbolicLink()) {
+      throw new Error("keyfile path already exists or is not a regular file; existing files preserved");
+    }
   }
-  const tmp = `${file}.tmp-${process.pid}`;
+  let tempDir;
+  let tmp;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, file);
-    try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
+    checkDestination();
+    tempDir = fs.mkdtempSync(path.join(parent, ".nusa-keyfile-"));
+    tmp = path.join(tempDir, "keyfile");
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify(data, null, 2) + "\n", "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (force) {
+      checkDestination();
+      fs.renameSync(tmp, target);
+    } else {
+      fs.linkSync(tmp, target); // fails if any destination entry exists
+    }
   } catch (e) {
-    try { fs.unlinkSync(tmp); } catch { /* already gone */ }
-    fail(`cannot write keyfile ${file}: ${e.message}`);
+    throw new Error(`cannot write keyfile ${file}: ${e.message}`);
+  } finally {
+    // Never remove paths outside the private temp directory or the
+    // destination. Do not follow a predictable, externally planted tmp.
+    if (tmp) { try { fs.unlinkSync(tmp); } catch { /* absent */ } }
+    if (tempDir) { try { fs.rmdirSync(tempDir); } catch { /* nonempty or absent */ } }
   }
 }
 
@@ -597,10 +624,11 @@ async function main() {
       if (check.address !== kp.address || !check.seed.equals(kp.seed)) {
         fail("migration verification failed — original keyfile left untouched");
       }
-      writeKeyfileAtomic(out, encrypted, { force: true });
+      const inPlace = path.resolve(out) === path.resolve(file);
+      writeKeyfileAtomic(out, encrypted, { force: inPlace || opts.force === true });
       print({ address: kp.address, keyfile: path.resolve(out), encrypted: true,
               migrated_from: path.resolve(file),
-              note: "address unchanged. Any other plaintext copies/backups of the old keyfile are still unencrypted — delete them securely." });
+              note: "address unchanged. Protect any plaintext backups; remove them only after recovery is verified and you explicitly decide to do so." });
       break;
     }
     case "address": {

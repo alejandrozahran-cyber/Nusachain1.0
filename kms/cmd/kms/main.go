@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/term"
@@ -156,7 +157,29 @@ func keyfilePassword(confirm bool) (string, error) {
 	return password, nil
 }
 
+// The directory is trusted by the operator. We never truncate or follow an
+// existing destination. A fresh path is committed exclusively, while an
+// explicitly forced replacement installs a new owner-only file.
 func writeKeyfile(path string, wallet *kms.Wallet, force bool) error {
+	checkDestination := func() error {
+		st, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !force {
+			return fmt.Errorf("%s already exists (use --force to overwrite)", path)
+		}
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular output file; existing path preserved", path)
+		}
+		return nil
+	}
+	if err := checkDestination(); err != nil {
+		return err
+	}
 	password, err := keyfilePassword(true)
 	if err != nil {
 		return err
@@ -165,20 +188,38 @@ func writeKeyfile(path string, wallet *kms.Wallet, force bool) error {
 	if err != nil {
 		return err
 	}
-	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
-	if force {
-		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	}
-	f, err := os.OpenFile(path, flags, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(path), ".kms-keyfile-*")
 	if err != nil {
-		if os.IsExist(err) {
-			return fmt.Errorf("%s already exists (use --force to overwrite)", path)
-		}
 		return err
 	}
-	defer f.Close()
+	temporary := f.Name()
+	defer os.Remove(temporary) // only the temp file created by this call
 	if _, err := f.Write(append(data, '\n')); err != nil {
+		_ = f.Close()
 		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if force {
+		if err := checkDestination(); err != nil {
+			return err
+		}
+		// Rename replaces the directory entry, not the old file's
+		// inode (which could have hardlinks elsewhere).
+		if err := os.Rename(temporary, path); err != nil {
+			return err
+		}
+	} else {
+		// Link fails if a different process created any destination
+		// entry since the preflight, so a fresh write never overwrites.
+		if err := os.Link(temporary, path); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("keyfile: %s (encrypted, scrypt + AES-256-GCM)\n", path)
 	return nil

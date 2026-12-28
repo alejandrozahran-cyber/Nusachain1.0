@@ -51,6 +51,7 @@ SIG_LEN = 64
 NUSA_CHAIN_ID = 1_313_376_900
 BASE_UNITS_PER_NUSA = 1_000_000_000_000
 MAX_ROLLUP_RESPONSE_BYTES = 32 * 1024 * 1024
+MAX_RPC_RESPONSE_BYTES = 32 * 1024 * 1024
 
 _BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 _BECH32_GEN = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
@@ -785,25 +786,59 @@ class NusaClient:
             headers["x-api-key"] = self.api_key
         return headers
 
+    def _bounded_json(self, client, method: str, url: str, *,
+                      headers: Dict[str, str], max_bytes: int, **kwargs: Any) -> Any:
+        """Read only plain JSON within a finite body budget; never follow redirects."""
+        if type(max_bytes) is not int or not 0 < max_bytes <= MAX_RPC_RESPONSE_BYTES:
+            raise ValueError("invalid RPC response size budget")
+        deadline = time.monotonic() + self.timeout
+        headers = {**headers, "accept-encoding": "identity"}
+        buffer = bytearray()
+        with client.stream(method, url, headers=headers, **kwargs) as resp:
+            resp.raise_for_status()
+            if resp.headers.get("content-encoding", "identity").lower() != "identity":
+                raise RuntimeError("RPC response encoding unsupported")
+            declared = resp.headers.get("content-length")
+            if declared is not None:
+                if not declared.isascii() or not declared.isdecimal() or len(declared) > 20:
+                    raise RuntimeError("RPC response invalid content length")
+                if int(declared) > max_bytes:
+                    raise RuntimeError("RPC response exceeded size budget")
+            for chunk in resp.iter_bytes(chunk_size=64 * 1024):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("RPC response exceeded time budget")
+                if len(buffer) + len(chunk) > max_bytes:
+                    raise RuntimeError("RPC response exceeded size budget")
+                buffer.extend(chunk)
+            if time.monotonic() >= deadline:
+                raise RuntimeError("RPC response exceeded time budget")
+        try:
+            return json.loads(buffer)
+        except (ValueError, RecursionError):
+            raise RuntimeError("RPC response is not valid JSON") from None
+
     def json_rpc(self, method: str, params: Optional[List[Any]] = None) -> Any:
         _require_http()
-        payload = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params or [],
-        }
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(
-                f"{self.rpc_url}/",
-                json=payload,
-                headers=self._base_headers(),
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or []}
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
+            data = self._bounded_json(
+                client, "POST", f"{self.rpc_url}/", headers=self._base_headers(),
+                max_bytes=MAX_RPC_RESPONSE_BYTES, json=payload,
             )
-            resp.raise_for_status()
-            data = resp.json()
-        if isinstance(data, dict) and data.get("error"):
-            raise RuntimeError(f"JSON-RPC error ({method}): {data['error']}")
-        return data.get("result") if isinstance(data, dict) else data
+        if (not isinstance(data, dict) or data.get("jsonrpc") != "2.0"
+                or type(data.get("id")) is not int or data["id"] != payload["id"]):
+            raise RuntimeError("invalid JSON-RPC response envelope")
+        error = data.get("error")
+        if error is not None:
+            # ZaraX includes result:null on error. Refuse contradictory responses.
+            if (data.get("result") is not None or not isinstance(error, dict)
+                    or type(error.get("code")) is not int
+                    or not isinstance(error.get("message"), str)):
+                raise RuntimeError("invalid JSON-RPC error envelope")
+            raise RuntimeError("JSON-RPC returned an error")
+        if "result" not in data:
+            raise RuntimeError("invalid JSON-RPC response envelope")
+        return data["result"]
 
     def verify_chain_identity(self, fingerprint: str) -> None:
         """Fail closed on an accidental wrong chain/anchor; not remote authentication."""
@@ -823,29 +858,12 @@ class NusaClient:
         headers: Dict[str, str] = {}
         if self.api_key:
             headers["x-api-key"] = self.api_key
-        with httpx.Client(timeout=self.timeout) as client:
-            if max_bytes is None:
-                resp = client.get(f"{self.rpc_url}{normalized}", headers=headers)
-                resp.raise_for_status()
-                return resp.json()
-            # Enforce the limit on decoded bytes, not just Content-Length:
-            # a compressed or chunked response can exceed declared size.
-            deadline = time.monotonic() + self.timeout
-            buffer = bytearray()
-            # The local rollup node serves plain JSON. Reject compressed
-            # bodies so a decompression bomb cannot allocate ahead of the cap.
-            headers["accept-encoding"] = "identity"
-            with client.stream("GET", f"{self.rpc_url}{normalized}", headers=headers) as resp:
-                resp.raise_for_status()
-                if resp.headers.get("content-encoding", "identity").lower() != "identity":
-                    raise RuntimeError("rollup response encoding unsupported")
-                for chunk in resp.iter_bytes(chunk_size=64 * 1024):
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("rollup response exceeded time budget")
-                    if len(buffer) + len(chunk) > max_bytes:
-                        raise RuntimeError("rollup response exceeded size budget")
-                    buffer.extend(chunk)
-            return json.loads(buffer)
+        budget = MAX_RPC_RESPONSE_BYTES if max_bytes is None else max_bytes
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
+            return self._bounded_json(
+                client, "GET", f"{self.rpc_url}{normalized}",
+                headers=headers, max_bytes=budget,
+            )
 
     def post_signed(
         self,
@@ -896,11 +914,15 @@ class NusaClient:
             # Durable reservation must succeed before any network send.
             # If sending times out, this exact operation remains reserved.
             before_send(prepared_op_id)
-        with httpx.Client(timeout=self.timeout) as client:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
             if prepared_op_id is None:
-                resp = client.post(f"{self.rpc_url}{normalized}", content=body_bytes, headers=headers)
-                resp.raise_for_status()
-                return resp.json()
+                result = self._bounded_json(
+                    client, "POST", f"{self.rpc_url}{normalized}", content=body_bytes,
+                    headers=headers, max_bytes=MAX_RPC_RESPONSE_BYTES,
+                )
+                if not isinstance(result, dict):
+                    raise RuntimeError("signed RPC response is not an object")
+                return result
             # Journaled responses carry only a small receipt envelope.
             # Bound decoding and do not follow redirects or decompress data.
             headers["accept-encoding"] = "identity"

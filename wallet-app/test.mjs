@@ -402,6 +402,64 @@ assert.equal(stringifyWithBigInt({ amount: big }), `{"amount":${big.toString()}}
 assert.equal(JSON.parse(stringifyWithBigInt({ a: [1n, "x"] })).a[0], 1);
 assert.throws(() => stringifyWithBigInt({ amount: -1n }));
 
+// Fresh output paths must be exclusive, including when a different
+// local process races creation. All input keys here are disposable fixtures.
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nusa-wallet-output-test-"));
+  const fixtureSeed = kp.seed.toString("hex");
+  const baseEnv = { PATH: process.env.PATH, NUSA_WALLET_PASSWORD: PASSWORD };
+  const invoke = (args, password = PASSWORD) => spawnSync(process.execPath, [walletCli, ...args], {
+    env: { ...baseEnv, NUSA_WALLET_PASSWORD: password }, stdio: "ignore",
+  }).status;
+  const launch = (args, password = PASSWORD) => spawn(process.execPath, [walletCli, ...args], {
+    env: { ...baseEnv, NUSA_WALLET_PASSWORD: password }, stdio: "ignore",
+  });
+  const done = child => new Promise((resolve, reject) => {
+    child.once("close", resolve); child.once("error", reject);
+  });
+  try {
+    if (process.platform !== "win32") {
+      const target = path.join(dir, "missing-target");
+      const dangling = path.join(dir, "dangling");
+      fs.symlinkSync(target, dangling);
+      assert.notEqual(invoke(["import", "--key", fixtureSeed, "--out", dangling]), 0);
+      assert.ok(fs.lstatSync(dangling).isSymbolicLink() && !fs.existsSync(target));
+      const input = path.join(dir, "plaintext-fixture");
+      const old = JSON.stringify(plaintextKeyfile(kp));
+      fs.writeFileSync(input, old, { mode: 0o600 });
+      assert.notEqual(invoke(["migrate", "--keyfile", input, "--out", dangling]), 0);
+      assert.ok(fs.readFileSync(input, "utf8") === old, "source fixture must remain unchanged");
+      assert.ok(fs.lstatSync(dangling).isSymbolicLink() && !fs.existsSync(target));
+      const sentinel = path.join(dir, "sentinel");
+      fs.writeFileSync(sentinel, "preserve unrelated fixture", { mode: 0o600 });
+      const forced = path.join(dir, "forced-link");
+      fs.symlinkSync(sentinel, forced);
+      assert.notEqual(invoke(["import", "--key", fixtureSeed, "--out", forced, "--force"]), 0);
+      assert.ok(fs.lstatSync(forced).isSymbolicLink());
+      const scratchOut = path.join(dir, "scratch-out");
+      const child = launch(["import", "--key", fixtureSeed, "--out", scratchOut]);
+      const completion = done(child);
+      const planted = scratchOut + ".tmp-" + child.pid;
+      fs.symlinkSync(sentinel, planted);
+      assert.equal(await completion, 0);
+      assert.ok(fs.readFileSync(sentinel, "utf8") === "preserve unrelated fixture", "unrelated fixture must not change");
+      assert.ok(fs.lstatSync(planted).isSymbolicLink() && fs.lstatSync(scratchOut).isFile());
+      assert.equal(fs.statSync(scratchOut).mode & 0o777, 0o600);
+    }
+    const raceOut = path.join(dir, "race-output");
+    const passwords = ["disposable-race-password-a", "disposable-race-password-b"];
+    const statuses = await Promise.all(passwords.map(p => done(launch(["import", "--key", fixtureSeed, "--out", raceOut], p))));
+    assert.equal(statuses.filter(s => s === 0).length, 1);
+    const winning = passwords[statuses.indexOf(0)];
+    const losing = passwords[1 - statuses.indexOf(0)];
+    const result = JSON.parse(fs.readFileSync(raceOut, "utf8"));
+    assert.equal(decryptKeyfile(result, winning).address, kp.address);
+    assert.throws(() => decryptKeyfile(result, losing));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true }); // disposable fixtures only
+  }
+}
+
 // A redirect must not let a different RPC origin supply chain identity
 // or receive a disposable API key. No wallet key or network funds used.
 for (const status of [302, 307, 308]) {

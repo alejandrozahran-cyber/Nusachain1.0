@@ -126,7 +126,7 @@ fn nusa_ed25519_keypair_inner(
     let signing_key = SigningKey::from_bytes(&seed);
     let verifying_key = signing_key.verifying_key();
     let pk_bytes = verifying_key.to_bytes();
-    let sk_bytes = signing_key.to_bytes();
+    let sk_bytes = Zeroizing::new(signing_key.to_bytes());
 
     // SAFETY: nulls checked above; capacities are caller-declared.
     unsafe {
@@ -134,7 +134,7 @@ fn nusa_ed25519_keypair_inner(
             &pk_bytes,
             pub_key,
             pub_key_len,
-            &sk_bytes,
+            &*sk_bytes,
             priv_key,
             priv_key_len,
         )
@@ -164,11 +164,11 @@ fn nusa_ed25519_public_from_seed_inner(
         return PqError::InvalidKey as i32;
     }
     let seed_bytes = unsafe { std::slice::from_raw_parts(seed, seed_len as usize) };
-    let seed_arr: [u8; 32] = match seed_bytes.try_into() {
+    let seed_arr: &[u8; 32] = match seed_bytes.try_into() {
         Ok(arr) => arr,
         Err(_) => return PqError::InvalidKey as i32,
     };
-    let signing_key = SigningKey::from_bytes(&seed_arr);
+    let signing_key = SigningKey::from_bytes(seed_arr);
     let verifying_key = signing_key.verifying_key();
     let pk_bytes = verifying_key.to_bytes();
     unsafe { write_out(&pk_bytes, pub_key, pub_key_len) }
@@ -205,11 +205,11 @@ fn nusa_ed25519_sign_inner(
         None => return PqError::NullPtr as i32,
     };
     let sk_bytes = unsafe { std::slice::from_raw_parts(priv_key, priv_key_len as usize) };
-    let seed_arr: [u8; 32] = match sk_bytes.try_into() {
+    let seed_arr: &[u8; 32] = match sk_bytes.try_into() {
         Ok(arr) => arr,
         Err(_) => return PqError::InvalidKey as i32,
     };
-    let signing_key = SigningKey::from_bytes(&seed_arr);
+    let signing_key = SigningKey::from_bytes(seed_arr);
     let signature = signing_key.sign(msg);
     let sig_bytes = signature.to_bytes();
     unsafe { write_out(&sig_bytes, sig_out, sig_len) }
