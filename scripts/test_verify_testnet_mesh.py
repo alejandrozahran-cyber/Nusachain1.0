@@ -28,7 +28,10 @@ def observations(i=0, height=100):
     status = {"validator": VALIDATORS[i], "is_validator": True, "height": height,
               "tip_hash": f"0x{height:064x}", "tip_error": None, "module_state_hash": f"0x{height + 10000:064x}",
               "config_hash": CONFIG, "genesis_hash": GENESIS, "node_id": f"node-{i}", "epoch_error": None,
-              "active_validators": VALIDATORS, "peers_connected": 9}
+              "active_validators": VALIDATORS, "peers_connected": 9,
+              "suspended_validators": [], "validator_weights": {v: "1" for v in VALIDATORS} if height >= 99 else {},
+              "weighted_quorum": False, "total_weight": "10", "quorum_threshold_weight": "7",
+              "epoch": (height + 1) // 100, "epoch_blocks": 100}
     roots = {"height": height, "tip_hash": status["tip_hash"], "merkle_root": status["module_state_hash"],
              "merkle_root_committed": True, "state_hash_scheme": mesh.STATE_HASH_SCHEME, "stored_module_state_hash": status["module_state_hash"],
              "module_state_hash": status["module_state_hash"]}
@@ -476,6 +479,65 @@ class MeshTest(unittest.TestCase):
             with self.assertRaisesRegex(mesh.ProbeError, "testnet"):
                 mesh.sample_genesis(ENTRIES[0], 1, CONFIG, GENESIS, root, set(VALIDATORS))
             self.assertEqual(fetch.call_count, 1)
+
+    def test_quorum_metadata_requires_order_epoch_weight_and_threshold_consistency(self):
+        chain, before, roots, after = observations()
+        valid = mesh.extract_sample(ENTRIES[0], chain, before, roots, after)
+        self.assertEqual(valid["quorum_state"]["ordered_validators"], VALIDATORS)
+        self.assertEqual(valid["quorum_state"]["quorum_threshold_weight"], "7")
+        for field, wrong in (("active_validators", list(reversed(VALIDATORS))),
+                             ("epoch", 99), ("epoch_blocks", 0), ("weighted_quorum", "false"),
+                             ("suspended_validators", [VALIDATORS[0]]),
+                             ("quorum_threshold_weight", "1"), ("total_weight", "11"),
+                             ("validator_weights", {v:"0" for v in VALIDATORS}),
+                             ("validator_weights", {VALIDATORS[0]:"1"}),
+                             ("validator_weights", {v:str(2**128-1) for v in VALIDATORS})):
+            chain, before, roots, after = observations()
+            after[field] = wrong
+            with self.subTest(field=field), self.assertRaises(mesh.ProbeError):
+                mesh.extract_sample(ENTRIES[0], chain, before, roots, after)
+        chain, before, roots, after = observations()
+        for status in (before, after):
+            status.update(weighted_quorum=True, total_weight="12", quorum_threshold_weight="9",
+                          validator_weights={v: "3" if i == 0 else "1" for i,v in enumerate(VALIDATORS)})
+        row = mesh.extract_sample(ENTRIES[0], chain, before, roots, after)
+        self.assertTrue(row["quorum_state"]["weighted_quorum"])
+
+    def test_quorum_metadata_conflict_at_same_height_even_with_lag(self):
+        for field, value in (("ordered_validators", list(reversed(VALIDATORS))),
+                             ("validator_weights", {v:"2" for v in VALIDATORS}),
+                             ("suspended_validators", [VALIDATORS[-1]])):
+            data = samples()
+            data[0]["quorum_state"][field] = value
+            data[-1] = mesh.extract_sample(ENTRIES[-1], *observations(9, 99))
+            with self.subTest(field=field), self.assertRaisesRegex(mesh.ProbeError, "quorum metadata"):
+                mesh.assess(data, set(VALIDATORS), {})
+        entries = mesh.load_manifest(ENTRIES)
+        by_validator = {v:i for i,v in enumerate(VALIDATORS)}
+        def fake(entry, _timeout):
+            i=by_validator[entry["validator"]]
+            if i==2: raise mesh.RetrySample("tip moved")
+            row=mesh.extract_sample(entry,*observations(i))
+            if i==1: row["quorum_state"]["ordered_validators"]=list(reversed(VALIDATORS))
+            return row
+        with patch.object(mesh,"sample",side_effect=fake):
+            with self.assertRaisesRegex(mesh.ProbeError,"quorum metadata"):
+                mesh.run(entries,3,20,1,1,CONFIG,GENESIS)
+
+    def test_genesis_preflight_order_mismatch_rejected_across_endpoints(self):
+        entries = mesh.load_manifest(ENTRIES)
+        root, _ = self.genesis_observations()
+        by_validator = {v:i for i,v in enumerate(VALIDATORS)}
+        def fixture(entry, timeout, config, genesis, state_root, expected):
+            i=by_validator[entry["validator"]]
+            _, items=self.genesis_observations(i)
+            if i==1:
+                items[1]["active_validators"]=list(reversed(VALIDATORS))
+                items[3]["active_validators"]=list(reversed(VALIDATORS))
+            return mesh.extract_genesis_sample(entry,*items,config,genesis,state_root,expected)
+        with patch.object(mesh,"sample_genesis",side_effect=fixture):
+            with self.assertRaisesRegex(mesh.ProbeError,"initial quorum metadata"):
+                mesh.run_genesis_preflight(entries,20,2,CONFIG,GENESIS,root)
 
     def test_isolated_cli_worker_hard_budget(self):
         start=time.monotonic()

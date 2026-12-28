@@ -241,6 +241,55 @@ def validate_chain_response(chain):
     require(chain["result"] == hex(TESTNET_CHAIN_ID), "not the ZaraX testnet chain ID")
 
 
+def observed_quorum_state(status, height, validator):
+    """Canonicalize reported next-height voter metadata, not a consensus verifier."""
+    active = status.get("active_validators")
+    suspended = status.get("suspended_validators")
+    weights = status.get("validator_weights")
+    require(isinstance(active, list) and 1 <= len(active) <= MAX_VALIDATORS and
+            all(canonical_validator(v) for v in active) and len(set(active)) == len(active),
+            "invalid active validator set")
+    require(isinstance(suspended, list) and all(canonical_validator(v) for v in suspended) and
+            len(set(suspended)) == len(suspended), "invalid suspended validator set")
+    require(isinstance(weights, dict) and all(canonical_validator(v) for v in weights),
+            "invalid validator weight map")
+    normalized = {v: number(w, "validator weight") for v, w in weights.items()}
+    suspended_set = set(suspended)
+    eligible = [v for v in active if v not in suspended_set]
+    require(validator in eligible and bool(eligible), "expected validator is suspended or absent")
+    epoch_blocks = number(status.get("epoch_blocks"), "epoch_blocks")
+    epoch = number(status.get("epoch"), "epoch")
+    max_u64 = (1 << 64) - 1
+    require(0 < epoch_blocks <= max_u64 and height <= max_u64 and
+            epoch == min(height + 1, max_u64) // epoch_blocks,
+            "inconsistent next-height epoch metadata")
+    weighted = status.get("weighted_quorum")
+    require(type(weighted) is bool, "invalid weighted quorum mode")
+    total = number(status.get("total_weight"), "total weight")
+    threshold = number(status.get("quorum_threshold_weight"), "quorum threshold")
+    require(total > 0 and threshold == (2 * total) // 3 + 1,
+            "inconsistent reported quorum threshold")
+    if epoch == 0:
+        require(not normalized and not suspended and not weighted,
+                "unexpected genesis epoch weight metadata")
+    else:
+        require(all(normalized.get(v, 0) > 0 for v in eligible),
+                "missing positive epoch validator weight")
+        require(sum(normalized[v] for v in eligible) < 2**128,
+                "epoch voter weights overflow")
+    if weighted:
+        require(normalized and total <= sum(normalized[v] for v in eligible),
+                "inconsistent reported effective voting weight")
+    else:
+        require(total == len(eligible), "equal-weight quorum total does not match eligible voter count")
+    # Order of the active committee matters for proposer selection. Keep
+    # it even when every endpoint reports the same unordered membership.
+    return {"ordered_validators": active.copy(), "suspended_validators": sorted(suspended),
+            "validator_weights": {v: str(normalized[v]) for v in sorted(normalized)},
+            "epoch": epoch, "epoch_blocks": epoch_blocks, "weighted_quorum": weighted,
+            "total_weight": str(total), "quorum_threshold_weight": str(threshold)}
+
+
 def extract_sample(entry, chain, before, roots, after):
     validate_chain_response(chain)
     for status in (before, after):
@@ -273,12 +322,15 @@ def extract_sample(entry, chain, before, roots, after):
                 len(v) == len(set(v)) for v in (active, active_after)) and
             set(active) == set(active_after), "invalid or changed active validator set")
     require(entry["validator"] in active, "expected validator not in active set")
+    quorum_state = observed_quorum_state(before, heights[0], entry["validator"])
+    require(observed_quorum_state(after, heights[0], entry["validator"]) == quorum_state,
+            "quorum metadata changed at the same height")
     for status in (before, after):
         require(number(status.get("peers_connected"), "peers_connected") > 0, "validator has no connected peers")
     return {"validator": entry["validator"], "node_id": before["node_id"],
             "height": heights[0], "tip_hash": hashes[0], "root": state_root,
             "config_hash": before["config_hash"], "genesis_hash": before["genesis_hash"],
-            "active_validators": sorted(active)}
+            "active_validators": sorted(active), "quorum_state": quorum_state}
 
 
 def sample(entry, timeout):
@@ -318,6 +370,9 @@ def extract_genesis_sample(entry, chain, before, roots, after, expected_config,
                 "node does not match independently supplied initial state root")
     require(nonempty(before.get("node_id")) and after.get("node_id") == before["node_id"],
             "invalid or changed node_id")
+    quorum_state = observed_quorum_state(before, 0, entry["validator"])
+    require(observed_quorum_state(after, 0, entry["validator"]) == quorum_state,
+            "genesis quorum metadata changed")
     require(number(roots.get("height"), "height") == 0 and roots.get("tip_hash") == expected_genesis,
             "genesis root observation is not at height zero")
     require(roots.get("state_hash_scheme") == STATE_HASH_SCHEME and
@@ -333,7 +388,8 @@ def extract_genesis_sample(entry, chain, before, roots, after, expected_config,
     return {"validator": entry["validator"], "node_id": before["node_id"], "height": 0,
             "tip_hash": expected_genesis, "root": expected_root, "config_hash": expected_config,
             "genesis_hash": expected_genesis, "active_validators": sorted(expected_validators),
-            "stored_root_available": roots["stored_module_state_hash"] is not None}
+            "stored_root_available": roots["stored_module_state_hash"] is not None,
+            "quorum_state": quorum_state}
 
 
 def sample_genesis(entry, timeout, expected_config, expected_genesis, expected_root, expected_validators):
@@ -362,6 +418,8 @@ def run_genesis_preflight(entries, seconds, timeout, expected_config, expected_g
     require({e["validator"] for e in evidence} == expected and
             len({e["node_id"] for e in evidence}) == len(expected),
             "missing validator or duplicate node ID")
+    require(all(e["quorum_state"] == evidence[0]["quorum_state"] for e in evidence),
+            "inconsistent initial quorum metadata across validators")
     return evidence
 
 
@@ -373,15 +431,15 @@ def assess(samples, expected, observed):
     require(len({s["genesis_hash"] for s in samples}) == 1, "genesis hash mismatch")
     for s in samples:
         # A conflicting root at the same height fails even if other nodes are lagging.
-        value = (s["tip_hash"], s["root"])
+        value = (s["tip_hash"], s["root"], s["quorum_state"])
         require(observed.setdefault(s["height"], value) == value,
-                f"conflicting finalized commitments at height {s['height']}")
+                f"conflicting finalized commitments or quorum metadata at height {s['height']}")
     if len({s["height"] for s in samples}) != 1:
         raise RetrySample("validators have different finalized heights")
     active = samples[0]["active_validators"]
     require(all(s["active_validators"] == active for s in samples) and expected <= set(active),
             "active validator set mismatch")
-    return {k: samples[0][k] for k in ("height", "tip_hash", "root", "config_hash", "genesis_hash", "active_validators")}
+    return {k: samples[0][k] for k in ("height", "tip_hash", "root", "config_hash", "genesis_hash", "active_validators", "quorum_state")}
 
 
 def run(entries, checks, seconds, interval, timeout, expected_config, expected_genesis,
@@ -426,9 +484,9 @@ def run(entries, checks, seconds, interval, timeout, expected_config, expected_g
                             "validator node ID changed during test")
                     require(node["height"] >= last_heights.get(validator, 0), "validator tip regressed")
                     last_heights[validator] = node["height"]
-                    value = (node["tip_hash"], node["root"])
+                    value = (node["tip_hash"], node["root"], node["quorum_state"])
                     require(observed.setdefault(node["height"], value) == value,
-                            f"conflicting finalized commitments at height {node['height']}")
+                            f"conflicting finalized commitments or quorum metadata at height {node['height']}")
                 require(len(set(node_ids.values())) == len(node_ids), "duplicate node IDs")
                 if retry is not None:
                     raise retry
