@@ -82,7 +82,15 @@ node ID changes and regressions. The manifest is bounded to 256 KiB and
 10–128 entries (the existing active-validator cap); responses reject duplicate
 JSON members, non-finite numbers, invalid RPC correlation IDs, and noncanonical
 heights or commitment hashes. The state root must use the current
-`merkle-v2-consensus-auth-nonces` scheme. These checks strengthen the
+`merkle-v2-consensus-auth-nonces` scheme. The probe also compares the reported
+next-height epoch, ordered validator roster, suspended members, raw epoch
+weights and reported quorum mode, total and threshold before/after each
+observation and across all observed validators at the same height.
+Inconsistent metadata fails even when another validator is lagging. The
+probe checks threshold arithmetic and positive epoch weights, not any
+cryptographic certificate or independently recomputed weighted consensus
+decision. The isolated genesis mode requires consistent next-height quorum
+metadata across the complete manifest. These checks strengthen the
 read-only evidence parser, not consensus or independently authenticated
 finality.
 
