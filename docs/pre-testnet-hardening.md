@@ -86,6 +86,32 @@ heights or commitment hashes. The state root must use the current
 read-only evidence parser, not consensus or independently authenticated
 finality.
 
+### Optional isolated genesis preflight (before peering)
+
+After agreeing the independently computed canonical genesis manifest and
+its expected initial Merkle root, compare **all** configured testnet validators
+while isolated at height zero, before enabling peering. Use the same private
+operator manifest as above, but it must cover the complete agreed active set:
+
+```bash
+python3 scripts/verify_testnet_mesh.py /path/to/private-manifest.json \
+  --expected-config-hash "$TESTNET_CONFIG_HASH" \
+  --expected-genesis-hash "$TESTNET_GENESIS_HASH" \
+  --genesis-preflight-root "$TESTNET_INITIAL_ROOT" --seconds 180 \
+  > testnet-genesis-preflight.json
+```
+
+Supply the initial root from independently verified genesis artifacts, not by
+copying the root from one of the endpoints under test. The probe rejects any
+advanced height, connected peers, pending module operations, inconsistent
+live roots, missing validators or contradictory stored initial commitments.
+A height-zero root can be observed even if no stored block-payload commitment
+exists: the JSON marks that distinction and reports only isolated RPC evidence.
+This neither creates nor certifies the genesis manifest; it **does not**
+authorize peering, a launch, or a substitution for the advancing-height test or
+soak. It is entirely read-only and declines mainnet chain IDs. Keep the
+validators isolated until separate operator and protocol approval.
+
 For the 24-hour independent-host convergence/progress evidence during an
 agreed synthetic mixed-workload soak, use the same operator-local manifest:
 

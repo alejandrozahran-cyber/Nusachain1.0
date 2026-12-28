@@ -401,6 +401,82 @@ class MeshTest(unittest.TestCase):
                 s.server_close()
                 t.join()
 
+    def genesis_observations(self, i=0, committed=False):
+        chain, before, roots, after = observations(i, 0)
+        initial_root = "0x" + "33" * 32
+        for status in (before, after):
+            status.update(tip_hash=GENESIS, module_state_hash=initial_root,
+                          peers_connected=0, pending_module_ops=0)
+        roots.update(tip_hash=GENESIS, merkle_root=initial_root, module_state_hash=initial_root,
+                     pending_module_ops=0, stored_module_state_hash=initial_root if committed else None)
+        return initial_root, (chain, before, roots, after)
+
+    def test_genesis_preflight_is_separate_from_finalized_sampling(self):
+        root, items = self.genesis_observations()
+        with self.assertRaisesRegex(mesh.ProbeError, "non-genesis finalized"):
+            mesh.extract_sample(ENTRIES[0], *items)
+        row = mesh.extract_genesis_sample(ENTRIES[0], *items, CONFIG, GENESIS, root, set(VALIDATORS))
+        self.assertEqual(row["root"], root)
+        self.assertFalse(row["stored_root_available"])
+        root, items = self.genesis_observations(committed=True)
+        self.assertTrue(mesh.extract_genesis_sample(ENTRIES[0], *items, CONFIG, GENESIS, root,
+                                                    set(VALIDATORS))["stored_root_available"])
+
+    def test_genesis_preflight_rejects_inconsistent_or_live_state(self):
+        for index, field, changed in (
+                (0, "result", hex(1_313_376_900)), (1, "height", 1), (3, "height", 1),
+                (1, "tip_hash", CONFIG), (1, "genesis_hash", CONFIG), (3, "config_hash", GENESIS),
+                (1, "module_state_hash", CONFIG), (3, "module_state_hash", CONFIG),
+                (1, "peers_connected", 1), (3, "peers_connected", 1), (1, "pending_module_ops", 1),
+                (2, "pending_module_ops", 1), (2, "height", 1), (2, "tip_hash", CONFIG),
+                (2, "merkle_root", CONFIG), (2, "module_state_hash", CONFIG),
+                (2, "stored_module_state_hash", CONFIG), (2, "state_hash_scheme", "wrong"),
+                (1, "active_validators", VALIDATORS[:-1]),
+                (3, "active_validators", VALIDATORS + [fixture_address(12)]),
+                (3, "node_id", "changed"), (1, "epoch_error", "bad"), (1, "validator", VALIDATORS[1])):
+            root, items = self.genesis_observations()
+            items[index][field] = changed
+            with self.subTest(field=field, value=changed), self.assertRaises(mesh.ProbeError):
+                mesh.extract_genesis_sample(ENTRIES[0], *items, CONFIG, GENESIS, root, set(VALIDATORS))
+        root, items = self.genesis_observations()
+        items[2].pop("stored_module_state_hash")
+        with self.assertRaises(mesh.ProbeError):
+            mesh.extract_genesis_sample(ENTRIES[0], *items, CONFIG, GENESIS, root, set(VALIDATORS))
+        # Matching asserted IDs do not excuse a different initial root.
+        root, items = self.genesis_observations()
+        with self.assertRaisesRegex(mesh.ProbeError, "independently supplied initial state root"):
+            mesh.extract_genesis_sample(ENTRIES[0], *items, CONFIG, GENESIS, CONFIG, set(VALIDATORS))
+
+    def test_genesis_preflight_requires_every_validator_identity(self):
+        entries = mesh.load_manifest(ENTRIES)
+        root, _ = self.genesis_observations()
+        by_validator = {v: i for i, v in enumerate(VALIDATORS)}
+        def sample(entry, timeout, config, genesis, state_root, expected):
+            _, items = self.genesis_observations(by_validator[entry["validator"]])
+            return mesh.extract_genesis_sample(entry, *items, config, genesis, state_root, expected)
+        with patch.object(mesh, "sample_genesis", side_effect=sample):
+            result = mesh.run_genesis_preflight(entries, 20, 2, CONFIG, GENESIS, root)
+            self.assertEqual(len(result), 10)
+        def duplicate(entry, *args):
+            row = sample(entry, *args)
+            row["node_id"] = "same-node"
+            return row
+        with patch.object(mesh, "sample_genesis", side_effect=duplicate):
+            with self.assertRaisesRegex(mesh.ProbeError, "duplicate node ID"):
+                mesh.run_genesis_preflight(entries, 20, 2, CONFIG, GENESIS, root)
+        with patch.object(mesh, "sample_genesis") as call:
+            with self.assertRaisesRegex(mesh.ProbeError, "canonical"):
+                mesh.run_genesis_preflight(entries, 20, 2, CONFIG, GENESIS, "bad")
+            call.assert_not_called()
+
+    def test_genesis_wrong_network_stops_before_status_read(self):
+        root, items = self.genesis_observations()
+        items[0]["result"] = hex(1_313_376_900)
+        with patch.object(mesh, "fetch", return_value=items[0]) as fetch:
+            with self.assertRaisesRegex(mesh.ProbeError, "testnet"):
+                mesh.sample_genesis(ENTRIES[0], 1, CONFIG, GENESIS, root, set(VALIDATORS))
+            self.assertEqual(fetch.call_count, 1)
+
     def test_isolated_cli_worker_hard_budget(self):
         start=time.monotonic()
         self.assertEqual(mesh.supervise_worker(time.sleep,(30,),0.15),124)

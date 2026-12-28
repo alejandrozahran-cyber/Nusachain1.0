@@ -291,6 +291,80 @@ def sample(entry, timeout):
     return extract_sample(entry, chain, before, roots, after)
 
 
+def extract_genesis_sample(entry, chain, before, roots, after, expected_config,
+                           expected_genesis, expected_root, expected_validators):
+    """Observe isolated height-zero state, without claiming certified finality."""
+    validate_chain_response(chain)
+    for status in (before, after):
+        require("tip_error" in status and status["tip_error"] is None and
+                "epoch_error" in status and status["epoch_error"] is None,
+                "node reported a tip or epoch error during genesis preflight")
+        require(status.get("validator") == entry["validator"] and status.get("is_validator") is True,
+                "RPC is not the expected active validator")
+        require(number(status.get("height"), "height") == 0 and
+                status.get("tip_hash") == expected_genesis and
+                status.get("genesis_hash") == expected_genesis and
+                status.get("config_hash") == expected_config,
+                "genesis height or independently supplied identity mismatch")
+        require(number(status.get("peers_connected"), "peers_connected") == 0 and
+                number(status.get("pending_module_ops"), "pending_module_ops") == 0,
+                "genesis preflight requires isolated validators with no pending module ops")
+        active = status.get("active_validators")
+        require(isinstance(active, list) and 1 <= len(active) <= MAX_VALIDATORS and
+                all(canonical_validator(v) for v in active) and
+                len(active) == len(set(active)) and set(active) == expected_validators,
+                "genesis preflight requires the complete agreed validator set")
+        require(status.get("module_state_hash") == expected_root,
+                "node does not match independently supplied initial state root")
+    require(nonempty(before.get("node_id")) and after.get("node_id") == before["node_id"],
+            "invalid or changed node_id")
+    require(number(roots.get("height"), "height") == 0 and roots.get("tip_hash") == expected_genesis,
+            "genesis root observation is not at height zero")
+    require(roots.get("state_hash_scheme") == STATE_HASH_SCHEME and
+            roots.get("merkle_root_committed") is True and
+            roots.get("merkle_root") == expected_root and roots.get("module_state_hash") == expected_root and
+            number(roots.get("pending_module_ops"), "pending_module_ops") == 0,
+            "initial root or state scheme mismatch")
+    # Height zero may have no stored block-payload commitment at all. A
+    # live root observed over RPC is not a certified genesis commitment.
+    require("stored_module_state_hash" in roots and
+            roots["stored_module_state_hash"] in (None, expected_root),
+            "stored initial root conflicts with the agreed root")
+    return {"validator": entry["validator"], "node_id": before["node_id"], "height": 0,
+            "tip_hash": expected_genesis, "root": expected_root, "config_hash": expected_config,
+            "genesis_hash": expected_genesis, "active_validators": sorted(expected_validators),
+            "stored_root_available": roots["stored_module_state_hash"] is not None}
+
+
+def sample_genesis(entry, timeout, expected_config, expected_genesis, expected_root, expected_validators):
+    chain = fetch(entry, "/", {"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}, timeout)
+    validate_chain_response(chain)
+    before = fetch(entry, "/p2p/status", None, timeout)
+    roots = fetch(entry, "/module/state-hash", None, timeout)
+    after = fetch(entry, "/p2p/status", None, timeout)
+    return extract_genesis_sample(entry, chain, before, roots, after, expected_config,
+                                  expected_genesis, expected_root, expected_validators)
+
+
+def run_genesis_preflight(entries, seconds, timeout, expected_config, expected_genesis, expected_root):
+    require(all(network_hash(h) for h in (expected_config, expected_genesis, expected_root)),
+            "expected configuration/genesis/initial root must be canonical 0x-prefixed SHA-256 hex")
+    expected = {e["validator"] for e in entries}
+    require(len(entries) == len(expected) and MIN_VALIDATORS <= len(entries) <= MAX_VALIDATORS,
+            "invalid complete genesis validator manifest")
+    end = time.monotonic() + seconds
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(entries), 32)) as pool:
+        budget = min(timeout, max(0.1, seconds / 4))
+        futures = [pool.submit(sample_genesis, e, budget, expected_config, expected_genesis,
+                               expected_root, expected) for e in entries]
+        evidence = [future.result() for future in futures]
+    require(time.monotonic() < end, "genesis preflight exceeded its observation window")
+    require({e["validator"] for e in evidence} == expected and
+            len({e["node_id"] for e in evidence}) == len(expected),
+            "missing validator or duplicate node ID")
+    return evidence
+
+
 def assess(samples, expected, observed):
     require(len(samples) == len(expected) and {s["validator"] for s in samples} == expected,
             "missing or unexpected validator samples")
@@ -397,6 +471,8 @@ def parse_args():
     parser.add_argument("manifest", help="JSON list of validator, url, and distinct api_key_env")
     parser.add_argument("--expected-config-hash", required=True, help="config hash from agreed testnet spec")
     parser.add_argument("--expected-genesis-hash", required=True, help="genesis hash from agreed testnet spec")
+    parser.add_argument("--genesis-preflight-root", default=None,
+                        help="observe isolated height-zero testnet state against an independently agreed initial root; not certified finality")
     parser.add_argument("--checks", type=int, default=3)
     parser.add_argument("--seconds", type=int, default=180)
     parser.add_argument("--interval", type=int, default=2)
@@ -410,6 +486,12 @@ def validate_cli_bounds(args):
     require(3 <= args.checks <= MAX_SOAK_HEIGHTS and
             0 < args.seconds <= MAX_SOAK_SECONDS and min(args.interval, args.timeout) > 0,
             "require 3..100000 distinct heights, positive time bounds and duration <= 7 days")
+    if args.genesis_preflight_root is not None:
+        require(network_hash(args.genesis_preflight_root) and
+                network_hash(args.expected_config_hash) and network_hash(args.expected_genesis_hash),
+                "genesis preflight requires three canonical independently supplied hashes")
+        require(args.soak_max_gap is None and args.checks == 3,
+                "genesis preflight cannot be combined with soak or custom distinct-height checks")
 
 
 def run_cli(args):
@@ -422,6 +504,19 @@ def run_cli(args):
         validate_credentials(entries)
         started_at = dt.datetime.now(dt.timezone.utc).isoformat()
         started_monotonic = time.monotonic()
+        if args.genesis_preflight_root is not None:
+            evidence = run_genesis_preflight(entries, args.seconds, args.timeout,
+                                             args.expected_config_hash, args.expected_genesis_hash,
+                                             args.genesis_preflight_root)
+            print(json.dumps({"result": "pass", "mode": "isolated_genesis_preflight",
+                              "chain_id": TESTNET_CHAIN_ID, "state_hash_scheme": STATE_HASH_SCHEME,
+                              "checked_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                              "elapsed_observation_s": round(time.monotonic() - started_monotonic, 3),
+                              "validator_count": len(entries), "initial_root": args.genesis_preflight_root,
+                              "genesis_hash": args.expected_genesis_hash, "config_hash": args.expected_config_hash,
+                              "observations": evidence,
+                              "limitations": "Isolated height-zero RPC observations only; not a certified genesis commitment, cryptographic remote attestation, independent ownership, finality, or approval to start the network"}, indent=2))
+            return 0
         evidence = run(entries, args.checks, args.seconds, args.interval, args.timeout,
                        args.expected_config_hash, args.expected_genesis_hash,
                        soak_max_gap=args.soak_max_gap)
