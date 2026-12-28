@@ -61,3 +61,7 @@ node bridge-relayer/relayer.mjs
 ```
 
 Set `DRY_RUN=false` only after validating checkpoint height/hash (`BRIDGE_EXTERNAL_*`) on the ZaraX validators. A normal deposit response must match the exact transaction, chain-qualified claim, event height, asset, amount and recipient. A duplicate transaction ID or exact claim replay error is only treated as complete after a matching completed transaction is read from the configured ZaraX RPC. Pending, malformed or mismatched responses do not mark the current event seen. This check trusts the configured RPC and is not a cryptographic proof or durable intent-reconciliation journal; uncertain results still require operator reconciliation before relying on the relayer in production. EVM JSON-RPC responses require a matching version and id, with a 32 MiB streaming response cap; ZaraX receipts and completion reads are capped at 64 KiB. Redirects and unsupported encodings are rejected.
+
+Shared RPC JSON decoding refuses duplicate decoded member names, UTF-8 BOMs,
+non-finite numbers and more than 128 nested containers. An ambiguous response
+is not proof of a failed submission; reconcile the exact committed record.

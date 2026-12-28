@@ -29,7 +29,7 @@ export async function boundedResponseText(resp, maxBytes) {
       buffer.set(value, total);
       total = end;
     }
-    return new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, total));
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, total));
   } catch (err) {
     await reader.cancel().catch(() => {});
     throw err;
@@ -42,9 +42,57 @@ export function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+// Scan lexical string/number tokens before JSON.parse can discard repeated
+// members or coerce overflowing numbers to Infinity. This is an iterative,
+// bounded-depth preflight, not a replacement JSON parser.
+function parseUniqueRpcJson(text) {
+  const scopes = [];
+  const whitespace = c => c === 32 || c === 9 || c === 10 || c === 13;
+  const digit = c => c >= 48 && c <= 57;
+  const numberChar = c => digit(c) || c === 45 || c === 43 || c === 46 || c === 69 || c === 101;
+  let i = 0;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    if (c === 34) {
+      const start = i++;
+      let escaped = false, closed = false;
+      while (i < text.length) {
+        const ch = text.charCodeAt(i++);
+        if (ch === 92) { escaped = true; i++; }
+        else if (ch === 34) { closed = true; break; }
+      }
+      if (!closed) throw new Error("unterminated JSON string");
+      let next = i;
+      while (whitespace(text.charCodeAt(next))) next++;
+      if (text.charCodeAt(next) === 58) {
+        const key = escaped ? JSON.parse(text.slice(start, i)) : text.slice(start + 1, i - 1);
+        const members = scopes.at(-1);
+        if (!members || members.has(key)) throw new Error("duplicate JSON member");
+        members.add(key);
+      }
+    } else if (c === 123 || c === 91) {
+      if (scopes.length >= 128) throw new Error("JSON nesting limit");
+      scopes.push(c === 123 ? new Set() : null);
+      i++;
+    } else if (c === 125 || c === 93) {
+      if (!scopes.length) throw new Error("unbalanced JSON");
+      scopes.pop();
+      i++;
+    } else if (c === 45 || digit(c)) {
+      const start = i++;
+      while (numberChar(text.charCodeAt(i))) i++;
+      if (!Number.isFinite(Number(text.slice(start, i)))) throw new Error("nonfinite JSON number");
+    } else {
+      i++;
+    }
+  }
+  // Native JSON.parse remains authoritative for all grammar checks.
+  return JSON.parse(text);
+}
+
 export async function boundedResponseJson(resp, maxBytes) {
   const text = await boundedResponseText(resp, maxBytes);
-  try { return JSON.parse(text); }
+  try { return parseUniqueRpcJson(text); }
   catch { throw new Error("RPC response is not valid JSON"); }
 }
 

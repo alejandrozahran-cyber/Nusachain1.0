@@ -27,6 +27,12 @@ transaction identities cannot be mistaken for complete coverage.
   compared to local wall time. A batch is still challengeable until actually
   finalized/reverted; the clock alone is not a verdict.
 
+The configured RPC response reader rejects duplicate JSON object members,
+non-UTF-8 encoding and non-finite numeric values, including in journaled
+receipt bodies. An invalid receipt is not proof of nonexecution or permission
+to retry; preserve the reserved operation and reconcile its exact identity.
+This does not authenticate a remote node or independently prove finality.
+
 ## Durable challenge intent journal (optional direct client, required live service)
 
 Dry run remains the default and opens no journal. A deployed auditor started

@@ -259,6 +259,14 @@ const baseHandlers = {
       new Response(JSON.stringify(make(JSON.parse(init.body))), { status: 200 }) });
     await assert.rejects(c.blockNumber(), /envelope/);
   }
+  for (const raw of [
+    b => '{"jsonrpc":"2.0","id":0,"id":'+b.id+',"result":"0x1"}',
+    b => '{"jsonrpc":"2.0","id":'+b.id+',"result":{"x":1,"\\u0078":2}}',
+    b => '{"jsonrpc":"2.0","id":'+b.id+',"result":1e309}',
+  ]) {
+    const c = new NusaClient({fetchImpl: async (_url, init) => new Response(raw(JSON.parse(init.body)))});
+    await assert.rejects(c.call("fixture"), /valid JSON/);
+  }
   const capped = new NusaClient({ fetchImpl: async () =>
     new Response("{}", { headers: { "content-length": String(32 * 1024 * 1024 + 1) } }) });
   await assert.rejects(capped.blockNumber(), /size/);

@@ -195,3 +195,7 @@ implement the existing `{scheme: "ml-dsa-44", publicKeyBytes, sign(bytes)}`
 contract; the local loader verifies the keypair and uses the native crypto
 provider. Restored hybrid keypairs are rejected by the classical signing
 helper. The returned submission hash is not proof of finality.
+
+Shared RPC JSON decoding refuses duplicate decoded member names, UTF-8 BOMs,
+non-finite numbers and more than 128 nested containers. An ambiguous response
+is not proof of a failed submission; reconcile the exact committed record.

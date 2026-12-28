@@ -255,6 +255,10 @@ existing backups protected until recovery is independently verified.
 
 The CLI rejects mismatched JSON-RPC versions/response IDs, redirects, compressed and oversized responses, and explicit unsuccessful/pending signed receipts. Responses have a 32 MiB streaming cap; reads use a 30-second timeout and signed module submissions use a 90-second timeout. An uncertain submission is not proof of failure or permission to retry: verify its committed record first. These checks trust the configured node; they do not verify independent finality.
 
+Shared RPC JSON decoding refuses duplicate decoded member names, UTF-8 BOMs,
+non-finite numbers and more than 128 nested containers. An ambiguous response
+is not proof of a failed submission; reconcile the exact committed record.
+
 
 Existing classical keyfile inputs are read without modification, but must be
 bounded regular UTF-8 JSON files (64 KiB maximum). Symlink and special-file
