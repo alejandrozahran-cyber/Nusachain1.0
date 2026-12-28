@@ -33,6 +33,7 @@ function mockOK(url, options) {
   assert.equal(url, "https://developer.world.org/api/v4/verify/rp_fixture");
   assert.equal(options.method, "POST");
   assert.equal(options.redirect, "error");
+  assert.equal(options.headers["accept-encoding"], "identity");
   const p = JSON.parse(options.body);
   return Response.json({ success: true, environment: p.environment,
     action: p.action, results: [{ success: true, identifier: "proof_of_human",
@@ -130,4 +131,27 @@ test("database scope cannot be rotated via config to reset nullifier history",as
 });
 test("signal field hash uses Keccak and 256-bit canonical representation", () => {
   assert.equal(signalHash(""),"0x00c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a4");
+});
+
+test("provider response boundary rejects ambiguous JSON, invalid bytes and over-budget envelopes without consuming challenge", async t => {
+  const body = '{"success":true,"environment":"staging","action":"ubi-enroll","results":[{"success":true,"identifier":"proof_of_human","nullifier":"0x123"}]}';
+  const outcomes = [
+    () => new Response(body.replace('"success":true', '"success":false,"success":true')),
+    () => new Response(body.replace('[{"success":true', '[{"success":false,"success":true')),
+    () => new Response(body.replace('"success":true', '"success":false,"\\u0073uccess":true')),
+    () => new Response(Buffer.concat([Buffer.from(body.slice(0,-1)+',"extra":"'),Buffer.from([0xff]),Buffer.from('"}')])),
+    () => new Response(body.slice(0,-1)+',"extra":'+'['.repeat(130)+'0'+']'.repeat(130)+'}'),
+    () => new Response(body.slice(0,-1)+',"extra":1e999}'),
+    () => new Response(body,{headers:{"content-encoding":"gzip"}}),
+    () => new Response(body,{headers:{"content-length":"65537"}}),
+  ];
+  let next=0;
+  const ctx=setup(t,{fetchImpl: (...args)=>next<outcomes.length?outcomes[next++]():mockOK(...args)});
+  const c=await ctx.verifier.issue(accountA.address);
+  const payload=makePayload(c);
+  for (const _ of outcomes) await assert.rejects(ctx.verifier.verify(payload));
+  assert.equal(next,outcomes.length);
+  const accepted=await ctx.verifier.verify(payload);
+  assert.equal(accepted.status,"staging-verified");
+  assert.equal(accepted.usable_for_chain,false);
 });

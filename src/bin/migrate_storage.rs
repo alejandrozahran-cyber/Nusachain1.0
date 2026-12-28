@@ -5,6 +5,9 @@
 //! verified end to end: the target's recomputed
 //! `module_state_hash` must equal the source snapshot hash or
 //! the import rolls itself back and this tool exits non-zero.
+//! This transfers the finalized snapshot state, not an archival
+//! copy of historical blocks, transactions, or module receipts.
+//! Preserve the original database and independent history backups.
 //!
 //! Usage:
 //!   migrate-storage --from postgres --to kv [--kv-path data/nusa-kv.redb]
@@ -16,11 +19,18 @@
 //! (default KV path), NUSA_SNAPSHOT_MAC_KEY (required in
 //! production; export/import fail closed without it there).
 //! The node must be STOPPED while migrating (redb locks its
-//! file; Postgres state must not move under the export).
+//! file; Postgres state must not move under the export). Work on
+//! operator-controlled, stable paths; an existing KV source is required.
+//! Snapshot exports always require a fresh file, even with --force;
+//! an incomplete output after an I/O failure is not a valid backup.
 //! Refuses to overwrite a target whose tip height > 0 unless
-//! --force is given.
+//! --force is given. This preflight does not change snapshot MAC,
+//! import, persistence, or rollback semantics.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nusa_chain::core::state::ExportedStateSnapshot;
@@ -34,23 +44,37 @@ struct Args {
     force: bool,
 }
 
+fn canonical_backend(raw: &str) -> Result<String, String> {
+    match raw {
+        "postgres" | "pg" => Ok("postgres".into()),
+        "kv" | "rocksdb" | "redb" => Ok("kv".into()),
+        "snapshot" => Ok("snapshot".into()),
+        _ => Err("unknown backend; use postgres, kv, or snapshot".into()),
+    }
+}
+
 fn parse_args() -> Result<Args, String> {
-    let mut from = String::new();
-    let mut to = String::new();
+    let mut from = None;
+    let mut to = None;
     let mut kv_path: Option<PathBuf> = None;
     let mut snapshot: Option<PathBuf> = None;
     let mut force = false;
+    let mut seen = HashSet::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
+        if !seen.insert(arg.clone()) {
+            return Err("duplicate CLI option".into());
+        }
+        let mut value = || {
+            it.next()
+                .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                .ok_or_else(|| format!("{arg} needs a value"))
+        };
         match arg.as_str() {
-            "--from" => from = it.next().ok_or("--from needs a value")?,
-            "--to" => to = it.next().ok_or("--to needs a value")?,
-            "--kv-path" => {
-                kv_path = Some(PathBuf::from(it.next().ok_or("--kv-path needs a value")?))
-            }
-            "--snapshot" => {
-                snapshot = Some(PathBuf::from(it.next().ok_or("--snapshot needs a value")?))
-            }
+            "--from" => from = Some(canonical_backend(&value()?)?),
+            "--to" => to = Some(canonical_backend(&value()?)?),
+            "--kv-path" => kv_path = Some(PathBuf::from(value()?)),
+            "--snapshot" => snapshot = Some(PathBuf::from(value()?)),
             "--force" => force = true,
             "-h" | "--help" => {
                 println!(
@@ -59,22 +83,186 @@ fn parse_args() -> Result<Args, String> {
                 );
                 std::process::exit(0);
             }
-            other => return Err(format!("unknown argument: {}", other)),
+            _ => return Err("unknown CLI option".into()),
         }
     }
-    if from.is_empty() || to.is_empty() {
-        return Err("--from and --to are required (postgres|kv|snapshot -> kv|postgres)".into());
-    }
+    let from = from.ok_or("--from is required")?;
+    let to = to.ok_or("--to is required")?;
     if from == to {
-        return Err("--from and --to must differ".into());
+        return Err("--from and --to must use distinct backends (including aliases)".into());
     }
-    Ok(Args {
+    if (from == "snapshot" || to == "snapshot") && snapshot.is_none() {
+        return Err("snapshot backend requires --snapshot FILE".into());
+    }
+    if to == "snapshot" && force {
+        return Err("--force cannot be used for snapshot export".into());
+    }
+    if kv_path.is_some() && from != "kv" && to != "kv" {
+        return Err("--kv-path requires a KV backend".into());
+    }
+    let args = Args {
         from,
         to,
         kv_path: kv_path.unwrap_or_else(nusa_chain::core::state::default_kv_path),
         snapshot,
         force,
-    })
+    };
+    preflight_paths(&args)?;
+    Ok(args)
+}
+
+fn regular_file(path: &Path) -> Result<Metadata, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| "source must be an existing regular file".to_string())?;
+    if !metadata.is_file() {
+        return Err("source must be a regular file, not a symlink/device/FIFO".into());
+    }
+    Ok(metadata)
+}
+
+fn existing_regular_or_absent(path: &Path) -> Result<Option<Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta)),
+        Ok(_) => Err("KV destination must be a regular file or absent".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("cannot inspect KV destination".into()),
+    }
+}
+
+fn canonical_parent_path(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    Some(fs::canonicalize(parent).ok()?.join(path.file_name()?))
+}
+
+fn existing_path_alias(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(left), Some(right)) = (canonical_parent_path(a), canonical_parent_path(b)) {
+        if left == right {
+            return true;
+        }
+    }
+    if let (Ok(left), Ok(right)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if left == right {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(left), Ok(right)) = (fs::metadata(a), fs::metadata(b)) {
+            if left.dev() == right.dev() && left.ino() == right.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn preflight_paths(args: &Args) -> Result<(), String> {
+    if args.from == "kv" {
+        // WorldState::new_kv creates a store when absent. A typo must
+        // not turn into a plausible successful empty backup.
+        regular_file(&args.kv_path)?;
+    } else if args.to == "kv" {
+        existing_regular_or_absent(&args.kv_path)?;
+    }
+    if let Some(path) = &args.snapshot {
+        if (args.from == "kv" || args.to == "kv") && existing_path_alias(&args.kv_path, path) {
+            return Err("snapshot and KV paths must not refer to the same file".into());
+        }
+        if args.from == "snapshot" {
+            regular_file(path)?;
+        } else {
+            // Early refusal before opening a backend; the exclusive
+            // file creation below enforces no-clobber at write time.
+            match fs::symlink_metadata(path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => return Err("snapshot export requires a new file".into()),
+                Err(_) => return Err("cannot inspect snapshot export path".into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn same_regular_file(before: &Metadata, after: &Metadata) -> bool {
+    if !before.is_file()
+        || !after.is_file()
+        || before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_snapshot(path: &Path) -> Result<ExportedStateSnapshot, String> {
+    // Portable checks require a trusted and stable directory. Known
+    // symlinks and special files are rejected before opening; no
+    // claim of protection against a hostile concurrent path replacement.
+    let initial = regular_file(path)?;
+    let mut file = File::open(path).map_err(|_| "cannot open snapshot")?;
+    let opened = file.metadata().map_err(|_| "cannot inspect snapshot")?;
+    if !same_regular_file(&initial, &opened) {
+        return Err("snapshot changed before it was opened".into());
+    }
+    let limit = opened
+        .len()
+        .checked_add(1)
+        .ok_or("invalid snapshot length")?;
+    let mut reader = BufReader::new((&mut file).take(limit));
+    let snap = serde_json::from_reader(&mut reader).map_err(|_| "invalid snapshot JSON")?;
+    if reader.get_ref().limit() != 1 {
+        return Err("snapshot length changed during read".into());
+    }
+    if !same_regular_file(
+        &opened,
+        &file.metadata().map_err(|_| "cannot inspect snapshot")?,
+    ) {
+        return Err("snapshot changed during read".into());
+    }
+    Ok(snap)
+}
+
+fn write_new_snapshot(path: &Path, snap: &ExportedStateSnapshot) -> Result<(), String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|_| "snapshot export requires a new writable file")?;
+    {
+        let mut writer = BufWriter::new(&mut file);
+        serde_json::to_writer(&mut writer, snap)
+            .map_err(|_| "snapshot write failed; incomplete file is not a backup")?;
+        writer
+            .flush()
+            .map_err(|_| "snapshot flush failed; incomplete file is not a backup")?;
+    }
+    file.sync_all()
+        .map_err(|_| "snapshot sync failed; incomplete file is not a backup".into())
 }
 
 async fn open_backend(kind: &str, kv_path: &PathBuf) -> Result<WorldState, String> {
@@ -102,10 +290,7 @@ async fn main() -> ExitCode {
             eprintln!("❌ --from snapshot needs --snapshot FILE");
             return ExitCode::FAILURE;
         };
-        match std::fs::read_to_string(path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
-        {
+        match read_snapshot(path) {
             Ok(snap) => snap,
             Err(e) => {
                 eprintln!("❌ membaca snapshot {}: {}", path.display(), e);
@@ -146,10 +331,7 @@ async fn main() -> ExitCode {
     );
     if args.from != "snapshot" {
         if let Some(path) = &args.snapshot {
-            match serde_json::to_string(&snap)
-                .map_err(|e| e.to_string())
-                .and_then(|text| std::fs::write(path, text).map_err(|e| e.to_string()))
-            {
+            match write_new_snapshot(path, &snap) {
                 Ok(()) => println!("   snapshot ditulis ke {}", path.display()),
                 Err(e) => {
                     eprintln!("❌ menulis snapshot {}: {}", path.display(), e);
@@ -165,7 +347,7 @@ async fn main() -> ExitCode {
             eprintln!("❌ --to snapshot needs --snapshot FILE");
             return ExitCode::FAILURE;
         }
-        println!("✅ Export snapshot selesai.");
+        println!("✅ Export snapshot selesai (state snapshot; bukan arsip histori lengkap).");
         return ExitCode::SUCCESS;
     }
 
@@ -223,6 +405,7 @@ async fn main() -> ExitCode {
                 snap.accounts.len(),
                 hash
             );
+            println!("   State snapshot identik; histori transaksi/receipt tidak dijamin ikut. Simpan database dan arsip asli.");
             println!(
                 "   Langkah berikutnya: set NUSA_STORAGE={} lalu start node.",
                 if args.to == "kv" {
