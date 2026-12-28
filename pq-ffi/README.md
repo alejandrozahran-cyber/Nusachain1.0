@@ -89,3 +89,18 @@ cargo build -p nusa-pq-ffi --release   # target/release/libnusa_pq.so (+ rlib)
 C consumers include `include/nusa_pq.h` and link `libnusa_pq`
 (`crate-type = ["cdylib", "rlib"]`, so Rust consumers and the example
 link the same exported symbols through the rlib).
+
+## Operator CLI output files
+
+`nusa-pq-tool keygen` requires two distinct, fresh output paths in an
+existing trusted directory. `sign` also requires a fresh signature path,
+even when repeating a signature operation. Existing regular files,
+hard links, and dangling or non-dangling output symlinks are refused;
+each output is created with non-overwriting creation semantics. Key
+generation is not an atomic two-file transaction: if writing the public
+key fails after the new private file was created, the CLI reports that
+the private file remains and does not erase it. Do not discard key files
+or reuse paths automatically. On Unix, new secret files use mode 0600.
+These protections do not make an attacker-controlled directory safe or
+replace an operator backup/recovery procedure. This CLI does not enable
+any cryptographic scheme in consensus.

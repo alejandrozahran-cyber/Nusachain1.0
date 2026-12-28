@@ -236,3 +236,15 @@ supported; old keys are undisturbed. No encrypted hybrid keyfile or
 production migration is implemented. Consensus, browser wallets, bridge,
 Ethereum signing and the entire chain are not made quantum-resistant by
 this increment.
+
+### Local keyfile output safety
+
+Use an existing trusted directory on a filesystem that supports same-volume
+exclusive hard-link creation. Fresh keyfiles are committed without replacing
+any existing destination entry; temporary files are created exclusively in a
+private directory and flushed before commit. Explicit `--force` or verified
+in-place migration may replace a regular destination file via rename, but
+output symlinks are refused. Separate migration outputs never overwrite a
+file unless `--force` is given. These per-file protections are not a backup
+strategy or a guarantee against an attacker controlling the directory. Keep
+existing backups protected until recovery is independently verified.

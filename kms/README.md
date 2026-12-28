@@ -96,3 +96,14 @@ the wallet-app address regression vector
 sign/verify + tamper rejection, and encrypted export/import
 (correct-password-only, tamper/AAD-swap/hostile-scrypt-params
 rejected). Test phrases are published BIP39 vectors — never fund them.
+
+### Local output safety
+
+Use an existing trusted directory on a filesystem supporting same-volume
+exclusive hard-link creation. Fresh writes create an owner-only temporary
+file, flush it, and commit without replacing existing destination entries.
+Explicit `--force` replaces a regular destination with a fresh owner-only
+file rather than truncating its existing inode; symbolic links (including
+dangling links) and other non-regular outputs are refused. No external
+key backup is erased automatically. Avoid concurrent forced replacement
+and retain protected backups until recovery is verified.

@@ -14,6 +14,7 @@
 //! Schemes: ml-dsa-44|ml-dsa-65|ml-dsa-87|sphincs+-sha2-128f-simple|...
 //! (see pq-ffi/README.md) plus `ed25519`.
 //! Secret files are written 0600 on Unix and never printed.
+//! Output files must be fresh; use a trusted directory and a new signature path.
 //! Exit codes: 0 ok / verified, 1 verification failed, 2 usage/IO/FFI error.
 
 use nusa_pq::{
@@ -21,9 +22,10 @@ use nusa_pq::{
     nusa_pq_verify, NUSA_PQ_OK, NUSA_PQ_VERIFY_FAILED,
 };
 use std::ffi::CString;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-fn write_new(path: &str, bytes: &[u8], secret: bool) -> std::io::Result<()> {
+fn write_new(path: &Path, bytes: &[u8], secret: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -35,7 +37,39 @@ fn write_new(path: &str, bytes: &[u8], secret: bool) -> std::io::Result<()> {
     options.open(path)?.write_all(bytes)
 }
 
+// Resolve the existing parent before generating/signing. symlink_metadata
+// refuses dangling symlinks too. create_new is still the final atomic
+// non-overwrite guard, including races. A trusted directory is required.
+fn fresh_output_path(raw: &str) -> Result<PathBuf, String> {
+    let path = Path::new(raw);
+    let name = path
+        .file_name()
+        .ok_or_else(|| "output requires a file name".to_string())?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let resolved = parent
+        .canonicalize()
+        .map_err(|e| format!("resolve output directory {raw}: {e}"))?
+        .join(name);
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(_) => Err(format!(
+            "output path must be fresh; existing file preserved: {raw}"
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(resolved),
+        Err(e) => Err(format!("inspect output path {raw}: {e}")),
+    }
+}
+
 fn keygen(scheme: &str, pub_path: &str, sec_path: &str) -> Result<(), String> {
+    let public_out = fresh_output_path(pub_path)?;
+    let secret_out = fresh_output_path(sec_path)?;
+    if public_out == secret_out {
+        return Err(
+            "key paths must be fresh and distinct; existing keys are preserved".to_string(),
+        );
+    }
     let mut pk = vec![0u8; 8192];
     let mut sk = zeroize::Zeroizing::new(vec![0u8; 8192]);
     let mut pk_len = pk.len() as u32;
@@ -57,16 +91,12 @@ fn keygen(scheme: &str, pub_path: &str, sec_path: &str) -> Result<(), String> {
     }
     pk.truncate(pk_len as usize);
     sk.truncate(sk_len as usize);
-    if std::path::Path::new(pub_path).exists()
-        || std::path::Path::new(sec_path).exists()
-        || pub_path == sec_path
-    {
-        return Err(
-            "key paths must be fresh and distinct; existing keys are preserved".to_string(),
-        );
-    }
-    write_new(sec_path, &sk, true).map_err(|e| format!("write {sec_path}: {e}"))?;
-    write_new(pub_path, &pk, false).map_err(|e| format!("write {pub_path}: {e}"))?;
+    write_new(&secret_out, &sk, true).map_err(|e| format!("write {sec_path}: {e}"))?;
+    // A race/error creating the public output can leave a new private file.
+    // Never erase it automatically; tell the operator where it remains.
+    write_new(&public_out, &pk, false).map_err(|e| {
+        format!("write {pub_path}: {e}; newly created secret remains at {sec_path}")
+    })?;
     println!(
         "{scheme} keypair: pubkey {} B -> {pub_path}, secret {} B -> {sec_path} (0600)",
         pk.len(),
@@ -76,6 +106,7 @@ fn keygen(scheme: &str, pub_path: &str, sec_path: &str) -> Result<(), String> {
 }
 
 fn sign(scheme: &str, sec_path: &str, msg_path: &str, sig_path: &str) -> Result<(), String> {
+    let signature_out = fresh_output_path(sig_path)?;
     let sk = zeroize::Zeroizing::new(
         std::fs::read(sec_path).map_err(|e| format!("read {sec_path}: {e}"))?,
     );
@@ -107,7 +138,7 @@ fn sign(scheme: &str, sec_path: &str, msg_path: &str, sig_path: &str) -> Result<
         return Err(format!("sign failed: FFI rc={rc}"));
     }
     sig.truncate(sig_len as usize);
-    std::fs::write(sig_path, &sig).map_err(|e| format!("write {sig_path}: {e}"))?;
+    write_new(&signature_out, &sig, false).map_err(|e| format!("write {sig_path}: {e}"))?;
     println!("{scheme} signature {} B -> {sig_path}", sig.len());
     Ok(())
 }
