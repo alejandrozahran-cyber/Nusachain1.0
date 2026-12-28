@@ -3469,6 +3469,7 @@ impl RpcServer {
             });
 
         let wasm_vm_deploy = self.wasm_vm.clone();
+        let wasm_deploy_p2p = self.p2p.clone();
         let wasm_state = self.state.clone();
         let wasm_deploy = warp::path!("v1" / "wasm" / "deploy")
             .and(warp::post())
@@ -3477,8 +3478,10 @@ impl RpcServer {
             .and_then(move |signer_hdr: Option<String>, body: serde_json::Value| {
                 let wasm_vm = wasm_vm_deploy.clone();
                 let wasm_state = wasm_state.clone();
+                let p2p = wasm_deploy_p2p.clone();
                 async move {
-                    if let Some(reply) = local_contract_route_gate() {
+                    let active_p2p = p2p.lock().await.is_some();
+                    if let Some(reply) = local_contract_route_gate(active_p2p) {
                         return Ok::<_, warp::Rejection>(reply);
                     }
                     let bytecode_hex = body.get("bytecode").and_then(|v| v.as_str()).unwrap_or("");
@@ -3663,6 +3666,7 @@ impl RpcServer {
             });
 
         let wasm_vm_exec = self.wasm_vm.clone();
+        let wasm_execute_p2p = self.p2p.clone();
         let wasm_exec_state = self.state.clone();
         let wasm_exec_sem = self.compute_semaphore.clone();
         let wasm_execute = warp::path!("v1" / "wasm" / "execute")
@@ -3672,8 +3676,10 @@ impl RpcServer {
                 let wasm_vm = wasm_vm_exec.clone();
                 let wasm_state = wasm_exec_state.clone();
                 let sem = wasm_exec_sem.clone();
+                let p2p = wasm_execute_p2p.clone();
                 async move {
-                    if let Some(reply) = local_contract_route_gate() {
+                    let active_p2p = p2p.lock().await.is_some();
+                    if let Some(reply) = local_contract_route_gate(active_p2p) {
                         return Ok::<_, warp::Rejection>(reply);
                     }
                     let contract_id = body
@@ -3824,13 +3830,16 @@ impl RpcServer {
             });
 
         let contract_engine_deploy = self.contract_engine.clone();
+        let contract_deploy_p2p = self.p2p.clone();
         let contract_deploy = warp::path!("v1" / "contract" / "deploy")
             .and(warp::post())
             .and(warp::body::json())
             .and_then(move |body: serde_json::Value| {
                 let engine = contract_engine_deploy.clone();
+                let p2p = contract_deploy_p2p.clone();
                 async move {
-                    if let Some(reply) = local_contract_route_gate() {
+                    let active_p2p = p2p.lock().await.is_some();
+                    if let Some(reply) = local_contract_route_gate(active_p2p) {
                         return Ok::<_, warp::Rejection>(reply);
                     }
                     let code_hex = body
@@ -3889,13 +3898,16 @@ impl RpcServer {
             });
 
         let contract_engine_call = self.contract_engine.clone();
+        let contract_call_p2p = self.p2p.clone();
         let contract_call = warp::path!("v1" / "contract" / "call")
             .and(warp::post())
             .and(warp::body::json())
             .and_then(move |body: serde_json::Value| {
                 let engine = contract_engine_call.clone();
+                let p2p = contract_call_p2p.clone();
                 async move {
-                    if let Some(reply) = local_contract_route_gate() {
+                    let active_p2p = p2p.lock().await.is_some();
+                    if let Some(reply) = local_contract_route_gate(active_p2p) {
                         return Ok::<_, warp::Rejection>(reply);
                     }
                     let address = body.get("address").and_then(|v| v.as_str()).unwrap_or("");
@@ -7341,12 +7353,31 @@ pub(crate) fn local_contract_routes_allowed(value: Option<&str>) -> bool {
     matches!(value, Some("1") | Some("true") | Some("TRUE") | Some("yes"))
 }
 
-fn local_contract_route_gate() -> Option<warp::reply::WithStatus<warp::reply::Json>> {
-    if local_contract_routes_allowed(
+pub(crate) fn has_configured_validators(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.split(',').any(|id| !id.trim().is_empty()))
+}
+
+fn local_contract_route_gate(
+    active_p2p: bool,
+) -> Option<warp::reply::WithStatus<warp::reply::Json>> {
+    local_contract_route_gate_with(
         std::env::var("NUSA_ALLOW_LOCAL_CONTRACT_ROUTES")
             .ok()
             .as_deref(),
-    ) {
+        auth::production_env(),
+        has_configured_validators(std::env::var("VALIDATORS").ok().as_deref()),
+        active_p2p,
+    )
+}
+
+fn local_contract_route_gate_with(
+    value: Option<&str>,
+    production: bool,
+    configured_validators: bool,
+    active_p2p: bool,
+) -> Option<warp::reply::WithStatus<warp::reply::Json>> {
+    if local_contract_routes_allowed(value) && !production && !configured_validators && !active_p2p
+    {
         return None;
     }
     Some(warp::reply::with_status(
@@ -8202,6 +8233,28 @@ mod wave1_p0_regression_tests {
         assert!(!local_contract_routes_allowed(Some("anything")));
         assert!(local_contract_routes_allowed(Some("1")));
         assert!(local_contract_routes_allowed(Some("true")));
+    }
+
+    #[test]
+    fn local_contract_route_gate_keeps_protected_modes_closed() {
+        use warp::Reply;
+        assert!(!has_configured_validators(None));
+        assert!(!has_configured_validators(Some(" , , ")));
+        assert!(has_configured_validators(Some(" , fixture , ")));
+        for value in ["1", "true", "TRUE", "yes"] {
+            assert!(local_contract_route_gate_with(Some(value), false, false, false).is_none());
+            for (production, configured, active) in [
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+                (true, true, true),
+            ] {
+                let reply =
+                    local_contract_route_gate_with(Some(value), production, configured, active)
+                        .unwrap();
+                assert_eq!(reply.into_response().status(), warp::http::StatusCode::GONE);
+            }
+        }
     }
 
     #[test]
