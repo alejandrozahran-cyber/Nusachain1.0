@@ -381,7 +381,9 @@ export function parseEnvInt(name, raw, fallback, min, max) {
 }
 
 async function fetchWithTimeout(url, init, timeoutMs) {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  // Both external observations and signed ZaraX submissions must stay on
+  // their configured destination. Reject every redirect before following it.
+  return fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
 }
 
 async function evmJsonRpc(rpcUrl, method, params = [], timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {

@@ -624,6 +624,8 @@ export class NusaClient {
     let response;
     try {
       response = await this.fetchImpl(this.rpcUrl, {
+        // Keep node observations and submissions on the configured URL.
+        redirect: "error",
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: this.nextId++, method, params }),

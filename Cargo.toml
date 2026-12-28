@@ -29,7 +29,7 @@ zrax-pq-signatures = { path = "pq-signatures" }
 # Keep L1 and L2 on the same patched runtime; omit unused WASI/component/async features.
 wasmtime = { version = "=36.0.25", default-features = false, features = ["cranelift", "runtime", "std"] }
 mime_guess = "2.0"
-lru = "0.12"
+lru = "=0.19.2"
 bincode = "1.3"
 # Batch 27: embedded KV storage (pure-Rust ACID; RocksDB-equivalent
 # chosen over the native rocksdb crate — see src/core/kv_store.rs).
