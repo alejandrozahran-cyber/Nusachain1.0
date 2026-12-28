@@ -136,6 +136,8 @@ class JournalTests(unittest.TestCase):
         post_headers = []
         real_client = httpx.Client
         def handler(req):
+            if req.url.path == "/v1/chain/identity":
+                return httpx.Response(200,json={"chain_id":self.chain,"height":0,"genesis_hash":"0x"+self.fp})
             if req.method == "POST":
                 self.assertEqual(req.url.path,"/rollups/proof/fraud")
                 op_id = _reference_id(req.url.path,req.content,req.headers)
@@ -170,6 +172,8 @@ class JournalTests(unittest.TestCase):
         real_client=httpx.Client
         current={"op_id":None}
         def handler(req):
+            if req.url.path == "/v1/chain/identity":
+                return httpx.Response(200,json={"chain_id":self.chain,"height":0,"genesis_hash":"0x"+self.fp})
             if req.method=="POST":
                 op_id=_reference_id(req.url.path,req.content,req.headers)
                 current["op_id"]=op_id
@@ -184,6 +188,39 @@ class JournalTests(unittest.TestCase):
             result=auditor.RollupWatchdogAuditor(client,self.journal).scan_and_challenge()
         self.assertEqual(result["challenges"][0]["result"]["journal_status"],"receipt_and_reversion_observed")
         self.assertTrue(result["challenges"][0]["result"]["success"])
+
+
+    def test_wrong_genesis_blocks_scanning_and_reservation(self):
+        import httpx
+        client=nusa_client.NusaClient(rpc_url="http://fixture.local",chain_id=self.chain,keypair=self.key,dry_run=False)
+        client.list_rollups=lambda: self.fail("must not scan mismatched endpoint")
+        real_client=httpx.Client
+        def handler(req):
+            self.assertEqual(req.url.path,"/v1/chain/identity")
+            return httpx.Response(200,json={"chain_id":self.chain,"height":0,"genesis_hash":"0x"+"f"*64})
+        with mock.patch.object(nusa_client.httpx,"Client",side_effect=lambda **kw:real_client(transport=httpx.MockTransport(handler),**kw)):
+            result=auditor.RollupWatchdogAuditor(client,self.journal).scan_and_challenge()
+        self.assertEqual(result["error"],"chain_identity_unavailable_or_mismatch")
+        self.assertFalse(result["coverage_complete"])
+        self.assertFalse(result["challenges"])
+        self.assertEqual(self.journal.pending_count(),0)
+
+    def test_identity_changes_before_signing_no_reservation(self):
+        import httpx
+        client=nusa_client.NusaClient(rpc_url="http://fixture.local",chain_id=self.chain,keypair=self.key,dry_run=False)
+        client.list_rollups=lambda:[_rollup()]
+        real_client=httpx.Client
+        checked=[]
+        def handler(req):
+            self.assertEqual(req.url.path,"/v1/chain/identity")
+            checked.append(1)
+            return httpx.Response(200,json={"chain_id":self.chain if len(checked)==1 else self.chain+1,"height":0,"genesis_hash":"0x"+self.fp})
+        with mock.patch.object(nusa_client.httpx,"Client",side_effect=lambda **kw:real_client(transport=httpx.MockTransport(handler),**kw)):
+            result=auditor.RollupWatchdogAuditor(client,self.journal).scan_and_challenge()
+        self.assertEqual(len(checked),2)
+        self.assertEqual(result["error"],"chain_identity_unavailable_or_mismatch")
+        self.assertFalse(result["challenges"])
+        self.assertEqual(self.journal.pending_count(),0)
 
 
 if __name__ == "__main__":

@@ -2669,7 +2669,13 @@ class RollupWatchdogAuditor:
         if len(self._unknown_challenges) < MAX_CHALLENGED_BATCHES:
             self._unknown_challenges.add(key)
 
+    def _verify_journal_identity(self) -> None:
+        if self.journal is not None:
+            self.client.verify_chain_identity(self.journal.chain_fingerprint)
+
     def _reconcile_entry(self, entry: Dict[str, Any]) -> str:
+        # A mismatch/unavailable identity must never advance a journal record.
+        self._verify_journal_identity()
         # Query only the already-configured node (existing GET endpoints),
         # never a URL or operation ID extracted from remote free-form data.
         receipt = batch = None
@@ -2681,6 +2687,9 @@ class RollupWatchdogAuditor:
             batch = self.client.get_journaled_rollup_batch(entry["rollup_id"], int(entry["batch_id"]))
         except Exception:
             pass
+        # Recheck after the reads as well; leave reservation pending if the
+        # configured endpoint changed or became unavailable during observation.
+        self._verify_journal_identity()
         return self.journal.observe(entry["op_id"], receipt, batch)
 
     def _record_scan(self, summary: Dict[str, Any]) -> Dict[str, Any]:
@@ -2978,17 +2987,27 @@ class RollupWatchdogAuditor:
         earliest_finalization_at: Optional[int] = None
         near_finalization = 0
         error = None
-        try:
-            rollups = self.client.list_rollups()
-            if not isinstance(rollups, list):
-                raise ValueError("invalid rollup list")
-        except Exception:
-            # Do not expose upstream exception messages (URLs/headers/body).
-            rollups = []
-            error = "rollup_snapshot_unavailable"
-            limitations.append({"reason": error})
+        identity_verified = True
+        if self.journal is not None and not effective_dry_run:
+            try:
+                self._verify_journal_identity()
+            except Exception:
+                identity_verified = False
+                error = "chain_identity_unavailable_or_mismatch"
+                limitations.append({"reason": error})
+        rollups = []
+        if identity_verified:
+            try:
+                rollups = self.client.list_rollups()
+                if not isinstance(rollups, list):
+                    raise ValueError("invalid rollup list")
+            except Exception:
+                # Do not expose upstream exception messages (URLs/headers/body).
+                rollups = []
+                error = "rollup_snapshot_unavailable"
+                limitations.append({"reason": error})
 
-        if self.journal is not None and not effective_dry_run and target_ids is None:
+        if self.journal is not None and not effective_dry_run and identity_verified and target_ids is None:
             try:
                 for entry in self.journal.pending():
                     self._reconcile_entry(entry)
@@ -3172,6 +3191,16 @@ class RollupWatchdogAuditor:
                     limitations.append({"rollup_id": rollup_id, "batch_id": bid,
                                         "reason": "challenge_budget_exhausted"})
                     continue
+                if self.journal is not None and not effective_dry_run:
+                    if not identity_verified:
+                        continue
+                    try:
+                        self._verify_journal_identity()
+                    except Exception:
+                        identity_verified = False
+                        error = "chain_identity_unavailable_or_mismatch"
+                        limitations.append({"reason": error})
+                        continue
                 challenge_attempts += 1
                 submitted_from_snapshot = True
                 evidence = json.dumps(
@@ -3286,6 +3315,8 @@ def _create_default_journal(client: NusaClient) -> Optional[ChallengeJournal]:
     fingerprint = os.getenv("AUDITOR_CHAIN_FINGERPRINT", "")
     if not path or not fingerprint or not client.nonce_file:
         raise RuntimeError("live auditor requires private durable journal, chain fingerprint and nonce path")
+    # Check the independent pin before opening or creating durable intent state.
+    client.verify_chain_identity(fingerprint)
     return ChallengeJournal(path, client.chain_id, client.keypair.address, fingerprint)
 
 

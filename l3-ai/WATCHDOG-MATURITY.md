@@ -34,13 +34,32 @@ with `DRY_RUN=false` now also requires:
 
 - `AUDITOR_CHALLENGE_JOURNAL_PATH`: absolute path inside an existing
   service-owned private directory (0700), e.g. a dedicated persistent volume.
-- `AUDITOR_CHAIN_FINGERPRINT`: the expected chain/genesis fingerprint as
-  64 lower-case hex characters from the approved network specification.
-  The journal is bound to this identifier, configured chain ID and signer;
-  the configured node still must be independently authenticated before deployment.
+- `AUDITOR_CHAIN_FINGERPRINT`: the independently approved exact height-zero
+  genesis identifier as 64 lower-case hex characters (without the `0x` prefix),
+  not a fingerprint obtained from the same untrusted RPC endpoint. The live
+  journaled auditor checks the node's reported chain ID and stored genesis at
+  startup, each scan, before signing a challenge and before reconciliation.
+  Mismatch/unavailability is fail-closed. Its credential may read only this
+  dedicated identity endpoint in addition to existing scoped routes. This
+  detects accidental wrong network/anchor, not authentication against a malicious
+  endpoint; independently authenticate transport and node before deployment.
+  Preserve old journals whose historical scope used a different fingerprint;
+  no automated migration, reassignment or deletion.
 - `NUSA_NONCE_FILE`: persistent, private path for the dedicated challenge key's
   nonce counter; one signer/process/journal/nonce set, never shared with trading
-  or operator keys.
+  or operator keys. Provision an existing service-owned directory (0700)
+  and a private regular nonce file (0600), or leave the file absent only
+  for a newly provisioned signer. A corrupt, out-of-range, linked,
+  shared-readable, or unexpectedly changed file stops live signing;
+  no automatic reset. Writes sync the file and directory before signing.
+  If persistence fails, stop the process and inspect the high-water mark
+  before restarting; do not delete it to bypass this guard.
+- If using `NUSA_KEY_FILE`, provision a bounded regular file (0600) in a
+  service-owned private directory (0700) on trusted ancestors; links and
+  hard links are refused in live mode. Existing 32-byte seed and matching
+  64-byte seed-plus-public-key encodings remain accepted. An inconsistent
+  64-byte keypair is refused. Keep old keys/backups; no file migration or
+  deletion is performed.
 - Explicit dedicated Ed25519 key and scoped read/fraud-only RPC credential.
   Do not assign a consensus validator or operator private key to the watchdog.
   The L3 compose credential is configured separately as `RPC_WATCHDOG_API_KEY`

@@ -54,6 +54,9 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres, require
         # reused beyond this throwaway local node.
         operator_rpc = secrets.token_hex(24)
         watchdog_rpc = secrets.token_hex(24)
+        # Independently pinned test-only genesis for this disposable chain;
+        # never learn the expected value from the very endpoint being checked.
+        journal_scope = hashlib.sha256(b"zarax-ci-scratch-layer-flow-v1").hexdigest()
         env = {
             "RPC_API_KEY": operator_rpc,
             "RPC_API_KEYS": "",
@@ -61,6 +64,7 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres, require
             "RPC_WATCHDOG_API_KEY": watchdog_rpc,
             "NUSA_NETWORK": "dev", "NUSA_PRODUCTION": "false",
             "NUSA_CHAIN_ID": "1313376900",
+            "NUSA_GENESIS_HASH": "0x" + journal_scope,
             "VALIDATORS": "", "NUSA_UPGRADE_STATE_FILE": os.path.join(temp, "upgrade.json"),
             "GENESIS_ALLOCATIONS": f"{alice}=1000000000000",
             "MODULE_OP_WAIT_SECS": "60",
@@ -76,10 +80,19 @@ def main(profile="release", postgres_config=bench.configure_ci_postgres, require
                                   keypair=NusaKeypair.from_hex(h.KEYS["bob"]),
                                   dry_run=False, timeout=85,
                                   nonce_file=os.path.join(temp, "watchdog-nonce"))
-            # Explicit test-only scope for this disposable local chain;
-            # never load a production signer or fingerprint in CI.
-            journal_scope = hashlib.sha256(b"zarax-ci-scratch-layer-flow-v1").hexdigest()
+            # Prove the scoped read matches an independently supplied pin
+            # and that a wrong genesis cannot pass the live service gate.
+            require(watchdog.verify_chain_identity(journal_scope) is None,
+                    "restricted watchdog reads pinned scratch genesis and chain ID")
+            try:
+                watchdog.verify_chain_identity("0" * 64 if journal_scope != "0" * 64 else "f" * 64)
+            except RuntimeError as exc:
+                require(str(exc) == "reported chain identity does not match pin",
+                        "wrong genesis pin refused before any journal reservation")
+            else:
+                raise RuntimeError("wrong genesis pin unexpectedly accepted")
             journal_path = os.path.join(temp, "watchdog-challenges.db")
+            require(not os.path.exists(journal_path), "wrong-pin probe created no challenge journal")
             journal = ChallengeJournal(journal_path, watchdog.chain_id,
                                        watchdog.keypair.address, journal_scope)
             dog = RollupWatchdogAuditor(watchdog, journal)

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import hmac
 import json
 import os
+import re
+import stat
 import tempfile
 import threading
 import time
@@ -252,7 +255,14 @@ def parse_bool_env(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None or raw.strip() == "":
         return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    # An unknown DRY_RUN value previously meant False, accidentally
+    # selecting live mode. Never echo arbitrary environment contents.
+    raise ValueError(f"{name} must be an explicit boolean")
 
 
 def address_from_pubkey(pubkey_bytes: bytes) -> str:
@@ -393,6 +403,61 @@ def _require_classical_configuration() -> None:
         )
 
 
+_MAX_NONCE = (1 << 64) - 1
+
+
+def _open_private_parent(path: str) -> Tuple[int, str]:
+    """Open the operator-provisioned service-owned directory, not a link."""
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise RuntimeError("live signer requires private no-follow file support")
+    parent, name = os.path.split(os.path.abspath(path))
+    if not name:
+        raise RuntimeError("live signer requires a private file path")
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        meta = os.fstat(fd)
+        if (not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.geteuid()
+                or meta.st_mode & 0o077):
+            raise RuntimeError("live signer directory must be privately owned")
+        return fd, name
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_private_file(parent_fd: int, name: str, limit: int,
+                       missing_ok: bool = False) -> Optional[bytes]:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=parent_fd)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        meta = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                or meta.st_mode & 0o077 or meta.st_nlink != 1
+                or meta.st_size > limit):
+            raise RuntimeError("live signer file must be bounded, regular and privately owned")
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise RuntimeError("live signer file exceeds size limit")
+        return raw
+
+
+def _read_live_nonce(parent_fd: int, name: str) -> Optional[int]:
+    raw = _read_private_file(parent_fd, name, 21, missing_ok=True)
+    if raw is None:
+        return None
+    if re.fullmatch(rb"(?:0|[1-9][0-9]{0,19})\n?", raw) is None:
+        raise RuntimeError("invalid live nonce file; preserve it for operator recovery")
+    value = int(raw)
+    if value > _MAX_NONCE:
+        raise RuntimeError("live nonce exceeds u64")
+    return value
+
+
 class NusaKeypair:
     """Ed25519 keypair + BLAKE3 Bech32 address derivation for ZaraX."""
 
@@ -430,14 +495,20 @@ class NusaKeypair:
         cleaned = key_hex.strip()
         if cleaned.lower().startswith("0x"):
             cleaned = cleaned[2:]
-        raw = bytes.fromhex(cleaned)
-        if len(raw) == 64:
-            raw = raw[:32]
-        if len(raw) != 32:
+        try:
+            raw = bytes.fromhex(cleaned)
+        except ValueError:
+            raise ValueError("invalid Ed25519 private key hex") from None
+        if len(raw) not in (32, 64):
             raise ValueError("Ed25519 private seed must be 32 bytes (or 64-byte keypair)")
+        seed = raw[:32]
         if SigningKey is not None:
-            return cls(SigningKey(raw))
-        return cls(_CryptoEd25519PrivateKey.from_private_bytes(raw), raw_seed=raw)
+            pair = cls(SigningKey(seed))
+        else:
+            pair = cls(_CryptoEd25519PrivateKey.from_private_bytes(seed), raw_seed=seed)
+        if len(raw) == 64 and not hmac.compare_digest(raw[32:], pair.pubkey_bytes):
+            raise ValueError("Ed25519 keypair public suffix does not match private seed")
+        return pair
 
     @classmethod
     def from_env_or_ephemeral(
@@ -453,6 +524,18 @@ class NusaKeypair:
                 return cls.from_hex(raw_env)
 
         key_file = os.getenv(key_file_env, "").strip()
+        if key_file and not allow_ephemeral:
+            try:
+                parent_fd, name = _open_private_parent(key_file)
+                try:
+                    raw = _read_private_file(parent_fd, name, 512)
+                    if raw is None:
+                        raise RuntimeError("missing live private key file")
+                    return cls.from_hex(raw.decode("ascii"))
+                finally:
+                    os.close(parent_fd)
+            except (OSError, UnicodeError, ValueError, RuntimeError):
+                raise RuntimeError("invalid live private key file; refusing to start") from None
         if key_file and os.path.exists(key_file):
             with open(key_file, "r", encoding="utf-8") as fh:
                 content = fh.read().strip()
@@ -591,7 +674,22 @@ class NusaClient:
         )
         self._nonce_lock = threading.Lock()
         initial_nonce = int(time.time() * 1000)
-        if self.nonce_file and os.path.exists(self.nonce_file):
+        self._live_persisted_nonce: Optional[int] = None
+        self._nonce_persistence_failed = False
+        if self.nonce_file and not self.dry_run:
+            # Resolve relative path once; never create an operator directory.
+            self.nonce_file = os.path.abspath(self.nonce_file)
+            try:
+                parent_fd, name = _open_private_parent(self.nonce_file)
+                try:
+                    self._live_persisted_nonce = _read_live_nonce(parent_fd, name)
+                finally:
+                    os.close(parent_fd)
+            except (OSError, ValueError, RuntimeError):
+                raise RuntimeError("invalid live nonce storage; refusing to start") from None
+            if self._live_persisted_nonce is not None:
+                initial_nonce = max(initial_nonce, self._live_persisted_nonce)
+        elif self.nonce_file and os.path.exists(self.nonce_file):
             try:
                 with open(self.nonce_file, "r", encoding="utf-8") as fh:
                     persisted = int((fh.read() or "0").strip())
@@ -603,6 +701,9 @@ class NusaClient:
 
     def _persist_nonce_atomic(self, nonce: int) -> None:
         if not self.nonce_file:
+            return
+        if not self.dry_run:
+            self._persist_live_nonce(nonce)
             return
         parent = os.path.dirname(os.path.abspath(self.nonce_file))
         os.makedirs(parent, exist_ok=True)
@@ -621,10 +722,48 @@ class NusaClient:
                 pass
             raise
 
+    def _persist_live_nonce(self, nonce: int) -> None:
+        if self.nonce_file is None:
+            raise RuntimeError("missing live nonce path")
+        temp_name = ".nusa_nonce_" + os.urandom(16).hex()
+        parent_fd, name = _open_private_parent(self.nonce_file)
+        created = False
+        try:
+            # One signer per private path. Detect unexpected changes after
+            # startup; never overwrite invalid or externally modified data.
+            if _read_live_nonce(parent_fd, name) != self._live_persisted_nonce:
+                raise RuntimeError("live nonce changed since last verified write")
+            fd = os.open(temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=parent_fd)
+            created = True
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(f"{nonce}\n".encode("ascii"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            created = False
+            os.fsync(parent_fd)
+            self._live_persisted_nonce = nonce
+        finally:
+            try:
+                if created:
+                    os.unlink(temp_name, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+
     def next_nonce(self) -> int:
         with self._nonce_lock:
+            if not self.dry_run and (self._nonce_persistence_failed
+                                     or self._nonce_counter >= _MAX_NONCE):
+                raise RuntimeError("live nonce unavailable; operator recovery required")
             self._nonce_counter += 1
-            self._persist_nonce_atomic(self._nonce_counter)
+            try:
+                self._persist_nonce_atomic(self._nonce_counter)
+            except Exception:
+                if not self.dry_run:
+                    self._nonce_persistence_failed = True
+                    raise RuntimeError("live nonce persistence failed; refusing further signing") from None
+                raise
             return self._nonce_counter
 
     def validate_recipient(self, to_addr: str, dry_run: bool = True) -> None:
@@ -665,6 +804,18 @@ class NusaClient:
         if isinstance(data, dict) and data.get("error"):
             raise RuntimeError(f"JSON-RPC error ({method}): {data['error']}")
         return data.get("result") if isinstance(data, dict) else data
+
+    def verify_chain_identity(self, fingerprint: str) -> None:
+        """Fail closed on an accidental wrong chain/anchor; not remote authentication."""
+        if (not isinstance(fingerprint, str) or len(fingerprint) != 64
+                or any(c not in "0123456789abcdef" for c in fingerprint)):
+            raise RuntimeError("invalid pinned genesis identifier")
+        result = self.get_json("/v1/chain/identity", max_bytes=4096)
+        if (not isinstance(result, dict) or type(result.get("chain_id")) is not int
+                or result["chain_id"] != self.chain_id
+                or type(result.get("height")) is not int or result["height"] != 0
+                or result.get("genesis_hash") != "0x" + fingerprint):
+            raise RuntimeError("reported chain identity does not match pin")
 
     def get_json(self, path: str, max_bytes: Optional[int] = None) -> Any:
         _require_http()

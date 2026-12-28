@@ -137,7 +137,9 @@ fn validate_boot_network_settings() -> Result<(), String> {
     core::nusa_tx::validate_network_chain_id(
         read_boot_env("NUSA_NETWORK")?.as_deref(),
         read_boot_env("NUSA_CHAIN_ID")?.as_deref(),
-    )
+    )?;
+    // Reject misconfigured trust anchors/policies before opening any state.
+    rpc::bridge::ExternalCheckpoint::from_env().map(|_| ())
 }
 
 #[cfg(test)]

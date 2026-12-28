@@ -88,6 +88,7 @@ TX_FEE = 1_000
 API_KEY = "boot-test-scratch-key"  # local scratch node only
 PUBLIC_API_KEY = "boot-test-scratch-public-key"
 SERVICE_API_KEY = "boot-test-scratch-service-key"
+WATCHDOG_API_KEY = "boot-test-scratch-watchdog-key"
 WALLET_ORIGIN = "https://wallet.scratch.invalid"
 MAX_TEST_RESPONSE = 32 * 1024 * 1024
 
@@ -490,6 +491,7 @@ class Node:
             "RPC_API_KEY": API_KEY,
             "RPC_API_KEYS": SERVICE_API_KEY,
             "RPC_PUBLIC_API_KEY": PUBLIC_API_KEY,
+            "RPC_WATCHDOG_API_KEY": WATCHDOG_API_KEY,
             "RPC_CORS_ORIGINS": WALLET_ORIGIN,
             "NUSA_NETWORK": "dev",
             "NUSA_CHAIN_ID": str(CHAIN_ID),
@@ -730,6 +732,18 @@ def verify_rpc_policy(node, workdir, caddy_bin):
     expect_rpc(node.port, "nusa_faucet", faucet, PUBLIC_API_KEY, error=-32601)
     expect_rpc(node.port, "nusa_sendTx", [], PUBLIC_API_KEY, error=-32601)
     expect_rpc(node.port, "eth_futureMethod", [], PUBLIC_API_KEY, error=-32601)
+    # Dedicated scoped chain identity read; never widen watchdog JSON-RPC/root.
+    original_genesis = node.rpc("nusa_getBlock", [0], API_KEY)
+    for key in (API_KEY, WATCHDOG_API_KEY):
+        headers, raw_identity = expect_status(node.port, "GET", "/v1/chain/identity", 200, key=key)
+        identity = json.loads(raw_identity)
+        if identity != {"chain_id": CHAIN_ID, "height": 0, "genesis_hash": original_genesis["hash"]} or headers.get("cache-control") != "no-store":
+            raise Failure("scoped identity read disagrees with stored height-zero")
+    for key in (None, PUBLIC_API_KEY, "wrong-key"):
+        expect_status(node.port, "GET", "/v1/chain/identity", 401, key=key)
+    expect_status(node.port, "POST", "/", 403, rpc_body("eth_chainId"), WATCHDOG_API_KEY)
+    expect_status(node.port, "GET", "/state/snapshot/export", 403, key=WATCHDOG_API_KEY)
+    log("watchdog identity read pinned to stored genesis and root/snapshot access still denied")
     # The real internal export provides a structurally valid import body.
     # Never enable uncertified import, and never submit a real external snapshot.
     _, snapshot_data = expect_status(node.port, "GET", "/state/snapshot/export", 200, key=API_KEY)
@@ -779,6 +793,7 @@ def verify_rpc_policy(node, workdir, caddy_bin):
                     ("POST", "/dex/pool/bootstrap", {}),
                     ("POST", "/bridge/mint", {}),
                     ("GET", "/p2p/status", None),
+                    ("GET", "/v1/chain/identity", None),
                     ("GET", "/metrics", None),
                     ("POST", "/unknown", {}),
                 ):
@@ -809,6 +824,8 @@ def verify_network_boot_refusal(binary, workdir):
                 NUSA_ENABLE_EXPERIMENTAL_ZK="false", NUSA_GENESIS_HASH="0x" + "77" * 32,
                 NUSA_ALLOW_LOCAL_CONTRACT_ROUTES="false", VALIDATORS="",
                 DATABASE_URL="postgres://invalid:invalid@127.0.0.1:1/never-open")
+    for key in ("BRIDGE_REQUIRE_LIGHT_CLIENT", "BRIDGE_EXTERNAL_CHAIN_ID", "BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT", "BRIDGE_EXTERNAL_CHECKPOINT_HASH", "BRIDGE_EXTERNAL_VALIDATORS", "BRIDGE_EXTERNAL_THRESHOLD", "BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS", "BRIDGE_EXTERNAL_EVM"):
+        base.pop(key, None)
     cases = [
         ({"NUSA_NETWORK": "testnet"}, "NUSA_CHAIN_ID"),
         ({"NUSA_NETWORK": "mainnet", "NUSA_CHAIN_ID": "1313376901"}, "NUSA_CHAIN_ID"),
@@ -836,6 +853,13 @@ def verify_network_boot_refusal(binary, workdir):
          "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES"),
         ({"NUSA_NETWORK": "dev", "VALIDATORS": "fixture-validator",
           "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES": "TRUE"}, "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES"),
+        ({"BRIDGE_REQUIRE_LIGHT_CLIENT": "true"}, "BRIDGE_REQUIRE_LIGHT_CLIENT"),
+        ({"BRIDGE_EXTERNAL_EVM": "1"}, "BRIDGE_EXTERNAL_EVM"),
+        ({"BRIDGE_EXTERNAL_THRESHOLD": "129"}, "BRIDGE_EXTERNAL_THRESHOLD"),
+        ({"BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS": "typo"}, "BRIDGE_MAX_CHECKPOINT_AGE_BLOCKS"),
+        ({"BRIDGE_EXTERNAL_CHAIN_ID": "scratch", "BRIDGE_EXTERNAL_CHECKPOINT_HEIGHT": "0",
+          "BRIDGE_EXTERNAL_CHECKPOINT_HASH": "0x0", "BRIDGE_EXTERNAL_VALIDATORS": "fixture"},
+         "BRIDGE_EXTERNAL_CHECKPOINT_HASH"),
     ]
     for changes, field in cases:
         result = subprocess.run([str(binary)], cwd=workdir, env=dict(base, **changes),
@@ -847,7 +871,7 @@ def verify_network_boot_refusal(binary, workdir):
     # Unix subprocesses can carry non-UTF-8 values; those must not silently
     # become indistinguishable from unset settings.
     if os.supports_bytes_environ:
-        for field in ("NUSA_NETWORK", "NUSA_CHAIN_ID", "NUSA_REQUIRE_PQ", "NUSA_GENESIS_HASH", "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES", "VALIDATORS"):
+        for field in ("NUSA_NETWORK", "NUSA_CHAIN_ID", "NUSA_REQUIRE_PQ", "NUSA_GENESIS_HASH", "NUSA_ALLOW_LOCAL_CONTRACT_ROUTES", "VALIDATORS", "BRIDGE_REQUIRE_LIGHT_CLIENT", "BRIDGE_EXTERNAL_THRESHOLD"):
             raw_env = {os.fsencode(k): os.fsencode(v) for k, v in base.items()}
             raw_env[os.fsencode(field)] = b"\xff"
             result = subprocess.run([str(binary)], cwd=workdir, env=raw_env,
