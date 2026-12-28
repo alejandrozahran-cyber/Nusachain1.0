@@ -202,6 +202,8 @@ async function rpc(method, params) {
     const headers = { "content-type": "application/json" };
     if (RPC_API_KEY) headers["x-api-key"] = RPC_API_KEY;
     res = await fetch(RPC_URL + "/", {
+      // Do not forward RPC credentials or accept identity from another URL.
+      redirect: "error",
       method: "POST",
       headers,
       body: JSON.stringify({ jsonrpc: "2.0", method, params, id: 1 }),
@@ -304,6 +306,8 @@ async function signedModulePost(kp, pathName, bodyObj, opts) {
   let res;
   try {
     res = await fetch(RPC_URL + pathName, {
+      // Signed request headers and nonce belong to this configured node.
+      redirect: "error",
       method: "POST",
       headers: { "content-type": "application/json", ...headers },
       body,
@@ -708,7 +712,7 @@ async function main() {
       await verifyNodeChain();
       if (!opts.token) fail("token-balance needs --token <token_address>");
       const address = opts.address || walletAddress(opts);
-      const res = await fetch(`${RPC_URL}/token/balance/${encodeURIComponent(opts.token)}/${address}`);
+      const res = await fetch(`${RPC_URL}/token/balance/${encodeURIComponent(opts.token)}/${address}`, { redirect: "error" });
       const text = await res.text();
       let parsed; try { parsed = JSON.parse(text); } catch { parsed = text; }
       print({ http_status: res.status, token: opts.token, address, response: parsed });

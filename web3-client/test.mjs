@@ -366,4 +366,28 @@ const baseHandlers = {
   ok("real HTTP round-trip");
 }
 
+// The default real HTTP client must not trust a redirected chain identity.
+for (const status of [302, 307, 308]) {
+  let redirected = 0;
+  const sink = http.createServer((req, res) => {
+    redirected++;
+    req.resume();
+    res.end(JSON.stringify({ result: toHexQuantity(DEFAULT_CHAIN_ID) }));
+  });
+  await new Promise(r => sink.listen(0, "127.0.0.1", r));
+  const node = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(status, { Location: `http://127.0.0.1:${sink.address().port}` });
+    res.end();
+  });
+  await new Promise(r => node.listen(0, "127.0.0.1", r));
+  try {
+    const client = new NusaClient({ rpcUrl: `http://127.0.0.1:${node.address().port}`, timeoutMs: 2000 });
+    await assert.rejects(client.getChainId(), RpcError);
+    assert.equal(redirected, 0);
+  } finally {
+    await Promise.all([new Promise(r => node.close(r)), new Promise(r => sink.close(r))]);
+  }
+}
+ok("real HTTP redirects fail closed");
 console.log(`\n${passed} test groups passed`);

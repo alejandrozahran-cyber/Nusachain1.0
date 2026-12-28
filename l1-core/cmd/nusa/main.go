@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -77,6 +78,10 @@ func loadSidecarConfig(getenv func(string) string) (sidecarConfig, error) {
 	if cfg.bindAddr == "" {
 		cfg.bindAddr = "127.0.0.1"
 	}
+	// Normalize a bracketed IPv6 literal before net.JoinHostPort.
+	if strings.HasPrefix(cfg.bindAddr, "[") && strings.HasSuffix(cfg.bindAddr, "]") {
+		cfg.bindAddr = strings.TrimSuffix(strings.TrimPrefix(cfg.bindAddr, "["), "]")
+	}
 	if cfg.port == "" {
 		cfg.port = defaultPort
 	}
@@ -86,6 +91,14 @@ func loadSidecarConfig(getenv func(string) string) (sidecarConfig, error) {
 	cfg.eventToken = strings.TrimSpace(getenv("NUSA_GO_EVENT_TOKEN"))
 	if cfg.eventToken == "" {
 		cfg.eventToken = strings.TrimSpace(getenv("GO_EVENT_TOKEN"))
+	}
+	if cfg.eventToken == "" {
+		// Without authentication the boundary must really be a local
+		// literal loopback address, not a wildcard or DNS hostname.
+		ip := net.ParseIP(cfg.bindAddr)
+		if ip == nil || !ip.IsLoopback() {
+			return cfg, fmt.Errorf("non-loopback NUSA_GO_BIND_ADDR requires NUSA_GO_EVENT_TOKEN/GO_EVENT_TOKEN")
+		}
 	}
 	if strings.TrimSpace(getenv("DATABASE_URL")) != "" {
 		return cfg, fmt.Errorf("generic DATABASE_URL is not supported by the Go sidecar; use a dedicated mirror database via NUSA_GO_DATABASE_URL or leave persistence disabled")
@@ -112,9 +125,9 @@ func loadSidecarConfig(getenv func(string) string) (sidecarConfig, error) {
 // requireEventAuth guards mutating ingestion endpoints. With a
 // token configured, callers must send `Authorization: Bearer
 // <token>` or `X-Zarax-Event-Token: <token>` (constant-time
-// compare). With no token (only possible without a database —
-// loadSidecarConfig fails closed otherwise) it passes through;
-// the localhost bind is then the boundary.
+// compare). With no token (only possible without a database and with a
+// literal loopback bind — loadSidecarConfig fails closed otherwise)
+// the local bind is the boundary.
 func requireEventAuth(token string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if token == "" {
@@ -161,6 +174,7 @@ type TxAppliedEvent struct {
 // maxStoredHeaders bounds the in-memory per-height header store
 // the light-client HeaderFetcher serves from (batch 50).
 const maxStoredHeaders = 10000
+const maxObservedBlockHashBytes = 128
 
 type EventStore struct {
 	mu        sync.RWMutex
@@ -171,15 +185,21 @@ type EventStore struct {
 	// The fetcher must fail closed on any missing height instead
 	// of fabricating a header from the latest block's hash.
 	headers map[uint64]BlockProducedEvent
-	logMu   sync.Mutex
-	logFile *os.File
-	logPath string
-	db      *sql.DB
-	rustRPC string
-	mempool *mempool.Mempool
-	modules *moduleRegistry
-	idemMu  sync.Mutex
-	idemMap map[string]time.Time
+	// Arrival order is not height order. This bounds the cache by the
+	// highest observed height without treating any event as a certificate.
+	headerHighWater uint64
+	logMu           sync.Mutex
+	logFile         *os.File
+	logPath         string
+	db              *sql.DB
+	rustRPC         string
+	mempool         *mempool.Mempool
+	// The simulator itself has no mutex; serialize all HTTP submissions
+	// and take statistics under the same read/write lock.
+	mempoolMu sync.RWMutex
+	modules   *moduleRegistry
+	idemMu    sync.Mutex
+	idemMap   map[string]time.Time
 }
 
 // maxEventBodyBytes caps ingestion bodies (batch 50): events and
@@ -226,16 +246,7 @@ func (s *EventStore) handleBlock(w http.ResponseWriter, r *http.Request) {
 	if s.headers == nil {
 		s.headers = make(map[uint64]BlockProducedEvent)
 	}
-	s.headers[event.Height] = event
-	if len(s.headers) > maxStoredHeaders && event.Height > maxStoredHeaders {
-		// Evict everything below the retained window.
-		cutoff := event.Height - maxStoredHeaders
-		for h := range s.headers {
-			if h <= cutoff {
-				delete(s.headers, h)
-			}
-		}
-	}
+	s.retainObservedHeaderLocked(event)
 	s.mu.Unlock()
 	s.appendLog("block_produced", event)
 	s.persistBlock(event)
@@ -244,6 +255,42 @@ func (s *EventStore) handleBlock(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("⛓️  Block #%d received (txs: %d, success: %d, failed: %d)", event.Height, event.TxCount, event.Successful, event.Failed)
 	writeJSON(w, map[string]any{"ok": true})
+}
+
+// Caller holds s.mu. Retain at most maxStoredHeaders distinct positive
+// heights: (high-water - cap, high-water]. An old observation may still
+// be logged/mirrored; it must not expand the in-memory header window.
+func (s *EventStore) retainObservedHeaderLocked(event BlockProducedEvent) {
+	previousCutoff := uint64(0)
+	if s.headerHighWater > uint64(maxStoredHeaders) {
+		previousCutoff = s.headerHighWater - uint64(maxStoredHeaders)
+	}
+	if event.Height > s.headerHighWater {
+		s.headerHighWater = event.Height
+	}
+	cutoff := uint64(0)
+	if s.headerHighWater > uint64(maxStoredHeaders) {
+		cutoff = s.headerHighWater - uint64(maxStoredHeaders)
+	}
+	if cutoff > previousCutoff {
+		// Normal sequential observations delete one old height. A sparse
+		// or very large jump scans the bounded cache instead of iterating
+		// every missing height.
+		if cutoff-previousCutoff <= uint64(len(s.headers)) {
+			for h := previousCutoff + 1; h <= cutoff; h++ {
+				delete(s.headers, h)
+			}
+		} else {
+			for h := range s.headers {
+				if h <= cutoff {
+					delete(s.headers, h)
+				}
+			}
+		}
+	}
+	if event.Height > cutoff {
+		s.headers[event.Height] = event
+	}
 }
 
 func (s *EventStore) handleTx(w http.ResponseWriter, r *http.Request) {
@@ -536,6 +583,20 @@ func (s *EventStore) handleLatestTxs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
+func (s *EventStore) observedMempoolStats() (map[string]interface{}, int) {
+	s.mempoolMu.RLock()
+	defer s.mempoolMu.RUnlock()
+	if s.mempool == nil {
+		return map[string]interface{}{}, 0
+	}
+	stats := s.mempool.GetStats()
+	seen := 0
+	if s.mempool.SpamFilter != nil {
+		seen = len(s.mempool.SpamFilter.SeenTx)
+	}
+	return stats, seen
+}
+
 func (s *EventStore) handleMempool(w http.ResponseWriter, _ *http.Request) {
 	if s.rustRPC == "" {
 		http.Error(w, "rust rpc not configured", http.StatusServiceUnavailable)
@@ -550,9 +611,10 @@ func (s *EventStore) handleMempool(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{"size": size})
 		return
 	}
+	stats, _ := s.observedMempoolStats()
 	writeJSON(w, map[string]any{
 		"rust_size": size,
-		"go":        s.mempool.GetStats(),
+		"go":        stats,
 	})
 }
 
@@ -590,6 +652,12 @@ func decodeHexField(field string) ([]byte, error) {
 		return nil, nil
 	}
 	return hex.DecodeString(trimmed)
+}
+
+func (s *EventStore) addObservedMempoolTx(tx *mempool.PendingTransaction) (bool, string) {
+	s.mempoolMu.Lock()
+	defer s.mempoolMu.Unlock()
+	return s.mempool.AddTransaction(tx)
 }
 
 func (s *EventStore) handleMempoolSubmit(w http.ResponseWriter, r *http.Request) {
@@ -638,7 +706,7 @@ func (s *EventStore) handleMempoolSubmit(w http.ResponseWriter, r *http.Request)
 		Replaceable: req.Replaceable,
 	}
 
-	ok, reason := s.mempool.AddTransaction(tx)
+	ok, reason := s.addObservedMempoolTx(tx)
 	writeJSON(w, map[string]any{
 		"ok":     ok,
 		"reason": reason,
@@ -708,23 +776,21 @@ func main() {
 	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
 		store.mu.RLock()
-		defer store.mu.RUnlock()
-		w.Header().Set("Content-Type", "text/plain")
 		lastHeight := uint64(0)
 		if store.LastBlock != nil {
 			lastHeight = store.LastBlock.Height
 		}
+		txTotal := store.TxTotal
+		store.mu.RUnlock()
+		w.Header().Set("Content-Type", "text/plain")
 		fmt.Fprintf(w, "# HELP nusa_go_last_block_height Last block height observed by Go core\n")
 		fmt.Fprintf(w, "# TYPE nusa_go_last_block_height gauge\n")
 		fmt.Fprintf(w, "nusa_go_last_block_height %d\n\n", lastHeight)
 		fmt.Fprintf(w, "# HELP nusa_go_tx_total Total tx events received by Go core\n")
 		fmt.Fprintf(w, "# TYPE nusa_go_tx_total counter\n")
-		fmt.Fprintf(w, "nusa_go_tx_total %d\n", store.TxTotal)
+		fmt.Fprintf(w, "nusa_go_tx_total %d\n", txTotal)
 
-		mempoolStats := map[string]interface{}{}
-		if store.mempool != nil {
-			mempoolStats = store.mempool.GetStats()
-		}
+		mempoolStats, seenSize := store.observedMempoolStats()
 		fmt.Fprintf(w, "\n# HELP nusa_go_mempool_size Pending tx count in Go mempool\n")
 		fmt.Fprintf(w, "# TYPE nusa_go_mempool_size gauge\n")
 		fmt.Fprintf(w, "nusa_go_mempool_size %d\n", statsUint(mempoolStats, "pending_txs"))
@@ -749,17 +815,13 @@ func main() {
 		fmt.Fprintf(w, "# HELP nusa_go_mempool_blacklisted Addresses blacklisted by spam filter\n")
 		fmt.Fprintf(w, "# TYPE nusa_go_mempool_blacklisted gauge\n")
 		fmt.Fprintf(w, "nusa_go_mempool_blacklisted %d\n", statsUint(mempoolStats, "blacklisted"))
-		seenSize := 0
-		if store.mempool != nil && store.mempool.SpamFilter != nil {
-			seenSize = len(store.mempool.SpamFilter.SeenTx)
-		}
 		fmt.Fprintf(w, "# HELP nusa_go_mempool_seen_cache Recent tx hashes cached for dedup\n")
 		fmt.Fprintf(w, "# TYPE nusa_go_mempool_seen_cache gauge\n")
 		fmt.Fprintf(w, "nusa_go_mempool_seen_cache %d\n", seenSize)
 	})
 
 	server := &http.Server{
-		Addr:              cfg.bindAddr + ":" + cfg.port,
+		Addr:              net.JoinHostPort(cfg.bindAddr, cfg.port),
 		Handler:           withCORS(cfg.corsOrigins, mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -1081,7 +1143,14 @@ type rpcResponse struct {
 }
 
 func fetchRustMempool(rustRPC string) (uint64, error) {
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		// Keep the API key and observation bound to the configured Rust RPC.
+		// Refuse redirects, including same-host redirect chains.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	payload := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -1125,25 +1194,57 @@ func fetchRustMempool(rustRPC string) (uint64, error) {
 	return 0, fmt.Errorf("unexpected result")
 }
 
+// The optional observer mirror uses PostgreSQL BIGINT for height/sequence
+// and INT for included transaction counts. Reject unrepresentable events
+// consistently even when the mirror is disabled; never wrap uint64 to int64.
+const maxMirrorInt64 = uint64(1<<63 - 1)
+const maxMirrorInt32 = uint64(1<<31 - 1)
+const maxNativeRaw = "340282366920938463463374607431768211455"
+
+func validObservedText(v string) bool {
+	return len(v) > 0 && len(v) <= maxObservedBlockHashBytes && !strings.ContainsRune(v, '\x00')
+}
+
+// Rust emits u128 raw integer units using to_string(). Do not let a
+// database round a fractional value or accept a special numeric value.
+func validNativeRawUnits(v string) bool {
+	if len(v) == 0 || len(v) > len(maxNativeRaw) || (len(v) > 1 && v[0] == '0') {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return false
+		}
+	}
+	return len(v) < len(maxNativeRaw) || v <= maxNativeRaw
+}
+
 func validateBlockEvent(event *BlockProducedEvent) error {
-	if event.Height == 0 {
+	if event.Height == 0 || event.Height > maxMirrorInt64 {
 		return fmt.Errorf("invalid height")
 	}
-	if event.Hash == "" || event.PrevHash == "" {
-		return fmt.Errorf("missing block hash")
+	if !validObservedText(event.Hash) || !validObservedText(event.PrevHash) {
+		return fmt.Errorf("invalid observed block hash")
 	}
-	if event.TxCount == 0 && (event.Successful > 0 || event.Failed > 0) {
+	// The single-node Rust producer includes successful transactions
+	// only. Failed attempts have receipts but are not in tx_count.
+	// A block with zero included transactions and failed attempts is valid.
+	if uint64(event.TxCount) > maxMirrorInt32 || event.Successful < 0 || event.Failed < 0 ||
+		uint64(event.Successful) != uint64(event.TxCount) || uint64(event.Failed) > maxMirrorInt32 {
 		return fmt.Errorf("tx_count mismatch")
 	}
 	return nil
 }
 
 func validateTxEvent(event *TxAppliedEvent) error {
-	if event.Hash == "" || event.From == "" || event.To == "" {
-		return fmt.Errorf("missing tx fields")
+	if event.Height == 0 || event.Height > maxMirrorInt64 || event.Sequence > maxMirrorInt64 {
+		return fmt.Errorf("invalid tx height or sequence")
 	}
-	if event.Amount == "" || event.Fee == "" {
-		return fmt.Errorf("missing amount/fee")
+	if !validObservedText(event.Hash) || !validObservedText(event.From) || !validObservedText(event.To) {
+		return fmt.Errorf("invalid tx fields")
+	}
+	if !validNativeRawUnits(event.Amount) || !validNativeRawUnits(event.Fee) {
+		return fmt.Errorf("invalid amount/fee raw units")
 	}
 	if event.Status != "success" && event.Status != "failed" {
 		return fmt.Errorf("invalid status")

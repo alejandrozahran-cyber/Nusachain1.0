@@ -116,9 +116,17 @@ type rpcClient struct {
 
 func newRPCClient(base, apiKey string) *rpcClient {
 	return &rpcClient{
-		base:          strings.TrimRight(base, "/"),
-		apiKey:        apiKey,
-		http:          &http.Client{Timeout: 10 * time.Second},
+		base:   strings.TrimRight(base, "/"),
+		apiKey: apiKey,
+		http: &http.Client{
+			Timeout: 10 * time.Second,
+			// The configured RPC origin is the credential and data trust
+			// boundary. Never forward custom API keys or accept node
+			// observations from a redirected destination.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		blockCache:    make(map[uint64]*list.Element),
 		blockOrder:    list.New(),
 		maxBlockCache: defaultMaxBlockCache,

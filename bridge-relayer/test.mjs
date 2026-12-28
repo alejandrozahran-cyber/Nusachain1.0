@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -213,6 +214,7 @@ describe("batch 51 relayer continuity + restart", () => {
     const submitted = [];
     const orig = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
+      assert.equal(init.redirect, "error");
       if (String(url).endsWith("/bridge/deposit")) {
         submitted.push(JSON.parse(init.body));
         const r = depositResponses.shift() ??
@@ -248,6 +250,33 @@ describe("batch 51 relayer continuity + restart", () => {
     topics: [topic],
     removed: false,
     data: encodeDepositLogData(1000n, alice),
+  });
+
+  it("rejects redirected EVM observations without advancing", async () => {
+    for (const status of [302, 307, 308]) {
+      let redirected = 0;
+      const sink = http.createServer((req, res) => {
+        redirected++;
+        req.resume();
+        res.end(JSON.stringify({ result: "0x64" }));
+      });
+      await new Promise(r => sink.listen(0, "127.0.0.1", r));
+      const node = http.createServer((req, res) => {
+        req.resume();
+        res.writeHead(status, { Location: `http://127.0.0.1:${sink.address().port}` });
+        res.end();
+      });
+      await new Promise(r => node.listen(0, "127.0.0.1", r));
+      try {
+        const cfg = mockCfg({ dryRun: true, evmRpcUrl: `http://127.0.0.1:${node.address().port}` });
+        const state = createRelayerState(cfg);
+        await assert.rejects(pollOnce(cfg, state), /fetch failed|redirect/);
+        assert.equal(state.nextBlock, cfg.startBlock);
+        assert.equal(redirected, 0);
+      } finally {
+        await Promise.all([new Promise(r => node.close(r)), new Promise(r => sink.close(r))]);
+      }
+    }
   });
 
   it("submits a continuous multi-header chain checkpoint+1..event", async () => {

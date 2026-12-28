@@ -9,7 +9,7 @@ wasmtime = { version = "=36.0.25", default-features = false, features = ["cranel
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
 blake3 = "1"
-lru = "0.12"
+lru = "=0.19.2"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

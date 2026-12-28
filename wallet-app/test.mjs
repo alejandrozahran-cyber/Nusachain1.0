@@ -7,7 +7,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import http from "node:http";
 import { fileURLToPath } from "node:url";
 import { blake3, bech32Decode, keypairFromSeed, addressToBytes,
          addressFromHybridPubkeys, buildSignedTx, buildHybridSignedTx,
@@ -401,4 +402,41 @@ assert.equal(stringifyWithBigInt({ amount: big }), `{"amount":${big.toString()}}
 assert.equal(JSON.parse(stringifyWithBigInt({ a: [1n, "x"] })).a[0], 1);
 assert.throws(() => stringifyWithBigInt({ amount: -1n }));
 
+// A redirect must not let a different RPC origin supply chain identity
+// or receive a disposable API key. No wallet key or network funds used.
+for (const status of [302, 307, 308]) {
+  let redirected = 0;
+  let configured = 0;
+  const key = "disposable-test-only-cli-key";
+  const sink = http.createServer((req, res) => {
+    redirected++;
+    req.resume();
+    res.end(JSON.stringify({ result: "0x" + DEFAULT_CHAIN_ID.toString(16) }));
+  });
+  await new Promise(resolve => sink.listen(0, "127.0.0.1", resolve));
+  const node = http.createServer((req, res) => {
+    configured++;
+    assert.equal(req.headers["x-api-key"], key);
+    req.resume();
+    res.writeHead(status, { Location: `http://127.0.0.1:${sink.address().port}` });
+    res.end();
+  });
+  await new Promise(resolve => node.listen(0, "127.0.0.1", resolve));
+  try {
+    const cli = fileURLToPath(new URL("./nusa-wallet.mjs", import.meta.url));
+    const exit = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [cli, "balance", "--address", kp.address], {
+        env: { PATH: process.env.PATH, NUSA_RPC_URL: `http://127.0.0.1:${node.address().port}`, RPC_API_KEY: key },
+        stdio: "ignore",
+      });
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    assert.notEqual(exit, 0);
+    assert.equal(configured, 1);
+    assert.equal(redirected, 0);
+  } finally {
+    await Promise.all([new Promise(r => node.close(r)), new Promise(r => sink.close(r))]);
+  }
+}
 console.log("wallet self-test: all assertions passed");
