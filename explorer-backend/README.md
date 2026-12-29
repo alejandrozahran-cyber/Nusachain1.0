@@ -101,6 +101,7 @@ an empty store — earlier history is then absent, by operator choice),
 `EXPLORER_CORS_ORIGINS` (comma-separated allowlist; empty =
 same-origin only, never `*`), `EXPLORER_RATE_LIMIT_RPS` /
 `EXPLORER_RATE_LIMIT_BURST`, `RPC_API_KEY` (forwarded to the node).
+Public `rpc_url` status fields and transport diagnostics expose only the configured RPC origin (scheme and host), never URL userinfo, path, query, or fragment. The actual request target and credentials are unchanged; this does not redact arbitrary upstream response content.
 `DATABASE_URL` is accepted for compatibility but **unused** (logged
 as such) — the index is the local JSONL store, not Postgres.
 
@@ -121,7 +122,7 @@ as such) — the index is the local JSONL store, not Postgres.
 | `GET /api/supply`, `/api/circulating-supply`, `/api/ubi/pool`, `/api/ubi/status/{addr}`, `/api/validators`, `/api/token/balance/{token}/{addr}` | node proxy | node JSON passed through |
 
 Errors are JSON `{"error": "..."}`. In proxy mode, node unreachable →
-502 with the RPC URL named, and the history endpoints keep their
+502 with only the RPC origin named (scheme and host; no userinfo, path, query, or fragment), and the history endpoints keep their
 phase-5 semantics (older node without `/explorer/*` → 502 naming the
 missing endpoint; node 400/404 JSON errors preserved).
 

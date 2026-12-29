@@ -400,7 +400,7 @@ func (c *rpcClient) explorerBlock(ctx context.Context, height uint64) (*explorer
 	path := fmt.Sprintf("/explorer/block/%d", height)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("building node explorer request failed")
 	}
 	req.Header.Set("Accept-Encoding", "identity")
 	if c.apiKey != "" {
@@ -408,7 +408,7 @@ func (c *rpcClient) explorerBlock(ctx context.Context, height uint64) (*explorer
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("node unreachable at %s: %w", c.base, err)
+		return nil, c.transportError("node unreachable", err)
 	}
 	defer resp.Body.Close()
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
