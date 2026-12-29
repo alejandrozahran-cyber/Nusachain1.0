@@ -62,7 +62,11 @@ with `DRY_RUN=false` now also requires:
   before restarting; do not delete it to bypass this guard.
 - If using `NUSA_KEY_FILE`, provision a bounded regular file (0600) in a
   service-owned private directory (0700) on trusted ancestors; links and
-  hard links are refused in live mode. Existing 32-byte seed and matching
+  hard links are refused in both dry-run and live modes. A missing, empty,
+  or invalid explicitly selected file stops startup rather than choosing
+  an ephemeral identity. The loaded regular file must remain stable across
+  the bounded read; this is not a trust boundary against a hostile owner. With no key or file configured, dry-run may
+  still generate an ephemeral identity. Existing 32-byte seed and matching
   64-byte seed-plus-public-key encodings remain accepted. An inconsistent
   64-byte keypair is refused. Keep old keys/backups; no file migration or
   deletion is performed.
