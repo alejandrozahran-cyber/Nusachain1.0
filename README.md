@@ -243,6 +243,17 @@ containing ledger or legacy mirror relations outside that schema. Existing
 legacy mirror data is not automatically migrated or deleted; retain it
 separately and rebuild the new mirror from trusted event data if needed.
 
+The standalone Rust producer sends observer events through one bounded,
+best-effort FIFO worker, independently of block application. Up to four
+batches may wait while one is in flight; individual requests have a
+two-second timeout and a batch has a 30-second delivery deadline.
+Redirects and inherited HTTP proxies are not used. Overload, timeout,
+or process shutdown can leave gaps; dropped/incomplete batches are
+logged when detected. The mirror is not a durable event journal or
+finality proof. Use authenticated Rust committed data to reconcile
+missing observations; `GO_EVENT_URL=off` disables the standalone sender.
+BFT consensus does not depend on this worker.
+
 The internal GET `/v1/modules` and `/v1/modules/{name}` API lists the 16 legacy
 Go model/capability categories. Observed event counters are not canonical
 chain totals. Research modules are not marketed as production features:
