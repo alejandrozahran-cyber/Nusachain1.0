@@ -8,10 +8,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import test_retained_replay_observation as fixtures
 from retained_replay_observation import TESTNET_CHAIN_ID
-from retained_replay_observation_cli import MAX_TRUST_FILE
+from retained_replay_observation_cli import MAX_TRUST_FILE, read_regular, ReplayProtocolError
 
 CLI = Path(__file__).resolve().parent.parent / "src" / "retained_replay_observation_cli.py"
 
@@ -88,6 +89,49 @@ class ObservationCLITests(unittest.TestCase):
                 data[0][field] = value
                 self.write_inputs(evidence=data)
                 self.assert_denied(self.cli())
+
+    def test_file_changed_during_read_rejected(self):
+        real_fdopen = os.fdopen
+        path = self.trust_path
+        original = path.read_bytes()
+
+        class ChangeDuringRead:
+            def __init__(self, fd, *args, **kwargs):
+                self.stream = real_fdopen(fd, *args, **kwargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.stream.close()
+
+            def fileno(self):
+                return self.stream.fileno()
+
+            def read(self, size):
+                data = self.stream.read(size)
+                # Actual scratch-file mutation at a deterministic boundary.
+                path.write_bytes(original + b" ")
+                return data
+
+        with patch("retained_replay_observation_cli.os.fdopen", ChangeDuringRead):
+            with self.assertRaises(ReplayProtocolError):
+                read_regular(path, MAX_TRUST_FILE)
+        self.assertEqual(path.read_bytes(), original + b" ")
+
+    def test_file_replaced_before_open_rejected(self):
+        real_open = os.open
+        path = self.trust_path
+        other = self.evidence_path
+        other.write_bytes(path.read_bytes())
+
+        def replace_then_open(name, flags, *args, **kwargs):
+            os.replace(other, name)
+            return real_open(name, flags, *args, **kwargs)
+
+        with patch("retained_replay_observation_cli.os.open", replace_then_open):
+            with self.assertRaises(ReplayProtocolError):
+                read_regular(path, MAX_TRUST_FILE)
 
     def test_duplicate_members_separation_and_file_budget(self):
         self.trust_path.write_text('{"chain_id":1,"chain_id":2}')

@@ -18,7 +18,7 @@ from retained_replay_anchor import CapturedAnchor, MAX_PROOF_RESPONSE_BYTES
 from retained_replay_collector import CollectedReplay
 from retained_replay_observation import (
     MAX_OBSERVATION_INPUT, TESTNET_CHAIN_ID, PinnedObserver,
-    SignedObservation, verify_signed_observations,
+    SignedObservation, valid_observer_key, verify_signed_observations,
 )
 from wasm_replay_protocol import MAX_REPLAY_REQUEST_BYTES, ReplayProtocolError
 
@@ -37,16 +37,33 @@ def require(ok, message):
         raise ReplayProtocolError(message)
 
 
-def read_regular(path, maximum):
-    # An explicit local regular file is required. No device, FIFO, symlink
-    # or unbounded stream; no creation, modification or deletion.
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def read_regular(path, maximum, *, directory=None, private=False):
+    # Only stable, bounded local regular files. Do not open known devices,
+    # FIFOs or symlinks, and verify the actual descriptor against the
+    # pre-open observation. No creation, modification or deletion.
+    # These metadata checks detect ordinary concurrent changes, not all
+    # attacks by a hostile local owner/filesystem; trust must remain independent.
+    def valid(info):
+        return (stat.S_ISREG(info.st_mode) and 0 < info.st_size <= maximum
+                and (not private or (info.st_uid == os.getuid()
+                                     and stat.S_IMODE(info.st_mode) == 0o600
+                                     and info.st_nlink == 1)))
+
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    before = os.stat(path, dir_fd=directory, follow_symlinks=False)
+    require(valid(before), "file type or size outside evidence budget")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= maximum,
-                "file type or size outside evidence budget")
+        require(valid(info) and identity(info) == identity(before),
+                "evidence file changed before read")
         data = stream.read(maximum + 1)
-        require(0 < len(data) <= maximum, "evidence file budget")
+        after = os.fstat(stream.fileno())
+        require(len(data) == info.st_size and len(data) <= maximum and valid(after)
+                and identity(after) == identity(info), "evidence file changed during read")
         return data, (info.st_dev, info.st_ino)
 
 
@@ -111,7 +128,9 @@ def parse_trust(trust_bytes):
     roster = []
     for entry in trust["roster"]:
         fields(entry, {"label", "public_key"})
-        roster.append(PinnedObserver(entry["label"], hex_bytes(entry["public_key"], 32)))
+        key = hex_bytes(entry["public_key"], 32)
+        require(valid_observer_key(key), "invalid pinned observer point")
+        roster.append(PinnedObserver(entry["label"], key))
 
     context = {key: trust[key] for key in TRUST_FIELDS - {"chain_id", "roster"}}
     return tuple(roster), context

@@ -86,6 +86,16 @@ class ObservationSessionTests(unittest.TestCase):
                 issue_session(self.parent / "invalid", context, 10)
             self.assertFalse((self.parent / "invalid").exists())
 
+    def test_invalid_public_pin_does_not_issue_session(self):
+        for point in fixtures.LOW_ORDER:
+            base = dict(self.base, roster=[self.base["roster"][0],
+                        dict(self.base["roster"][1], public_key=point.hex())])
+            with self.subTest(point=point.hex()), patch(
+                    "retained_replay_observation_session.time.time", return_value=1000):
+                with self.assertRaises(ReplayProtocolError):
+                    issue_session(self.parent / "invalid-point", base, 10)
+                self.assertFalse((self.parent / "invalid-point").exists())
+
     def test_concurrent_verifiers_only_one_success(self):
         evidence = self.evidence()
         def consume(_):
@@ -134,6 +144,19 @@ with patch("retained_replay_observation_session.time.time", return_value=1001):
             (self.session / "consumed").symlink_to(self.parent / "missing")
             with self.assertRaises(ReplayProtocolError):
                 verify_once(self.session, self.evidence())
+
+    def test_aliased_session_refused_without_consumption(self):
+        original = self.session / "session.json"
+        before = original.read_bytes()
+        alias = self.parent / "session-alias.json"
+        os.link(original, alias)
+        with patch("retained_replay_observation_session.time.time", return_value=1001):
+            with self.assertRaises(ReplayProtocolError):
+                verify_once(self.session, self.evidence())
+            self.assertFalse((self.session / "consumed").exists())
+            self.assertEqual(alias.read_bytes(), before)
+            alias.unlink()  # disposable test alias only
+            self.assertTrue(verify_once(self.session, self.evidence()).pinned_observer_signatures_verified)
 
     def test_expiry_during_verification_does_not_return_result(self):
         with patch("retained_replay_observation_session.time.time", side_effect=[1001, 1010]):

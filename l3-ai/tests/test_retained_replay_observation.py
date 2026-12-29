@@ -1,18 +1,33 @@
 """Disposable fixture keys only, no network or release/validator keys."""
 from dataclasses import replace
+import hashlib
 import json
 import unittest
 from unittest.mock import patch
 
 from nacl.signing import SigningKey
+from nacl.bindings import crypto_core_ed25519_add
 
 from test_retained_replay_anchor import material, proof_for, ROLLUP, PIN, HEIGHT, TIP
 from retained_replay_anchor import CapturedAnchor, ReplayProtocolError
 from retained_replay_observation import (
-    PinnedObserver, SignedObservation, observation_statement, verify_signed_observations,
+    PinnedObserver, SignedObservation, observation_statement, valid_observer_key, verify_signed_observations,
 )
 
 CHALLENGE = "f" * 64
+# The public order-eight subgroup encodings from the same curve fixture used
+# by the native detached Ed25519 tests. No signing keys are embedded here.
+LOW_ORDER = tuple(bytes.fromhex(h) for h in (
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+    "0000000000000000000000000000000000000000000000000000000000000080",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+))
+
 
 
 class SignedObservationTests(unittest.TestCase):
@@ -92,6 +107,37 @@ class SignedObservationTests(unittest.TestCase):
         signed_wrong = self.sign(wrong, self.keys[1])
         with self.assertRaises(ReplayProtocolError):
             self.verify(observations=(x,signed_wrong))
+
+    def test_all_low_order_pins_and_signature_points_refused(self):
+        a, b = self.roster
+        x, y = self.signed
+        self.assertTrue(valid_observer_key(a.public_key))
+        for point in LOW_ORDER:
+            with self.subTest(point=point.hex()):
+                self.assertFalse(valid_observer_key(point))
+                with self.assertRaises(ReplayProtocolError):
+                    self.verify(roster=(a, replace(b, public_key=point)),
+                                observations=(x, replace(y, signature=b"\x01" + b"\0"*63)))
+                with self.assertRaises(ReplayProtocolError):
+                    self.verify(observations=(x, replace(y, signature=point + y.signature[32:])))
+        self.assertTrue(self.verify().pinned_observer_signatures_verified)
+
+    def test_valid_pins_and_noncanonical_or_mixed_order_encodings(self):
+        # Public-only derived points: no real keys or signatures. The existing
+        # group-add API creates A+T with each nonidentity torsion point T.
+        for i in range(64):
+            seed = hashlib.sha256(b"disposable observer" + bytes([i])).digest()
+            public = bytes(SigningKey(seed).verify_key)
+            self.assertTrue(valid_observer_key(public))
+            for torsion in LOW_ORDER[1:]:
+                mixed = crypto_core_ed25519_add(public, torsion)
+                self.assertNotEqual(mixed, public)
+                self.assertFalse(valid_observer_key(mixed))
+        # Encoded y >= field prime is noncanonical, for either sign bit.
+        for y in range(2**255 - 19, 2**255):
+            for sign in (0, 1):
+                encoded = (y | (sign << 255)).to_bytes(32, "little")
+                self.assertFalse(valid_observer_key(encoded))
 
     def test_total_bytes_bounded_even_with_valid_fixture_signatures(self):
         with patch("retained_replay_observation.MAX_OBSERVATION_INPUT", 1):
