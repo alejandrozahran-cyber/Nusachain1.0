@@ -252,7 +252,11 @@ or process shutdown can leave gaps; dropped/incomplete batches are
 logged when detected. The mirror is not a durable event journal or
 finality proof. Use authenticated Rust committed data to reconcile
 missing observations; `GO_EVENT_URL=off` disables the standalone sender.
-BFT consensus does not depend on this worker.
+BFT consensus does not depend on this worker. Bounded observer idempotency keys are
+scoped to each event route and the validated typed payload for ten minutes.
+Equivalent retries are deduped; reusing a key with a different event gets
+HTTP 409. The cache is process-local, not a durable write acknowledgment
+or replay journal.
 
 The internal GET `/v1/modules` and `/v1/modules/{name}` API lists the 16 legacy
 Go model/capability categories. Observed event counters are not canonical

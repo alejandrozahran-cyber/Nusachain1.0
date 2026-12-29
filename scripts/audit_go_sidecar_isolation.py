@@ -106,10 +106,11 @@ def main():
             refused({"NUSA_GO_DATABASE_URL":mirror+"/nusa_bench_go_ledger?sslmode=disable","NUSA_GO_EVENT_TOKEN":token},"relations outside the dedicated schema")
             require(sql("nusa_bench_go_ledger","SELECT hash FROM public.blocks WHERE height=1")=="ledger-sentinel","ledger sentinel unchanged")
             require(sql("nusa_bench_go_ledger","SELECT to_regnamespace('zarax_sidecar_events') IS NULL")=="t","no sidecar schema created in ledger DB")
-            def call(p,path,body=None,authorized=False):
+            def call(p,path,body=None,authorized=False,idem_key=None):
                 data=json.dumps(body).encode() if body is not None else None
                 headers={"Content-Type":"application/json"}
                 if authorized: headers["X-Zarax-Event-Token"]=token
+                if idem_key is not None: headers["Idempotency-Key"]=idem_key
                 req=urllib.request.Request(f"http://127.0.0.1:{p}{path}",data=data,headers=headers)
                 try:
                     with urllib.request.urlopen(req,timeout=2) as res:
@@ -141,8 +142,18 @@ def main():
             extra={"NUSA_GO_DATABASE_URL":mirror+"/nusa_bench_go_mirror?sslmode=disable","NUSA_GO_EVENT_TOKEN":token,"RPC_API_KEY":"test-only-mock-key"}
             proc,p=start(extra)
             require(call(p,"/v1/events/block_produced",block)[0]==401,"unauthenticated mirror event refused")
-            require(call(p,"/v1/events/block_produced",block,True)[0]==200,"authorized synthetic block mirrored")
-            require(call(p,"/v1/events/tx_applied",tx,True)[0]==200,"authorized synthetic transaction mirrored")
+            require(call(p,"/v1/events/block_produced",block,True,"fixture-retry")[0]==200,"authorized synthetic block mirrored")
+            require(call(p,"/v1/events/tx_applied",tx,True,"fixture-retry")[0]==200,"authorized synthetic transaction mirrored")
+            for path,event,changed in [
+                ("/v1/events/block_produced",block,dict(block,hash="0x"+"56"*32)),
+                ("/v1/events/tx_applied",tx,dict(tx,amount="8"))]:
+                code, retry = call(p,path,dict(reversed(list(event.items()))),True,"fixture-retry")
+                require(code==200 and retry.get("deduped") is True,"equivalent keyed retry deduped")
+                require(call(p,path,changed,True,"fixture-retry")[0]==409,"different validated payload with same scoped key refused")
+                code, retry = call(p,path,event,True,"fixture-retry")
+                require(code==200 and retry.get("deduped") is True,"original retry still recognised after conflict")
+            require(sql("nusa_bench_go_mirror","SELECT hash FROM zarax_sidecar_events.blocks WHERE height=1")==block["hash"],"conflict left original mirror block unchanged")
+            require(sql("nusa_bench_go_mirror","SELECT amount::text FROM zarax_sidecar_events.transactions WHERE hash='"+tx["hash"]+"'")==tx["amount"],"conflict left original mirror amount unchanged")
             code, registry = call(p, "/v1/modules")
             require(code == 200 and registry.get("canonical_metrics_available") is False
                     and registry.get("blocks_seen") == 1 and registry.get("txs_seen") == 1
