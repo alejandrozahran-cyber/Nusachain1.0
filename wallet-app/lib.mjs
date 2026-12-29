@@ -590,8 +590,26 @@ export function canonicalModulePqPayload(
   return `nusa-signed-request-pq:mldsa44:v4\n${chainId >>> 0}\n${String(method).toUpperCase()}\n${path}\n${bodyHash}\n${nonce}\n${timestamp}`;
 }
 
+// Signed module requests authenticate the exact URI path, not a URL, query,
+// or fragment. Reject path text that a WHATWG URL parser would reinterpret.
+export function assertDirectModulePath(path) {
+  if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//") ||
+      !/^[\x21-\x7e]+$/.test(path) || /[?#{}\[\]\\]/.test(path) ||
+      /%(?![0-9a-fA-F]{2})/.test(path) ||
+      path.split("/").some(s => [".", ".."].includes(s.toLowerCase().replace(/%2e/g, ".")))) {
+    throw new Error("module path must be an unambiguous direct URI path");
+  }
+  // Quotes, angle brackets, and other URL-normalized octets must already
+  // be encoded by the caller, so signing bytes and transmitted path agree.
+  if (new URL("http://127.0.0.1" + path).pathname !== path) {
+    throw new Error("module path must be an unambiguous direct URI path");
+  }
+  return path;
+}
+
 // Signed module-request envelope headers (phase 3+, src/core/auth.rs).
 export function signedModuleHeaders(keypair, path, bodyString, nonce, timestamp, opts = {}) {
+  assertDirectModulePath(path);
   const chainId = opts.chainId ?? DEFAULT_CHAIN_ID;
   const payload = canonicalModulePayload("POST", path, bodyString, nonce, timestamp, chainId);
   const pqPubkey = opts.pqPubkey ?? keypair.pqPublicKeyBytes;
