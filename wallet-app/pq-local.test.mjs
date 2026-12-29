@@ -292,7 +292,54 @@ try{
     verifyModule(request.headers,request.body,fixture.nonce,Number(request.headers["x-nusa-timestamp"]));
     calls.length=0;reply=await runCli("send","--to",fixture.to,"--amount","1","--keyfile","other.json");
     assert.notEqual(reply.code,0);assert.equal(calls.length,0);
+    // Actual external command signing through the same CLI + loopback
+    // mock. The public synthetic Ed/PQ fixture is never sent to a real node.
+    if (process.platform !== "win32") {
+      const externalFile=path.join(temp,"external-fixture.mjs");
+      const externalMarker="DISPOSABLE_EXTERNAL_CLI_DIAGNOSTIC";
+      fs.writeFileSync(externalFile,`
+import crypto from "node:crypto";
+import fs from "node:fs";
+if (process.argv[2] === "fail") {
+  console.error(${JSON.stringify(externalMarker)});
+  console.log(${JSON.stringify(externalMarker)});
+  process.exit(7);
+}
+if (process.env.NUSA_WALLET_PASSWORD !== undefined || process.env.RPC_API_KEY !== undefined) process.exit(8);
+const input = Buffer.from(fs.readFileSync(0, "utf8").trim(), "hex");
+const key = crypto.createPrivateKey({key: Buffer.from(
+  "3034020100300b060960864801650304031104228020" + "82".repeat(32), "hex"),
+  format:"der",type:"pkcs8"});
+process.stdout.write(crypto.sign(null,input,key).toString("hex")+"\\n");
+`,{mode:0o600});
+      const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
+      const command=mode=>"exec "+quote(process.execPath)+" "+quote(externalFile)+" "+mode;
+      const env={...publicConfig,NUSA_WALLET_PASSWORD:externalMarker,RPC_API_KEY:externalMarker};
+      const sendArgs=["send","--key",edHex,"--to",fixture.to,"--amount",String(fixture.amount),
+        "--fee",String(fixture.fee),"--memo",fixture.memo];
+      const moduleArgs=["module","--key",edHex,"--path",fixture.path,"--body",fixture.body,"--nonce",String(fixture.nonce)];
+      calls.length=0;
+      let externalResult=await runPolicy({...env,NUSA_PQ_SIGN_CMD:command("sign")},...sendArgs);
+      assert.equal(externalResult.code,0);
+      assert.equal(JSON.parse(externalResult.out).from,fixture.address);
+      verifyNative(calls.find(c=>c.method==="nusa_sendRawTx").params[0]);
+      calls.length=0;
+      externalResult=await runPolicy({...env,NUSA_PQ_SIGN_CMD:command("sign")},...moduleArgs);
+      assert.equal(externalResult.code,0);
+      const externalRequest=calls.find(c=>c.method==="module");
+      verifyModule(externalRequest.headers,externalRequest.body,fixture.nonce,Number(externalRequest.headers["x-nusa-timestamp"]));
+      for (const args of [sendArgs,moduleArgs]) {
+        calls.length=0;
+        externalResult=await runPolicy({...env,NUSA_PQ_SIGN_CMD:command("fail")},...args);
+        assert.notEqual(externalResult.code,0);
+        assert.match(externalResult.err,/PQ signer command failed/);
+        assert.ok(!externalResult.err.includes(externalMarker)&&!externalResult.out.includes(externalMarker));
+        assert.equal(calls.filter(c=>c.method==="nusa_sendRawTx"||c.method==="module").length,0);
+      }
+    }
     assert.equal(crypto.createHash("sha256").update(fs.readFileSync(backup)).digest("hex"),originalHash);
   }finally{await new Promise(resolve=>server.close(resolve));}
 }finally{fs.rmSync(temp,{recursive:true});}
 console.log("local PQ v4 interoperability: Rust public vectors, native Node provider, SDK/CLI loopback and rejection checks passed");
+
+await import("./pq-external.test.mjs");
