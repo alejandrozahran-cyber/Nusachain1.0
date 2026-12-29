@@ -19,3 +19,6 @@ pqcrypto-sphincsplus = "0.7"
 pqcrypto-traits = "0.3"
 rand_core = { version = "0.6", features = ["getrandom"] }
 zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"

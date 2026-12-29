@@ -323,3 +323,118 @@ fn pq_tool_concurrent_signers_cannot_replace_output() {
     assert_eq!(verify(lost), Some(1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn pq_tool_refuses_special_or_nonprivate_inputs_before_signing() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tmpdir("bounded-input");
+    let key = dir.join("synthetic-secret");
+    let msg = dir.join("message");
+    let out = dir.join("signature");
+    std::fs::write(&key, [0x42u8; 32]).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&msg, b"synthetic payload").unwrap();
+    let link = dir.join("secret-link");
+    symlink(&key, &link).unwrap();
+    let run = |input: &std::path::Path, message: &std::path::Path| {
+        Command::new(tool())
+            .arg("sign")
+            .arg("ed25519")
+            .arg(input)
+            .arg(message)
+            .arg(&out)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run(&link, &msg).status.code(), Some(2));
+    assert!(!out.exists());
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(run(&key, &msg).status.code(), Some(2));
+    assert!(!out.exists());
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let hard = dir.join("secret-hardlink");
+    std::fs::hard_link(&key, &hard).unwrap();
+    assert_eq!(run(&key, &msg).status.code(), Some(2));
+    assert!(!out.exists());
+    // Remove only the synthetic test alias, never operator files.
+    std::fs::remove_file(&hard).unwrap();
+    let msg_link = dir.join("message-link");
+    symlink(&msg, &msg_link).unwrap();
+    assert_eq!(run(&key, &msg_link).status.code(), Some(2));
+    assert!(!out.exists());
+    assert!(run(&key, &msg).status.success());
+    assert_eq!(std::fs::read(&key).unwrap(), [0x42u8; 32]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pq_tool_refuses_fifo_without_waiting_and_preserves_inputs() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+    let dir = tmpdir("fifo-input");
+    let pk = dir.join("pk");
+    let sig = dir.join("sig");
+    let fifo = dir.join("fifo");
+    std::fs::write(&pk, [0u8; 32]).unwrap();
+    std::fs::write(&sig, [0u8; 64]).unwrap();
+    let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut child = Command::new(tool())
+        .args(["verify", "ed25519"])
+        .arg(&pk)
+        .arg(&fifo)
+        .arg(&sig)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("CLI blocked on a FIFO");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(2));
+    assert_eq!(std::fs::read(&pk).unwrap(), [0u8; 32]);
+    assert_eq!(std::fs::read(&sig).unwrap(), [0u8; 64]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn pq_tool_rejects_oversized_input_metadata_without_writing_output() {
+    let dir = tmpdir("oversized-input");
+    let pk = dir.join("pk");
+    let sig = dir.join("sig");
+    let msg = dir.join("msg");
+    std::fs::File::create(&pk).unwrap().set_len(8193).unwrap();
+    std::fs::write(&sig, [0u8; 64]).unwrap();
+    std::fs::write(&msg, b"synthetic payload").unwrap();
+    let verify = || {
+        Command::new(tool())
+            .args(["verify", "ed25519"])
+            .arg(&pk)
+            .arg(&msg)
+            .arg(&sig)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(verify().status.code(), Some(2));
+    std::fs::write(&pk, [0u8; 32]).unwrap();
+    std::fs::File::create(&sig).unwrap().set_len(65537).unwrap();
+    assert_eq!(verify().status.code(), Some(2));
+    std::fs::write(&sig, [0u8; 64]).unwrap();
+    std::fs::File::create(&msg)
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(verify().status.code(), Some(2));
+    assert_eq!(std::fs::metadata(&msg).unwrap().len(), 32 * 1024 * 1024 + 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

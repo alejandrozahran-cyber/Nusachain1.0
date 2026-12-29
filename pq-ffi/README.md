@@ -65,6 +65,10 @@ Scheme pointers must be NUL-terminated C strings. Panics are caught
 at the FFI boundary and returned as `NUSA_PQ_INTERNAL_ERROR` rather
 than unwinding into C.
 
+Ed25519 detached verification uses Dalek strict verification (including
+small-order public key and signature-point rejection). This does not
+change key generation, signing, the C ABI, or node consensus.
+
 ## Error codes
 
 | Code | Name | Meaning |
@@ -104,3 +108,10 @@ or reuse paths automatically. On Unix, new secret files use mode 0600.
 These protections do not make an attacker-controlled directory safe or
 replace an operator backup/recovery procedure. This CLI does not enable
 any cryptographic scheme in consensus.
+
+Signing and verification read only bounded regular input files (key
+8 KiB, signature 64 KiB, message 32 MiB); terminal symlinks, devices and
+FIFOs are refused. Unix secret inputs must be owner-private and singly
+linked; the CLI does not automatically chmod, migrate or delete any
+legacy key. Use trusted directories: these guards are not a sandbox
+against a hostile local owner or filesystem.

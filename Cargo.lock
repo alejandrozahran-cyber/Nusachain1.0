@@ -1717,6 +1717,7 @@ name = "nusa-pq-ffi"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "libc",
  "pqcrypto-sphincsplus",
  "pqcrypto-traits",
  "rand_core 0.6.4",

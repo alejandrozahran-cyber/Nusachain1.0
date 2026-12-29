@@ -25,6 +25,80 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+const MAX_KEY_INPUT_BYTES: usize = 8192;
+const MAX_SIG_INPUT_BYTES: usize = 65536;
+const MAX_MESSAGE_INPUT_BYTES: usize = 32 * 1024 * 1024;
+
+// A local CLI input guard, not a general hostile-directory sandbox.
+// Bound the opened regular file and refuse terminal links/special files.
+// On Unix nonblocking/no-follow open also rejects a final-path race into
+// a FIFO or symlink. Existing files and keys are never rewritten.
+fn read_input(path: &str, max: usize, secret: bool) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    use std::io::Read;
+    let initial =
+        std::fs::symlink_metadata(path).map_err(|_| "input file unavailable".to_string())?;
+    if !initial.is_file() || initial.len() > max as u64 {
+        return Err("input must be a bounded regular file, not a symlink or special file".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|_| "input file unavailable".to_string())?;
+    let before = file
+        .metadata()
+        .map_err(|_| "inspect input file failed".to_string())?;
+    if !before.is_file() || before.len() > max as u64 || before.len() != initial.len() {
+        return Err("input must be a bounded unchanged regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != initial.dev() || before.ino() != initial.ino() {
+            return Err("input file changed before opening".into());
+        }
+        if secret
+            && (before.mode() & 0o077 != 0
+                || before.nlink() != 1
+                || before.uid() != unsafe { libc::geteuid() })
+        {
+            return Err("secret input must be an owner-private, single-link regular file".into());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    (&mut file)
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "read input file failed".to_string())?;
+    let after = file
+        .metadata()
+        .map_err(|_| "inspect input file failed".to_string())?;
+    if bytes.len() > max || bytes.len() as u64 != before.len() || after.len() != before.len() {
+        return Err("input file size changed or exceeded limit".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || before.mtime() != after.mtime()
+            || before.mtime_nsec() != after.mtime_nsec()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return Err("input file changed while reading".into());
+        }
+    }
+    Ok(bytes)
+}
+
 fn write_new(path: &Path, bytes: &[u8], secret: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
@@ -107,10 +181,8 @@ fn keygen(scheme: &str, pub_path: &str, sec_path: &str) -> Result<(), String> {
 
 fn sign(scheme: &str, sec_path: &str, msg_path: &str, sig_path: &str) -> Result<(), String> {
     let signature_out = fresh_output_path(sig_path)?;
-    let sk = zeroize::Zeroizing::new(
-        std::fs::read(sec_path).map_err(|e| format!("read {sec_path}: {e}"))?,
-    );
-    let msg = std::fs::read(msg_path).map_err(|e| format!("read {msg_path}: {e}"))?;
+    let sk = read_input(sec_path, MAX_KEY_INPUT_BYTES, true)?;
+    let msg = read_input(msg_path, MAX_MESSAGE_INPUT_BYTES, false)?;
     let mut sig = vec![0u8; 65536];
     let mut sig_len = sig.len() as u32;
     let rc = if scheme == "ed25519" {
@@ -145,9 +217,9 @@ fn sign(scheme: &str, sec_path: &str, msg_path: &str, sig_path: &str) -> Result<
 
 /// Ok(true) verified, Ok(false) verification failed.
 fn verify(scheme: &str, pub_path: &str, msg_path: &str, sig_path: &str) -> Result<bool, String> {
-    let pk = std::fs::read(pub_path).map_err(|e| format!("read {pub_path}: {e}"))?;
-    let msg = std::fs::read(msg_path).map_err(|e| format!("read {msg_path}: {e}"))?;
-    let sig = std::fs::read(sig_path).map_err(|e| format!("read {sig_path}: {e}"))?;
+    let pk = read_input(pub_path, MAX_KEY_INPUT_BYTES, false)?;
+    let msg = read_input(msg_path, MAX_MESSAGE_INPUT_BYTES, false)?;
+    let sig = read_input(sig_path, MAX_SIG_INPUT_BYTES, false)?;
     let rc = if scheme == "ed25519" {
         nusa_ed25519_verify(
             msg.as_ptr(),

@@ -17,7 +17,7 @@
 //! writes the required length(s) back and does not write to the data
 //! buffer(s), so the caller can resize and retry.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use pqcrypto_sphincsplus::sphincssha2128fsimple;
 use pqcrypto_sphincsplus::sphincssha2128ssimple;
 use pqcrypto_sphincsplus::sphincssha2192fsimple;
@@ -259,7 +259,7 @@ fn nusa_ed25519_verify_inner(
         Ok(sig) => sig,
         Err(_) => return PqError::InvalidKey as i32,
     };
-    if pk.verify(msg, &signature).is_ok() {
+    if pk.verify_strict(msg, &signature).is_ok() {
         PqError::Ok as i32
     } else {
         PqError::VerifyFailed as i32
@@ -984,6 +984,29 @@ mod tests {
         let last = bad_sig.len() - 1;
         bad_sig[last] ^= 0x01;
         assert_eq!(pq_verify(scheme, &pk, MSG, &bad_sig), NUSA_PQ_VERIFY_FAILED);
+    }
+
+    #[test]
+    fn strict_ed25519_rejects_small_order_public_key_and_r() {
+        // Public mathematical identity-point fixture; no real key or asset.
+        let mut weak_public = [0u8; 32];
+        weak_public[0] = 1;
+        let mut weak_sig = [0u8; 64];
+        weak_sig[0] = 1;
+        for msg in [b"fixture A".as_slice(), b"fixture B".as_slice()] {
+            assert_eq!(
+                nusa_ed25519_verify(
+                    msg.as_ptr(),
+                    msg.len() as u32,
+                    weak_public.as_ptr(),
+                    32,
+                    weak_sig.as_ptr(),
+                    64
+                ),
+                NUSA_PQ_VERIFY_FAILED,
+                "small-order key and R must not verify"
+            );
+        }
     }
 
     #[test]
