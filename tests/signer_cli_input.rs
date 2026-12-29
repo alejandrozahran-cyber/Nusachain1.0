@@ -143,3 +143,131 @@ fn explicit_local_pq_policy_allows_only_valid_hybrid_signing() {
         assert!(!stdout.contains(&priv_hex));
     }
 }
+
+#[test]
+fn request_signer_refuses_ambiguous_json_and_non_direct_uri_paths() {
+    let bin = env!("CARGO_BIN_EXE_sign_module_request");
+    for body in [
+        r#"{"amount":1,"amount":2}"#,
+        r#"{"amount":1,"\u0061mount":2}"#,
+        r#"{"nested":[{"id":1,"id":2}]}"#,
+        r#"{"FIXTURE_SENTINEL":1,"FIXTURE_SENTINEL":2}"#,
+    ] {
+        rejected(
+            command(bin).env("NUSA_BODY", body).output().unwrap(),
+            "duplicate members",
+        );
+    }
+    for path in [
+        "/token/transfer?amount=1",
+        "/token/transfer#fragment",
+        "/token/../transfer",
+        "/token/./transfer",
+        "/token/%2E%2e/transfer",
+        "/token/.%2E/transfer",
+        "/token/{a,b}",
+        "/token/[1-2]",
+        "/token/%zz",
+        "/token/%",
+        "/token/\\transfer",
+        "/token/é",
+    ] {
+        rejected(
+            command(bin).env("NUSA_PATH", path).output().unwrap(),
+            "ambiguous path",
+        );
+    }
+    // Independent scopes with the same member name, escaped text, and
+    // valid percent escapes in a direct path remain legitimate.
+    let out = command(bin)
+        .env("NUSA_PATH", "token/%61")
+        .env(
+            "NUSA_BODY",
+            r#"{"left":{"id":1},"right":{"id":2},"text":"quote: \" and brace: }"}"#,
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("http://127.0.0.1:8080/token/%61"));
+    assert!(stdout.contains("--globoff --path-as-is"));
+}
+
+#[test]
+fn request_signer_keeps_exact_body_for_classical_hybrid_and_curl() {
+    use nusa_chain::core::auth::{
+        canonical_payload_with_chain_id, canonical_pq_payload_with_chain_id,
+    };
+    use zrax_pq_signatures::ml_dsa_44;
+    let bin = env!("CARGO_BIN_EXE_sign_module_request");
+    let body =
+        r#"{ "amount":340282366920938463463374607431768211455, "nested":[{"id":1},{"id":2}] }"#;
+    let ed = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]).verifying_key();
+    let pq = ml_dsa_44::SecretKey::from_bytes(&[42u8; 32]).unwrap();
+    let pk = pq.public_key();
+    let read_header = |stdout: &str, name: &str| -> Vec<u8> {
+        let prefix = format!("{name}: 0x");
+        hex::decode(
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    for (hybrid, method) in [(false, "GET"), (false, "POST"), (true, "POST")] {
+        let mut cmd = command(bin);
+        cmd.env("NUSA_METHOD", method).env("NUSA_BODY", body);
+        if hybrid {
+            cmd.env("NUSA_REQUIRE_PQ", "true")
+                .env("NUSA_SIG_ALG", "ml-dsa-44")
+                .env("NUSA_PQ_SCHEME", "ml-dsa-44")
+                .env("NUSA_PQ_PUBKEY", hex::encode(pk.as_bytes()))
+                .env("NUSA_PQ_PRIVKEY", hex::encode(pq.as_bytes()));
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains(&format!("--data-raw '{body}'")));
+        assert!(stdout.contains("--globoff --path-as-is"));
+        let payload = canonical_payload_with_chain_id(
+            1313376901,
+            method,
+            "/token/transfer",
+            body.as_bytes(),
+            1,
+            1,
+        );
+        let sig = ed25519_dalek::Signature::from_slice(&read_header(&stdout, "x-nusa-signature"))
+            .unwrap();
+        assert!(ed.verify_strict(&payload, &sig).is_ok());
+        let changed =
+            canonical_payload_with_chain_id(1313376901, method, "/token/transfer", b"{}", 1, 1);
+        assert!(ed.verify_strict(&changed, &sig).is_err());
+        if hybrid {
+            let pq_payload = canonical_pq_payload_with_chain_id(
+                1313376901,
+                method,
+                "/token/transfer",
+                body.as_bytes(),
+                1,
+                1,
+            );
+            let pq_sig = ml_dsa_44::DetachedSignature::from_bytes(&read_header(
+                &stdout,
+                "x-nusa-mldsa44-sig",
+            ))
+            .unwrap();
+            assert!(ml_dsa_44::verify_detached_signature(&pq_sig, &pq_payload, &pk).is_ok());
+            let wrong_path = canonical_pq_payload_with_chain_id(
+                1313376901,
+                method,
+                "/token/other",
+                body.as_bytes(),
+                1,
+                1,
+            );
+            assert!(ml_dsa_44::verify_detached_signature(&pq_sig, &wrong_path, &pk).is_err());
+        }
+    }
+}
