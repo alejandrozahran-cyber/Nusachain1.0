@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/alejandrozahran-cyber/zahran-2-chain/l1-core/pkg/mempool"
 )
@@ -27,7 +26,7 @@ func TestObserverAmbiguousBodyRefusesBeforeState(t *testing.T) {
 		{"tx_invalid_utf8", "/v1/events/tx_applied", strings.Replace(tx, "sender", "send\xffer", 1), tx},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &EventStore{idemMap: make(map[string]time.Time)}
+			s := &EventStore{idemMap: make(map[string]idemEntry)}
 			handler := s.handleBlock
 			if tc.path == "/v1/events/tx_applied" {
 				handler = s.handleTx

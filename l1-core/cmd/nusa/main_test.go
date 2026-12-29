@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func getenvFrom(m map[string]string) func(string) string {
@@ -156,7 +155,7 @@ func TestPQSchemesHonest(t *testing.T) {
 // Batch 50: invalid first attempt must not burn the idempotency key;
 // duplicates dedupe; keys are endpoint-scoped and length-capped.
 func TestIdempotencyClaimAfterValidate(t *testing.T) {
-	store := &EventStore{idemMap: make(map[string]time.Time)}
+	store := &EventStore{idemMap: make(map[string]idemEntry)}
 	post := func(path, body, key string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 		req.Header.Set("Idempotency-Key", key)
@@ -185,7 +184,7 @@ func TestIdempotencyClaimAfterValidate(t *testing.T) {
 
 // Batch 50: oversized / trailing-data bodies are rejected.
 func TestDecodeJSONBodyCaps(t *testing.T) {
-	store := &EventStore{idemMap: make(map[string]time.Time)}
+	store := &EventStore{idemMap: make(map[string]idemEntry)}
 	big := `{"height":1,"hash":"` + strings.Repeat("a", maxEventBodyBytes) + `","prev_hash":"p"}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/events/block_produced", strings.NewReader(big))
 	rec := httptest.NewRecorder()

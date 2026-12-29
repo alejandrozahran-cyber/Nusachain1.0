@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
@@ -201,7 +202,7 @@ type EventStore struct {
 	mempoolMu sync.RWMutex
 	modules   *moduleRegistry
 	idemMu    sync.Mutex
-	idemMap   map[string]time.Time
+	idemMap   map[string]idemEntry
 }
 
 // maxEventBodyBytes caps ingestion bodies (batch 50): events and
@@ -241,9 +242,15 @@ func (s *EventStore) handleBlock(w http.ResponseWriter, r *http.Request) {
 	// Claim the idempotency key only after the request is valid:
 	// a malformed first attempt must not burn the key and make the
 	// corrected retry look like a deduped success (batch 50).
-	switch s.claimIdempotency(r) {
+	switch s.claimIdempotency(r, event) {
 	case idemDeduped:
 		writeJSON(w, map[string]any{"ok": true, "deduped": true})
+		return
+	case idemConflict:
+		http.Error(w, "idempotency key conflicts with a different event", http.StatusConflict)
+		return
+	case idemInvalid:
+		http.Error(w, "invalid idempotency event", http.StatusBadRequest)
 		return
 	case idemRejected:
 		http.Error(w, "idempotency key too long or store full", http.StatusTooManyRequests)
@@ -311,9 +318,15 @@ func (s *EventStore) handleTx(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	switch s.claimIdempotency(r) {
+	switch s.claimIdempotency(r, event) {
 	case idemDeduped:
 		writeJSON(w, map[string]any{"ok": true, "deduped": true})
+		return
+	case idemConflict:
+		http.Error(w, "idempotency key conflicts with a different event", http.StatusConflict)
+		return
+	case idemInvalid:
+		http.Error(w, "invalid idempotency event", http.StatusBadRequest)
 		return
 	case idemRejected:
 		http.Error(w, "idempotency key too long or store full", http.StatusTooManyRequests)
@@ -746,7 +759,7 @@ func main() {
 	store.logFile = logFile
 	store.logPath = logPath
 	store.rustRPC = rustRPC
-	store.idemMap = make(map[string]time.Time)
+	store.idemMap = make(map[string]idemEntry)
 	store.mempool = mempool.NewMempoolWithNonceProvider(mempool.NewRustRPCNonceProvider(rustRPC))
 	store.modules = newModuleRegistry(store)
 
@@ -984,8 +997,18 @@ type idemResult int
 const (
 	idemClaimed idemResult = iota
 	idemDeduped
+	idemConflict
+	idemInvalid
 	idemRejected
 )
+
+// The cache is process-local and time-bounded, not proof of a durable
+// mirror write. Bind the key to the validated typed payload so a different
+// observation cannot be acknowledged as an identical retry.
+type idemEntry struct {
+	seenAt time.Time
+	digest [sha256.Size]byte
+}
 
 const (
 	maxIdempotencyKeyLen = 128
@@ -995,11 +1018,11 @@ const (
 
 // claimIdempotency records the Idempotency-Key (scoped to the
 // endpoint path, so a block key cannot dedupe a tx) and reports
-// whether this request is the first, a duplicate within the TTL,
-// or rejected (key too long / store full of unexpired keys —
-// bounded memory instead of unbounded growth, batch 50).
-// Callers claim only after validating the request body.
-func (s *EventStore) claimIdempotency(r *http.Request) idemResult {
+// whether this request is the first, an equivalent retry within the TTL,
+// a conflicting payload, or rejected (bounded memory).
+// Callers claim only after validating the typed event. Its stable struct
+// encoding ignores harmless changes to JSON whitespace/member order.
+func (s *EventStore) claimIdempotency(r *http.Request, event any) idemResult {
 	key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if key == "" {
 		return idemClaimed
@@ -1007,19 +1030,27 @@ func (s *EventStore) claimIdempotency(r *http.Request) idemResult {
 	if len(key) > maxIdempotencyKeyLen {
 		return idemRejected
 	}
+	encoded, err := json.Marshal(event)
+	if err != nil {
+		return idemInvalid
+	}
+	fingerprint := sha256.Sum256(encoded)
 	scoped := r.URL.Path + "\x00" + key
 	now := time.Now()
 	s.idemMu.Lock()
 	defer s.idemMu.Unlock()
 	if s.idemMap == nil {
-		s.idemMap = make(map[string]time.Time)
+		s.idemMap = make(map[string]idemEntry)
 	}
-	if ts, exists := s.idemMap[scoped]; exists && now.Sub(ts) < idempotencyTTL {
+	if entry, exists := s.idemMap[scoped]; exists && now.Sub(entry.seenAt) < idempotencyTTL {
+		if entry.digest != fingerprint {
+			return idemConflict
+		}
 		return idemDeduped
 	}
 	if len(s.idemMap) >= maxIdempotencyKeys {
 		for k, v := range s.idemMap {
-			if now.Sub(v) >= idempotencyTTL {
+			if now.Sub(v.seenAt) >= idempotencyTTL {
 				delete(s.idemMap, k)
 			}
 		}
@@ -1027,7 +1058,7 @@ func (s *EventStore) claimIdempotency(r *http.Request) idemResult {
 			return idemRejected
 		}
 	}
-	s.idemMap[scoped] = now
+	s.idemMap[scoped] = idemEntry{seenAt: now, digest: fingerprint}
 	return idemClaimed
 }
 
