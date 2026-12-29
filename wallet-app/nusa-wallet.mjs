@@ -20,7 +20,7 @@
 // Usage: node nusa-wallet.mjs <command> [options]   (see --help)
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { invokeExternalMldsa44 } from "./pq-external.mjs";
 import {
   generateKeypair, keypairFromSeed, addressToBytes, addressFromHybridPubkeys,
   buildSignedTx, buildHybridSignedTx,
@@ -397,21 +397,7 @@ function optionalPqSigner(opts) {
   }
   const publicKeyBytes = Buffer.from(cleanHex, "hex");
   if (publicKeyBytes.length !== 1312) fail("ML-DSA-44 public key must be 1312 bytes");
-  const sign = (msgBuf) => {
-    const res = spawnSync(pqSignCmd, {
-      shell: true,
-      input: msgBuf.toString("hex") + "\n",
-      encoding: "utf8",
-    });
-    if (res.status !== 0) {
-      fail(`PQ signer command failed: ${res.stderr || res.error?.message || res.status}`);
-    }
-    const sigHex = String(res.stdout || "").trim().replace(/^0x/i, "");
-    if (!/^[0-9a-fA-F]+$/.test(sigHex) || sigHex.length % 2 !== 0) {
-      fail("PQ signer command returned invalid hex signature");
-    }
-    return Buffer.from(sigHex, "hex");
-  };
+  const sign = (msgBuf) => invokeExternalMldsa44(pqSignCmd, msgBuf);
   return { scheme: "ml-dsa-44", publicKeyBytes, sign };
 }
 

@@ -191,7 +191,14 @@ Keyfile v2 shape:
   hybrid transaction and module auth use Ed25519 + FIPS 204 ML-DSA-44.
   An external signer can be configured with `--pq-scheme ml-dsa-44`,
   `--pq-pubkey` (1312-byte public key) and `--pq-sign-cmd` (receives
-  hex message on stdin, returns a 2420-byte signature as hex). The CLI
+  hex message on stdin, returns a 2420-byte signature as hex). The command
+  has a 30-second child-process timeout and bounded output (16 KiB per
+  stream); failures do not echo external stdout or stderr. Classical
+  wallet credentials, keyfile path and RPC API key are not passed to the
+  child environment; intentional PQ signer settings remain available.
+  Use only a trusted operator-configured command; this is not a process
+  sandbox, and detached descendants or other environment secrets are not
+  isolated by this boundary. The CLI
   does not store or generate PQ secret material; use the Rust tool.
   Legacy v2 hybrid keys/signatures and addresses need regeneration,
   never automatic conversion. Ed25519-only wallets remain unchanged.
