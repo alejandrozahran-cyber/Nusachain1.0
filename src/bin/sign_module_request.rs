@@ -63,6 +63,86 @@ fn valid_http_method(method: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
+// Validate decoded JSON member names without reserializing the body that will
+// actually be signed. Numeric tokens and original whitespace stay unchanged.
+struct UnambiguousJson;
+
+impl<'de> serde::Deserialize<'de> for UnambiguousJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        struct JsonVisitor;
+        impl<'de> Visitor<'de> for JsonVisitor {
+            type Value = UnambiguousJson;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("JSON with unique decoded object members")
+            }
+            fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(UnambiguousJson)
+            }
+            fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(UnambiguousJson)
+            }
+            fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(UnambiguousJson)
+            }
+            fn visit_f64<E: Error>(self, value: f64) -> Result<Self::Value, E> {
+                if !value.is_finite() {
+                    return Err(E::custom("nonfinite JSON number"));
+                }
+                Ok(UnambiguousJson)
+            }
+            fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(UnambiguousJson)
+            }
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(UnambiguousJson)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<UnambiguousJson>()?.is_some() {}
+                Ok(UnambiguousJson)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut keys = std::collections::HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !keys.insert(key) {
+                        return Err(A::Error::custom("duplicate JSON member"));
+                    }
+                    map.next_value::<UnambiguousJson>()?;
+                }
+                Ok(UnambiguousJson)
+            }
+        }
+        deserializer.deserialize_any(JsonVisitor)
+    }
+}
+
+// The node authenticates URI.path(), not a query or fragment. Avoid inputs
+// that a URL parser or curl may normalize, expand or interpret differently.
+fn valid_direct_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii_graphic() || b"?#{}[]\\".contains(&b) {
+            return false;
+        }
+        if b == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 2;
+        }
+        i += 1;
+    }
+    !path.split('/').any(|segment| {
+        let lowered = segment.to_ascii_lowercase().replace("%2e", ".");
+        lowered == "." || lowered == ".."
+    })
+}
+
 /// Single-quote a string for POSIX shell.
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -102,8 +182,8 @@ fn main() {
     // Sign the path exactly as the server will see it (leading slash).
     let raw_path = required_env("NUSA_PATH");
     let raw_path = raw_path.trim();
-    if raw_path.bytes().any(|b| b.is_ascii_control() || b == b' ') {
-        fail("NUSA_PATH contains invalid whitespace or control bytes".to_string());
+    if !valid_direct_path(raw_path) {
+        fail("NUSA_PATH must be an unambiguous direct URI path, not a query, fragment or normalized path".to_string());
     }
     let path = if raw_path.starts_with('/') {
         raw_path.to_string()
@@ -112,8 +192,8 @@ fn main() {
     };
 
     let body = optional_env("NUSA_BODY").unwrap_or_else(|| "{}".to_string());
-    if serde_json::from_str::<serde_json::Value>(&body).is_err() {
-        fail("NUSA_BODY is not valid JSON".to_string());
+    if serde_json::from_str::<UnambiguousJson>(&body).is_err() {
+        fail("NUSA_BODY must be valid JSON with unique decoded object members".to_string());
     }
 
     let nonce: u64 = parse_env("NUSA_NONCE", now.max(0) as u64);
@@ -214,7 +294,7 @@ fn main() {
     println!();
     println!("curl:");
     let mut curl = format!(
-        "curl -X {} {} \\\n  -H 'Content-Type: application/json'",
+        "curl -X {} --globoff --path-as-is {} \\\n  -H 'Content-Type: application/json'",
         shell_quote(&method),
         shell_quote(&format!("http://127.0.0.1:8080{path}"))
     );
@@ -224,8 +304,12 @@ fn main() {
             shell_quote(&format!("{name}: {value}"))
         ));
     }
-    if method != "GET" {
-        curl.push_str(&format!(" \\\n  --data-raw {}", shell_quote(&body)));
-    }
+    // The command must send the same body bytes that were signed, including
+    // for explicitly selected GET.
+    curl.push_str(&format!(
+        " \\
+  --data-raw {}",
+        shell_quote(&body)
+    ));
     println!("{curl}");
 }
