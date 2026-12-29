@@ -30,6 +30,7 @@ from security import (  # noqa: E402
     ApiKeyAuthMiddleware,
     MAX_BODY_BYTES,
     MaxBodySizeMiddleware,
+    StrictJSONMiddleware,
     TradeRequest,
     sanitize_path_segment,
     validate_hex_data,
@@ -900,6 +901,7 @@ trading_loop = TradingLoop(bot)
 
 if FastAPI is not None:
     app = FastAPI(title="ZRAX AI Trading", version="0.3.0")
+    app.add_middleware(StrictJSONMiddleware, max_bytes=MAX_BODY_BYTES)
     app.add_middleware(ApiKeyAuthMiddleware, api_key_env="L3_API_KEY")
     app.add_middleware(MaxBodySizeMiddleware, max_bytes=MAX_BODY_BYTES)
 

@@ -36,12 +36,24 @@ from security import (  # noqa: E402
     MAX_BODY_BYTES,
     MAX_CONTRACT_CODE_CHARS,
     MaxBodySizeMiddleware,
+    StrictJSONMiddleware,
     ScanRequest,
+    bound_json_depth,
     sanitize_path_segment,
+    validate_json_strings,
 )
 
 MAX_CHALLENGED_BATCHES = 1000
 MAX_L2_STORAGE_WRITES = 1024  # l2-vm/src/lib.rs
+# The VM bounds raw output at 64 KiB; lossy UTF-8 rendering may expand
+# one invalid byte to a three-byte replacement character.
+MAX_L2_RENDERED_OUTPUT_BYTES = 3 * 64 * 1024
+# Rust char::is_whitespace (Unicode White_Space), rather than Python's
+# strip() which also removes U+001C..U+001F.
+_RUST_WHITESPACE = "".join(chr(i) for i in (
+    *range(9, 14), 32, 133, 160, 5760, *range(8192, 8203),
+    8232, 8233, 8239, 8287, 12288,
+))
 MAX_U128 = (1 << 128) - 1
 MAX_CHALLENGES_PER_SCAN = 8
 CHALLENGE_RETRY_BASE_SECS = 30
@@ -2632,14 +2644,23 @@ def _is_hex_root(value: str) -> bool:
 
 def _extract_kv_writes(output: str) -> Dict[str, str]:
     writes: Dict[str, str] = {}
-    trimmed = output.strip()
+    if len(output) > MAX_L2_RENDERED_OUTPUT_BYTES:
+        raise ReplayCoverageLimit("wasm_output_budget")
+    try:
+        raw = output.encode("utf-8")
+    except UnicodeError:
+        raise ReplayCoverageLimit("invalid_wasm_output_unicode") from None
+    if len(raw) > MAX_L2_RENDERED_OUTPUT_BYTES:
+        raise ReplayCoverageLimit("wasm_output_budget")
+    del raw
+    trimmed = output.strip(_RUST_WHITESPACE)
     if trimmed.startswith("kv:"):
         rest = trimmed[3:]
         if "=" in rest:
             key, val = rest.split("=", 1)
-            key = key.strip()
+            key = key.strip(_RUST_WHITESPACE)
             if key:
-                writes[key] = val.strip()
+                writes[key] = val.strip(_RUST_WHITESPACE)
         return writes
     if trimmed.startswith("{"):
         def reject_constant(value):
@@ -2659,9 +2680,23 @@ def _extract_kv_writes(output: str) -> Dict[str, str]:
                     exact_value(item)
 
         try:
+            # The pinned serde_json default rejects nesting beyond 127
+            # containers. Treat parser uncertainty as a coverage limit,
+            # not an independent execution mismatch.
+            bound_json_depth(trimmed.encode("utf-8"), max_depth=127)
+        except ValueError:
+            raise ReplayCoverageLimit("wasm_json_structure_unverified") from None
+        try:
             parsed = json.loads(trimmed, parse_constant=reject_constant)
         except ValueError:
             return writes
+        except RecursionError:
+            raise ReplayCoverageLimit("wasm_json_structure_unverified") from None
+        try:
+            # Python accepts escaped lone surrogates that serde_json rejects.
+            validate_json_strings(parsed)
+        except UnicodeError:
+            raise ReplayCoverageLimit("wasm_json_unicode_unverified") from None
         if isinstance(parsed, dict) and isinstance(parsed.get("kv"), dict):
             # serde_json uses ordered keys unless preserve_order is enabled.
             # Match the L2 VM cap and JSON's UTF-8, compact representation.
@@ -3451,6 +3486,7 @@ if FastAPI is not None:
                 thread.join(timeout=1.0)
 
     app = FastAPI(title="ZRAX AI Auditor", version="0.3.0", lifespan=lifespan)
+    app.add_middleware(StrictJSONMiddleware, max_bytes=MAX_BODY_BYTES)
     app.add_middleware(ApiKeyAuthMiddleware, api_key_env="L3_API_KEY")
     app.add_middleware(MaxBodySizeMiddleware, max_bytes=MAX_BODY_BYTES)
 
