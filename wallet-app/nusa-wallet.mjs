@@ -24,7 +24,7 @@ import { invokeExternalMldsa44 } from "./pq-external.mjs";
 import {
   generateKeypair, keypairFromSeed, addressToBytes, addressFromHybridPubkeys,
   buildSignedTx, buildHybridSignedTx,
-  signedModuleHeaders, DEFAULT_CHAIN_ID,
+  signedModuleHeaders, assertDirectModulePath, DEFAULT_CHAIN_ID,
   parseChainId, assertNodeChainId, stringifyWithBigInt,
   encryptKeyfile, plaintextKeyfile, isEncryptedKeyfile,
   keypairFromKeyfile, decryptKeyfile, keyfileIdentity,
@@ -48,6 +48,26 @@ let RPC_API_KEY = process.env.RPC_API_KEY || "";
 let localHybrid = null;
 
 function fail(msg) { console.error(`error: ${msg}`); process.exit(1); }
+
+// Preserve a configured RPC reverse-proxy prefix, but never allow a
+// signing path to change the origin or silently normalize its signed bytes.
+function directModuleUrl(pathName) {
+  assertDirectModulePath(pathName);
+  let base, target;
+  try {
+    base = new URL(RPC_URL);
+    target = new URL(RPC_URL + pathName);
+  } catch {
+    throw new Error("invalid signed module RPC URL");
+  }
+  const prefix = base.pathname.replace(/\/$/, "");
+  if (!["http:", "https:"].includes(base.protocol) || base.username || base.password ||
+      base.search || base.hash || target.origin !== base.origin || target.username ||
+      target.password || target.search || target.hash || target.pathname !== prefix + pathName) {
+    throw new Error("signed module path must stay on the configured RPC origin and prefix");
+  }
+  return target;
+}
 
 // Parse the complete command before keyfile access or any RPC. Never
 // silently choose the last value, ignore a typo, or treat missing data
@@ -110,6 +130,9 @@ function parseArgs(command, argv) {
   if (opts.sequence !== undefined) decimalArg(opts.sequence,"sequence",BigInt(Number.MAX_SAFE_INTEGER));
   if (opts.account !== undefined) accountArg(opts);
   if (opts.words !== undefined && !["12","24"].includes(opts.words)) fail("--words must be 12 or 24");
+  if (command === "module") {
+    try { directModuleUrl(opts.path); } catch (e) { fail(e.message); }
+  }
   if (opts.body !== undefined) {
     // Preflight raw JSON without re-serializing it or losing u128 decimal
     // precision. Duplicate members and malformed JSON never get signed.
@@ -423,6 +446,7 @@ function effectiveSignerAddress(kp, opts) {
 }
 
 async function signedModulePost(kp, pathName, bodyObj, opts) {
+  const target = directModuleUrl(pathName);
   await verifyNodeChain();
   const body = typeof bodyObj === "string" ? bodyObj : stringifyWithBigInt(bodyObj);
   const nonce = opts.nonce !== undefined ? BigInt(opts.nonce)
@@ -436,7 +460,7 @@ async function signedModulePost(kp, pathName, bodyObj, opts) {
   if (RPC_API_KEY) headers["x-api-key"] = RPC_API_KEY;
   let res;
   try {
-    res = await fetch(RPC_URL + pathName, {
+    res = await fetch(target, {
       // Signed request headers and nonce belong to this configured node.
       redirect: "error",
       signal: AbortSignal.timeout(SIGNED_RPC_TIMEOUT_MS),

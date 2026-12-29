@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import http from "node:http";
-import { keypairFromSeed } from "./lib.mjs";
+import crypto from "node:crypto";
+import { keypairFromSeed, signedModuleHeaders, canonicalModulePayload } from "./lib.mjs";
 
 const cli=fileURLToPath(new URL("./nusa-wallet.mjs",import.meta.url));
 const fixture=keypairFromSeed(Buffer.alloc(32,11));
@@ -74,4 +75,75 @@ test("wallet command intent is checked before file access or RPC",async t=>{
   assert.equal(writes,2);
   // JSON preflight must not round, rewrite or reserialize the signed body.
   assert.equal(lastModuleBody,precise);
+});
+
+const rpcMarker="DISPOSABLE-LOOPBACK-FIXTURE-ONLY";
+const directBody='{"amount":340282366920938463463374607431768211455}';
+const invalidDirectPaths=["fixture","?query=1","/fixture?query=1","/fixture#fragment","/foo/../fixture","/foo/%2e%2E/fixture","//fixture","/foo\\fixture","/fixture%","/fixture%0z","/fixture{a,b}","/fixture[a]","/fixture-é","/fixture space",'/fixture"'];
+function listen(server,port){
+  return new Promise((resolve,reject)=>{
+    const error=e=>{server.off("listening",ok);reject(e)};
+    const ok=()=>{server.off("error",error);resolve()};
+    server.once("error",error);server.once("listening",ok);server.listen(port,"127.0.0.1");
+  });
+}
+function close(server){
+  return new Promise(r=>{if(!server.listening)return r();server.closeAllConnections();server.close(r)});
+}
+test("direct module paths stay on chain-verified origin before reading keys or signing",async t=>{
+  const dir=mkdtempSync(join(tmpdir(),"zarax-direct-path-"));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  let intended=[],other=[];
+  const handler=(list,chainProbe)=>async(req,res)=>{
+    let chunks=[];for await(const c of req)chunks.push(c);
+    const text=Buffer.concat(chunks).toString("utf8");
+    list.push({path:req.url,apiKey:req.headers["x-api-key"],signed:!!req.headers["x-nusa-signature"],signature:req.headers["x-nusa-signature"],nonce:req.headers["x-nusa-nonce"],timestamp:req.headers["x-nusa-timestamp"],body:text});
+    if(chainProbe&&(req.url==="/"||req.url==="/prefix/")) {const q=JSON.parse(text);res.end(JSON.stringify({jsonrpc:"2.0",id:q.id,result:"0x"+chainId.toString(16)}));}
+    else res.end('{"success":true}');
+  };
+  let verified,unconfigured,basePort,digit;
+  for(let p=4311;p<4399&&!verified;p++){
+    const a=http.createServer(handler(intended,true)),b=http.createServer(handler(other,false));
+    try {await listen(a,p);await listen(b,p*10+7);verified=a;unconfigured=b;basePort=p;digit="7";}
+    catch {await Promise.all([close(a),close(b)]);}
+  }
+  assert.ok(verified&&unconfigured,"unable to allocate paired mock ports");
+  t.after(async()=>{await Promise.all([close(verified),close(unconfigured)])});
+  function run(pathName,baseSuffix=""){
+    return new Promise((resolve,reject)=>{
+      const p=spawn(process.execPath,[cli,"module","--key",fixture.seed.toString("hex"),"--path",pathName,"--body",directBody,"--nonce","0"],{
+        cwd:dir,env:{PATH:process.env.PATH,HOME:dir,NUSA_CHAIN_ID:String(chainId),NUSA_RPC_URL:"http://127.0.0.1:"+basePort+baseSuffix,RPC_API_KEY:rpcMarker},stdio:["ignore","ignore","ignore"]});
+      const timer=setTimeout(()=>p.kill("SIGKILL"),8000);
+      p.once("error",err=>{clearTimeout(timer);reject(err)});
+      p.once("close",code=>{clearTimeout(timer);resolve(code)});
+    });
+  }
+  function checkExactSignature(record,signedPath) {
+    const publicKey=crypto.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),fixture.publicKeyBytes]),format:"der",type:"spki"});
+    const payload=canonicalModulePayload("POST",signedPath,record.body,record.nonce,record.timestamp,chainId);
+    assert.equal(crypto.verify(null,Buffer.from(payload),publicKey,Buffer.from(record.signature.slice(2),"hex")),true);
+    const wrong=canonicalModulePayload("POST",signedPath,record.body+" ",record.nonce,record.timestamp,chainId);
+    assert.equal(crypto.verify(null,Buffer.from(wrong),publicKey,Buffer.from(record.signature.slice(2),"hex")),false);
+  }
+  const boundary=await run(digit+"/fixture");
+  assert.notEqual(boundary,0);assert.equal(intended.length,0);assert.equal(other.length,0);
+  for(const p of invalidDirectPaths){
+    assert.notEqual(await run(p),0,p);assert.equal(intended.length,0,p);assert.equal(other.length,0,p);
+    assert.throws(()=>signedModuleHeaders(fixture,p,directBody,"0",1,{chainId}),undefined,p);
+  }
+  for(const suffix of ["?q=1","#fragment"]){
+    assert.notEqual(await run("/fixture",suffix),0,suffix);assert.equal(intended.length,0);assert.equal(other.length,0);
+  }
+  for(const p of ["/fixture","/fixture/%61","/fixture/%2Fkeep%25"]){
+    assert.equal(await run(p),0,p);
+    assert.equal(intended.at(-1).path,p);
+    assert.equal(intended.at(-1).signed,true);
+    assert.equal(intended.at(-1).body,directBody);
+    checkExactSignature(intended.at(-1),p);
+    assert.equal(other.length,0);
+  }
+  assert.equal(await run("/fixture","/prefix"),0);
+  assert.equal(intended.at(-1).path,"/prefix/fixture");
+  assert.equal(intended.at(-1).body,directBody);
+  checkExactSignature(intended.at(-1),"/fixture");
+  assert.equal(other.length,0);
 });
