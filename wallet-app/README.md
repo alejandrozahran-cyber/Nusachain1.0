@@ -213,7 +213,7 @@ backup already produced by the Rust `gen_nusa_tx` v4 helper. The native
 provider uses the standardized [RFC 9881 seed-only encoding](https://www.rfc-editor.org/rfc/rfc9881.html)
 and pure-mode ML-DSA with empty context. This is not a validated FIPS module.
 
-Use an owner-only **existing** file on Unix/WSL (mode 0600 or 0400, not a
+Use an owner-only **existing**, single-link file on Unix/WSL (mode 0600 or 0400, not a
 symlink). Do not source it into your shell, paste the seeds into commands, or
 move it onto a shared/Windows-mounted filesystem. This version's backup is
 plaintext and requires offline custody; it is NOT the encrypted Ed25519

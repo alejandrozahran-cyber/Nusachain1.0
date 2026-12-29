@@ -123,7 +123,28 @@ try{
   assert.throws(()=>loadRustHybridBackup(link));
   fs.chmodSync(backup,0o644);
   assert.throws(()=>loadRustHybridBackup(backup),/owner-only/);
+  fs.chmodSync(backup,0o400);
+  assert.equal(loadRustHybridBackup(backup).address,fixture.address);
   fs.chmodSync(backup,0o600);
+  const alias = path.join(temp,"aliased.env");
+  fs.linkSync(backup,alias);
+  assert.equal(fs.statSync(backup).nlink,2);
+  assert.throws(()=>loadRustHybridBackup(backup),/single-link/);
+  assert.throws(()=>loadRustHybridBackup(alias),/single-link/);
+  assert.equal(crypto.createHash("sha256").update(fs.readFileSync(alias)).digest("hex"),originalHash);
+  fs.unlinkSync(alias); // disposable test alias only
+  assert.equal(loadRustHybridBackup(backup).address,fixture.address);
+  for (const [name, bytes] of [
+    ["invalid-utf8",Buffer.concat([Buffer.from(text),Buffer.from([0xff])])],
+    ["bom",Buffer.concat([Buffer.from([0xef,0xbb,0xbf]),Buffer.from(text)])],
+    ["oversized",Buffer.alloc(8193,0x41)],
+  ]) {
+    const invalid = path.join(temp,name);
+    fs.writeFileSync(invalid,bytes,{mode:0o600});
+    assert.throws(()=>loadRustHybridBackup(invalid));
+    assert.deepEqual(fs.readFileSync(invalid),bytes);
+  }
+  assert.throws(()=>loadRustHybridBackup(temp));
 
   // Real requests sent by SDK and CLI to a loopback-only mock RPC; no
   // private seed or local backup path is permitted in request content.

@@ -126,27 +126,44 @@ export function parseRustHybridBackup(text) {
 export function loadRustHybridBackup(file) {
   if (typeof file !== "string" || !file) throw new TypeError("hybrid backup path required");
   // Fail closed if the OS cannot enforce the private file boundary.
-  if (!fs.constants.O_NOFOLLOW || typeof process.getuid !== "function") {
+  if (!fs.constants.O_NOFOLLOW || !fs.constants.O_NONBLOCK ||
+      typeof process.getuid !== "function") {
     throw new Error("private backup file loading requires Unix no-follow/owner checks");
   }
   let fd, data;
   try {
+    const uid = BigInt(process.getuid());
+    const max = BigInt(MAX_BACKUP_BYTES);
+    function valid(st) {
+      return st.isFile() && st.uid === uid && st.nlink === 1n &&
+        [0o600n, 0o400n].includes(st.mode & 0o7777n) && st.size >= 1n && st.size <= max;
+    }
+    function unchanged(a, b) {
+      return a.dev === b.dev && a.ino === b.ino && a.uid === b.uid &&
+        a.mode === b.mode && a.nlink === b.nlink && a.size === b.size &&
+        a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+    }
+    // Reject special files and aliased plaintext backups before opening; then
+    // enforce the same boundary and file identity on the actual descriptor.
+    const before = fs.lstatSync(file, { bigint: true });
+    if (!valid(before)) {
+      throw new Error("backup must be an owner-only (0600/0400), single-link regular file of bounded size");
+    }
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.uid !== process.getuid() || ![0o600, 0o400].includes(st.mode & 0o7777) ||
-        st.size < 1 || st.size > MAX_BACKUP_BYTES) {
-      throw new Error("backup must be an owner-only (0600/0400) regular file of bounded size");
+    const st = fs.fstatSync(fd, { bigint: true });
+    if (!valid(st) || !unchanged(before, st)) {
+      throw new Error("backup changed before reading");
     }
     data = Buffer.alloc(MAX_BACKUP_BYTES + 1);
     let len = 0, read;
     while (len < data.length && (read = fs.readSync(fd, data, len, data.length - len, null)) > 0) {
       len += read;
     }
-    const after = fs.fstatSync(fd);
-    if (len !== st.size || len > MAX_BACKUP_BYTES || after.size !== st.size ||
-        after.uid !== st.uid || after.mode !== st.mode || after.mtimeMs !== st.mtimeMs ||
-        after.ctimeMs !== st.ctimeMs) throw new Error("backup changed while reading");
-    return parseRustHybridBackup(data.subarray(0, len).toString("utf8"));
+    const after = fs.fstatSync(fd, { bigint: true });
+    if (BigInt(len) !== st.size || len > MAX_BACKUP_BYTES || !valid(after) ||
+        !unchanged(st, after)) throw new Error("backup changed while reading");
+    return parseRustHybridBackup(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+      .decode(data.subarray(0, len)));
   } catch (e) {
     if (e.code) throw new Error("could not securely open/read hybrid backup");
     throw e;
