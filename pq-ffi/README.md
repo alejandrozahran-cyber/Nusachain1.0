@@ -57,7 +57,10 @@ Every output buffer follows the same protocol:
 3. On `NUSA_PQ_BUFFER_TOO_SMALL` (3), `*<name>_len` holds the
    **required** length and the data buffer is left untouched — resize
    and retry. Keypair calls check both buffers before writing either
-   and report both required lengths.
+   and report both required lengths. For known schemes, capacity checks
+   happen before key generation or signing work (after input validation
+   on signing paths); a size query does not use entropy or compute a
+   signature. A sufficiently sized retry still performs the full operation.
 
 Input pointers must be valid for their declared length. A message
 pointer may be `NULL` only when its length is 0 (empty message).
