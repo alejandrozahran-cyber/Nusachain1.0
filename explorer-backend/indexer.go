@@ -12,7 +12,7 @@
 // RPC-proxy behaviour (small in-memory LRU cache) for every endpoint.
 //
 //	GET /health                      -> {"status":"ok", ...}
-//	GET /api/status                  -> tip height/hash + node RPC URL
+//	GET /api/status                  -> tip height/hash + node RPC origin
 //	GET /api/blocks?limit=N          -> latest N blocks (default 20, max 100)
 //	GET /api/blocks/{height}         -> one block (404 if beyond tip)
 //	GET /api/blocks/{height}/txs     -> block detail incl. txs + module ops
@@ -57,6 +57,7 @@ import (
 	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -113,6 +114,33 @@ type rpcClient struct {
 	maxBlockCache int
 	tip           *Block
 	tipAt         time.Time
+}
+
+// diagnosticOrigin intentionally excludes credentials, URL paths, queries,
+// and fragments. Reverse-proxy path prefixes can themselves contain tokens.
+// The full configured base remains private to the outbound HTTP client.
+func (c *rpcClient) diagnosticOrigin() string {
+	u, err := url.Parse(c.base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.Opaque != "" {
+		return "configured node"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+}
+
+// Preserve safe failure classes, not net/http's URL-bearing error text.
+func (c *rpcClient) transportError(label string, err error) error {
+	origin := c.diagnosticOrigin()
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%s at %s: %w", label, origin, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%s at %s: %w", label, origin, context.DeadlineExceeded)
+	}
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return fmt.Errorf("%s at %s: timeout", label, origin)
+	}
+	return fmt.Errorf("%s at %s", label, origin)
 }
 
 func newRPCClient(base, apiKey string) *rpcClient {
@@ -181,7 +209,7 @@ func (c *rpcClient) callCtx(ctx context.Context, method string, params interface
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/", bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("building node RPC request failed")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept-Encoding", "identity")
@@ -190,7 +218,7 @@ func (c *rpcClient) callCtx(ctx context.Context, method string, params interface
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("node RPC unreachable at %s: %w", c.base, err)
+		return nil, c.transportError("node RPC unreachable", err)
 	}
 	defer resp.Body.Close()
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
@@ -373,7 +401,7 @@ func (s *server) nodeError(w http.ResponseWriter, err error) {
 func (s *server) proxyExplorer(w http.ResponseWriter, r *http.Request, nodePath string, ensureArrays ...string) {
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.rpc.base+nodePath, nil)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, fmt.Sprintf("building node request: %v", err))
+		writeError(w, http.StatusBadGateway, "building node request failed")
 		return
 	}
 	req.Header.Set("Accept-Encoding", "identity")
@@ -383,7 +411,7 @@ func (s *server) proxyExplorer(w http.ResponseWriter, r *http.Request, nodePath 
 	resp, err := s.rpc.http.Do(req)
 	if err != nil {
 		writeError(w, http.StatusBadGateway,
-			fmt.Sprintf("node unreachable at %s: %v", s.rpc.base, err))
+			s.rpc.transportError("node unreachable", err).Error())
 		return
 	}
 	defer resp.Body.Close()
@@ -448,13 +476,13 @@ func (s *server) indexUnavailable(w http.ResponseWriter) {
 		}
 	}
 	writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{
-		"error": msg, "indexed": false, "rpc_url": s.rpc.base,
+		"error": msg, "indexed": false, "rpc_url": s.rpc.diagnosticOrigin(),
 	})
 }
 
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	body := map[string]interface{}{
-		"status": "ok", "service": "nusa-explorer-backend", "rpc_url": s.rpc.base,
+		"status": "ok", "service": "nusa-explorer-backend", "rpc_url": s.rpc.diagnosticOrigin(),
 		"indexed": s.index != nil,
 	}
 	status := http.StatusOK
@@ -484,7 +512,7 @@ func (s *server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	stats := s.index.Stats()
 	body := map[string]interface{}{
-		"indexed": stats.Indexed, "rpc_url": s.rpc.base,
+		"indexed": stats.Indexed, "rpc_url": s.rpc.diagnosticOrigin(),
 		"block_count": stats.BlockCount, "tx_count": stats.TxCount,
 		"module_op_count": stats.ModuleOpCount, "address_count": stats.AddressCount,
 		"total_fees": stats.TotalFees,
@@ -526,7 +554,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		body := map[string]interface{}{
 			"tip_height": stats.TipHeight, "tip_hash": stats.TipHash,
-			"tip_ts": stats.TipTs, "rpc_url": s.rpc.base, "indexed": true,
+			"tip_ts": stats.TipTs, "rpc_url": s.rpc.diagnosticOrigin(), "indexed": true,
 			"indexed_block_count": stats.BlockCount, "indexed_tx_count": stats.TxCount,
 			"stale": false, "last_poll_error": "",
 		}
@@ -554,7 +582,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"tip_height": tip.Height, "tip_hash": tip.Hash, "tip_ts": tip.Ts,
-		"rpc_url": s.rpc.base,
+		"rpc_url": s.rpc.diagnosticOrigin(),
 	})
 }
 
@@ -1067,7 +1095,7 @@ func main() {
 			log.Printf("explorer index loaded from %s: %d blocks, tip %d (%s), %d txs",
 				indexDir, stats.BlockCount, stats.TipHeight, stats.TipHash, stats.TxCount)
 		} else {
-			log.Printf("explorer index at %s is empty; polling node %s to sync", indexDir, rpcURL)
+			log.Printf("explorer index at %s is empty; polling node %s to sync", indexDir, s.rpc.diagnosticOrigin())
 		}
 		go s.indexer.Run(ctx)
 	} else {
@@ -1095,7 +1123,7 @@ func main() {
 		10000,
 	)
 
-	log.Printf("nusa explorer backend listening on %s (node RPC %s)", listen, rpcURL)
+	log.Printf("nusa explorer backend listening on %s (node RPC %s)", listen, s.rpc.diagnosticOrigin())
 	srv := &http.Server{
 		Addr:              listen,
 		Handler:           cors(limiter.middleware(mux)),
