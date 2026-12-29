@@ -85,13 +85,34 @@ unsafe fn msg_slice<'a>(ptr: *const u8, len: u32) -> Option<&'a [u8]> {
     }
 }
 
+/// Check capacity without creating key/signature bytes. The caller must
+/// provide a valid length pointer and a non-overlapping buffer as usual.
+unsafe fn output_capacity(out_len: *mut u32, required: usize) -> bool {
+    if (*out_len as usize) < required {
+        *out_len = required as u32;
+        false
+    } else {
+        true
+    }
+}
+
+/// A failed pair preflight reports both lengths, preserving both buffers.
+unsafe fn pair_capacity(a_len: *mut u32, a: usize, b_len: *mut u32, b: usize) -> bool {
+    if (*a_len as usize) < a || (*b_len as usize) < b {
+        *a_len = a as u32;
+        *b_len = b as u32;
+        false
+    } else {
+        true
+    }
+}
+
 /// Write `bytes` to a caller buffer under the buffer protocol above.
 ///
 /// # Safety
 /// `out` must be valid for the capacity in `*out_len`; `out_len` non-null.
 unsafe fn write_out(bytes: &[u8], out: *mut u8, out_len: *mut u32) -> i32 {
-    if (*out_len as usize) < bytes.len() {
-        *out_len = bytes.len() as u32;
+    if !output_capacity(out_len, bytes.len()) {
         return PqError::BufferTooSmall as i32;
     }
     ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
@@ -117,6 +138,9 @@ fn nusa_ed25519_keypair_inner(
 ) -> i32 {
     if pub_key.is_null() || pub_key_len.is_null() || priv_key.is_null() || priv_key_len.is_null() {
         return PqError::NullPtr as i32;
+    }
+    if !unsafe { pair_capacity(pub_key_len, 32, priv_key_len, 32) } {
+        return PqError::BufferTooSmall as i32;
     }
     let mut rng = OsRng;
     let mut seed = Zeroizing::new([0u8; 32]);
@@ -163,6 +187,9 @@ fn nusa_ed25519_public_from_seed_inner(
     if seed_len != 32 {
         return PqError::InvalidKey as i32;
     }
+    if !unsafe { output_capacity(pub_key_len, 32) } {
+        return PqError::BufferTooSmall as i32;
+    }
     let seed_bytes = unsafe { std::slice::from_raw_parts(seed, seed_len as usize) };
     let seed_arr: &[u8; 32] = match seed_bytes.try_into() {
         Ok(arr) => arr,
@@ -204,6 +231,9 @@ fn nusa_ed25519_sign_inner(
         Some(m) => m,
         None => return PqError::NullPtr as i32,
     };
+    if !unsafe { output_capacity(sig_len, 64) } {
+        return PqError::BufferTooSmall as i32;
+    }
     let sk_bytes = unsafe { std::slice::from_raw_parts(priv_key, priv_key_len as usize) };
     let seed_arr: &[u8; 32] = match sk_bytes.try_into() {
         Ok(arr) => arr,
@@ -296,6 +326,43 @@ fn nusa_pq_keypair_inner(
         Some(s) => s,
         None => return PqError::NullPtr as i32,
     };
+
+    // Resolve the scheme before touching output lengths. An undersized
+    // caller buffer cannot produce any output, so do not consume entropy
+    // or perform a keypair operation that would immediately be discarded.
+    let (pk_required, sk_required) = match scheme.as_str() {
+        "ml-dsa-44" => (ml_dsa_44::public_key_bytes(), ml_dsa_44::secret_key_bytes()),
+        "ml-dsa-65" => (ml_dsa_65::public_key_bytes(), ml_dsa_65::secret_key_bytes()),
+        "ml-dsa-87" => (ml_dsa_87::public_key_bytes(), ml_dsa_87::secret_key_bytes()),
+        "sphincs+-sha2-128f-simple" => (
+            sphincssha2128fsimple::public_key_bytes(),
+            sphincssha2128fsimple::secret_key_bytes(),
+        ),
+        "sphincs+-sha2-128s-simple" => (
+            sphincssha2128ssimple::public_key_bytes(),
+            sphincssha2128ssimple::secret_key_bytes(),
+        ),
+        "sphincs+-sha2-192f-simple" => (
+            sphincssha2192fsimple::public_key_bytes(),
+            sphincssha2192fsimple::secret_key_bytes(),
+        ),
+        "sphincs+-sha2-192s-simple" => (
+            sphincssha2192ssimple::public_key_bytes(),
+            sphincssha2192ssimple::secret_key_bytes(),
+        ),
+        "sphincs+-sha2-256f-simple" => (
+            sphincssha2256fsimple::public_key_bytes(),
+            sphincssha2256fsimple::secret_key_bytes(),
+        ),
+        "sphincs+-sha2-256s-simple" => (
+            sphincssha2256ssimple::public_key_bytes(),
+            sphincssha2256ssimple::secret_key_bytes(),
+        ),
+        _ => return PqError::UnsupportedScheme as i32,
+    };
+    if !unsafe { pair_capacity(pub_key_len, pk_required, priv_key_len, sk_required) } {
+        return PqError::BufferTooSmall as i32;
+    }
 
     match scheme.as_str() {
         "ml-dsa-44" => {
@@ -444,6 +511,9 @@ fn nusa_pq_sign_inner(
                 Ok(key) => key,
                 Err(_) => return PqError::InvalidKey as i32,
             };
+            if !unsafe { output_capacity(sig_len, ml_dsa_44::signature_bytes()) } {
+                return PqError::BufferTooSmall as i32;
+            }
             let signature = match ml_dsa_44::detached_sign(msg, &key) {
                 Ok(sig) => sig,
                 Err(_) => return PqError::SignFailed as i32,
@@ -455,6 +525,9 @@ fn nusa_pq_sign_inner(
                 Ok(key) => key,
                 Err(_) => return PqError::InvalidKey as i32,
             };
+            if !unsafe { output_capacity(sig_len, ml_dsa_65::signature_bytes()) } {
+                return PqError::BufferTooSmall as i32;
+            }
             let signature = match ml_dsa_65::detached_sign(msg, &key) {
                 Ok(sig) => sig,
                 Err(_) => return PqError::SignFailed as i32,
@@ -466,6 +539,9 @@ fn nusa_pq_sign_inner(
                 Ok(key) => key,
                 Err(_) => return PqError::InvalidKey as i32,
             };
+            if !unsafe { output_capacity(sig_len, ml_dsa_87::signature_bytes()) } {
+                return PqError::BufferTooSmall as i32;
+            }
             let signature = match ml_dsa_87::detached_sign(msg, &key) {
                 Ok(sig) => sig,
                 Err(_) => return PqError::SignFailed as i32,
@@ -480,6 +556,7 @@ fn nusa_pq_sign_inner(
                 sig_len,
                 sphincssha2128fsimple::detached_sign,
                 sphincssha2128fsimple::secret_key_bytes(),
+                sphincssha2128fsimple::signature_bytes(),
             )
         }
         "sphincs+-sha2-128s-simple" => {
@@ -490,6 +567,7 @@ fn nusa_pq_sign_inner(
                 sig_len,
                 sphincssha2128ssimple::detached_sign,
                 sphincssha2128ssimple::secret_key_bytes(),
+                sphincssha2128ssimple::signature_bytes(),
             )
         }
         "sphincs+-sha2-192f-simple" => {
@@ -500,6 +578,7 @@ fn nusa_pq_sign_inner(
                 sig_len,
                 sphincssha2192fsimple::detached_sign,
                 sphincssha2192fsimple::secret_key_bytes(),
+                sphincssha2192fsimple::signature_bytes(),
             )
         }
         "sphincs+-sha2-192s-simple" => {
@@ -510,6 +589,7 @@ fn nusa_pq_sign_inner(
                 sig_len,
                 sphincssha2192ssimple::detached_sign,
                 sphincssha2192ssimple::secret_key_bytes(),
+                sphincssha2192ssimple::signature_bytes(),
             )
         }
         "sphincs+-sha2-256f-simple" => {
@@ -520,6 +600,7 @@ fn nusa_pq_sign_inner(
                 sig_len,
                 sphincssha2256fsimple::detached_sign,
                 sphincssha2256fsimple::secret_key_bytes(),
+                sphincssha2256fsimple::signature_bytes(),
             )
         }
         "sphincs+-sha2-256s-simple" => {
@@ -530,6 +611,7 @@ fn nusa_pq_sign_inner(
                 sig_len,
                 sphincssha2256ssimple::detached_sign,
                 sphincssha2256ssimple::secret_key_bytes(),
+                sphincssha2256ssimple::signature_bytes(),
             )
         }
         _ => PqError::UnsupportedScheme as i32,
@@ -732,6 +814,7 @@ fn sign_impl<Sk, Sig>(
     sig_len: *mut u32,
     sign_fn: fn(&[u8], &Sk) -> Sig,
     expected_sk_len: usize,
+    expected_sig_len: usize,
 ) -> i32
 where
     Sk: SecretKey,
@@ -744,6 +827,9 @@ where
         Ok(sk) => sk,
         Err(_) => return PqError::InvalidKey as i32,
     };
+    if !unsafe { output_capacity(sig_len, expected_sig_len) } {
+        return PqError::BufferTooSmall as i32;
+    }
     let sig = sign_fn(msg, &sk);
     let sig_bytes = sig.as_bytes();
     unsafe { write_out(sig_bytes, sig_out, sig_len) }
@@ -798,9 +884,7 @@ unsafe fn write_out_pair(
     b_out: *mut u8,
     b_len: *mut u32,
 ) -> i32 {
-    if (*a_len as usize) < a.len() || (*b_len as usize) < b.len() {
-        *a_len = a.len() as u32;
-        *b_len = b.len() as u32;
+    if !pair_capacity(a_len, a.len(), b_len, b.len()) {
         return PqError::BufferTooSmall as i32;
     }
     ptr::copy_nonoverlapping(a.as_ptr(), a_out, a.len());
@@ -1207,6 +1291,148 @@ mod tests {
             nusa_ed25519_verify(ptr::null(), 0, epk.as_ptr(), 32, esig.as_ptr(), 64),
             NUSA_PQ_OK
         );
+    }
+
+    #[test]
+    fn all_schemes_capacity_query_preserves_buffers_and_error_precedence() {
+        for (name, pk_size, sk_size, sig_size) in [
+            ("ml-dsa-44", 1312u32, 32u32, 2420u32),
+            ("ml-dsa-65", 1952, 32, 3309),
+            ("ml-dsa-87", 2592, 32, 4627),
+            ("sphincs+-sha2-128f-simple", 32, 64, 17088),
+            ("sphincs+-sha2-128s-simple", 32, 64, 7856),
+            ("sphincs+-sha2-192f-simple", 48, 96, 35664),
+            ("sphincs+-sha2-192s-simple", 48, 96, 16224),
+            ("sphincs+-sha2-256f-simple", 64, 128, 49856),
+            ("sphincs+-sha2-256s-simple", 64, 128, 29792),
+        ] {
+            let scheme = CString::new(name).unwrap();
+            // Both arrays are caller-owned, disjoint and sized to their
+            // declared capacities, even for one-sided shortages.
+            let mut pk = vec![0xa5; pk_size as usize];
+            let mut sk = vec![0x5a; sk_size as usize];
+            for (mut a, mut b) in [(0, 0), (pk_size - 1, sk_size), (pk_size, sk_size - 1)] {
+                assert_eq!(
+                    nusa_pq_keypair(
+                        scheme.as_ptr(),
+                        pk.as_mut_ptr(),
+                        &mut a,
+                        sk.as_mut_ptr(),
+                        &mut b
+                    ),
+                    NUSA_PQ_BUFFER_TOO_SMALL,
+                    "{name}"
+                );
+                assert_eq!((a, b), (pk_size, sk_size));
+                assert!(pk.iter().all(|byte| *byte == 0xa5));
+                assert!(sk.iter().all(|byte| *byte == 0x5a));
+            }
+            let mut sig = [0xaa];
+            let mut size = 0;
+            // Arbitrary disposable key-format bytes used only for capacity
+            // and length validation; never used to claim a valid signature.
+            assert_eq!(
+                nusa_pq_sign(
+                    scheme.as_ptr(),
+                    MSG.as_ptr(),
+                    MSG.len() as u32,
+                    sk.as_ptr(),
+                    sk_size,
+                    sig.as_mut_ptr(),
+                    &mut size
+                ),
+                NUSA_PQ_BUFFER_TOO_SMALL
+            );
+            assert_eq!((size, sig), (sig_size, [0xaa]));
+            size = 0;
+            assert_eq!(
+                nusa_pq_sign(
+                    scheme.as_ptr(),
+                    MSG.as_ptr(),
+                    MSG.len() as u32,
+                    sk.as_ptr(),
+                    sk_size - 1,
+                    sig.as_mut_ptr(),
+                    &mut size
+                ),
+                NUSA_PQ_INVALID_KEY
+            );
+            assert_eq!((size, sig), (0, [0xaa]));
+            assert_eq!(
+                nusa_pq_sign(
+                    scheme.as_ptr(),
+                    ptr::null(),
+                    1,
+                    sk.as_ptr(),
+                    sk_size,
+                    sig.as_mut_ptr(),
+                    &mut size
+                ),
+                NUSA_PQ_NULL_PTR
+            );
+            assert_eq!((size, sig), (0, [0xaa]));
+        }
+        let mut a = [0xa5];
+        let mut b = [0x5a];
+        let (mut al, mut bl) = (0, 0);
+        let unknown = CString::new("unknown-scheme").unwrap();
+        assert_eq!(
+            nusa_pq_keypair(
+                unknown.as_ptr(),
+                a.as_mut_ptr(),
+                &mut al,
+                b.as_mut_ptr(),
+                &mut bl
+            ),
+            NUSA_PQ_UNSUPPORTED_SCHEME
+        );
+        assert_eq!((al, bl, a, b), (0, 0, [0xa5], [0x5a]));
+
+        let seed = [0x33; 32];
+        assert_eq!(
+            nusa_ed25519_public_from_seed(seed.as_ptr(), 32, a.as_mut_ptr(), &mut al),
+            NUSA_PQ_BUFFER_TOO_SMALL
+        );
+        assert_eq!((al, a), (32, [0xa5]));
+        assert_eq!(
+            nusa_ed25519_sign(
+                MSG.as_ptr(),
+                MSG.len() as u32,
+                seed.as_ptr(),
+                32,
+                b.as_mut_ptr(),
+                &mut bl
+            ),
+            NUSA_PQ_BUFFER_TOO_SMALL
+        );
+        assert_eq!((bl, b), (64, [0x5a]));
+    }
+
+    #[test]
+    fn undersized_legacy_sign_does_not_call_signer() {
+        fn must_not_sign(
+            _: &[u8],
+            _: &sphincssha2128ssimple::SecretKey,
+        ) -> sphincssha2128ssimple::DetachedSignature {
+            panic!("undersized output must not call the signer");
+        }
+        let key = vec![0x57; sphincssha2128ssimple::secret_key_bytes()];
+        let mut out = [0xa5];
+        let mut len = 0;
+        assert_eq!(
+            sign_impl(
+                &key,
+                MSG,
+                out.as_mut_ptr(),
+                &mut len,
+                must_not_sign,
+                sphincssha2128ssimple::secret_key_bytes(),
+                sphincssha2128ssimple::signature_bytes()
+            ),
+            NUSA_PQ_BUFFER_TOO_SMALL
+        );
+        assert_eq!(len as usize, sphincssha2128ssimple::signature_bytes());
+        assert_eq!(out, [0xa5]);
     }
 
     #[test]
