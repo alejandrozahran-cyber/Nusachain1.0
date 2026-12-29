@@ -3,27 +3,15 @@ use nusa_chain::core::WorldState;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-struct Scratch(PathBuf);
+#[path = "support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
 impl Scratch {
-    fn new() -> Self {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("zarax-migrate-cli-{}-{suffix}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
     fn p(&self, name: &str) -> PathBuf {
         self.0.join(name)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 fn command(root: &Path) -> Command {
@@ -57,7 +45,7 @@ async fn fixture(root: &Scratch) -> PathBuf {
 
 #[tokio::test]
 async fn fresh_snapshot_roundtrip_and_existing_files_preserved() {
-    let dir = Scratch::new();
+    let dir = Scratch::new("zarax-migrate-cli");
     let src = fixture(&dir).await;
     let out = dir.p("fresh.json");
     assert!(export(&dir.0, &src, &out).status.success());
@@ -130,7 +118,7 @@ async fn fresh_snapshot_roundtrip_and_existing_files_preserved() {
 #[tokio::test]
 async fn symlink_hardlink_and_fifo_paths_rejected_without_mutation() {
     use std::os::unix::fs::symlink;
-    let dir = Scratch::new();
+    let dir = Scratch::new("zarax-migrate-cli");
     let source = fixture(&dir).await;
     let sentinel = dir.p("sentinel");
     fs::write(&sentinel, b"DISPOSABLE-MARKER").unwrap();

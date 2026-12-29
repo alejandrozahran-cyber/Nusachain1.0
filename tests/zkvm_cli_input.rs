@@ -1,30 +1,18 @@
 //! Local CLI admission only; no node, network, real witness or proof secrets.
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("zarax-zkvm-cli-{}-{suffix}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
+#[path = "support/scratch.rs"]
+mod scratch;
+use scratch::Scratch;
+
+impl Scratch {
     fn write(&self, name: &str, data: impl AsRef<[u8]>) -> String {
         let path = self.0.join(name);
         fs::write(&path, data).unwrap();
         path.to_str().unwrap().to_string()
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -51,7 +39,7 @@ fn assert_refused(output: Output, name: &str) {
 
 #[test]
 fn offline_cli_rejects_ambiguous_options_and_files() {
-    let dir = Fixture::new();
+    let dir = Scratch::new("zarax-zkvm-cli");
     let normal = dir.write("program.json", r#"[{"op":"ADDI","operand":1}]"#);
     let version_wrap = dir.write(
         "version.json",
@@ -143,7 +131,7 @@ fn offline_cli_rejects_ambiguous_options_and_files() {
 #[test]
 fn offline_cli_refuses_fifo_and_symlink_without_hanging() {
     use std::os::unix::fs::symlink;
-    let dir = Fixture::new();
+    let dir = Scratch::new("zarax-zkvm-cli");
     let fifo = dir.0.join("pipe");
     assert!(Command::new("mkfifo")
         .arg(&fifo)
@@ -182,7 +170,7 @@ fn offline_cli_refuses_fifo_and_symlink_without_hanging() {
 
 #[test]
 fn offline_cli_refuses_duplicate_decoded_json_members() {
-    let dir = Fixture::new();
+    let dir = Scratch::new("zarax-zkvm-cli");
     for (i, raw) in [
         r#"{"version":257,"version":1,"program":[{"op":"ADDI","operand":1}]}"#,
         r#"[{"op":"NOP","op":"ADDI","operand":1}]"#,

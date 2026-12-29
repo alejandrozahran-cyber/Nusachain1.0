@@ -252,6 +252,85 @@ class L3SecurityTests(unittest.TestCase):
                     nusa_client.NusaKeypair.from_env_or_ephemeral(allow_ephemeral=False)
             self.assertEqual(key.read_text(), valid)
 
+    def test_dry_run_explicit_key_file_is_private_and_does_not_fallback(self):
+        seed = "42" * 32
+        pair = nusa_client.NusaKeypair.from_hex(seed)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key = root / "key"
+            key.write_text(seed + "\n")
+            key.chmod(0o600)
+            with mock.patch.dict(os.environ, {"NUSA_KEY_FILE": str(key)}, clear=True):
+                self.assertEqual(nusa_client.NusaKeypair.from_env_or_ephemeral(
+                    allow_ephemeral=True).address, pair.address)
+                key.chmod(0o644)
+                with self.assertRaisesRegex(RuntimeError, "invalid dry-run private key file"):
+                    nusa_client.NusaKeypair.from_env_or_ephemeral(allow_ephemeral=True)
+                key.chmod(0o600)
+            link = root / "link"
+            link.symlink_to(key)
+            hardlink = root / "hardlink"
+            os.link(key, hardlink)
+            fifo = root / "fifo"
+            os.mkfifo(fifo)
+            empty = root / "empty"
+            empty.touch(mode=0o600)
+            oversize = root / "oversize"
+            oversize.write_bytes(b"x" * 513)
+            oversize.chmod(0o600)
+            for path in (key, link, hardlink, fifo, empty, oversize, root, root / "missing"):
+                with self.subTest(path=path.name), mock.patch.dict(
+                        os.environ, {"NUSA_KEY_FILE": str(path)}, clear=True), mock.patch.object(
+                            nusa_client.NusaKeypair, "generate", side_effect=AssertionError("fallback")):
+                    with self.assertRaisesRegex(RuntimeError, "invalid dry-run private key file"):
+                        nusa_client.NusaKeypair.from_env_or_ephemeral(allow_ephemeral=True)
+            self.assertEqual(key.read_text(), seed + "\n")
+            hardlink.unlink()  # disposable test alias only
+            with mock.patch.dict(os.environ, {"NUSA_KEY_FILE": str(key)}, clear=True):
+                self.assertEqual(nusa_client.NusaKeypair.from_env_or_ephemeral(
+                    allow_ephemeral=True).address, pair.address)
+        # No requested file or key: intentional dry-run behavior unchanged.
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                nusa_client.NusaKeypair, "generate", return_value=pair) as generate:
+            self.assertIs(nusa_client.NusaKeypair.from_env_or_ephemeral(allow_ephemeral=True), pair)
+            generate.assert_called_once()
+
+    def test_explicit_key_changed_during_read_refused_in_both_modes(self):
+        real_fdopen = os.fdopen
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory) / "key"
+
+            class ChangeAfterRead:
+                def __init__(self, fd, *args, **kwargs):
+                    self.stream = real_fdopen(fd, *args, **kwargs)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    self.stream.close()
+
+                def fileno(self):
+                    return self.stream.fileno()
+
+                def read(self, size):
+                    raw = self.stream.read(size)
+                    # Same-size change in a disposable fixture, never a
+                    # production or live operator key.
+                    old = key.stat()
+                    key.write_text("13" * 32)
+                    os.utime(key, ns=(old.st_atime_ns, old.st_mtime_ns + 1_000_000_000))
+                    return raw
+
+            for ephemeral, mode in ((True, "dry-run"), (False, "live")):
+                key.write_text("42" * 32)
+                key.chmod(0o600)
+                with mock.patch.dict(os.environ, {"NUSA_KEY_FILE": str(key)}, clear=True), mock.patch(
+                        "nusa_client.os.fdopen", ChangeAfterRead):
+                    with self.assertRaisesRegex(RuntimeError, f"invalid {mode} private key file"):
+                        nusa_client.NusaKeypair.from_env_or_ephemeral(allow_ephemeral=ephemeral)
+                self.assertEqual(key.read_text(), "13" * 32)
+
     def test_live_nonce_private_restart_corruption_and_exhaustion(self):
         pair = nusa_client.NusaKeypair.from_hex("02" * 32)
         with tempfile.TemporaryDirectory() as directory:

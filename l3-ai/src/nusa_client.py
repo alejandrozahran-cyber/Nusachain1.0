@@ -474,6 +474,41 @@ def _read_private_file(parent_fd: int, name: str, limit: int,
         return raw
 
 
+def _read_private_seed(parent_fd: int, name: str) -> bytes:
+    """Read only an explicitly selected stable local plaintext signer key.
+
+    This does not change reading or writing nonce files, nor any signing
+    or journal policy. The operator must still control the parent directory
+    and its ancestors; metadata checks are not protection from a hostile owner.
+    """
+    limit = 512
+
+    def valid(meta):
+        return (stat.S_ISREG(meta.st_mode) and meta.st_uid == os.geteuid()
+                and not meta.st_mode & 0o077 and meta.st_nlink == 1
+                and 0 < meta.st_size <= limit)
+
+    def identity(meta):
+        return (meta.st_dev, meta.st_ino, meta.st_mode, meta.st_uid, meta.st_gid,
+                meta.st_nlink, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+
+    before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    if not valid(before):
+        raise RuntimeError("invalid private key file")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                 dir_fd=parent_fd)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not valid(info) or identity(info) != identity(before):
+            raise RuntimeError("private key file changed before read")
+        raw = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        if (len(raw) != info.st_size or len(raw) > limit
+                or not valid(after) or identity(after) != identity(info)):
+            raise RuntimeError("private key file changed during read")
+        return raw
+
+
 def _read_live_nonce(parent_fd: int, name: str) -> Optional[int]:
     raw = _read_private_file(parent_fd, name, 21, missing_ok=True)
     if raw is None:
@@ -552,23 +587,20 @@ class NusaKeypair:
                 return cls.from_hex(raw_env)
 
         key_file = os.getenv(key_file_env, "").strip()
-        if key_file and not allow_ephemeral:
+        if key_file:
+            # An explicitly selected plaintext key is private even in dry
+            # run. Never read an unbounded stream or silently switch identity
+            # when the requested file is missing, empty, or invalid.
             try:
                 parent_fd, name = _open_private_parent(key_file)
                 try:
-                    raw = _read_private_file(parent_fd, name, 512)
-                    if raw is None:
-                        raise RuntimeError("missing live private key file")
+                    raw = _read_private_seed(parent_fd, name)
                     return cls.from_hex(raw.decode("ascii"))
                 finally:
                     os.close(parent_fd)
             except (OSError, UnicodeError, ValueError, RuntimeError):
-                raise RuntimeError("invalid live private key file; refusing to start") from None
-        if key_file and os.path.exists(key_file):
-            with open(key_file, "r", encoding="utf-8") as fh:
-                content = fh.read().strip()
-            if content:
-                return cls.from_hex(content)
+                mode = "dry-run" if allow_ephemeral else "live"
+                raise RuntimeError(f"invalid {mode} private key file; refusing to start") from None
 
         if not allow_ephemeral:
             raise RuntimeError(
