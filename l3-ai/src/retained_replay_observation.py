@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 
+from nacl.bindings import crypto_core_ed25519_is_valid_point
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 
@@ -64,6 +65,14 @@ def label_ok(label):
 
 def hash64(value):
     return type(value) is str and HEX64.fullmatch(value) is not None
+
+
+def valid_observer_key(key):
+    # Existing libsodium point validation: canonical encoding, main subgroup,
+    # non-small-order. Reject unusable independent pins before issuing a local
+    # challenge; retain the provider's full signature verification below.
+    return (type(key) is bytes and len(key) == 32
+            and crypto_core_ed25519_is_valid_point(key))
 
 
 def observation_statement(*, capture, challenge_id, rollup_id, batch_id,
@@ -136,7 +145,7 @@ def verify_signed_observations(*, roster, observations, challenge_id, rollup_id,
     public_keys = set()
     for observer in roster:
         require(type(observer) is PinnedObserver and label_ok(observer.label)
-                and type(observer.public_key) is bytes and len(observer.public_key) == 32
+                and valid_observer_key(observer.public_key)
                 and observer.label not in keys and observer.public_key not in public_keys,
                 "invalid or duplicate pinned observer")
         keys[observer.label] = observer.public_key

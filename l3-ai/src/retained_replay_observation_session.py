@@ -14,7 +14,7 @@ import time
 from retained_replay_anchor import require, root_hex, rollup_row_key
 from retained_replay_observation import hash64, label_ok
 from retained_replay_observation_cli import (
-    MAX_TRUST_FILE, TRUST_FIELDS, fields, parse_trust, strict_json, verify_artifacts,
+    MAX_TRUST_FILE, TRUST_FIELDS, fields, parse_trust, read_regular, strict_json, verify_artifacts,
 )
 from wasm_replay_protocol import _root, _uint128
 
@@ -50,15 +50,8 @@ def exclusive_file(directory, name, data):
 
 
 def read_session(directory):
-    fd = os.open("session.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                 dir_fd=directory)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                and stat.S_IMODE(info.st_mode) == 0o600
-                and 0 < info.st_size <= MAX_SESSION_FILE, "invalid session file")
-        data = stream.read(MAX_SESSION_FILE + 1)
-    require(0 < len(data) <= MAX_SESSION_FILE, "session file budget")
+    data, _ = read_regular("session.json", MAX_SESSION_FILE,
+                           directory=directory, private=True)
     return fields(strict_json(data), {"kind", "issued_at", "expires_at", "trust"})
 
 
