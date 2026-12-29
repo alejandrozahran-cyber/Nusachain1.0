@@ -46,6 +46,19 @@ class ReplayProtocolTests(unittest.TestCase):
                                   rules_fingerprint=self.fp,expected_tx_count=1)
         self.assertFalse(r["usable_for_challenge"])
 
+    def test_worker_response_is_strict_utf8_not_auto_detected(self):
+        fixture = self._response().decode("utf-8")
+        for encoding in ("utf-8-sig", "utf-16", "utf-16-le", "utf-16-be",
+                         "utf-32", "utf-32-le", "utf-32-be"):
+            with self.subTest(encoding=encoding):
+                with self.assertRaises(ReplayProtocolError):
+                    parse_replay_observation(fixture.encode(encoding), request_id=self.request_id,
+                                             rules_fingerprint=self.fp, expected_tx_count=1)
+        result = parse_replay_observation(fixture.encode("utf-8") + b"\n",
+                                         request_id=self.request_id, rules_fingerprint=self.fp,
+                                         expected_tx_count=1)
+        self.assertFalse(result["usable_for_challenge"])
+
     def test_malformed_wrong_version_correlation_and_budget_fail_closed(self):
         for raw in (self._response(rules_fingerprint="c"*64),self._response(request_id="c"*64),
                     self._response(protocol="other"),self._response(tx_count=2),

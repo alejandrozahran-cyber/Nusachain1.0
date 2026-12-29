@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+from email.message import Message
 import json
 import math
 import os
@@ -21,6 +22,7 @@ except ImportError:  # pragma: no cover - minimal host fallback
 
 
 MAX_BODY_BYTES: int = 256 * 1024  # 256 KiB
+MAX_JSON_DEPTH: int = 64  # current endpoint schemas need only shallow objects/arrays
 MAX_DATA_HEX_BYTES: int = 32 * 1024  # 32 KiB decoded (64 KiB hex chars)
 MAX_CONTRACT_CODE_CHARS: int = 128 * 1024
 PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -218,6 +220,138 @@ class MaxBodySizeMiddleware:
                     413,
                     f"payload too large (max {self.max_bytes} bytes)",
                 )
+
+
+class _AmbiguousJSON(ValueError):
+    pass
+
+
+def _strict_object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _AmbiguousJSON("duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite_constant(_value: str) -> Any:
+    raise _AmbiguousJSON("non-finite JSON constant")
+
+
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise _AmbiguousJSON("non-finite JSON number")
+    return number
+
+
+def validate_json_strings(value: Any) -> None:
+    # Decoding UTF-8 alone does not reject escaped lone surrogate code
+    # points. Reject these before schema validation or error serialization.
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            item.encode("utf-8")
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def bound_json_depth(raw: bytes, max_depth: int = MAX_JSON_DEPTH) -> None:
+    # Scan structural ASCII bytes before decoding/parsing. String content
+    # (including escaped quotes/backslashes) is ignored. The JSON parser
+    # remains responsible for actual nesting/syntax correctness.
+    depth = 0
+    in_string = False
+    escaped = False
+    for byte in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 92:  # backslash
+                escaped = True
+            elif byte == 34:  # quote
+                in_string = False
+        elif byte == 34:
+            in_string = True
+        elif byte in (91, 123):  # [ {
+            depth += 1
+            if depth > max_depth:
+                raise _AmbiguousJSON("JSON nesting exceeds limit")
+        elif byte in (93, 125):  # ] }
+            depth -= 1
+            if depth < 0:
+                raise _AmbiguousJSON("invalid JSON nesting")
+
+
+class StrictJSONMiddleware:
+    """Reject ambiguous JSON before the protected endpoint sees a request.
+
+    Placed inside authentication and streaming body-limit middleware. Buffer
+    one bounded JSON body only, validate it, then replay the exact original
+    bytes to FastAPI (including its normal schema validation). Empty bodies
+    remain permitted for optional-body routes.
+    """
+
+    def __init__(self, app: Any, max_bytes: int = MAX_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("method", "").upper() != "POST":
+            await self.app(scope, receive, send)
+            return
+        content_type = Message()
+        content_type["content-type"] = _extract_header(scope.get("headers") or [], "content-type")
+        if (content_type.get_content_maintype() != "application"
+                or not (content_type.get_content_subtype() == "json"
+                        or content_type.get_content_subtype().endswith("+json"))):
+            await self.app(scope, receive, send)
+            return
+
+        body = bytearray()
+        while True:
+            event = await receive()
+            if event.get("type") == "http.disconnect":
+                return
+            if event.get("type") != "http.request":
+                return
+            chunk = event.get("body") or b""
+            if len(chunk) > self.max_bytes - len(body):
+                await _send_json_error(send, 413, f"payload too large (max {self.max_bytes} bytes)")
+                return
+            body.extend(chunk)
+            if not event.get("more_body", False):
+                break
+
+        raw = bytes(body)
+        del body
+        if raw:
+            try:
+                bound_json_depth(raw)
+                parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object,
+                                    parse_constant=_reject_nonfinite_constant,
+                                    parse_float=_finite_json_float)
+                validate_json_strings(parsed)
+                del parsed
+            except (ValueError, RecursionError):
+                await _send_json_error(send, 400, "invalid or ambiguous JSON")
+                return
+
+        delivered = False
+
+        async def replay_receive() -> Dict[str, Any]:
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": raw, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
 
 
 def _validate_positive_int(val: Any, label: str) -> int:

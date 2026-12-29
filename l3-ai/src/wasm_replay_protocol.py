@@ -156,7 +156,10 @@ def parse_replay_observation(raw: bytes, *, request_id: str, rules_fingerprint: 
         return obj
 
     try:
-        resp = json.loads(raw, object_pairs_hook=unique)
+        # The pinned Rust worker writes UTF-8 JSON on stdout. Parsing
+        # bytes directly also accepts UTF-16/32 and a BOM via Python's
+        # encoding auto-detection, which are not this wire format.
+        resp = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise ReplayProtocolError("invalid replay response") from exc
     if (not isinstance(resp, dict) or resp.get("protocol") != PROTOCOL

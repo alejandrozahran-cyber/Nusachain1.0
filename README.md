@@ -220,6 +220,19 @@ Default watchdog remains dry-run; a live watchdog requires a separately
 reviewed persistent private challenge journal, nonce file and verified
 chain fingerprint (see [L3 maturity notes](l3-ai/WATCHDOG-MATURITY.md)).
 This does not deploy a public network or activate real-value fraud challenges.
+Authenticated L3 auditor and trading POST endpoints accept bounded UTF-8
+JSON (including application/*+json), with a 256 KiB body and 64-level
+structural nesting cap. Duplicate object members, non-finite numbers,
+invalid Unicode and malformed JSON return 400 before endpoint execution;
+valid bodies retain normal schema validation and optional-body behavior.
+This does not change auth, dry-run or trade/challenge execution policy.
+For reported WASM outputs the read-only watchdog uses Rust whitespace
+semantics and bounds rendered output size and JSON nesting/Unicode.
+Unverified serialization is a coverage limitation, never independent
+VM execution or automatic evidence of fraud; the existing WASM replay
+limitation and challenge policy are unchanged.
+The pinned offline replay worker response is UTF-8 JSON; alternate
+encodings and BOM are rejected, and results remain non-authorizing.
 
 | Service | Binding | Purpose |
 | --- | --- | --- |
