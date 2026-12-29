@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 
+	"filippo.io/edwards25519"
 	"github.com/zeebo/blake3"
 )
 
@@ -179,12 +180,28 @@ func (w *Wallet) Sign(message []byte) []byte {
 }
 
 // Verify checks an Ed25519 signature. It returns false for malformed
-// keys/signatures and for any tampering with message or signature.
+// or small-order keys/signature points and for tampering with a message or signature.
 func Verify(publicKey ed25519.PublicKey, message, signature []byte) bool {
 	if len(publicKey) != ed25519.PublicKeySize || len(signature) != ed25519.SignatureSize {
 		return false
 	}
+	// crypto/ed25519 alone follows permissive verification semantics.
+	// Reject small-order public keys and R using the library's point
+	// decoder/cofactor operation before the ordinary signature equation.
+	if !nonSmallOrderEd25519Point(publicKey) || !nonSmallOrderEd25519Point(signature[:32]) {
+		return false
+	}
 	return ed25519.Verify(publicKey, message, signature)
+}
+
+// nonSmallOrderEd25519Point is a point-validity and small-order check,
+// not a new signature implementation or full subgroup proof.
+func nonSmallOrderEd25519Point(encoded []byte) bool {
+	p, err := new(edwards25519.Point).SetBytes(encoded)
+	if err != nil {
+		return false
+	}
+	return new(edwards25519.Point).MultByCofactor(p).Equal(edwards25519.NewIdentityPoint()) == 0
 }
 
 // AddressFromPubKey derives the nusa1... address for an Ed25519 public

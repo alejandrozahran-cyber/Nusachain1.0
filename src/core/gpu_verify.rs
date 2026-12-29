@@ -8,7 +8,7 @@
 //! detection and this name stays accurate for the CPU path.
 
 use super::nusa_tx::NusaTxV1;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use rayon::prelude::*;
 
 #[derive(Default)]
@@ -26,7 +26,8 @@ impl ParallelSignatureVerifier {
     }
 
     /// Verify raw Ed25519 signatures in parallel. Length mismatches
-    /// and malformed keys/signatures verify as `false`, never panic.
+    /// and malformed or small-order keys/signature points verify as
+    /// `false`, never panic. The whole-transaction path is unchanged.
     pub fn batch_verify(
         &self,
         messages: &[&[u8]],
@@ -79,7 +80,7 @@ impl ParallelSignatureVerifier {
         let Ok(pk) = VerifyingKey::from_bytes(&key_bytes) else {
             return false;
         };
-        pk.verify(message, &sig).is_ok()
+        pk.verify_strict(message, &sig).is_ok()
     }
 }
 
@@ -116,6 +117,24 @@ mod tests {
             &[&signature[..]],
             &[&pubkey[..10]]
         ));
+    }
+
+    #[test]
+    fn strict_raw_batch_rejects_small_order_public_key_and_r() {
+        // Public mathematical identity-point fixture, no real signer.
+        let verifier = ParallelSignatureVerifier::new();
+        let mut weak_public = [0u8; 32];
+        weak_public[0] = 1;
+        let mut weak_sig = [0u8; 64];
+        weak_sig[0] = 1;
+        let messages: &[&[u8]] = &[b"fixture A", b"fixture B"];
+        let signatures: &[&[u8]] = &[&weak_sig, &weak_sig];
+        let keys: &[&[u8]] = &[&weak_public, &weak_public];
+        assert_eq!(
+            verifier.batch_verify(messages, signatures, keys),
+            vec![false, false]
+        );
+        assert!(!verifier.batch_verify_early_abort(messages, signatures, keys));
     }
 
     #[test]

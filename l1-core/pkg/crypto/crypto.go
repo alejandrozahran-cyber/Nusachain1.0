@@ -19,6 +19,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 
+	"filippo.io/edwards25519"
 	"github.com/cloudflare/circl/kem"
 	"github.com/cloudflare/circl/kem/kyber/kyber512"
 	"golang.org/x/crypto/sha3"
@@ -44,12 +45,28 @@ func Ed25519Sign(privateKey ed25519.PrivateKey, message []byte) []byte {
 }
 
 // Ed25519Verify verifies an Ed25519 signature. Fail-closed on
-// malformed key/signature lengths.
+// malformed key/signature lengths and small-order points.
 func Ed25519Verify(publicKey, message, signature []byte) bool {
 	if len(publicKey) != ed25519.PublicKeySize || len(signature) != ed25519.SignatureSize {
 		return false
 	}
+	// crypto/ed25519 alone follows permissive verification semantics.
+	// Reject small-order public keys and R using the library's point
+	// decoder/cofactor operation before the ordinary signature equation.
+	if !nonSmallOrderEd25519Point(publicKey) || !nonSmallOrderEd25519Point(signature[:32]) {
+		return false
+	}
 	return ed25519.Verify(ed25519.PublicKey(publicKey), message, signature)
+}
+
+// nonSmallOrderEd25519Point is a point-validity and small-order check,
+// not a new signature implementation or full subgroup proof.
+func nonSmallOrderEd25519Point(encoded []byte) bool {
+	p, err := new(edwards25519.Point).SetBytes(encoded)
+	if err != nil {
+		return false
+	}
+	return new(edwards25519.Point).MultByCofactor(p).Equal(edwards25519.NewIdentityPoint()) == 0
 }
 
 // KyberKeypair is a Kyber512 KEM keypair (encapsulation only,
