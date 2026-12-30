@@ -3430,7 +3430,7 @@ impl RpcServer {
         let metrics_state = self.state.clone();
         let go_event_url =
             std::env::var("GO_EVENT_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".to_string());
-        let http_client = Client::new();
+        let http_client = go_metrics_client();
         #[derive(Debug)]
         struct MetricsUnavailable;
         impl warp::reject::Reject for MetricsUnavailable {}
@@ -3458,7 +3458,7 @@ impl RpcServer {
                         "# HELP nusa_block_height Current block height\n# TYPE nusa_block_height gauge\nnusa_block_height {}\n\n# HELP nusa_tx_total Total transactions\n# TYPE nusa_tx_total counter\nnusa_tx_total {}\n",
                         height, tx_count
                     );
-                    let combined = append_go_metrics(metrics_data, &http_client, &go_event_url).await;
+                    let combined = append_go_metrics(metrics_data, http_client.as_ref(), &go_event_url).await;
                     Ok::<_, warp::Rejection>(warp::reply::with_header(combined, "Content-Type", "text/plain"))
                 }
             });
@@ -7986,20 +7986,197 @@ fn unauthorized_reply() -> warp::reply::WithStatus<warp::reply::Json> {
     )
 }
 
-async fn append_go_metrics(base: String, client: &Client, go_event_url: &str) -> String {
-    if go_event_url.trim().is_empty()
+// Sidecar metrics are optional, non-authoritative observations. Never let
+// the sidecar's network or response delay/drop the local chain metrics.
+const GO_METRICS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_GO_METRICS_BYTES: usize = 64 * 1024;
+
+fn go_metrics_client() -> Option<Client> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(GO_METRICS_TIMEOUT)
+        .timeout(GO_METRICS_TIMEOUT)
+        .build()
+        .ok()
+}
+
+async fn append_go_metrics(base: String, client: Option<&Client>, go_event_url: &str) -> String {
+    let Some(client) = client else {
+        return base;
+    };
+    let go_event_url = go_event_url.trim();
+    if go_event_url.is_empty()
         || go_event_url.eq_ignore_ascii_case("off")
         || go_event_url.eq_ignore_ascii_case("none")
     {
         return base;
     }
     let url = format!("{}/metrics", go_event_url.trim_end_matches('/'));
-    match client.get(url).send().await {
-        Ok(resp) => match resp.text().await {
-            Ok(body) => format!("{}\n{}", base.trim_end(), body),
-            Err(_) => base,
-        },
-        Err(_) => base,
+    let Ok(mut resp) = client
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .send()
+        .await
+    else {
+        return base;
+    };
+    if resp.status() != reqwest::StatusCode::OK
+        || resp
+            .content_length()
+            .is_some_and(|n| n > MAX_GO_METRICS_BYTES as u64)
+    {
+        return base;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_GO_METRICS_BYTES - bytes.len() => {
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return base,
+        }
+    }
+    let Ok(body) = String::from_utf8(bytes) else {
+        return base;
+    };
+    if body.trim().is_empty() {
+        return base;
+    }
+    format!("{}\n{}", base.trim_end(), body)
+}
+
+#[cfg(test)]
+mod observer_metrics_transport_review_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const BASE: &str = "# HELP nusa_block_height Current block height\n# TYPE nusa_block_height gauge\nnusa_block_height 42\nnusa_tx_total 12\n";
+    const GOOD: &str = "# HELP nusa_go_tx_total Total tx events received by Go core\n# TYPE nusa_go_tx_total counter\nnusa_go_tx_total 5\n";
+
+    async fn fixture(response: Vec<u8>, delay: Option<Duration>) -> String {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while buf.len() < 8192 {
+                    match stream.read(&mut chunk).await {
+                        Ok(n) if n != 0 => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        _ => return,
+                    }
+                }
+                if let Some(delay) = delay {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    tokio::time::sleep(delay).await;
+                    let _ = stream.write_all(b"x").await;
+                } else {
+                    let _ = stream.write_all(&response).await;
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn response(status: &str, body: &str) -> Vec<u8> {
+        format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    #[tokio::test]
+    async fn observer_metrics_review_accepts_valid_and_preserves_local_on_failure() {
+        let client = go_metrics_client().unwrap();
+        let good = fixture(response("200 OK", GOOD), None).await;
+        let result = append_go_metrics(BASE.into(), Some(&client), &good).await;
+        assert_eq!(result, format!("{}\n{}", BASE.trim_end(), GOOD));
+
+        for disabled in ["", "off", "NONE", "  off  "] {
+            assert_eq!(
+                append_go_metrics(BASE.into(), Some(&client), disabled).await,
+                BASE
+            );
+        }
+        assert_eq!(append_go_metrics(BASE.into(), None, &good).await, BASE);
+
+        let err = fixture(
+            response("503 Service Unavailable", "not valid prometheus"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            append_go_metrics(BASE.into(), Some(&client), &err).await,
+            BASE
+        );
+        let empty = fixture(response("200 OK", ""), None).await;
+        assert_eq!(
+            append_go_metrics(BASE.into(), Some(&client), &empty).await,
+            BASE
+        );
+        let invalid = fixture(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n\xff".to_vec(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            append_go_metrics(BASE.into(), Some(&client), &invalid).await,
+            BASE
+        );
+
+        let dst = fixture(response("200 OK", GOOD), None).await;
+        let redir = fixture(format!("HTTP/1.1 302 Found\r\nLocation: {dst}/metrics\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes(), None).await;
+        assert_eq!(
+            append_go_metrics(BASE.into(), Some(&client), &redir).await,
+            BASE
+        );
+    }
+
+    #[tokio::test]
+    async fn observer_metrics_review_rejects_both_known_and_chunked_oversize() {
+        let client = go_metrics_client().unwrap();
+        let large = "x".repeat(MAX_GO_METRICS_BYTES + 1);
+        let addr = fixture(response("200 OK", &large), None).await;
+        assert_eq!(
+            append_go_metrics(BASE.into(), Some(&client), &addr).await,
+            BASE
+        );
+        let chunked = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n", large.len(), large);
+        let addr = fixture(chunked.into_bytes(), None).await;
+        assert_eq!(
+            append_go_metrics(BASE.into(), Some(&client), &addr).await,
+            BASE
+        );
+        let boundary = format!("{}{}", GOOD, " ".repeat(MAX_GO_METRICS_BYTES - GOOD.len()));
+        let addr = fixture(response("200 OK", &boundary), None).await;
+        assert_eq!(
+            append_go_metrics(BASE.into(), Some(&client), &addr).await,
+            format!("{}\n{}", BASE.trim_end(), boundary)
+        );
+    }
+
+    #[tokio::test]
+    async fn observer_metrics_review_stalled_body_does_not_hold_local_metrics() {
+        let client = go_metrics_client().unwrap();
+        let stall = fixture(Vec::new(), Some(Duration::from_secs(5))).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            append_go_metrics(BASE.into(), Some(&client), &stall),
+        )
+        .await
+        .expect("sidecar's body must not outlive bounded request timeout");
+        assert_eq!(result, BASE);
     }
 }
 
