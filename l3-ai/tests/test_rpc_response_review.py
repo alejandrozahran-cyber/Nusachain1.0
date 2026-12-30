@@ -1,5 +1,11 @@
 """Regression coverage for the configured RPC boundary; no real network or keys."""
 import gzip
+import json
+import os
+import threading
+from urllib.parse import urlsplit
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
 import unittest
@@ -115,6 +121,77 @@ class RpcResponseReviewTests(unittest.TestCase):
                         client.post_signed("/fixture", {"dummy": True}, before_send=reserved.append)
                 self.assertEqual(len(reserved), 1)
                 self.assertEqual(len(sent), 1)
+
+    def test_inherited_proxy_never_receives_scoped_rpc_headers(self):
+        # Actual disposable loopback servers, not MockTransport. No live
+        # RPC, real keys or transactions; fixture-only signed body.
+        seen = {"origin": [], "proxy": []}
+        reserved = []
+
+        def handler(role):
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *_):
+                    pass
+
+                def do_GET(self):
+                    self.respond()
+
+                def do_POST(self):
+                    self.respond()
+
+                def respond(self):
+                    self.rfile.read(int(self.headers.get("content-length", "0")))
+                    seen[role].append((self.command, self.path.startswith("http://"),
+                                       self.headers.get("x-api-key") == "fixture-only"))
+                    if self.command == "POST" and self.path.endswith("/"):
+                        data = {"jsonrpc": "2.0", "id": 1, "result": role}
+                    else:
+                        data = {"success": True, "source": role}
+                    if urlsplit(self.path).path == "/journal-fixture":
+                        data["module_op_id"] = reserved[0] if len(reserved) == 1 else "not-reserved"
+                    raw = json.dumps(data).encode()
+                    self.send_response(200)
+                    if "module_op_id" in data:
+                        self.send_header("x-nusa-module-op-id", data["module_op_id"])
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+            return Handler
+
+        with ExitStack() as stack:
+            servers = {}
+            for role in seen:
+                server = ThreadingHTTPServer(("127.0.0.1", 0), handler(role))
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                stack.callback(server.server_close)
+                stack.callback(thread.join, 2)
+                stack.callback(server.shutdown)
+                servers[role] = server
+            origin = f"http://127.0.0.1:{servers['origin'].server_port}"
+            proxy = f"http://127.0.0.1:{servers['proxy'].server_port}"
+            overrides = {name: proxy for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                                                   "http_proxy", "https_proxy", "all_proxy")}
+            overrides.update(NO_PROXY="", no_proxy="")
+            with mock.patch.dict(os.environ, overrides):
+                fixture = nusa_client.NusaClient(
+                    dry_run=False, rpc_url=origin, api_key="fixture-only",
+                    keypair=nusa_client.NusaKeypair.from_hex("09" * 32),
+                    nonce_file="", timeout=3)
+                self.assertEqual(fixture.get_json("/fixture")["source"], "origin")
+                self.assertEqual(fixture.json_rpc("fixture_get"), "origin")
+                self.assertEqual(fixture.post_signed("/fixture", {"fixture": True})["source"], "origin")
+                journaled = fixture.post_signed("/journal-fixture", {"fixture": True},
+                                                before_send=reserved.append)
+                self.assertEqual(len(reserved), 1)
+                self.assertEqual(journaled["module_op_id"], reserved[0])
+                self.assertTrue(journaled["success"])
+            self.assertEqual(seen["proxy"], [])
+            self.assertEqual(seen["origin"], [("GET", False, True),
+                                              ("POST", False, True),
+                                              ("POST", False, True),
+                                              ("POST", False, True)])
 
     def test_redirects_do_not_contact_other_destinations(self):
         with self.assertRaises(httpx.HTTPStatusError):
