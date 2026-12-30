@@ -60,7 +60,8 @@ func main() {
 			usage()
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "kms: unknown command %q\n", os.Args[1])
+		// A misplaced private value must not be echoed into CLI logs.
+		fmt.Fprintln(os.Stderr, "kms: unknown command")
 		usage()
 		os.Exit(2)
 	}
@@ -115,6 +116,10 @@ The mnemonic is shown only by: kms create --show-mnemonic
 `)
 }
 
+// The CLI may ask for several lines from a non-terminal stdin. Reuse one
+// reader so read-ahead of a later confirmation is not lost between prompts.
+var secretStdin = bufio.NewReader(os.Stdin)
+
 // promptSecret reads a secret from the environment if set, otherwise
 // prompts on the terminal without echo (falling back to a plain stdin
 // line when stdin is not a terminal, e.g. a pipe).
@@ -133,7 +138,7 @@ func promptSecret(envNames []string, prompt string) (string, error) {
 		}
 		return strings.TrimSpace(string(b)), nil
 	}
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	line, err := secretStdin.ReadString('\n')
 	if err != nil && line == "" {
 		return "", err
 	}
@@ -259,7 +264,7 @@ func parseCommandFlags(fs *flag.FlagSet, args []string) error {
 		if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
 			return fmt.Errorf("unexpected positional argument")
 		}
-		name, _, explicit := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+		name, value, explicit := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
 		f := fs.Lookup(name)
 		if f == nil {
 			return fmt.Errorf("unknown command option")
@@ -269,6 +274,13 @@ func parseCommandFlags(fs *flag.FlagSet, args []string) error {
 		}
 		seen[name] = true
 		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
+			// flag.Parse reports the raw value on a malformed boolean. Validate
+			// with the same grammar first; a pasted private value is not a diagnostic.
+			if explicit {
+				if _, err := strconv.ParseBool(value); err != nil {
+					return fmt.Errorf("invalid boolean value for --%s", name)
+				}
+			}
 			continue
 		}
 		if !explicit {

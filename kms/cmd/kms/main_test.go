@@ -159,3 +159,107 @@ func TestCommandIntentBeforeKeyWork(t *testing.T) {
 		t.Fatalf("pure help regression: %v %q", err, got)
 	}
 }
+
+func TestMalformedCLIArgumentsDoNotEchoPrivateValues(t *testing.T) {
+	const marker = "DISPOSABLE-PRIVATE-ARGUMENT-MARKER"
+	path := filepath.Join(t.TempDir(), "must-not-create.json")
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{marker}, "unknown command"},
+		{[]string{"restore", "--force=" + marker}, "invalid boolean value for --force"},
+		{[]string{"create", "--out", path, "--show-mnemonic=" + marker}, "invalid boolean value for --show-mnemonic"},
+		{[]string{"export", "--out", path, "-force=" + marker}, "invalid boolean value for --force"},
+		{[]string{"create", "--out", path, "--force=" + marker}, "invalid boolean value for --force"},
+	}
+	for _, c := range cases {
+		got, err := localCLI(t, nil, c.args...)
+		if err == nil || !strings.Contains(got, c.want) || strings.Contains(got, marker) ||
+			strings.Contains(got, "address:") || strings.Contains(got, "Mnemonic:") ||
+			strings.Contains(got, "Keyfile password:") {
+			t.Fatalf("malformed CLI argument did not fail privately before key work: %v", err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("malformed CLI argument must not create output: %v", err)
+		}
+	}
+	// Preserve the Go flag package's existing valid boolean spellings.
+	for _, value := range []string{"0", "f", "F", "false", "False", "FALSE"} {
+		got, err := localCLI(t, nil, "restore", "--force="+value)
+		if err != nil || !strings.Contains(got, "nusa1twg5xnrarcpaqky5mn86ax4egvl6p2rygerakx") {
+			t.Fatalf("valid false spelling failed: %q: %v", value, err)
+		}
+	}
+	for _, value := range []string{"1", "t", "T", "true", "True", "TRUE"} {
+		got, err := localCLI(t, nil, "restore", "--force="+value)
+		if err == nil || !strings.Contains(got, "--force requires --out") {
+			t.Fatalf("valid true spelling not applied: %q: %v", value, err)
+		}
+	}
+}
+
+func TestMultiplePipedSecretPrompts(t *testing.T) {
+	const mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+	const password = "DISPOSABLE-TEST-PASSWORD"
+	const address = "nusa1twg5xnrarcpaqky5mn86ax4egvl6p2rygerakx"
+	run := func(stdin string, mnemonicFromEnv bool, args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestCLIProcess$", "--"}, args...)...)
+		for _, entry := range os.Environ() {
+			switch strings.SplitN(entry, "=", 2)[0] {
+			case "NUSA_REQUIRE_PQ", "KMS_TEST_CLI_PROCESS", "KMS_MNEMONIC", "KMS_PASSPHRASE", "KMS_PASSWORD", "NUSA_WALLET_PASSWORD":
+				continue
+			}
+			cmd.Env = append(cmd.Env, entry)
+		}
+		cmd.Env = append(cmd.Env, "KMS_TEST_CLI_PROCESS=1")
+		if mnemonicFromEnv {
+			cmd.Env = append(cmd.Env, "KMS_MNEMONIC="+mnemonic)
+		}
+		cmd.Stdin = strings.NewReader(stdin)
+		out, err := cmd.CombinedOutput()
+		if strings.Contains(string(out), password) || strings.Contains(string(out), mnemonic) {
+			t.Fatal("test-only secret unexpectedly appeared in CLI output")
+		}
+		return string(out), err
+	}
+	dir := t.TempDir()
+	for i, c := range []struct {
+		input       string
+		envMnemonic bool
+		command     string
+	}{
+		{mnemonic + "\n" + password + "\n" + password + "\n", false, "export"},
+		{password + "\n" + password, true, "restore"}, // preserve final line without newline
+	} {
+		path := filepath.Join(dir, []string{"export.json", "restore.json"}[i])
+		got, err := run(c.input, c.envMnemonic, c.command, "--out", path)
+		if err != nil || !strings.Contains(got, address) {
+			t.Fatalf("piped %s failed: %v", c.command, err)
+		}
+		original, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err = run(password+"\n", false, "import", "--keyfile", path)
+		if err != nil || !strings.Contains(got, address) {
+			t.Fatalf("piped keyfile recovery failed: %v", err)
+		}
+		got, err = run(mnemonic+"\n"+password+"\nDIFFERENT-FIXTURE\n", false, "export", "--out", path, "--force")
+		if err == nil || !strings.Contains(got, "passwords do not match") {
+			t.Fatalf("mismatched piped confirmation not rejected: %v", err)
+		}
+		preserved, err := os.ReadFile(path)
+		if err != nil || string(preserved) != string(original) {
+			t.Fatal("mismatched confirmation changed existing fixture")
+		}
+	}
+	missing := filepath.Join(dir, "missing-confirmation.json")
+	if _, err := run(mnemonic+"\n"+password+"\n", false, "export", "--out", missing); err == nil {
+		t.Fatal("missing confirmation accepted")
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatal("missing confirmation created output")
+	}
+}
