@@ -6,8 +6,16 @@ ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONPATH=/app/src
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# The portable profile retains the existing development setup. The explicit
+# audited Linux amd64 profile fails closed on unsupported platforms or hashes.
+ARG L3_DEPENDENCY_PROFILE=portable
+COPY requirements.txt requirements-linux-amd64-cp311.lock verify_dependency_lock.py ./
+RUN case "$L3_DEPENDENCY_PROFILE" in \
+      portable) pip install --no-cache-dir -r requirements.txt ;; \
+      linux-amd64-cp311) python verify_dependency_lock.py --check-runtime \
+        && pip install --no-cache-dir --force-reinstall --only-binary=:all: --require-hashes -r requirements-linux-amd64-cp311.lock ;; \
+      *) echo "Unsupported L3 dependency profile" >&2; exit 1 ;; \
+    esac
 
 COPY . .
 
