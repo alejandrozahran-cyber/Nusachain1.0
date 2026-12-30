@@ -125,6 +125,41 @@ class ValidatorKitTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("VALIDATORS", result.stdout + result.stderr)
 
+    def test_preflight_policy_matches_runtime_boolean_and_genesis_intent(self):
+        cases = (
+            ({"NUSA_PRODUCTION": "treu"}, "NUSA_PRODUCTION"),
+            ({"NUSA_GENESIS_HASH": "not-a-hash"}, "NUSA_GENESIS_HASH"),
+            ({"NUSA_GENESIS_HASH": "0x" + "AB" * 32}, "NUSA_GENESIS_HASH"),
+            ({"PRIVATE_PEERS_ONLY": "TRUE"}, "PRIVATE_PEERS_ONLY"),
+            ({"PRIVATE_PEERS_ONLY": "1"}, "PRIVATE_PEERS_ONLY"),
+            ({"PRIVATE_PEERS_ONLY": "true", "PRIVATE_PEERS": ", ,"}, "PRIVATE_PEERS_ONLY"),
+            ({"PRIVATE_PEERS_ONLY": "treu"}, "PRIVATE_PEERS_ONLY"),
+            ({"SENTRY_MODE": "treu"}, "SENTRY_MODE"),
+            ({"NUSA_PRODUCTION": ""}, None),
+            ({"NUSA_PRODUCTION": "FALSE", "PRIVATE_PEERS_ONLY": "0",
+              "SENTRY_MODE": "FALSE"}, None),
+            ({"PRIVATE_PEERS_ONLY": "TRUE", "PRIVATE_PEERS": "127.0.0.1:30303",
+              "SENTRY_MODE": "1"}, None),
+            ({"NUSA_GENESIS_HASH": "0x" + "ab" * 32}, None),
+        )
+        for updates, rejected_field in cases:
+            with self.subTest(fields=tuple(updates), rejected_field=rejected_field):
+                with tempfile.TemporaryDirectory() as td:
+                    kit = fixture(pathlib.Path(td))
+                    env = kit / ".env"
+                    key = kit / "keys" / "validator-key.json"
+                    lines = [line for line in env.read_text().splitlines()
+                             if not any(line.startswith(name + "=") for name in updates)]
+                    env.write_text("\n".join(lines + [f"{name}={value}"
+                                   for name, value in updates.items()]) + "\n")
+                    before = env.read_bytes(), key.read_bytes()
+                    result = check(kit)
+                    self.assertEqual(result.returncode == 0, rejected_field is None)
+                    if rejected_field:
+                        self.assertIn(rejected_field, result.stderr)
+                        self.assertNotIn("Validation passed cleanly", result.stdout)
+                    self.assertEqual(before, (env.read_bytes(), key.read_bytes()))
+
     def test_valid_fixture_passes(self):
         with tempfile.TemporaryDirectory() as td:
             result = check(fixture(pathlib.Path(td)))

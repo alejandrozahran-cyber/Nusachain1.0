@@ -347,15 +347,24 @@ PY_ENV
   production_flag="$(get_env_val NUSA_PRODUCTION || true)"
   network="$(printf '%s' "${network}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
   production_flag="$(printf '%s' "${production_flag}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+  # Match the runtime boot guard and do not certify malformed optional
+  # genesis identifiers or a misspelled production marker.
+  case "${production_flag}" in
+    ""|false|0|true|1) ;;
+    *) fail "NUSA_PRODUCTION must be empty, false, 0, true or 1" ;;
+  esac
+  local genesis_hash
+  genesis_hash="$(get_env_val NUSA_GENESIS_HASH)"
+  if [[ -n "${genesis_hash}" && ! "${genesis_hash}" =~ ^0x[0-9a-f]{64}$ ]]; then
+    fail "NUSA_GENESIS_HASH must be 0x followed by 64 lowercase hexadecimal digits"
+  fi
   case "${network}" in
     ""|mainnet)
       [[ "${chain_id}" == "1313376900" ]] || fail "NUSA_NETWORK=mainnet requires NUSA_CHAIN_ID=1313376900"
       ;;
     testnet)
       [[ "${chain_id}" == "1313376901" ]] || fail "NUSA_NETWORK=testnet requires NUSA_CHAIN_ID=1313376901"
-      local testnet_genesis
-      testnet_genesis="$(get_env_val NUSA_GENESIS_HASH)"
-      [[ "${testnet_genesis}" =~ ^0x[0-9a-f]{64}$ ]] || fail "NUSA_GENESIS_HASH must be the agreed 0x-prefixed testnet hash"
+      [[ -n "${genesis_hash}" ]] || fail "NUSA_GENESIS_HASH must be the agreed 0x-prefixed testnet hash"
       ;;
     dev)
       [[ "${chain_id}" == "1313376900" || "${chain_id}" == "1313376901" ]] || fail "dev requires an existing canonical chain ID; isolate its state"
@@ -429,10 +438,24 @@ PY_ENV
     *) fail "NUSA_REQUIRE_PQ must be false or true (no silent fallback)" ;;
   esac
 
-  if [[ "${pq_only}" == "true" && -z "${priv_peers}" ]]; then
+  # Runtime recognizes numeric and case-insensitive true aliases. Validate
+  # intent here instead of silently certifying a misspelled isolation flag.
+  pq_only="${pq_only,,}"
+  sentry="${sentry,,}"
+  case "${pq_only}" in
+    ""|false|0|true|1) ;;
+    *) fail "PRIVATE_PEERS_ONLY must be empty, false, 0, true or 1" ;;
+  esac
+  case "${sentry}" in
+    ""|false|0|true|1) ;;
+    *) fail "SENTRY_MODE must be empty, false, 0, true or 1" ;;
+  esac
+  local configured_private_peers
+  configured_private_peers="${priv_peers//[[:space:],]/}"
+  if [[ ( "${pq_only}" == "true" || "${pq_only}" == "1" ) && -z "${configured_private_peers}" ]]; then
     fail "PRIVATE_PEERS_ONLY=true requires non-empty PRIVATE_PEERS (sentry node addresses)"
   fi
-  if [[ "${sentry}" == "true" && -z "${priv_peers}" ]]; then
+  if [[ ( "${sentry}" == "true" || "${sentry}" == "1" ) && -z "${configured_private_peers}" ]]; then
     warn "SENTRY_MODE=true without PRIVATE_PEERS configured; validator connections will not use reserved private slots."
   fi
 
