@@ -1,8 +1,14 @@
 import copy
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from scripts.compare_tps import compare, reject_constant, strict_object
+from scripts.compare_tps import compare, read_report, reject_constant, strict_object
 
 
 def result(tps=50.0):
@@ -87,3 +93,53 @@ class PairedBenchmarkTests(unittest.TestCase):
             right["results"][0][key] = value
             with self.subTest(key=key), self.assertRaises(ValueError):
                 compare(result(), right)
+
+
+    def test_missing_and_nonrepresentable_producer_numbers_rejected(self):
+        missing = result()
+        del missing["results"][0]["finalized_tps"]
+        with self.assertRaises(ValueError):
+            compare(result(), missing)
+        absurd = result()
+        absurd["results"][0]["submitted"] = absurd["results"][0]["finalized"] = 10**400
+        with self.assertRaises(ValueError):
+            compare(absurd, absurd)
+        for elapsed, tps in ((0.0001, 1e100), (48.0001, 50), (48, 50.001)):
+            invalid = result()
+            invalid["results"][0].update(elapsed_s=elapsed, finalized_tps=tps)
+            with self.subTest(elapsed=elapsed, tps=tps), self.assertRaises(ValueError):
+                compare(result(), invalid)
+
+    def test_report_input_regular_bounded_strict_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = root / "valid.json"
+            good.write_text(json.dumps(result()), encoding="utf-8")
+            self.assertEqual(read_report(good), result())
+            for i, raw in enumerate([b"\xff", b"{\"x\": 1e999}", b"{\"x\":1,\"x\":2}", b"[" * 2000]):
+                invalid = root / f"bad-{i}"
+                invalid.write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    read_report(invalid)
+            with patch("scripts.compare_tps.MAX_REPORT_BYTES", 8), self.assertRaises(ValueError):
+                read_report(good)
+            with self.assertRaises(ValueError):
+                read_report(root)
+            if hasattr(os, "symlink"):
+                link = root / "linked.json"
+                link.symlink_to(good)
+                with self.assertRaises(ValueError):
+                    read_report(link)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX FIFO")
+    def test_cli_refuses_fifo_without_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = Path(tmp) / "blocked.fifo"
+            os.mkfifo(fifo)
+            script = Path(__file__).resolve().with_name("compare_tps.py")
+            result_cli = subprocess.run([sys.executable, str(script), str(fifo), str(fifo)],
+                                        capture_output=True, text=True, timeout=3)
+            self.assertEqual(result_cli.returncode, 1)
+            self.assertIn("comparison refused", result_cli.stderr)
+            self.assertNotIn("Traceback", result_cli.stderr)
+            self.assertEqual(result_cli.stdout, "")
