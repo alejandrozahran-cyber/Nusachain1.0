@@ -1,4 +1,5 @@
 //! Disposable local CLI fixtures. Never access a live database or backup.
+use nusa_chain::core::state::ExportedStateSnapshot;
 use nusa_chain::core::WorldState;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -167,4 +168,109 @@ async fn symlink_hardlink_and_fifo_paths_rejected_without_mutation() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn duplicate_authenticated_snapshot_rows_rejected_before_destination_open() {
+    const KEY: &str = "disposable-snapshot-fixture-key";
+    let dir = Scratch::new("zarax-migrate-dupes");
+    let src = dir.p("source.redb");
+    let state = WorldState::new_kv(&src).await.unwrap();
+    state
+        .create_account("nusa1snapshot-fixture".into(), 9_000)
+        .await;
+    state
+        .save_module_state("fixture", &serde_json::json!({"fixture": true}))
+        .await
+        .unwrap();
+    state.persist_kv().await.unwrap();
+    drop(state);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let original = dir.p("original.json");
+    assert!(command(&dir.0)
+        .env("NUSA_SNAPSHOT_MAC_KEY", KEY)
+        .args(["--from", "kv", "--to", "snapshot", "--kv-path"])
+        .arg(&src)
+        .arg("--snapshot")
+        .arg(&original)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let bytes = fs::read(&original).unwrap();
+    let snap: ExportedStateSnapshot = serde_json::from_slice(&bytes).unwrap();
+    snap.verify_snapshot_mac_with_key(KEY.as_bytes()).unwrap();
+    assert!(!snap.accounts.is_empty() && !snap.module_states.is_empty());
+    let import = |snapshot: &Path, dest: &Path| {
+        command(&dir.0)
+            .env("NUSA_SNAPSHOT_MAC_KEY", KEY)
+            .args(["--from", "snapshot", "--to", "kv", "--snapshot"])
+            .arg(snapshot)
+            .arg("--kv-path")
+            .arg(dest)
+            .output()
+            .unwrap()
+    };
+    let good = dir.p("good.redb");
+    assert!(import(&original, &good).status.success());
+    let after = dir.p("good.json");
+    assert!(command(&dir.0)
+        .env("NUSA_SNAPSHOT_MAC_KEY", KEY)
+        .args(["--from", "kv", "--to", "snapshot", "--kv-path"])
+        .arg(&good)
+        .arg("--snapshot")
+        .arg(&after)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let restored: ExportedStateSnapshot =
+        serde_json::from_slice(&fs::read(after).unwrap()).unwrap();
+    assert_eq!(restored.module_state_hash_post, snap.module_state_hash_post);
+    let original_destination = fs::read(&good).unwrap();
+
+    for (index, conflict) in [false, true].into_iter().enumerate() {
+        let mut accounts = snap.clone();
+        let mut row = accounts.accounts[0].clone();
+        if conflict {
+            row.balance = (row.balance.parse::<u128>().unwrap() + 1).to_string();
+        }
+        accounts.accounts.insert(0, row);
+        let mut modules = snap.clone();
+        let mut row = modules.module_states[0].clone();
+        if conflict {
+            row.1 = serde_json::json!({"synthetic_conflict": true});
+        }
+        modules.module_states.insert(0, row);
+        for (label, mut malformed) in [("account", accounts), ("module", modules)] {
+            malformed
+                .sign_snapshot_mac_with_key(KEY.as_bytes())
+                .unwrap();
+            malformed
+                .verify_snapshot_mac_with_key(KEY.as_bytes())
+                .unwrap();
+            let input = dir.p(&format!("malformed-{index}-{label}.json"));
+            fs::write(&input, serde_json::to_vec(&malformed).unwrap()).unwrap();
+            let destination = dir.p(&format!("must-not-create-{index}-{label}.redb"));
+            let output = import(&input, &destination);
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("duplicate snapshot {label}")));
+            assert!(!destination.exists());
+            let forced = command(&dir.0)
+                .env("NUSA_SNAPSHOT_MAC_KEY", KEY)
+                .args(["--from", "snapshot", "--to", "kv", "--force", "--snapshot"])
+                .arg(&input)
+                .arg("--kv-path")
+                .arg(&good)
+                .output()
+                .unwrap();
+            assert!(!forced.status.success());
+            assert!(String::from_utf8_lossy(&forced.stderr)
+                .contains(&format!("duplicate snapshot {label}")));
+            assert_eq!(fs::read(&good).unwrap(), original_destination);
+        }
+    }
+    assert_eq!(fs::read(original).unwrap(), bytes);
 }
