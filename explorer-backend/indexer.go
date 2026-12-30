@@ -144,11 +144,16 @@ func (c *rpcClient) transportError(label string, err error) error {
 }
 
 func newRPCClient(base, apiKey string) *rpcClient {
+	// The scoped node credential must not be routed via an inherited proxy.
+	// Clone so we do not mutate the process-wide transport or TLS settings.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	return &rpcClient{
 		base:   strings.TrimRight(base, "/"),
 		apiKey: apiKey,
 		http: &http.Client{
-			Timeout: 10 * time.Second,
+			Timeout:   10 * time.Second,
+			Transport: transport,
 			// The configured RPC origin is the credential and data trust
 			// boundary. Never forward custom API keys or accept node
 			// observations from a redirected destination.

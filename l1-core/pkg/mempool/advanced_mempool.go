@@ -128,8 +128,13 @@ func (mp *Mempool) SetNonceProvider(provider func(address string) (uint64, bool)
 
 // NewRustRPCNonceProvider returns a nonce lookup backed by Rust JSON-RPC.
 func NewRustRPCNonceProvider(rpcURL string) func(address string) (uint64, bool) {
+	// Nonce observations and the scoped API key belong to the configured
+	// Rust RPC, not a proxy inherited from the process environment.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	client := &http.Client{
-		Timeout: 2 * time.Second,
+		Timeout:   2 * time.Second,
+		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

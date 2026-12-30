@@ -1184,14 +1184,20 @@ type rpcResponse struct {
 }
 
 func fetchRustMempool(rustRPC string) (uint64, error) {
+	// Do not send a scoped Rust RPC key through an inherited proxy.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	client := &http.Client{
-		Timeout: 2 * time.Second,
+		Timeout:   2 * time.Second,
+		Transport: transport,
 		// Keep the API key and observation bound to the configured Rust RPC.
 		// Refuse redirects, including same-host redirect chains.
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+	// This observation creates a short-lived client and owns its transport.
+	defer client.CloseIdleConnections()
 	payload := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
