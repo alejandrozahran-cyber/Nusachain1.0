@@ -32,6 +32,13 @@ non-UTF-8 encoding and non-finite numeric values, including in journaled
 receipt bodies. An invalid receipt is not proof of nonexecution or permission
 to retry; preserve the reserved operation and reconcile its exact identity.
 This does not authenticate a remote node or independently prove finality.
+The L3 HTTP client does not inherit proxy environment variables or environment
+TLS trust overrides. It uses the configured RPC origin, normal certificate
+verification and no redirects. This prevents an inherited proxy from
+receiving a scoped RPC credential or signed body. Use an explicitly trusted
+direct connection or the operator's authenticated tunnel, never disable TLS
+verification to work around a trust error. This is not remote node attestation.
+
 
 ## Durable challenge intent journal (optional direct client, required live service)
 

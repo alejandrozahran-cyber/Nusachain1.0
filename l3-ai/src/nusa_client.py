@@ -896,10 +896,13 @@ class NusaClient:
                 raise RuntimeError("RPC response exceeded time budget")
         return _strict_rpc_json(buffer)
 
+    # RPC credentials are scoped to the operator-configured origin. Never
+    # inherit HTTP(S)/ALL_PROXY or environment TLS trust overrides; keep
+    # ordinary certificate verification enabled and redirects disabled.
     def json_rpc(self, method: str, params: Optional[List[Any]] = None) -> Any:
         _require_http()
         payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or []}
-        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False, trust_env=False) as client:
             data = self._bounded_json(
                 client, "POST", f"{self.rpc_url}/", headers=self._base_headers(),
                 max_bytes=MAX_RPC_RESPONSE_BYTES, json=payload,
@@ -938,7 +941,7 @@ class NusaClient:
         if self.api_key:
             headers["x-api-key"] = self.api_key
         budget = MAX_RPC_RESPONSE_BYTES if max_bytes is None else max_bytes
-        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False, trust_env=False) as client:
             return self._bounded_json(
                 client, "GET", f"{self.rpc_url}{normalized}",
                 headers=headers, max_bytes=budget,
@@ -993,7 +996,7 @@ class NusaClient:
             # Durable reservation must succeed before any network send.
             # If sending times out, this exact operation remains reserved.
             before_send(prepared_op_id)
-        with httpx.Client(timeout=self.timeout, follow_redirects=False) as client:
+        with httpx.Client(timeout=self.timeout, follow_redirects=False, trust_env=False) as client:
             if prepared_op_id is None:
                 result = self._bounded_json(
                     client, "POST", f"{self.rpc_url}{normalized}", content=body_bytes,
