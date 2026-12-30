@@ -214,6 +214,26 @@ fn same_regular_file(before: &Metadata, after: &Metadata) -> bool {
     true
 }
 
+// Exported account addresses and module names are unique identities.
+// A duplicate input row is ambiguous: the KV path collapses map keys,
+// while relational storage expects unique keys. Refuse before opening
+// the offline migration target, without changing core snapshot semantics.
+fn validate_snapshot_unique_rows(snap: &ExportedStateSnapshot) -> Result<(), String> {
+    let mut accounts = HashSet::new();
+    for account in &snap.accounts {
+        if !accounts.insert(account.address.as_str()) {
+            return Err("duplicate snapshot account".into());
+        }
+    }
+    let mut modules = HashSet::new();
+    for (name, _) in &snap.module_states {
+        if !modules.insert(name.as_str()) {
+            return Err("duplicate snapshot module".into());
+        }
+    }
+    Ok(())
+}
+
 fn read_snapshot(path: &Path) -> Result<ExportedStateSnapshot, String> {
     // Portable checks require a trusted and stable directory. Known
     // symlinks and special files are rejected before opening; no
@@ -239,6 +259,7 @@ fn read_snapshot(path: &Path) -> Result<ExportedStateSnapshot, String> {
     ) {
         return Err("snapshot changed during read".into());
     }
+    validate_snapshot_unique_rows(&snap)?;
     Ok(snap)
 }
 
