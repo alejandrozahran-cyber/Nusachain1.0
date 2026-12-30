@@ -5,12 +5,19 @@ Both input runs must use identical workload parameters and complete every
 transaction, with matching receipts and converged state as recorded by the
 producer. This report does not authenticate the input or prove those facts.
 Performance variance is reported, not silently normalized or used to weaken
-correctness.
+correctness. CLI input must be a stable regular UTF-8 JSON file (16 MiB
+maximum per report). Elapsed seconds and TPS must have the producer's
+recorded millisecond and hundredth precision.
 """
 import argparse
 import json
 import math
+import os
 import re
+import stat
+
+MAX_REPORT_BYTES = 16 * 1024 * 1024
+MAX_WORKLOAD_COUNT = (1 << 64) - 1
 
 
 def strict_object(pairs):
@@ -24,6 +31,41 @@ def strict_object(pairs):
 
 def reject_constant(_):
     raise ValueError("nonfinite JSON constant")
+
+
+def finite_float(raw):
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("nonfinite JSON number")
+    return value
+
+
+def read_report(path):
+    """Read one bounded, stable regular UTF-8 report, not a device or link."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_REPORT_BYTES:
+            raise ValueError("report must be a bounded regular file")
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened)
+                    or opened.st_size > MAX_REPORT_BYTES):
+                raise ValueError("report changed before opening or exceeds size budget")
+            raw = stream.read(MAX_REPORT_BYTES + 1)
+            after = os.fstat(stream.fileno())
+            if (len(raw) > MAX_REPORT_BYTES or len(raw) != opened.st_size
+                    or (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
+                    != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                raise ValueError("report changed during read or exceeds size budget")
+    except OSError:
+        raise ValueError("cannot read benchmark report") from None
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=strict_object,
+                          parse_constant=reject_constant, parse_float=finite_float)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid benchmark report JSON") from None
 
 
 def finite_number(value):
@@ -79,15 +121,17 @@ def compare(baseline, candidate):
             key = (row["topology"], row["kind"], row["concurrency"], row["submitted"])
             if key in result:
                 raise ValueError("duplicate scenario")
-            if (row["submitted"] <= 0 or row["finalized"] != row["submitted"]
+            if (not 1 <= row["submitted"] <= MAX_WORKLOAD_COUNT or row["finalized"] != row["submitted"]
                     or row["admission_rejected"] or row["unresolved"]
                     or row["finalized_failed_receipt"]
                     or row["converged_all_nodes"] is not True
                     or row["accounting_ok"] is not True):
                 raise ValueError(f"scenario did not pass correctness: {key}")
-            tps = row["finalized_tps"]
+            tps = row.get("finalized_tps")
             elapsed = row.get("elapsed_s")
-            if not positive_number(tps) or not positive_number(elapsed):
+            if (not positive_number(tps) or not positive_number(elapsed)
+                    or elapsed < 0.001 or round(elapsed, 3) != elapsed
+                    or round(tps, 2) != tps):
                 raise ValueError(f"invalid finalized TPS or elapsed time: {key}")
             # Producer rounds elapsed to milliseconds and TPS to hundredths.
             # Validate against the interval consistent with that rounding, rather
@@ -126,11 +170,12 @@ def main():
     parser.add_argument("baseline")
     parser.add_argument("candidate")
     args = parser.parse_args()
-    with open(args.baseline, encoding="utf-8") as f:
-        baseline = json.load(f, object_pairs_hook=strict_object, parse_constant=reject_constant)
-    with open(args.candidate, encoding="utf-8") as f:
-        candidate = json.load(f, object_pairs_hook=strict_object, parse_constant=reject_constant)
-    comparison = compare(baseline, candidate)
+    try:
+        baseline = read_report(args.baseline)
+        candidate = read_report(args.candidate)
+        comparison = compare(baseline, candidate)
+    except ValueError as exc:
+        parser.exit(1, f"benchmark comparison refused: {exc}\n")
     print(json.dumps({"comparison": comparison,
                       "baseline_binary_sha256": baseline["binary_sha256"],
                       "candidate_binary_sha256": candidate["binary_sha256"],
