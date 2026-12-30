@@ -1,5 +1,10 @@
 import copy
 import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
 import threading
 import time
 import sys
@@ -43,6 +48,69 @@ def samples(height=100):
 
 
 class MeshTest(unittest.TestCase):
+    def test_manifest_file_is_stable_bounded_regular_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = root / "manifest.json"
+            good.write_text(json.dumps(ENTRIES), encoding="utf-8")
+            self.assertEqual(mesh.read_manifest(good), ENTRIES)
+            self.assertEqual(len(mesh.load_manifest(mesh.read_manifest(good))), 10)
+            for idx, raw in enumerate((b"", b"\xff", json.dumps(ENTRIES).encode("utf-16"),
+                                       b'{"a":1,"a":2}', b"[" * 2000)):
+                bad = root / f"invalid-{idx}"
+                bad.write_bytes(raw)
+                with self.subTest(idx=idx), self.assertRaises(mesh.ProbeError):
+                    mesh.read_manifest(bad)
+            with self.assertRaises(mesh.ProbeError):
+                mesh.read_manifest(root)
+            with patch.object(mesh, "MAX_MANIFEST", 8), self.assertRaises(mesh.ProbeError):
+                mesh.read_manifest(good)
+            if hasattr(os, "symlink"):
+                link = root / "linked.json"
+                try:
+                    link.symlink_to(good)
+                except OSError:
+                    pass
+                else:
+                    with self.assertRaises(mesh.ProbeError):
+                        mesh.read_manifest(link)
+
+    def test_manifest_changed_before_or_during_read_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "manifest.json"
+            good.write_text(json.dumps(ENTRIES), encoding="utf-8")
+            actual_fstat = os.fstat
+            for change_call in (1, 2):
+                calls = 0
+                def synthetic_fstat(fd):
+                    nonlocal calls
+                    calls += 1
+                    info = actual_fstat(fd)
+                    if calls == change_call:
+                        return SimpleNamespace(st_size=info.st_size, st_mode=info.st_mode,
+                                               st_mtime_ns=info.st_mtime_ns + 1, st_ctime_ns=info.st_ctime_ns,
+                                               st_ino=info.st_ino, st_dev=info.st_dev)
+                    return info
+                with self.subTest(change_call=change_call), patch.object(mesh.os, "fstat", side_effect=synthetic_fstat):
+                    with self.assertRaisesRegex(mesh.ProbeError, "changed"):
+                        mesh.read_manifest(good)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX FIFO")
+    def test_cli_refuses_fifo_before_credentials_or_rpc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = Path(tmp) / "manifest.fifo"
+            os.mkfifo(fifo)
+            script = Path(__file__).resolve().with_name("verify_testnet_mesh.py")
+            result = subprocess.run(
+                [sys.executable, str(script), str(fifo), "--expected-config-hash", CONFIG,
+                 "--expected-genesis-hash", GENESIS, "--seconds", "60"],
+                capture_output=True, text=True, timeout=3)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("bounded regular file", result.stderr)
+            self.assertNotIn("credential", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(result.stdout, "")
+
     def test_manifest_requires_ten_unique_secure_origins(self):
         self.assertEqual(len(mesh.load_manifest(ENTRIES)), 10)
         bad_address = copy.deepcopy(ENTRIES)

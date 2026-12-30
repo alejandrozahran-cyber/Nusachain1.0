@@ -5,6 +5,8 @@ This is an operator-side probe, NOT a proof of independent ownership, safety
 under faults, or mainnet readiness. It never submits a transaction, restarts a
 node, or queries mainnet deliberately. Use individual operator RPCs or SSH
 forwarded loopback ports; do not expose validator RPC ports to the internet.
+The operator manifest must be a bounded, stable regular UTF-8 JSON file, not
+a final-component symlink, pipe, or device.
 """
 import argparse
 import concurrent.futures
@@ -17,6 +19,7 @@ import multiprocessing
 import os
 import re
 import sys
+import stat
 import time
 import urllib.request
 import urllib.error
@@ -155,6 +158,41 @@ def canonical_rpc_origin(url):
     if numeric_port != default_port:
         origin += f":{numeric_port}"
     return origin, (parsed.scheme, canonical_host, numeric_port)
+
+
+def read_manifest(path):
+    """Refuse nonregular or changing local inputs before credential lookup."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+    def metadata(info):
+        return (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def bounded_regular(info):
+        return stat.S_ISREG(info.st_mode) and 0 < info.st_size <= MAX_MANIFEST
+
+    try:
+        before = os.lstat(path)
+        require(bounded_regular(before), "manifest must be a bounded regular file")
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            require(bounded_regular(opened) and os.path.samestat(before, opened) and
+                    metadata(before) == metadata(opened),
+                    "manifest changed before opening or exceeds its size budget")
+            raw = stream.read(MAX_MANIFEST + 1)
+            after = os.fstat(stream.fileno())
+            named_after = os.lstat(path)
+            require(bounded_regular(after) and bounded_regular(named_after) and
+                    os.path.samestat(opened, after) and os.path.samestat(opened, named_after) and
+                    len(raw) == opened.st_size and len(raw) <= MAX_MANIFEST and
+                    metadata(opened) == metadata(after) == metadata(named_after),
+                    "manifest changed during read or exceeds its size budget")
+    except OSError:
+        raise ProbeError("unable to read the local manifest") from None
+    try:
+        return strict_json(raw.decode("utf-8"))
+    except UnicodeError:
+        raise ProbeError("manifest is not UTF-8") from None
 
 
 def load_manifest(data):
@@ -555,10 +593,7 @@ def validate_cli_bounds(args):
 def run_cli(args):
     try:
         validate_cli_bounds(args)
-        with open(args.manifest, "rb") as f:
-            raw = f.read(MAX_MANIFEST + 1)
-        require(len(raw) <= MAX_MANIFEST, "oversized manifest")
-        entries = load_manifest(strict_json(raw))
+        entries = load_manifest(read_manifest(args.manifest))
         validate_credentials(entries)
         started_at = dt.datetime.now(dt.timezone.utc).isoformat()
         started_monotonic = time.monotonic()
