@@ -2097,6 +2097,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn existing_self_collateral_guard_refuses_aliases_without_state_changes() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let coin = Stablecoin::new(state.clone());
+        seed_oracle(&coin, 1.0).await;
+        state.set_balance("alice", 10_000).await;
+        coin.mint(mint_req("alice", "1500")).await.unwrap();
+        assert_eq!(coin.nusd_balance("alice").await, 1000);
+        // The test borrower actually holds the registered protocol token,
+        // and has no position that could otherwise reject the new asset.
+        coin.tokens
+            .transfer_asset(NUSD_SYMBOL, "alice", "bob", 1000)
+            .await
+            .unwrap();
+        let now = crate::core::module_log::deterministic_now_secs();
+        coin.oracle.restore(json!({"v":1,"submissions":{
+            "ZRAX":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}},
+            "ZRAXD":{"nusa1oracle":{"price_usd":1.0,"timestamp":now},"nusa1oracle2":{"price_usd":1.0,"timestamp":now},"nusa1oracle3":{"price_usd":1.0,"timestamp":now}}
+        }})).await.unwrap();
+        let before = coin.snapshot().await;
+        let token_before = coin.tokens.snapshot().await;
+        let balance_before = coin.nusd_balance("bob").await;
+        assert_eq!(balance_before, 1000);
+        for alias in ["ZRAXD", "zraxd", "0xTOKEN_ZRAXD", "  zraxd  "] {
+            let error = coin
+                .mint(MintRequest {
+                    user: "bob".into(),
+                    nusa_amount: "0".into(),
+                    collateral_asset: Some(alias.into()),
+                    collateral_amount: Some("1000".into()),
+                    nusa_price: 0.0,
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("cannot be used as its own collateral"),
+                "{error}"
+            );
+            assert_eq!(coin.snapshot().await, before);
+            assert_eq!(coin.tokens.snapshot().await, token_before);
+            assert_eq!(coin.nusd_balance("bob").await, balance_before);
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_projected_ratio_guard_refuses_mint_after_price_decline() {
+        let state = Arc::new(WorldState::new_in_memory());
+        let coin = Stablecoin::new(state.clone());
+        seed_oracle(&coin, 1.0).await;
+        state.set_balance("alice", 10_000).await;
+        coin.mint(mint_req("alice", "1500")).await.unwrap();
+        assert_eq!(coin.nusd_balance("alice").await, 1000);
+        // Disable only the synthetic fixture cooldown, without changing
+        // collateral or debt. At $0.75 the additional 1,500 units could
+        // mint 750 at 150% on their own, but the combined position is
+        // 2,250 / 1,750 < 150% and must be refused before moving funds.
+        let mut snap = coin.snapshot().await;
+        snap["positions"]["alice"]["last_action"] = json!(0);
+        coin.restore(snap).await.unwrap();
+        seed_oracle(&coin, 0.75).await;
+        let before = coin.snapshot().await;
+        let token_before = coin.tokens.snapshot().await;
+        let balance_before = state.get_balance("alice").await;
+        let escrow_before = state.get_balance(ESCROW_ACCOUNT).await;
+        let error = coin.mint(mint_req("alice", "1500")).await.unwrap_err();
+        assert!(error.contains("Projected collateral ratio"), "{error}");
+        assert_eq!(coin.snapshot().await, before);
+        assert_eq!(coin.tokens.snapshot().await, token_before);
+        assert_eq!(state.get_balance("alice").await, balance_before);
+        assert_eq!(state.get_balance(ESCROW_ACCOUNT).await, escrow_before);
+    }
+
+    #[tokio::test]
     async fn mint_burn_move_real_balances() {
         let state = Arc::new(WorldState::new_in_memory());
         let coin = Stablecoin::new(state.clone());
