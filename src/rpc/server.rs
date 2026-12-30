@@ -8468,6 +8468,85 @@ mod wave1_p0_regression_tests {
     }
 
     #[tokio::test]
+    async fn empty_dex_pool_rejection_preserves_rows_and_boot_restore() {
+        let (state, server) = test_server();
+        server.init_module_states_at_boot().await.unwrap();
+        let before = crate::core::module_rows::load_module_snapshot(&state, "dex")
+            .await
+            .unwrap()
+            .unwrap();
+        for (a, b) in [("", "UNKNOWN"), ("ZRAX", "0xTOKEN_")] {
+            let error = server
+                .dex
+                .create_pool(CreatePoolRequest {
+                    token_a: a.into(),
+                    token_b: b.into(),
+                })
+                .await
+                .unwrap_err();
+            assert!(error.contains("Pool token must not be empty"), "{error}");
+            assert_eq!(server.dex.snapshot().await, before);
+            // Even a scheduled dirty-module persistence cannot install
+            // the refused input into the stored module snapshot.
+            server.mark_path_dirty("/dex/pool/create");
+            server.persist_module_states_inner().await.unwrap();
+            assert_eq!(
+                crate::core::module_rows::load_module_snapshot(&state, "dex")
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                before
+            );
+        }
+        server
+            .token_registry
+            .create_token(crate::rpc::token::CreateTokenRequest {
+                creator: Some("fixture".into()),
+                name: "Demo".into(),
+                symbol: "DEMO".into(),
+                total_supply: 1000,
+                token_type: "ERC20".into(),
+                decimals: None,
+            })
+            .await
+            .unwrap();
+        let valid = server
+            .dex
+            .create_pool(CreatePoolRequest {
+                token_a: "ZRAX".into(),
+                token_b: "DEMO".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(valid["pool_id"], "ZRAX-DEMO");
+        server.mark_path_dirty("/dex/pool/create");
+        server.mark_module_dirty("token");
+        server.persist_module_states_inner().await.unwrap();
+        let expected = crate::core::module_rows::load_module_snapshot(&state, "dex")
+            .await
+            .unwrap()
+            .unwrap();
+        let mempool = Arc::new(Mempool::new(100));
+        let producer = Arc::new(BlockProducer::new(
+            mempool.clone(),
+            state.clone(),
+            "0xValidator".into(),
+            500,
+            false,
+        ));
+        let restored = RpcServer::new_with_state(state.clone(), mempool, producer);
+        restored.init_module_states_at_boot().await.unwrap();
+        assert_eq!(restored.dex.snapshot().await, expected);
+        assert_eq!(
+            crate::core::module_rows::load_module_snapshot(&state, "dex")
+                .await
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[tokio::test]
     async fn dirty_module_tracking_persists_only_mutated_modules() {
         let (state, server) = test_server();
         assert_eq!(

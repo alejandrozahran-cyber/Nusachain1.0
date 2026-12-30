@@ -663,6 +663,11 @@ impl DEX {
     /// Create new liquidity pool
     pub async fn create_pool(&self, req: CreatePoolRequest) -> Result<serde_json::Value, String> {
         let (token_a, token_b) = canonical_pair(&req.token_a, &req.token_b);
+        // Restore already rejects an empty leg. Refuse that invalid
+        // state before creation so a successful pool can be restored.
+        if token_a.is_empty() || token_b.is_empty() {
+            return Err("Pool token must not be empty".to_string());
+        }
         if base_symbol(&token_a) == base_symbol(&token_b) {
             return Err("Pool tokens must differ".to_string());
         }
@@ -1441,6 +1446,28 @@ mod tests {
         .await
         .unwrap();
         (state, dex)
+    }
+
+    #[tokio::test]
+    async fn empty_normalized_pool_legs_are_refused_without_mutation() {
+        let (state, dex) = setup().await;
+        let before = dex.snapshot().await;
+        for empty in ["", "  ", "0xTOKEN_", " 0xTOKEN_ "] {
+            for (a, b) in [(empty, "TOK"), ("TOK", empty)] {
+                let error = dex
+                    .create_pool(CreatePoolRequest {
+                        token_a: a.into(),
+                        token_b: b.into(),
+                    })
+                    .await
+                    .unwrap_err();
+                assert!(error.contains("Pool token must not be empty"), "{error}");
+                assert_eq!(dex.snapshot().await, before);
+            }
+        }
+        let restored = DEX::with_tokens(state, dex.tokens.clone());
+        restored.restore(before.clone()).await.unwrap();
+        assert_eq!(restored.snapshot().await, before);
     }
 
     #[tokio::test]
