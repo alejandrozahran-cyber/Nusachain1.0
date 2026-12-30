@@ -605,4 +605,5 @@ for (const kind of ["wrong-id", "wrong-version", "http-failure", "signed-failed"
 }
 await import("./keyfile-input-review.test.mjs");
 await import("./cli-intent-review.test.mjs");
+await import("./rpc-help-privacy.test.mjs");
 console.log("wallet self-test: all assertions passed");

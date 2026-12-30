@@ -84,7 +84,9 @@ node test.mjs
 Node RPC defaults to `http://127.0.0.1:8545` (env `NUSA_RPC_URL`),
 chain_id `1313376900` (env `NUSA_CHAIN_ID`), keyfile
 `nusa-wallet-key.json` in the current directory (env `NUSA_KEYFILE`
-or `--keyfile`).
+or `--keyfile`). CLI help displays only the configured HTTP(S) origin,
+not URL credentials, proxy path, query or fragment; the outbound RPC URL is
+unchanged.
 
 ```bash
 cd wallet-app

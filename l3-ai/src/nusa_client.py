@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -845,6 +846,29 @@ class NusaClient:
             headers["x-api-key"] = self.api_key
         return headers
 
+    @contextmanager
+    def _rpc_stream(self, client, method: str, url: str, **kwargs: Any):
+        """Keep HTTP status/type, never include configured URLs or redirect details.
+
+        The original outbound request is unchanged. The status error carries a
+        deliberately synthetic request/response (status only, no headers/body);
+        callers must not log raw client configuration or third-party debug logs.
+        """
+        try:
+            with client.stream(method, url, **kwargs) as resp:
+                if not 200 <= resp.status_code < 300:
+                    request = httpx.Request(method, "http://rpc.invalid/")
+                    response = httpx.Response(resp.status_code, request=request)
+                    raise httpx.HTTPStatusError(f"RPC HTTP {resp.status_code}",
+                                                request=request, response=response)
+                yield resp
+        except httpx.TimeoutException:
+            raise RuntimeError("RPC transport timed out") from None
+        except httpx.RequestError:
+            raise RuntimeError("RPC transport failed") from None
+        except httpx.InvalidURL:
+            raise RuntimeError("RPC URL invalid") from None
+
     def _bounded_json(self, client, method: str, url: str, *,
                       headers: Dict[str, str], max_bytes: int, **kwargs: Any) -> Any:
         """Read only plain JSON within a finite body budget; never follow redirects."""
@@ -853,8 +877,7 @@ class NusaClient:
         deadline = time.monotonic() + self.timeout
         headers = {**headers, "accept-encoding": "identity"}
         buffer = bytearray()
-        with client.stream(method, url, headers=headers, **kwargs) as resp:
-            resp.raise_for_status()
+        with self._rpc_stream(client, method, url, headers=headers, **kwargs) as resp:
             if resp.headers.get("content-encoding", "identity").lower() != "identity":
                 raise RuntimeError("RPC response encoding unsupported")
             declared = resp.headers.get("content-length")
@@ -983,9 +1006,8 @@ class NusaClient:
             # Bound decoding and do not follow redirects or decompress data.
             headers["accept-encoding"] = "identity"
             deadline = time.monotonic() + self.timeout
-            with client.stream("POST", f"{self.rpc_url}{normalized}",
-                               content=body_bytes, headers=headers) as resp:
-                resp.raise_for_status()
+            with self._rpc_stream(client, "POST", f"{self.rpc_url}{normalized}",
+                                  content=body_bytes, headers=headers) as resp:
                 if (resp.headers.get("x-nusa-module-op-id") != prepared_op_id
                         or resp.headers.get("content-encoding", "identity").lower() != "identity"):
                     raise RuntimeError("journaled module response identity/encoding unconfirmed")

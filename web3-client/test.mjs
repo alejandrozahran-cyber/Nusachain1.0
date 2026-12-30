@@ -425,3 +425,6 @@ for (const status of [302, 307, 308]) {
 }
 ok("real HTTP redirects fail closed");
 console.log(`\n${passed} test groups passed`);
+
+// Local-only diagnostic privacy fixture, including a real closed loopback RPC.
+await import("./rpc-diagnostic-review.test.mjs");

@@ -62,6 +62,8 @@ const sentEth = await client.sendEthTransfer({
 console.log(sentEth.hash);
 ```
 
+Transport failures report a safe origin (scheme and host) plus a known failure class, never endpoint credentials, path, query or fragment. The request URL itself remains unchanged; do not dump client configuration or treat arbitrary upstream JSON-RPC error messages as sanitized.
+
 Signing helpers verify the node's chain id against `expectedChainId`
 **before** signing and throw `ChainIdMismatchError` on mismatch —
 nothing is signed or sent. Pass `expectedChainId: null` only if you
