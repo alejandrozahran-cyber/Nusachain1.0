@@ -74,6 +74,31 @@ export const WALLET_GAS_PRICE_WEI = 47620n;
 export const ETH_TRANSFER_GAS = 21000n;
 
 // ------------------------------------------------------------------ errors
+// Transport failures can embed a configured endpoint in error.message or
+// expose arbitrary strings from a custom fetch adapter. Keep only a safe
+// HTTP(S) origin and known fixed diagnostic classes; the actual URL remains
+// unchanged for the outbound request.
+const SAFE_RPC_TRANSPORT_CODES = new Set([
+  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "ECONNRESET",
+  "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET", "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "ERR_TLS_CERT_ALTNAME_INVALID", "ABORT_ERR",
+]);
+function rpcDiagnosticOrigin(url) {
+  try {
+    const parsed = new URL(url);
+    return ["http:", "https:"].includes(parsed.protocol) ? parsed.origin : "configured node";
+  } catch { return "configured node"; }
+}
+function rpcTransportFailure(err) {
+  for (const code of [err?.cause?.code, err?.code]) {
+    if (SAFE_RPC_TRANSPORT_CODES.has(code)) return code;
+  }
+  if (err?.name === "TimeoutError") return "TimeoutError";
+  if (err?.name === "AbortError") return "AbortError";
+  return "transport error";
+}
+
 /** A JSON-RPC error returned by the node, with code/message preserved. */
 export class RpcError extends Error {
   constructor(message, { code = null, data = undefined, method = null, httpStatus = null } = {}) {
@@ -635,7 +660,7 @@ export class NusaClient {
         ...(this.timeoutMs > 0 ? { signal: AbortSignal.timeout(this.timeoutMs) } : {}),
       });
     } catch (err) {
-      throw new RpcError(`cannot reach node RPC at ${this.rpcUrl} (${err.cause?.code || err.message})`,
+      throw new RpcError(`cannot reach node RPC at ${rpcDiagnosticOrigin(this.rpcUrl)} (${rpcTransportFailure(err)})`,
         { method });
     }
     let envelope;

@@ -349,3 +349,5 @@ deterministic. Such data is a coverage limitation, not independent fraud
 evidence. Existing valid overdraft and root-mismatch behavior is unchanged;
 L1 remains authoritative and authenticating predecessor/history/DA is still a
 separate required release gate. These checks do not introduce a new rule version.
+
+RPC transport diagnostics: the L3 client emits an HTTP status-only `httpx.HTTPStatusError` with synthetic request/response metadata (no original endpoint, authorization, headers, redirect location or body). Transport exceptions are reduced to timeout/failure/invalid URL classes; the actual outbound request and durable challenge reservation are unchanged. This is not redaction of third-party debug logging or externally logged client config.

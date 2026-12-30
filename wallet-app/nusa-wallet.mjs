@@ -546,8 +546,17 @@ async function promptMnemonic() {
   return promptPassword("Enter BIP39 mnemonic (hidden): ");
 }
 
+// A saved help transcript must not expose credentials or proxy tokens from
+// the configured endpoint. This is display-only; RPC_URL is unchanged.
+function rpcHelpOrigin(url) {
+  try {
+    const parsed = new URL(url);
+    return ["http:", "https:"].includes(parsed.protocol) ? parsed.origin : "configured node";
+  } catch { return "configured node"; }
+}
+
 const HELP = `ZaraX CLI wallet — private key stays local, only signatures are sent.
-Node RPC: ${RPC_URL} (env NUSA_RPC_URL), chain_id ${CHAIN_ID} (env NUSA_CHAIN_ID)
+Node RPC origin: ${rpcHelpOrigin(RPC_URL)} (env NUSA_RPC_URL), chain_id ${CHAIN_ID} (env NUSA_CHAIN_ID)
 Amounts are raw non-negative decimal integer units, as reported by the RPC.
 Duplicate/unknown options, missing values and conflicting identities are rejected.
 Boolean options are bare flags; <command> --help never generates or signs anything.
